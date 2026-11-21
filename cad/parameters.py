@@ -1,0 +1,251 @@
+"""Every glove1 dimension, joint limit and safety number, in one place.
+
+Units: millimetres, degrees, newton metres, milliamperes, milliseconds.
+
+Frame (docs/decisions.md M1): right hand, the deck frame. Origin on the flexion axis of the
+medium hand's middle-finger knuckle (MCP), +Z distal (towards the fingertips), +X radial
+(towards the thumb), +Y dorsal (out of the back of the hand). Fingers flex towards -Y.
+A left glove is the mirror image in X of every part.
+
+Values marked "nominal" come from a datasheet or from memory of one and must be measured on
+the bought part before printing (docs/assembly.md step 0).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+# --- Printer and fits (decisions M9) -------------------------------------------------
+PRINT_BED = (220.0, 220.0, 250.0)
+CLEARANCE = 0.3  # sliding fit, per side
+PIN_D = 3.0  # every pivot is a 3 mm stainless dowel
+PIN_BORE = PIN_D + 0.15  # running fit
+PIN_PRESS = PIN_D - 0.05  # press fit
+M2_CLEAR, M2_TAP, M2_INSERT_D, M2_INSERT_DEPTH = 2.4, 1.7, 3.2, 4.0
+M3_CLEAR, M3_INSERT_D, M3_INSERT_DEPTH = 3.4, 4.2, 5.0
+MIN_WALL = 1.6
+STL_TOLERANCE, STL_ANGULAR_TOLERANCE = 0.02, 0.1
+PETG_DENSITY, TPU_DENSITY = 1.27e-3, 1.21e-3  # g/mm^3
+
+
+# --- Servo: DYNAMIXEL XL330-M077-T (decisions S1) -------------------------------------
+@dataclass(frozen=True)
+class Servo:
+    w: float  # body, across the output axis (short side of the horn face)
+    h: float  # body, long side of the horn face
+    d: float  # body, along the output axis
+    shaft_from_end: float  # output axis from the near end of the long side (nominal)
+    horn_d: float  # horn outer diameter (nominal)
+    horn_t: float  # horn height above the case (nominal)
+    horn_pcd: float  # 4 x M2 self-tapping holes on this pitch circle (nominal)
+    mass_g: float
+
+
+XL330 = Servo(w=20.0, h=34.0, d=26.0, shaft_from_end=9.5, horn_d=16.0, horn_t=3.0, horn_pcd=11.0, mass_g=18.0)
+SERVO_MODEL = "XL330-M077-T"
+SERVO_STALL_TORQUE_NM, SERVO_STALL_CURRENT_A = 0.215, 1.47  # at 5.0 V (ROBOTIS e-manual)
+SERVO_NO_LOAD_RPM, SERVO_GEAR_RATIO = 383.0, 77.5
+SERVO_COUNTS_PER_REV = 4096
+SERVO_POCKET_CLEAR = 0.25  # per side, around a servo body in its cradle
+TORQUE_PER_AMP = SERVO_STALL_TORQUE_NM / SERVO_STALL_CURRENT_A  # 0.146 N.m/A, stall line through zero
+
+# --- Safety (docs/safety.md, decisions F1-F4) ------------------------------------------
+# ISO/TS 15066:2016 table A.2, body region "hands and fingers", quasi-static contact.
+ISO_FINGER_FORCE_N = 140.0
+ISO_BACK_OF_HAND_PRESSURE_N_CM2 = 190.0  # the lowest pressure limit in the hand region
+WORN_TORQUE_CAP_NM = 0.07  # per actuator, worn mode
+EXEC_TORQUE_CAP_NM = 0.10  # per actuator, execution mode (mode jumper fitted, not worn)
+WORN_CURRENT_CAP_MA = int(WORN_TORQUE_CAP_NM / TORQUE_PER_AMP * 1000)  # 478 mA
+EXEC_CURRENT_CAP_MA = int(EXEC_TORQUE_CAP_NM / TORQUE_PER_AMP * 1000)  # 683 mA
+SADDLE_FORCE_LIMIT_N = 14.0  # 10 % of ISO_FINGER_FORCE_N; tests hold the worn worst case below this
+SADDLE_PAD_AREA_CM2 = 2.0  # padded contact area of the smallest saddle
+LINK_TIMEOUT_MS = 100  # no valid host command for this long: torque off on every joint
+CONTROL_PERIOD_MS = 10  # controller tick: read, clamp, write
+SERVO_BUS_WATCHDOG_MS = 100  # each servo stops by itself if the controller goes quiet (20 ms units)
+RELEASE_TIME_MS = LINK_TIMEOUT_MS + 2 * CONTROL_PERIOD_MS  # stated worst case, tested in firmware
+MCU_WATCHDOG_MS = 500
+PINCH_CLEARANCE = 2.0  # no glove part comes closer than this to a finger it is not strapped to
+SCISSOR_MIN_DEG = 15.0  # no two links close to less than this angle at a pivot
+POSITION_KP_MA_PER_DEG, POSITION_KD_MA_PER_DEG_S = 30.0, 0.6  # firmware PD for position goals
+SLEW_DEG_PER_S = 360.0  # position goals move at most this fast
+
+# --- Electrical (decisions E1-E4) ----------------------------------------------------------
+SUPPLY_V, SUPPLY_A = 5.0, 10.0
+FUSE_A = 7.5  # ATC blade fuse, worn mode; 10 A in execution mode
+DXL_BAUD = 1_000_000
+USB_BAUD = 115200  # USB CDC ignores it; kept for serial adapters
+MODE_PIN = 2  # OpenRB-150 D2: open (pulled up) = worn, jumper to GND = execution
+FIRMWARE_NAME, FIRMWARE_VERSION = "glove1", "0.1.0"
+ZERO_TRIM_LIMIT_DEG = 20.0  # largest stored zero offset per joint
+
+# --- Hand sizes (decisions M2) -----------------------------------------------------------
+FINGERS = ("index", "middle", "ring")
+BYSTANDERS = ("pinky",)  # not instrumented; modelled so nothing can pinch it
+
+
+@dataclass(frozen=True)
+class Hand:
+    name: str
+    breadth: float  # across the four knuckles
+    thickness: float  # palm, at the metacarpals
+    wrist_z: float  # wrist crease
+    mcp: dict  # finger -> (x, y, z) of the MCP centre in the deck frame
+    lengths: dict  # finger -> (proximal, middle, distal); thumb -> (metacarpal, proximal, distal)
+    radii: dict  # finger -> (proximal, middle, distal) segment radius
+    cmc: tuple  # thumb CMC centre
+
+
+HANDS = {
+    "M": Hand(
+        "M", 84.0, 28.0, -96.0,
+        {"index": (21.0, 0.0, -3.0), "middle": (0.0, 0.0, 0.0), "ring": (-21.0, 0.0, -5.0), "pinky": (-40.0, -1.0, -14.0)},
+        {"index": (43.0, 24.0, 23.0), "middle": (47.0, 28.0, 24.0), "ring": (43.0, 26.0, 23.0), "pinky": (33.0, 19.0, 21.0),
+         "thumb": (45.0, 32.0, 28.0)},
+        {"index": (9.0, 8.0, 7.0), "middle": (9.0, 8.0, 7.0), "ring": (8.5, 7.5, 6.5), "pinky": (8.0, 7.0, 6.0),
+         "thumb": (11.0, 10.0, 9.0)},
+        (30.0, -12.0, -74.0),
+    ),
+    "L": Hand(
+        "L", 93.0, 31.0, -105.0,
+        {"index": (23.0, -1.5, -3.5), "middle": (0.0, -1.5, 0.0), "ring": (-23.0, -1.5, -5.5), "pinky": (-44.0, -2.5, -15.0)},
+        {"index": (47.0, 27.0, 25.0), "middle": (52.0, 31.0, 26.0), "ring": (48.0, 29.0, 25.0), "pinky": (36.0, 21.0, 23.0),
+         "thumb": (50.0, 35.0, 31.0)},
+        {"index": (10.0, 9.0, 8.0), "middle": (10.0, 9.0, 8.0), "ring": (9.5, 8.5, 7.5), "pinky": (9.0, 8.0, 7.0),
+         "thumb": (12.0, 11.0, 10.0)},
+        (33.0, -13.0, -81.0),
+    ),
+}
+SIZES = tuple(HANDS)
+DIP_PER_PIP = 2.0 / 3.0  # the hand model's DIP follows its PIP (the glove leaves the DIP free)
+
+# Operator joint ranges the glove must follow (decisions M3). Finger: abduction, MCP, PIP.
+FINGER_ABD = {"index": (-15.0, 15.0), "middle": (-10.0, 10.0), "ring": (-15.0, 15.0)}
+FINGER_MCP = (-10.0, 90.0)
+ABD_FREE_MCP, ABD_ZERO_MCP = 20.0, 70.0  # abduction is free up to this MCP flexion and gone by this (collateral ligaments)
+FINGER_PIP = (0.0, 100.0)
+# Thumb: opposition about an axis parallel to +Z through the CMC, metacarpal splay from +Z
+# (THUMB_SPLAY0 at abd = 0), MCP flexion, IP flexion.
+THUMB_OPP, THUMB_ABD, THUMB_MCP, THUMB_IP = (15.0, 80.0), (0.0, 50.0), (0.0, 60.0), (0.0, 80.0)
+THUMB_SPLAY0 = 20.0
+THUMB_PLANE0_DEG = -20.0  # heading of the thumb plane at opp = 0, from +X towards +Y (negative: palmar)
+
+# --- Deck: the plate on the back of the hand (decisions M4, M6) ----------------------------
+PLATE_Y, PLATE_T = 15.0, 3.0  # underside height above the MCP axis (3 mm of padding on a medium hand); thickness
+PLATE_X, PLATE_Z = (-66.0, 70.0), (-89.0, 3.0)
+PLATE_CORNER_R = 5.0
+PAD_T = 3.0  # self-adhesive foam under the plate
+LANE_X = {"index": 22.0, "middle": 0.0, "ring": -22.0}  # abduction axes on the deck
+LANE_Z = {"index": -11.0, "middle": -8.0, "ring": -13.0}  # 8 mm behind the knuckle: the ball never nears the axis
+SERVO_Y = PLATE_Y + PLATE_T  # servos stand on the plate
+HORN_TOP_Y = SERVO_Y + XL330.d + XL330.horn_t  # top of an abduction servo's horn
+RIM_H, RIM_T = 5.0, 2.0  # cradle rim around each servo footprint
+STRAP_SLOT = (22.0, 3.0)  # 20 mm hook-and-loop strap
+WRIST_SLOTS = ((63.5, -66.0), (-63.5, -66.0))  # (x, z) centre of each wrist-strap slot, long side along Z
+PALM_SLOTS = ((38.0, -11.0), (-63.5, -18.0))  # palm strap: up through the thumb web, round the ulnar edge  # wrist strap, palm strap
+
+# --- Finger arm: carriage, link 1, idler, coupler, link 2 (decisions M5) ---------------------
+CARRIAGE_T = 2.5  # plate on the abduction horn
+CARRIAGE_PLATE_Z = (-6.0, 7.0)  # extent about the abduction axis
+CARRIAGE_HALF_W = 9.5
+MAST_BOSS_R = 4.5
+MAST_TOP, MAST_DEEP_Y, MAST_DEEP_Z = 2.0, 38.0, 11.0  # mast: this far above the shoulder axis; deep web ahead of the servo
+SHOULDER_Z = 26.0  # shoulder axle (G1) ahead of the abduction axis
+SHOULDER_Y = HORN_TOP_Y + 1.5  # 48.5: the mast runs forward from the carriage plate
+RACK_SHAFT_Y = SERVO_Y + XL330.h - XL330.shaft_from_end  # 42.5: rack servos stand shaft end up
+LINK1, LINK2 = 72.0, 66.0  # shoulder to elbow, elbow to saddle ball
+LINK_W, LINK_T = 7.0, 3.5  # link section: in-plane depth, lateral thickness
+HUB_R = 4.5
+PLATE_LINK_T = 2.5  # every arm part is a flat plate this thick
+LINK1_X, IDLER_X, COUPLER_X, LINK2_X = 3.0, -3.0, 0.0, 0.0  # lateral plane of each plate; the mast is at 0
+ARM_X = 7.0  # ball centres: link 1's drive arm at +ARM_X, the idler's at -ARM_X
+CRANK_B, CRANK_C = 13.0, 19.0  # rack crank radius (MCP row, PIP row)
+ARM_B, ARM_C = 10.0, 15.5  # driven arm radius on the shoulder axle: shorter, so yaw never runs a rod out of reach
+CRANK_T, BALL_STANDOFF = 3.0, 3.0  # crank thickness; ball centre beyond the crank face
+ARM_PHASE_B_DEG = 103.0  # link 1's drive arm leads link 1 by this, so it stays near upright
+ARM_PHASE_C_DEG = 208.0  # the idler's drive arm leads link 2 by this
+COUPLER_ARM = 14.0  # coupler pin radius on the idler arm = link 2's arm (parallelogram along link 1)
+COUPLER_PHASE_DEG = 194.5  # the coupler arms stay 33 to 145 deg off link 1 over the whole range: clear of the dead points
+ROD_D, BALL_LINK_D = 2.0, 7.0  # M2 pushrod; ball-link body diameter (nominal)
+
+# --- Rack: the six flexion servos, standing in two rows (decisions M6) -----------------------
+ROW_Z = {"B": -50.0, "C": -76.0}  # shaft z of the MCP row and the PIP row
+# finger -> (horn face x, direction the horn faces: +1 = +X). The body lies behind the horn.
+RACK = {"index": (29.0, -1), "middle_B": (10.0, 1), "middle_C": (-10.0, -1), "ring": (-29.0, 1)}
+COVER_Y, COVER_T = 68.0, 2.5  # rack cover underside and thickness
+COVER_POSTS = ((-63.5, -86.0), (63.5, -86.0), (-63.5, -46.0), (63.5, -46.0))
+COVER_POST = 6.0  # square post
+COVER_Z = (-89.0, -39.0)
+CLAMP_Z, CLAMP_LEG_X = (-32.5, -23.0), (35.0, 40.0)  # the bar that holds the three abduction servos down  # (x, z), M3
+TRACKER_SCREW_D, TRACKER_PIN_D, TRACKER_PIN_OFFSET = 6.6, 4.2, 14.0  # 1/4-20 clearance, locating pin
+
+# --- Saddles (decisions M7) ----------------------------------------------------------------
+SADDLE_RHO, SADDLE_ETA_DEG = 24.0, 120.0  # ball centre from the PIP axis, in the middle phalanx frame
+SADDLE_START, SADDLE_LEN, SADDLE_WALL = 5.0, 14.0, 2.4  # cradle along the middle phalanx
+SADDLE_PAD = 1.0  # foam lining
+CAP_WALL = 2.0  # finger cap shell
+SADDLE_ARC_DEG = 200.0  # the thumb cradle wraps this much; its strap closes the rest
+
+# --- Thumb arm: direct drive (decisions M8) -------------------------------------------------
+THUMB_HORN = (72.0, 28.0, -14.0)  # horn face of the thumb swing servo; its axis is parallel to +X
+THUMB_FORWARD_DEG = -110.0  # heading of the thumb arm at zero swing, in the YZ plane from +Z towards +Y
+THUMB_ELBOW = 1  # the thumb arm's elbow bends outwards (+X)
+THUMB_LINK1_X, THUMB_T2_FACE_X, THUMB_T3_FACE_X = 2.5, 3.75, 1.25  # link 1 plane; horn faces of the shoulder and elbow servos
+THUMB_BED_T = 3.0
+THUMB_SHOULDER = (22.0, 14.0)  # shoulder axis: (forward of the swing axis, out along it from the horn face)
+THUMB_LINK1, THUMB_LINK2 = 66.0, 64.0
+THUMB_RHO, THUMB_ETA_DEG = 20.0, 150.0  # saddle ball from the thumb MCP axis, in the proximal phalanx frame
+THUMB_BALL_BACK = 9.0  # and this far off the skin on the back of the thumb (-X), where the arm reaches it from above
+THUMB_SADDLE_START, THUMB_SADDLE_LEN = 6.0, 14.0
+# The IP servo lies on the outer side of the proximal phalanx; a parallelogram (crank, coupler, tip
+# link) on the back of the thumb carries its angle to the IP joint one to one (decisions M8).
+THUMB_BED_GAP = 2.5  # bed plate between the cradle and the IP servo
+THUMB_IP_SERVO_Z = 20.0  # IP servo axis along the proximal phalanx, from the MCP
+THUMB_IP_CRANK = 10.0  # crank = tip-link arm
+THUMB_IP_LEAD_DEG = 130.0  # crank leads the servo-to-IP line by this at ip = 0 (50 at full flexion)
+THUMB_TIP_TAB_Z = (11.0, 23.0)  # the tip link's strap tab along the distal phalanx
+
+# --- Accessories -------------------------------------------------------------------------------
+ARM_FLANGE_PCD, ARM_FLANGE_BOLT_D, ARM_FLANGE_D = 50.0, 6.6, 63.0  # ISO 9409-1-50-4-M6
+CUFF_SIZE = (86.0, 70.0, 3.0)
+OPENRB_SIZE, OPENRB_HOLES = (66.0, 25.5), (60.0, 19.5)  # nominal
+PHB_SIZE, PHB_HOLES = (48.0, 36.0), (42.0, 30.0)  # U2D2 power hub board, nominal
+CAMERA_BOLT_SPACING = 20.0  # two M3 on the camera boss
+
+
+# --- Joints (decisions F5): one row per servo --------------------------------------------------
+@dataclass(frozen=True)
+class Joint:
+    code: str  # G01..G13
+    name: str
+    dxl_id: int
+    lo: float  # servo-angle limits, degrees from the home pose
+    hi: float
+    sign: int  # +1: servo counts rise with the joint angle
+
+
+def _finger(n0: int, f: str, abd: tuple, mcp: tuple, pip: tuple) -> list[Joint]:
+    return [
+        Joint(f"G{n0:02d}", f"{f}_abd", n0, *abd, 1),
+        Joint(f"G{n0 + 1:02d}", f"{f}_mcp", n0 + 1, *mcp, 1),
+        Joint(f"G{n0 + 2:02d}", f"{f}_pip", n0 + 2, *pip, 1),
+    ]
+
+
+# Limits are the image of the operator ranges above, for both hand sizes, plus LIMIT_MARGIN_DEG, rounded
+# outwards; tests/test_cad.py recomputes the image from cad/kinematics.py and checks them.
+LIMIT_MARGIN_DEG = 3.0
+JOINTS: list[Joint] = [
+    *_finger(1, "index", (-16.0, 19.0), (-50.0, 40.0), (-14.0, 49.0)),
+    *_finger(4, "middle", (-13.0, 13.0), (-58.0, 37.0), (-14.0, 48.0)),
+    *_finger(7, "ring", (-19.0, 16.0), (-54.0, 37.0), (-13.0, 52.0)),
+    Joint("G10", "thumb_yaw", 10, -29.0, 17.0, 1),
+    Joint("G11", "thumb_shoulder", 11, -31.0, 30.0, 1),
+    Joint("G12", "thumb_elbow", 12, -20.0, 67.0, 1),
+    Joint("G13", "thumb_ip", 13, -13.0, 73.0, 1),
+]
+JOINT_NAMES = tuple(j.name for j in JOINTS)
+
+
+def rad(deg: float) -> float:
+    return math.radians(deg)

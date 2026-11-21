@@ -1,0 +1,449 @@
+"""Every printed glove1 part, as CadQuery solids built only from cad/parameters.py.
+
+Each part is modelled in the frame of the link it rides on (cad/assembly.py lists the frames),
+so the assembly places it with that link's transform and nothing else. Arm plates lie in the
+link's YZ plane and are extruded along X. docs/decisions.md M4-M10 explain the shapes.
+"""
+
+from __future__ import annotations
+
+import math
+
+import cadquery as cq
+
+from cad import kinematics as K
+from cad import parameters as P
+
+S = P.XL330
+T = P.PLATE_LINK_T
+
+
+# --- Primitives -----------------------------------------------------------------------
+def box(x0: float, x1: float, y0: float, y1: float, z0: float, z1: float) -> cq.Workplane:
+    return cq.Workplane("XY").box(x1 - x0, y1 - y0, z1 - z0, centered=False).translate((x0, y0, z0))
+
+
+def cyl_x(r: float, x0: float, x1: float, y: float = 0.0, z: float = 0.0) -> cq.Workplane:
+    return cq.Workplane("YZ").center(y, z).circle(r).extrude(x1 - x0).translate((x0, 0, 0))
+
+
+def cyl_y(r: float, y0: float, y1: float, x: float = 0.0, z: float = 0.0) -> cq.Workplane:
+    return cq.Workplane("ZX").center(z, x).circle(r).extrude(y1 - y0).translate((0, y0, 0))
+
+
+def cyl_z(r: float, z0: float, z1: float, x: float = 0.0, y: float = 0.0) -> cq.Workplane:
+    return cq.Workplane("XY").center(x, y).circle(r).extrude(z1 - z0).translate((0, 0, z0))
+
+
+def polar(radius: float, deg: float) -> tuple[float, float]:
+    """(y, z) at `deg` from +Z towards +Y: the angle convention of cad/kinematics.py."""
+    return radius * math.sin(math.radians(deg)), radius * math.cos(math.radians(deg))
+
+
+def bar(p0: tuple[float, float], p1: tuple[float, float], width: float, x0: float, t: float = T,
+        r0: float | None = None, r1: float | None = None) -> cq.Workplane:
+    """A flat plate in the YZ plane from p0 to p1 (each (y, z)) with a round boss at each end."""
+    (y0, z0), (y1, z1) = p0, p1
+    length = math.hypot(y1 - y0, z1 - z0)
+    ny, nz = -(z1 - z0) / length * width / 2, (y1 - y0) / length * width / 2
+    body = cq.Workplane("YZ").polyline([(y0 + ny, z0 + nz), (y1 + ny, z1 + nz), (y1 - ny, z1 - nz), (y0 - ny, z0 - nz)])
+    out = body.close().extrude(t).translate((x0, 0, 0))
+    for (y, z), r in ((p0, r0), (p1, r1)):
+        out = out.union(cyl_x(width / 2 if r is None else r, x0, x0 + t, y, z))
+    return out
+
+
+def pin(solid: cq.Workplane, y: float, z: float, d: float = P.PIN_BORE) -> cq.Workplane:
+    return solid.cut(cyl_x(d / 2, -60, 60, y, z))
+
+
+def horn_holes_x(solid: cq.Workplane, y: float = 0.0, z: float = 0.0) -> cq.Workplane:
+    """Four M2 clearance holes on the horn's pitch circle plus the centre screw, along X."""
+    solid = solid.cut(cyl_x(P.M2_CLEAR / 2 + 0.6, -60, 60, y, z))
+    for k in range(4):
+        dy, dz = polar(S.horn_pcd / 2, 45 + 90 * k)
+        solid = solid.cut(cyl_x(P.M2_CLEAR / 2, -60, 60, y + dy, z + dz))
+    return solid
+
+
+def cradle(radius: float, z0: float, z1: float) -> cq.Workplane:
+    """Thumb cradle: a padded ring over the back of the thumb, axis along Z, open on the -Y side, with strap ears."""
+    r_in = radius + P.SADDLE_PAD
+    r_out = r_in + P.SADDLE_WALL
+    ring = cyl_z(r_out, z0, z1).cut(cyl_z(r_in, z0 - 1, z1 + 1))
+    drop = r_in * math.sin(math.radians((P.SADDLE_ARC_DEG - 180) / 2))
+    ring = ring.cut(box(-r_out - 1, r_out + 1, -r_out - 1, -drop, z0 - 1, z1 + 1))
+    for side in (1, -1):  # strap bars: a 2.4 x 12 slot each side
+        lo, hi = sorted((side * (r_out - 0.6), side * (r_out + 4.8)))
+        ring = ring.union(box(lo, hi, -drop, -drop + 3.0, z0, z1))
+        lo, hi = sorted((side * (r_out + 0.9), side * (r_out + 3.3)))
+        ring = ring.cut(box(lo, hi, -drop - 1, -drop + 4, z0 + 1, z1 - 1))
+    return ring
+
+
+def cap(radius: float, z0: float, z1: float) -> cq.Workplane:
+    """Finger cap: covers only the back of the finger, no wider than the finger itself, so neighbouring
+    fingers can close. A 10 mm strap threads the two slots and goes round the finger."""
+    r_in = radius + P.SADDLE_PAD
+    r_out = r_in + P.CAP_WALL
+    half = math.degrees(math.asin(radius / r_out))  # edges flush with the finger's sides
+    far = 3 * r_out
+    wedge = cq.Workplane("XY").polyline([(0, 0), (-far * math.tan(math.radians(half)), far), (far * math.tan(math.radians(half)), far)])
+    ring = cyl_z(r_out, z0, z1).cut(cyl_z(r_in, z0 - 1, z1 + 1)).intersect(wedge.close().extrude(z1 - z0).translate((0, 0, z0)))
+    for side in (1, -1):
+        slot = box(-1.0, 1.0, r_in - 1, r_out + 1, z0 + 2, z1 - 2).rotate((0, 0, 0), (0, 0, 1), side * (half - 14))
+        ring = ring.cut(slot)
+    return ring
+
+
+# --- Rack servo slots -------------------------------------------------------------------
+def rack_bodies() -> dict[tuple[str, str], tuple[float, float, float]]:
+    """(x0, x1, shaft z) of each rack servo body."""
+    out = {}
+    for f in P.FINGERS:
+        for row in ("B", "C"):
+            x_h, s = K.rack_slot(f, row)
+            inner, outer = x_h - s * S.horn_t, x_h - s * (S.horn_t + S.d)
+            out[f, row] = (min(inner, outer), max(inner, outer), P.ROW_Z[row])
+    return out
+
+
+def a_body(f: str) -> tuple[float, float, float, float]:
+    """(x0, x1, z0, z1) of an abduction servo body."""
+    x, z = P.LANE_X[f], P.LANE_Z[f]
+    return x - S.w / 2, x + S.w / 2, z - (S.h - S.shaft_from_end), z + S.shaft_from_end
+
+
+def t1_body() -> tuple[float, float, float, float, float, float]:
+    hx, hy, hz = P.THUMB_HORN
+    return (hx - S.horn_t - S.d, hx - S.horn_t, hy - S.w / 2, hy + S.w / 2, hz - (S.h - S.shaft_from_end),
+            hz + S.shaft_from_end)  # fmt: skip
+
+
+# --- Deck -------------------------------------------------------------------------------
+def deck() -> cq.Workplane:
+    y0, y1 = P.PLATE_Y, P.SERVO_Y
+    plate = box(P.PLATE_X[0], P.PLATE_X[1], y0, y1, P.PLATE_Z[0], P.PLATE_Z[1]).edges("|Y").fillet(P.PLATE_CORNER_R)
+    c, rim = P.SERVO_POCKET_CLEAR, P.RIM_T
+    pockets = [a_body(f) for f in P.FINGERS]
+    pockets += [(x0, x1, z - S.w / 2, z + S.w / 2) for x0, x1, z in rack_bodies().values()]
+    walls = None
+    for x0, x1, z0, z1 in pockets:
+        w = box(x0 - c - rim, x1 + c + rim, y1, y1 + P.RIM_H, z0 - c - rim, z1 + c + rim)
+        walls = w if walls is None else walls.union(w)
+    tx0, tx1, _, _, tz0, tz1 = t1_body()  # thumb swing servo lies on the plate between two rails, horn end open
+    for z in (tz0 - c - rim, tz1 + c):
+        walls = walls.union(box(tx0, tx1, y1, y1 + P.RIM_H, z, z + rim))
+    walls = walls.union(box(tx0 - c - rim, tx0 - c, y1, y1 + P.RIM_H, tz0 - c - rim, tz1 + c + rim))
+    out = plate.union(walls)
+    for x0, x1, z0, z1 in pockets:
+        out = out.cut(box(x0 - c, x1 + c, y1, y1 + P.RIM_H + 1, z0 - c, z1 + c))
+    out = out.cut(box(tx0 - c, tx1 + 5, y1, y1 + P.RIM_H + 1, tz0 - c, tz1 + c))
+    lx, lz = P.STRAP_SLOT
+    for x, z in (*P.WRIST_SLOTS, *P.PALM_SLOTS):
+        out = out.cut(box(x - lz / 2, x + lz / 2, y0 - 1, y1 + P.RIM_H + 1, z - lx / 2, z + lx / 2))
+    for x, z in P.COVER_POSTS:
+        out = out.cut(cyl_y(P.M3_CLEAR / 2, y0 - 1, y1 + 1, x, z))
+    for side in (1, -1):
+        out = out.cut(cyl_y(P.M2_CLEAR / 2, y0 - 1, y1 + 1, side * sum(P.CLAMP_LEG_X) / 2, sum(P.CLAMP_Z) / 2))
+    return out
+
+
+def a_clamp() -> cq.Workplane:
+    """Bar across the tops of the three abduction servos, with a pad down onto the thumb swing servo."""
+    top = P.SERVO_Y + S.d
+    z0, z1 = P.CLAMP_Z
+    xi, xo = P.CLAMP_LEG_X
+    tx0, tx1, _, ty1, _, _ = t1_body()
+    out = box(-xo, tx1 - 8, top + 0.3, top + 3.0, z0, z1)
+    out = out.union(box(tx0 + 2, tx1 - 8, ty1 + 0.3, top + 0.3, z0, z1))
+    for side in (1, -1):
+        leg = box(xi, xo, P.SERVO_Y, top + 0.3, z0, z1) if side > 0 else box(-xo, -xi, P.SERVO_Y, top + 0.3, z0, z1)
+        out = out.union(leg).cut(cyl_y(P.M2_INSERT_D / 2, P.SERVO_Y - 1, P.SERVO_Y + P.M2_INSERT_DEPTH, side * (xi + xo) / 2,
+                                       (z0 + z1) / 2))  # fmt: skip
+    return out
+
+
+def rack_cover() -> cq.Workplane:
+    """Bridge over the rack: holds the six standing servos down, guards the cranks, carries tracker and camera."""
+    y0, y1 = P.COVER_Y, P.COVER_Y + P.COVER_T
+    z0, z1 = P.COVER_Z
+    out = box(P.PLATE_X[0] - 1, P.PLATE_X[0] + 134, y0, y1, z0, z1)
+    half = P.COVER_POST / 2
+    for x, z in P.COVER_POSTS:
+        out = out.union(box(x - half, x + half, P.SERVO_Y, y0, z - half, z + half))
+        out = out.cut(cyl_y(P.M3_INSERT_D / 2, P.SERVO_Y - 1, P.SERVO_Y + P.M3_INSERT_DEPTH, x, z))
+    servo_top = P.SERVO_Y + S.h
+    for (f, row), (x0, x1, z) in rack_bodies().items():
+        px0, px1 = (x1 - 9, x1 - 2) if (f, row) == ("middle", "B") else (x0 + 5, x1 - 5)  # clear of the rod that flies over
+        out = out.union(box(px0, px1, servo_top + 0.3, y0, z - 6, z + 6))
+    cz = (z0 + z1) / 2
+    out = out.union(box(-10, 10, y1, y1 + 3.5, cz - P.TRACKER_PIN_OFFSET - 6, cz + 10))  # tracker boss
+    out = out.cut(cyl_y(P.TRACKER_SCREW_D / 2, y0 - 1, y1 + 5, 0, cz))  # 1/4-20 screw from below
+    out = out.cut(cyl_y(P.TRACKER_PIN_D / 2, y1 + 0.5, y1 + 5, 0, cz - P.TRACKER_PIN_OFFSET))  # locating pin
+    tab = box(-16, 16, y1, y1 + 16, z1 - 3, z1)  # camera tab on the front edge
+    for side in (1, -1):
+        tab = tab.cut(cyl_z(P.M3_CLEAR / 2, z1 - 4, z1 + 1, side * P.CAMERA_BOLT_SPACING / 2, y1 + 10))
+    return out.union(tab)
+
+
+# --- Finger arm ---------------------------------------------------------------------------
+def carriage() -> cq.Workplane:
+    """On the abduction horn: a plate, and a mast running forward to the shoulder pin. Frame: the yawed arm base."""
+    y0, top = P.HORN_TOP_Y, P.SHOULDER_Y + P.MAST_TOP
+    out = box(-P.CARRIAGE_HALF_W, P.CARRIAGE_HALF_W, y0, y0 + P.CARRIAGE_T, *P.CARRIAGE_PLATE_Z)
+    out = out.union(box(-T / 2, T / 2, y0, top, P.CARRIAGE_PLATE_Z[0], P.SHOULDER_Z))  # rib over the servo
+    out = out.union(box(-T / 2, T / 2, P.MAST_DEEP_Y, top, P.MAST_DEEP_Z, P.SHOULDER_Z))  # deep web ahead of it
+    out = out.union(cyl_x(P.MAST_BOSS_R, -T / 2, T / 2, P.SHOULDER_Y, P.SHOULDER_Z))
+    out = out.cut(cyl_x(P.PIN_PRESS / 2, -5, 5, P.SHOULDER_Y, P.SHOULDER_Z))
+    out = out.cut(cyl_y(P.M2_CLEAR / 2 + 0.6, y0 - 1, y0 + P.CARRIAGE_T + 0.01))
+    for k in range(4):
+        z, x = polar(S.horn_pcd / 2, 45 + 90 * k)
+        if abs(x) > T / 2 + 1.5:
+            out = out.cut(cyl_y(P.M2_CLEAR / 2, y0 - 1, y0 + P.CARRIAGE_T + 0.01, x, z))
+    return out
+
+
+def link1() -> cq.Workplane:
+    """Shoulder to elbow, with the drive arm for the MCP pushrod. Frame: shoulder pin, +Z to the elbow."""
+    x0 = P.LINK1_X - T / 2
+    out = bar((0, 0), (0, P.LINK1), P.LINK_W, x0, r0=P.HUB_R, r1=P.HUB_R)
+    tip = polar(P.ARM_B, P.ARM_PHASE_B_DEG)
+    out = out.union(bar((0, 0), tip, P.LINK_W, x0, r0=P.HUB_R, r1=3.5))
+    out = pin(pin(out, 0, 0), 0, P.LINK1)
+    return pin(out, *tip, d=P.M2_TAP)
+
+
+def idler() -> cq.Workplane:
+    """Free on the shoulder pin: the PIP pushrod turns it, the coupler carries that to link 2. +Z along link 2."""
+    x0 = P.IDLER_X - T / 2
+    tip, mid = polar(P.ARM_C, P.ARM_PHASE_C_DEG), polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG)
+    out = bar((0, 0), tip, P.LINK_W, x0, r0=P.HUB_R, r1=3.5).union(bar((0, 0), mid, P.LINK_W, x0, r0=P.HUB_R, r1=3.5))
+    return pin(pin(pin(out, 0, 0), *mid), *tip, d=P.M2_TAP)
+
+
+def coupler() -> cq.Workplane:
+    """Runs above link 1 from the idler arm to link 2's arm. Frame: its idler pin, +Z along link 1."""
+    out = bar((0, 0), (0, P.LINK1), P.LINK_W - 2.5, P.COUPLER_X - T / 2, r0=3.5, r1=3.5)
+    return pin(pin(out, 0, 0), 0, P.LINK1)
+
+
+def link2() -> cq.Workplane:
+    """Elbow to the saddle's ball link. Frame: elbow pin, +Z to the ball. Its coupler arm is in the idler's plane."""
+    x0, arm_x = P.LINK2_X - T / 2, P.IDLER_X - T / 2
+    out = bar((0, 0), (0, P.LINK2 - P.BALL_LINK_D), P.LINK_W, x0, r0=P.HUB_R, r1=P.LINK_W / 2)
+    arm_tip = polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG)
+    out = out.union(bar((0, 0), arm_tip, P.LINK_W, arm_x, r0=P.HUB_R, r1=3.5))
+    out = out.union(cyl_x(P.HUB_R, arm_x, x0 + T))
+    out = pin(pin(out, 0, 0), *arm_tip)
+    return out.cut(cyl_z(P.M2_TAP / 2, P.LINK2 - P.BALL_LINK_D - 9, P.LINK2, P.LINK2_X, 0))  # the ball link's M2 stud
+
+
+def crank(radius: float) -> cq.Workplane:
+    """Rack crank on a horn. Frame: horn face centre, the plate grows along +X, the arm along +Z."""
+    out = bar((0, 0), (0, radius), P.LINK_W, 0.0, t=P.CRANK_T, r0=S.horn_d / 2, r1=3.5)
+    return pin(horn_holes_x(out), 0, radius, d=P.M2_TAP)
+
+
+def saddle(size: str) -> cq.Workplane:
+    """Strapped to the middle phalanx; the fin carries link 2's ball. Frame: PIP, +Z along the phalanx, +Y dorsal."""
+    r = P.HANDS[size].radii["index"][1]
+    z0, z1 = P.SADDLE_START, P.SADDLE_START + P.SADDLE_LEN
+    out = cap(r, z0, z1)
+    by, bz = polar(P.SADDLE_RHO, P.SADDLE_ETA_DEG)
+    fx = P.BALL_LINK_D / 2 + 0.5  # the fin stands beside the ball link
+    top = r + P.SADDLE_PAD + P.CAP_WALL
+    foot_y = math.sqrt(top**2 - (fx + T) ** 2) - 0.8
+    fin = bar((foot_y, z0 + 3), (by, bz), 6.0, fx, r0=3.0, r1=3.5).union(bar((foot_y, z1 - 3), (by, bz), 6.0, fx, r0=3.0, r1=3.5))
+    return out.union(fin).cut(cyl_x(P.M2_TAP / 2, fx - 1, fx + T + 1, by, bz))
+
+
+# --- Thumb arm ----------------------------------------------------------------------------
+def thumb_carriage() -> cq.Workplane:
+    """On the swing horn: a bed for the shoulder servo. Frame: the swung arm base (+Y out of the horn, +Z forward)."""
+    sy, sz = P.THUMB_SHOULDER[1], P.THUMB_SHOULDER[0]
+    x0, x1 = P.THUMB_T2_FACE_X + S.horn_t, P.THUMB_T2_FACE_X + S.horn_t + S.d  # shoulder servo body
+    z0, z1 = sz - (S.h - S.shaft_from_end), sz + S.shaft_from_end
+    t = P.THUMB_BED_T
+    out = box(-S.horn_d / 2 - 1, x1 + 2.5, 0, t, -S.horn_d / 2 - 1, z1 + 2.5)
+    rim_y = sy - S.w / 2 - 0.5
+    out = out.union(box(x0 - 0.3, x1 + 2.5, t, rim_y, z1 + 0.3, z1 + 2.5)).union(box(x1 + 0.3, x1 + 2.5, t, rim_y + 6, z0, z1 + 2.5))
+    out = out.union(box(x0, x1, t, rim_y, z0 + 4, z1 - 4))  # riser under the body
+    for z in (z0 + 8, z1 - 8):  # cable-tie slots either side of the body
+        out = out.cut(box(x0 - 3.2, x0 - 0.6, -1, t + 1, z - 2.5, z + 2.5))
+    out = out.cut(cyl_y(P.M2_CLEAR / 2 + 0.6, -1, t + 1))
+    for k in range(4):
+        z, x = polar(S.horn_pcd / 2, 45 + 90 * k)
+        out = out.cut(cyl_y(P.M2_CLEAR / 2, -1, t + 1, x, z))
+    return out
+
+
+def thumb_link1() -> cq.Workplane:
+    """Shoulder horn to the elbow servo, which rides in the frame at the far end. Frame: shoulder, +Z to the elbow."""
+    x0 = P.THUMB_LINK1_X - T / 2
+    a = P.THUMB_LINK1
+    z0, z1 = a - (S.h - S.shaft_from_end), a + S.shaft_from_end
+    out = bar((0, 0), (0, z0), 9.0, x0, r0=S.horn_d / 2 + 1, r1=4.5)
+    out = out.union(box(x0, x0 + T, -S.w / 2 - 2.5, S.w / 2 + 2.5, z0 - 2.5, z1 + 2.5))
+    bx0 = P.THUMB_T3_FACE_X + S.horn_t  # elbow servo body starts here
+    wall = box(x0 + T, bx0 + 7, -S.w / 2 - 2.5, S.w / 2 + 2.5, z0 - 2.5, z1 + 2.5)
+    out = out.union(wall.cut(box(x0, bx0 + 8, -S.w / 2 - 0.3, S.w / 2 + 0.3, z0 - 0.3, z1 + 0.3)))
+    out = out.cut(cyl_x(S.horn_d / 2 + 0.7, -5, 10, 0, a))  # the elbow horn passes through the plate
+    return horn_holes_x(out)
+
+
+def thumb_link2() -> cq.Workplane:
+    """Elbow horn to the thumb saddle's ball link. Frame: elbow, +Z to the ball."""
+    out = bar((0, 0), (0, P.THUMB_LINK2 - P.BALL_LINK_D), 8.0, -T / 2, r0=S.horn_d / 2 + 1, r1=4.0)
+    out = horn_holes_x(out)
+    return out.cut(cyl_z(P.M2_TAP / 2, P.THUMB_LINK2 - P.BALL_LINK_D - 9, P.THUMB_LINK2, 0, 0))
+
+
+def thumb_ip(size: str) -> dict[str, float]:
+    """The IP parallelogram in the thumb's proximal frame: servo axis (y, z), horn face x, plate planes,
+    the crank angle at ip = 0 and the coupler's length and heading. The servo body is flush with the
+    thumb's +X side (the side that faces the fingers in opposition); the linkage is on the back."""
+    hand = P.HANDS[size]
+    r, lp = hand.radii["thumb"][0], hand.lengths["thumb"][1]
+    y = r + P.SADDLE_PAD + P.CAP_WALL + P.THUMB_BED_GAP + S.w / 2
+    z = P.THUMB_IP_SERVO_Z
+    line = math.degrees(math.atan2(0.0 - y, lp - z))  # heading of servo axis -> IP axis
+    face = r - S.d - S.horn_t
+    return {"y": y, "z": z, "face": face, "crank_x": face - T, "coupler_x": face - P.CRANK_T - T - 0.5,
+            "crank0": line + P.THUMB_IP_LEAD_DEG, "line": line, "length": math.hypot(y, lp - z)}  # fmt: skip
+
+
+def thumb_saddle(size: str) -> cq.Workplane:
+    """Strapped to the thumb's proximal phalanx: ball fin, and a bed for the IP servo on the outer side."""
+    r = P.HANDS[size].radii["thumb"][0]
+    g = thumb_ip(size)
+    z0, z1 = P.THUMB_SADDLE_START, P.THUMB_SADDLE_START + P.THUMB_SADDLE_LEN
+    out = cap(r, z0, z1)
+    by, bz = polar(P.THUMB_RHO, P.THUMB_ETA_DEG)
+    fx = P.BALL_LINK_D / 2 + 0.5
+    top = r + P.SADDLE_PAD + P.CAP_WALL
+    foot_y = math.sqrt(top**2 - (fx + T) ** 2) - 1.0
+    del fx, foot_y
+    ball_x = K.thumb_ball_x(P.HANDS[size])  # the ball link stands off the back of the thumb; the fin is beside it
+    fin_x = ball_x + P.BALL_LINK_D / 2 + 0.5
+    edge = top * math.cos(math.asin(r / top))  # y of the cap's side edges
+    out = out.union(box(fin_x, -r + 1.0, edge - 3.0, edge, z0, z1))  # web from the cap's back edge to the fin
+    out = out.union(bar((edge - 1.5, (z0 + z1) / 2), (by, bz), 6.0, fin_x, r0=3.0, r1=3.5))
+    out = out.cut(cyl_x(P.M2_TAP / 2, fin_x - 1, fin_x + T + 1, by, bz))
+    body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)  # long end towards the thumb tip
+    bed_y = g["y"] - S.w / 2
+    bx0, bx1 = r - S.d, r
+    bed = box(bx0, bx1, bed_y - P.THUMB_BED_GAP, bed_y, z0, body[1])
+    post = box(-6, 6, top - 2.0, bed_y - P.THUMB_BED_GAP + 0.1, z0, z1)
+    out = out.union(bed).union(post)
+    for z in (body[0] + 5, body[1] - 6):  # cable-tie slots
+        out = out.cut(box(bx0 + 0.4, bx0 + 3.0, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, z - 2.5, z + 2.5))
+        out = out.cut(box(bx1 - 3.0, bx1 - 0.4, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, z - 2.5, z + 2.5))
+    return out
+
+
+def thumb_ip_coupler(size: str) -> cq.Workplane:
+    """From the IP crank to the tip link. Frame: its crank pin, +Z towards the IP joint."""
+    g = thumb_ip(size)
+    return pin(pin(bar((0, 0), (0, g["length"]), 6.0, g["coupler_x"], r0=3.5, r1=3.5), 0, 0), 0, g["length"])
+
+
+def thumb_ip_link(size: str) -> cq.Workplane:
+    """Strapped over the thumb tip; the coupler turns it about the IP joint. Frame: thumb IP, +Z along the tip."""
+    rd = P.HANDS[size].radii["thumb"][2]
+    g = thumb_ip(size)
+    x0 = g["crank_x"]
+    tz0, tz1 = P.THUMB_TIP_TAB_Z
+    top = rd + P.SADDLE_PAD
+    k = polar(P.THUMB_IP_CRANK, g["crank0"])
+    out = pin(bar(k, (top + 1.25, (tz0 + tz1) / 2), 7.0, x0, r0=3.5, r1=3.5), *k)
+    tab = box(x0, rd, top, top + 2.5, tz0, tz1).cut(box(rd - 3.5, rd - 1.0, top - 1, top + 4, tz0 + 1, tz1 - 1))
+    return out.union(tab)
+
+
+# --- Accessories -----------------------------------------------------------------------------
+def cuff() -> cq.Workplane:
+    """Forearm tray for the controller and the power hub. Frame: its own; +Y up."""
+    lx, lz, t = P.CUFF_SIZE
+    out = box(-lx / 2, lx / 2, 0, t, -lz / 2, lz / 2).edges("|Y").fillet(4.0)
+    for (bx, bz), (hx, hz) in (((0, -16), P.OPENRB_HOLES), ((0, 15), P.PHB_HOLES)):
+        for sx in (1, -1):
+            for sz in (1, -1):
+                x, z = bx + sx * hx / 2, bz + sz * hz / 2
+                out = out.union(cyl_y(3.0, t, t + 4, x, z)).cut(cyl_y(P.M2_TAP / 2, t - 1, t + 5, x, z))
+    slot_l, slot_w = P.STRAP_SLOT
+    for sx in (1, -1):
+        for z in (-lz / 2 + 14, lz / 2 - 14):
+            out = out.cut(box(sx * (lx / 2 - 5) - slot_w / 2, sx * (lx / 2 - 5) + slot_w / 2, -1, t + 1, z - slot_l / 2, z + slot_l / 2))
+    return out
+
+
+def arm_adapter() -> cq.Workplane:
+    """Execution mode: bolts under the deck with the cover-post screws, carries an ISO 9409-1-50-4-M6 flange."""
+    y0, y1 = P.PLATE_Y - 3.5, P.PLATE_Y
+    zf = P.PLATE_Z[0] - 25.0  # flange face, behind everything
+    out = box(P.PLATE_X[0], P.PLATE_X[0] + 132, y0, y1, zf - 6, P.COVER_POSTS[2][1] + 6)
+    for x, z in P.COVER_POSTS:
+        out = out.cut(cyl_y(P.M3_CLEAR / 2, y0 - 1, y1 + 1, x, z))
+    cy = y1 + 2.0
+    flange = cyl_z(P.ARM_FLANGE_D / 2, zf - 6, zf, 0, cy)
+    for k in range(4):
+        fy, fx = polar(P.ARM_FLANGE_PCD / 2, 45 + 90 * k)
+        flange = flange.cut(cyl_z(P.ARM_FLANGE_BOLT_D / 2, zf - 7, zf + 1, fx, cy + fy))
+    out = out.union(flange)
+    for x in (-20, 20):  # gussets from the tongue to the flange
+        g = cq.Workplane("YZ").polyline([(y1 - 1, zf - 1), (y1 + 20, zf - 1), (y1 - 1, zf + 21)]).close().extrude(4).translate((x - 2, 0, 0))
+        out = out.union(g)
+    return out
+
+
+def standin_hand(size: str = "M") -> cq.Workplane:
+    """Execution mode: a TPU hand the glove wears in place of the operator's. Flexure webs are its joints.
+
+    Frame: the deck frame, fingers straight. Flat on the dorsal side so it prints without support.
+    """
+    hand = P.HANDS[size]
+    top = P.PLATE_Y - 4.0  # under the arm adapter
+    web = 1.2
+    out = box(-33.0, 33.0, top - 22, top, hand.wrist_z + 6, -10.0).edges("|Y").fillet(4.0)
+
+    def segment(x: float, r: float, z0: float, z1: float) -> cq.Workplane:
+        return box(x - r, x + r, top - 2 * r, top, z0, z1)
+
+    for f in P.FINGERS:
+        x, _, z = hand.mcp[f]
+        lp, lm, ld = hand.lengths[f]
+        rp, rm, _ = hand.radii[f]
+        gap = 7.0
+        out = out.union(segment(x, rp, z + gap, z + lp - gap)).union(segment(x, rm, z + lp + gap, z + lp + lm + ld))
+        out = out.union(box(x - rm, x + rm, top - web, top, -10.5, z + lp + gap + 0.5))  # dorsal strip: MCP and PIP flexures
+    cx, _, cz = hand.cmc
+    lm, lp, ld = hand.lengths["thumb"]
+    r = hand.radii["thumb"][0]
+    s = math.radians(P.THUMB_SPLAY0 + K.HAND_HOME["thumb_abd"])
+    thumb = box(-r, r, top - 2 * r, top, 8.0, lm - 7.0).union(box(-r, r, top - 2 * r, top, lm + 7.0, lm + lp - 7.0))
+    thumb = thumb.union(box(-r, r, top - 2 * r, top, lm + lp + 7.0, lm + lp + ld)).union(box(-r, r, top - web, top, -4.0, lm + lp + 8.0))
+    thumb = thumb.rotate((0, 0, 0), (0, 1, 0), math.degrees(s)).translate((cx - 6.0, 0, cz + 4.0))
+    return out.union(thumb)
+
+
+def all_parts() -> dict[str, tuple[cq.Workplane, int, str, str]]:
+    """name -> (solid, print quantity, material, use: worn / execution / both)."""
+    n = len(P.FINGERS)
+    out = {
+        "deck": (deck(), 1, "PETG", "both"), "a_clamp": (a_clamp(), 1, "PETG", "both"),
+        "rack_cover": (rack_cover(), 1, "PETG", "both"), "carriage": (carriage(), n, "PETG", "both"),
+        "link1": (link1(), n, "PETG", "both"), "idler": (idler(), n, "PETG", "both"),
+        "coupler": (coupler(), n, "PETG", "both"), "link2": (link2(), n, "PETG", "both"),
+        "crank_b": (crank(P.CRANK_B), n, "PETG", "both"), "crank_c": (crank(P.CRANK_C), n, "PETG", "both"),
+        "crank_ip": (crank(P.THUMB_IP_CRANK), 1, "PETG", "both"),
+        "thumb_carriage": (thumb_carriage(), 1, "PETG", "both"), "thumb_link1": (thumb_link1(), 1, "PETG", "both"),
+        "thumb_link2": (thumb_link2(), 1, "PETG", "both"), "cuff": (cuff(), 1, "PETG", "worn"),
+        "arm_adapter": (arm_adapter(), 1, "PETG", "execution"), "standin_hand_M": (standin_hand("M"), 1, "TPU", "execution"),
+    }  # fmt: skip
+    for size in P.SIZES:
+        out[f"saddle_{size}"] = (saddle(size), n, "PETG", "both")
+        out[f"thumb_saddle_{size}"] = (thumb_saddle(size), 1, "PETG", "both")
+        out[f"thumb_ip_link_{size}"] = (thumb_ip_link(size), 1, "PETG", "both")
+        out[f"thumb_ip_coupler_{size}"] = (thumb_ip_coupler(size), 1, "PETG", "both")
+    return out

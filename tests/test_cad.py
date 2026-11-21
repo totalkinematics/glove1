@@ -1,0 +1,192 @@
+"""CAD acceptance (docs/spec.md): parameters, kinematics, the exported prints, and the safety numbers
+that follow from the geometry (docs/safety.md S1, S3)."""
+
+from __future__ import annotations
+
+import csv
+import itertools
+import math
+import random
+from pathlib import Path
+
+import numpy as np
+import pytest
+import trimesh
+
+from cad import build_all
+from cad import kinematics as K
+from cad import parameters as P
+from cad import parts
+
+ROOT = Path(__file__).resolve().parents[1]
+STL_DIR = ROOT / "stl"
+MANIFEST = list(csv.DictReader(open(STL_DIR / "manifest.csv", newline="")))
+
+
+def grid(lo: float, hi: float, n: int) -> list[float]:
+    return [float(v) for v in np.linspace(lo, hi, n)]
+
+
+def finger_poses(f: str, n: int = 9):
+    for mcp in grid(*P.FINGER_MCP, n):
+        for abd in sorted({*K.abd_range(f, mcp), 0.0}):
+            for pip in grid(*P.FINGER_PIP, n):
+                yield {f"{f}_abd": abd, f"{f}_mcp": mcp, f"{f}_pip": pip}
+
+
+def thumb_poses(n: int = 5):
+    for opp, abd, mcp in itertools.product(grid(*P.THUMB_OPP, n + 2), grid(*P.THUMB_ABD, n + 1), grid(*P.THUMB_MCP, n)):
+        for ip in P.THUMB_IP:
+            yield {"thumb_opp": opp, "thumb_abd": abd, "thumb_mcp": mcp, "thumb_ip": ip}
+
+
+def all_poses():
+    for f in P.FINGERS:
+        yield from finger_poses(f)
+    yield from thumb_poses()
+
+
+def random_pose(rng: random.Random) -> dict[str, float]:
+    q = {k: rng.uniform(*K.HAND_RANGE[k]) for k in K.HAND_NAMES}
+    for f in P.FINGERS:
+        q[f"{f}_abd"] = rng.uniform(*K.abd_range(f, q[f"{f}_mcp"]))
+    return q
+
+
+# --- Parameters -----------------------------------------------------------------------------
+def test_thirteen_joints_four_in_the_thumb_three_in_each_finger():
+    names = [j.name for j in P.JOINTS]
+    assert len(names) == len(set(names)) == 13
+    assert sum(n.startswith("thumb_") for n in names) == 4
+    for f in P.FINGERS:
+        assert sum(n.startswith(f"{f}_") for n in names) == 3
+    assert [j.dxl_id for j in P.JOINTS] == list(range(1, 14))
+    assert [j.code for j in P.JOINTS] == [f"G{i:02d}" for i in range(1, 14)]
+
+
+def test_two_hand_sizes_medium_and_large():
+    assert set(P.SIZES) == {"M", "L"}
+    m, l = P.HANDS["M"], P.HANDS["L"]
+    assert l.breadth > m.breadth and l.thickness > m.thickness
+    for digit in (*P.FINGERS, "thumb"):
+        assert all(a > b for a, b in zip(l.lengths[digit], m.lengths[digit])), digit
+
+
+# --- Kinematics -------------------------------------------------------------------------------
+@pytest.mark.parametrize("size", P.SIZES)
+def test_servo_angles_and_hand_angles_are_inverses(size):
+    hand, rng = P.HANDS[size], random.Random(7)
+    for _ in range(300):
+        q = random_pose(rng)
+        back = K.hand_angles(hand, K.servo_angles(hand, q))
+        assert max(abs(back[k] - q[k]) for k in q) < 1e-6
+
+
+def test_home_pose_is_every_servo_at_zero_on_the_medium_hand():
+    assert max(abs(v) for v in K.servo_angles(P.HANDS["M"]).values()) < 1e-9
+
+
+def test_joint_limits_cover_both_hands_with_the_margin_and_no_more():
+    """Decisions F5: the firmware's limits are the operator's ranges seen through the linkage."""
+    lo = {j: math.inf for j in P.JOINT_NAMES}
+    hi = {j: -math.inf for j in P.JOINT_NAMES}
+    for hand in P.HANDS.values():
+        for q in all_poses():
+            for j, v in K.servo_angles(hand, q).items():  # every pose must close: no Unreachable
+                lo[j], hi[j] = min(lo[j], v), max(hi[j], v)
+    for j in P.JOINTS:
+        assert j.lo <= lo[j.name] - P.LIMIT_MARGIN_DEG and j.hi >= hi[j.name] + P.LIMIT_MARGIN_DEG, j.name
+        assert j.lo >= lo[j.name] - P.LIMIT_MARGIN_DEG - 1.5 and j.hi <= hi[j.name] + P.LIMIT_MARGIN_DEG + 1.5, j.name
+
+
+@pytest.mark.parametrize("size", P.SIZES)
+def test_linkages_stay_clear_of_their_dead_points(size):
+    hand = P.HANDS[size]
+    for q in all_poses():
+        angles = K.arm_angles(hand, q)
+        cranks = K.crank_angles(angles)
+        for name, (_, alpha, beta) in angles.items():
+            fold = 180.0 - abs(alpha - beta)  # angle between the two links at the elbow
+            assert P.SCISSOR_MIN_DEG <= fold <= 165.0, (name, q, fold)
+            if name != "thumb":
+                lead = (beta + P.COUPLER_PHASE_DEG - alpha) % 360.0  # coupler arm against link 1
+                assert 30.0 <= lead <= 150.0, (name, q, lead)
+        for (f, row), crank in cranks.items():
+            assert abs(crank - 90.0) <= 65.0, (f, row, q, crank)  # rack cranks stay near upright
+
+
+# --- Safety numbers that come from the geometry ---------------------------------------------------
+def saddle_force_per_torque(hand: P.Hand, q: dict, arm: str) -> float:
+    """Largest force (N) on a saddle ball when each of the arm's three servos gives 1 N.m, any signs."""
+    hand_joints = [f"{arm}_{j}" for j in ("abd", "mcp", "pip")] if arm != "thumb" else ["thumb_opp", "thumb_abd", "thumb_mcp"]
+    servos = [f"{arm}_{j}" for j in ("abd", "mcp", "pip")] if arm != "thumb" else ["thumb_yaw", "thumb_shoulder", "thumb_elbow"]
+    q, h = K.full(q), 0.05
+    jb, js = [], []
+    for n in hand_joints:
+        up, down = {**q, n: q[n] + h}, {**q, n: q[n] - h}
+        jb.append((K.hand_balls(hand, up)[arm] - K.hand_balls(hand, down)[arm]) / (2 * math.radians(h)) / 1000.0)
+        su, sd = K.servo_angles(hand, up), K.servo_angles(hand, down)
+        js.append([(su[s] - sd[s]) / (2 * h) for s in servos])
+    force_from_torque = np.linalg.solve(np.array(jb), np.array(js))  # virtual work: Jb^T F = Js^T tau
+    return max(float(np.linalg.norm(force_from_torque @ np.array(c))) for c in itertools.product((-1, 1), repeat=3))
+
+
+@pytest.fixture(scope="module")
+def worst_force_per_torque() -> float:
+    worst = 0.0
+    for hand in P.HANDS.values():
+        for f in P.FINGERS:
+            worst = max(worst, max(saddle_force_per_torque(hand, q, f) for q in finger_poses(f, 7)))
+        worst = max(worst, max(saddle_force_per_torque(hand, q, "thumb") for q in thumb_poses(4)))
+    return worst
+
+
+def test_worn_torque_cap_keeps_saddle_force_far_below_the_iso_limit(worst_force_per_torque):
+    """Safety S1: the cap, through the worst pose of the linkage, against ISO/TS 15066 table A.2."""
+    worn = worst_force_per_torque * P.WORN_TORQUE_CAP_NM
+    assert worn <= P.SADDLE_FORCE_LIMIT_N <= 0.10 * P.ISO_FINGER_FORCE_N
+    assert worn / P.SADDLE_PAD_AREA_CM2 <= 0.10 * P.ISO_BACK_OF_HAND_PRESSURE_N_CM2
+    # with the firmware bypassed and every servo stalled the force still stays under the limit
+    assert worst_force_per_torque * P.SERVO_STALL_TORQUE_NM < 0.30 * P.ISO_FINGER_FORCE_N
+
+
+def test_current_caps_follow_from_the_torque_caps():
+    assert P.WORN_CURRENT_CAP_MA * P.TORQUE_PER_AMP / 1000 <= P.WORN_TORQUE_CAP_NM
+    assert P.WORN_TORQUE_CAP_NM < P.EXEC_TORQUE_CAP_NM < P.SERVO_STALL_TORQUE_NM
+    assert len(P.JOINTS) * P.WORN_CURRENT_CAP_MA / 1000 < P.FUSE_A <= P.SUPPLY_A
+    assert len(P.JOINTS) * P.EXEC_CURRENT_CAP_MA / 1000 < P.SUPPLY_A
+    assert P.RELEASE_TIME_MS == P.LINK_TIMEOUT_MS + 2 * P.CONTROL_PERIOD_MS <= 150
+
+
+# --- Prints ------------------------------------------------------------------------------------
+def test_manifest_lists_every_part():
+    table = parts.all_parts()
+    assert [r["part"] for r in MANIFEST] == list(table)
+    for row in MANIFEST:
+        _, qty, material, use = table[row["part"]]
+        assert (int(row["qty"]), row["material"], row["use"]) == (qty, material, use), row["part"]
+    for size in P.SIZES:  # the parts that touch the hand come in both sizes
+        assert {f"saddle_{size}", f"thumb_saddle_{size}", f"thumb_ip_link_{size}"} <= set(table)
+
+
+@pytest.mark.parametrize("row", MANIFEST, ids=lambda r: r["part"])
+def test_stl_is_one_watertight_body_that_fits_the_bed(row):
+    mesh = trimesh.load(STL_DIR / row["file"], force="mesh")
+    assert mesh.is_watertight and mesh.body_count == 1
+    assert build_all.fits_bed(tuple(mesh.extents))
+    assert mesh.volume == pytest.approx(float(row["volume_mm3"]), rel=0.02)
+
+
+def test_stls_are_what_the_source_builds(tmp_path):
+    fresh = {r["part"]: r for r in build_all.export_all(tmp_path)}
+    for row in MANIFEST:
+        assert fresh[row["part"]] == row, row["part"]
+
+
+def test_almost_no_mass_rides_on_the_fingers():
+    """Decisions D2: the servos stay on the back of the hand; a finger carries its cap only."""
+    mass = {r["part"]: float(r["mass_g"]) for r in MANIFEST}
+    for size in P.SIZES:
+        assert mass[f"saddle_{size}"] < 3.0
+    arm = sum(mass[p] for p in ("link1", "idler", "coupler", "link2"))
+    assert arm < 12.0  # the whole moving arm of one finger, against 36 g for two servos on the finger

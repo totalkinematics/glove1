@@ -1,0 +1,27 @@
+[project]
+name = "glove1"
+version = "0.1.0"
+description = "glove1: a wearable 13-DoF hand interface for demonstration, haptic teleoperation and robot execution - CAD, STLs, BOM, firmware and apps"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "cadquery>=2.5",
+    "trimesh>=4.0",
+    "manifold3d>=2.4",
+    "python-fcl>=0.7",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "networkx>=3.0",
+    "pyserial>=3.5",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
