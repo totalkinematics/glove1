@@ -1,0 +1,91 @@
+// glove1 controller: command protocol and safety rules (docs/decisions.md F1-F6, docs/safety.md).
+// Hardware-free: the sketch passes in a Bus that talks to the servos; the host tests pass a fake.
+//
+// The host never talks to a servo. Every current that reaches one goes through limit() here:
+//   - it is clamped to the mode's cap (worn 478 mA = 0.07 N.m, execution 683 mA = 0.10 N.m);
+//   - it is zeroed if it would push a joint further past its range;
+// and begin() writes the same cap into each servo's own Current Limit, so the servo refuses more.
+// With no valid command for LINK_TIMEOUT_MS every servo's torque is switched off, and stays off until E.
+//
+// Commands, one per line; values are in joint order G01..G13:
+//   V                 name, version, servo, mode, cap
+//   E                 enable torque (needed after boot, X, or a release)
+//   X                 release: torque off on every joint
+//   H                 heartbeat
+//   T <13 x mA>       joint currents (torque); all-or-nothing
+//   P <13 x deg>      joint position goals, held by the PD loop here; all-or-nothing
+//   Q                 enabled, release reason, mode, cap, ms since the last command
+//   L                 joint limits
+//   Z                 take the present pose as home (disabled only); Z <13 x counts> sets it; Z ? lists it
+// T, P, H and E answer with the state line:  S <ms> <enabled> <13 x deg> <13 x mA measured>
+// Anything else answers "OK ..." or "ERR ...". Only an accepted command counts against the link timeout.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../config.h"
+
+namespace glove1 {
+
+// XL330 control table (ROBOTIS e-manual).
+enum : uint16_t {
+  ADDR_OPERATING_MODE = 11,
+  ADDR_CURRENT_LIMIT = 38,
+  ADDR_TORQUE_ENABLE = 64,
+  ADDR_BUS_WATCHDOG = 98,
+  ADDR_GOAL_CURRENT = 102,
+  ADDR_PRESENT_CURRENT = 126,
+  ADDR_PRESENT_POSITION = 132,
+};
+const uint32_t MODE_CURRENT = 0;
+const int32_t HOME_COUNTS = COUNTS_PER_REV / 2;  // horns are fitted at mid travel in the home jig
+
+class Bus {
+ public:
+  virtual ~Bus() {}
+  virtual bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t size) = 0;
+  virtual bool read(uint8_t id, uint16_t addr, uint8_t size, uint32_t &value) = 0;
+  // One frame each, every control tick, for all joints in order.
+  virtual bool read_state(int32_t *position, int16_t *current_ma) = 0;
+  virtual bool write_currents(const int16_t *current_ma) = 0;
+};
+
+class Controller {
+ public:
+  Controller(Bus &bus, bool execution_mode);
+  // Put every servo in current mode with torque off and write the cap into its Current Limit, then read
+  // both back. False (and a latched fault) if any servo does not confirm.
+  bool begin(uint32_t now_ms);
+  // Handle one command line; write a reply without a newline. True if it was accepted.
+  bool handle(const char *line, uint32_t now_ms, char *reply, size_t cap);
+  // Call every CONTROL_PERIOD_MS: link timeout, read, limit, write.
+  void tick(uint32_t now_ms);
+
+  bool enabled() const { return enabled_; }
+  bool fault() const { return fault_; }
+  const char *reason() const { return reason_; }
+  int cap_ma() const { return cap_ma_; }
+  double angle(int j) const { return angle_[j]; }
+  // The current (mA, joint sign) that may be sent to joint j when `want` is asked for at angle `deg`.
+  double limit(int j, double want, double deg) const;
+
+ private:
+  void release(const char *reason);
+  void state_line(uint32_t now_ms, char *reply, size_t cap) const;
+
+  Bus &bus_;
+  const bool execution_;
+  const int cap_ma_;
+  bool enabled_, fault_, position_mode_;
+  const char *reason_;
+  uint32_t last_cmd_ms_, last_tick_ms_;
+  int bus_errors_;
+  int32_t zero_[NUM_JOINTS];
+  double angle_[NUM_JOINTS], rate_[NUM_JOINTS];
+  double want_ma_[NUM_JOINTS];              // T command
+  double goal_[NUM_JOINTS], target_[NUM_JOINTS];  // P command and its slewed target
+  int16_t measured_ma_[NUM_JOINTS];
+};
+
+}  // namespace glove1

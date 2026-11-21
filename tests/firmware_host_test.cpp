@@ -1,0 +1,214 @@
+// Host tests for the controller core (docs/safety.md S1, S2; decisions F1-F6). Build: see tests/test_firmware.py.
+#include <stdio.h>
+#include <string.h>
+
+#include "fake_bus.hpp"
+
+using glove1::Controller;
+
+static int failures = 0;
+#define CHECK(cond) \
+  do { \
+    if (!(cond)) { \
+      failures++; \
+      printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); \
+    } \
+  } while (0)
+
+static char reply[512];
+
+struct Rig {
+  FakeBus bus;
+  Controller c;
+  uint32_t now = 1000;
+  explicit Rig(bool execution = false) : c(bus, execution) {}
+  bool cmd(const char *line) { return c.handle(line, now, reply, sizeof reply); }
+  void run(uint32_t ms) {  // tick every control period
+    for (uint32_t t = 0; t < ms; t += CONTROL_PERIOD_MS) {
+      now += CONTROL_PERIOD_MS;
+      bus.advance(CONTROL_PERIOD_MS);
+      c.tick(now);
+    }
+  }
+  int torque_on() const {
+    int n = 0;
+    for (auto &s : bus.servo) n += s.torque ? 1 : 0;
+    return n;
+  }
+  void all(const char *head, double value, char *out) const {
+    int n = snprintf(out, 256, "%s", head);
+    for (int j = 0; j < NUM_JOINTS; j++) n += snprintf(out + n, 256 - n, " %.1f", value);
+  }
+};
+
+static void test_begin_configures_every_servo() {
+  Rig r;
+  CHECK(r.c.begin(r.now) && !r.c.fault() && !r.c.enabled());
+  for (auto &s : r.bus.servo) CHECK(s.mode == glove1::MODE_CURRENT && s.current_limit == WORN_CURRENT_CAP_MA && !s.torque);
+  CHECK(r.cmd("V") && strstr(reply, "worn cap_ma=478"));
+  Rig e(true);
+  CHECK(e.c.begin(e.now));
+  for (auto &s : e.bus.servo) CHECK(s.current_limit == EXEC_CURRENT_CAP_MA);
+  CHECK(WORN_CURRENT_CAP_MA < EXEC_CURRENT_CAP_MA && EXEC_CURRENT_CAP_MA < 1470);  // under the stall current
+}
+
+static void test_a_servo_that_does_not_confirm_blocks_enable() {
+  Rig r;
+  r.bus.dead = 4;
+  CHECK(!r.c.begin(r.now) && r.c.fault());
+  CHECK(!r.cmd("E") && strstr(reply, "ERR fault"));
+  r.run(200);
+  CHECK(r.torque_on() == 0 && !r.c.enabled());
+}
+
+static void test_torque_cap(bool execution) {
+  Rig r(execution);
+  const int cap = execution ? EXEC_CURRENT_CAP_MA : WORN_CURRENT_CAP_MA;
+  CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+  char line[256];
+  unsigned seed = 7;
+  for (int i = 0; i < 2000; i++) {  // anything the host can say, in either command
+    int n = snprintf(line, sizeof line, i % 3 ? "T" : "P");
+    for (int j = 0; j < NUM_JOINTS; j++) {
+      seed = seed * 1103515245u + 12345u;
+      const double big = ((int)(seed >> 8) % 2000000 - 1000000) / 10.0;  // +-100000
+      n += snprintf(line + n, sizeof line - n, " %.1f", i % 7 ? big : (big > 0 ? 99999.0 : -99999.0));
+    }
+    CHECK(r.cmd(line));
+    for (auto &s : r.bus.servo) s.position = glove1::HOME_COUNTS + (int)(seed % 400) - 200;  // moving joints too
+    r.run(CONTROL_PERIOD_MS);
+  }
+  CHECK(r.bus.max_goal == cap);  // reached, never passed
+  CHECK(r.bus.refused == 0);     // the servos' own limit never had to act
+  for (auto &s : r.bus.servo) CHECK(s.current_limit == (uint32_t)cap);
+  for (int j = 0; j < NUM_JOINTS; j++) CHECK(r.c.limit(j, 1e9, 0.0) == cap && r.c.limit(j, -1e9, 0.0) == -cap);
+}
+
+static void test_never_pushes_a_joint_past_its_range() {
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E"));
+  const int j = 1;
+  r.bus.servo[j].position = glove1::HOME_COUNTS + (int)((JOINTS[j].hi + 2.0) * COUNTS_PER_REV / 360.0);
+  char line[256];
+  r.all("T", 300.0, line);
+  CHECK(r.cmd(line));
+  r.run(20);
+  CHECK(r.bus.servo[j].goal == 0 && r.bus.servo[0].goal == 300);  // outward push dropped, others unaffected
+  r.all("T", -300.0, line);
+  CHECK(r.cmd(line));
+  r.run(20);
+  CHECK(r.bus.servo[j].goal == -300);  // back towards the range is allowed
+}
+
+static void test_link_loss_releases_every_joint() {
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E"));
+  char line[256];
+  r.all("T", 200.0, line);
+  CHECK(r.cmd(line));
+  r.run(LINK_TIMEOUT_MS);
+  CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS);  // still inside the timeout
+  r.run(RELEASE_TIME_MS - LINK_TIMEOUT_MS);
+  CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));  // within the stated time
+  for (auto &s : r.bus.servo) CHECK(s.goal == 0);
+  CHECK(!r.cmd(line) && strstr(reply, "ERR disabled: link"));
+  r.run(500);
+  CHECK(r.torque_on() == 0);  // stays released
+  CHECK(r.cmd("E") && r.c.enabled() && r.torque_on() == NUM_JOINTS);  // until the host asks again
+}
+
+static void test_garbage_does_not_keep_the_link_alive() {
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E"));
+  for (int i = 0; i < 30; i++) {
+    CHECK(!r.cmd(i % 2 ? "T 1 2 3" : "hello"));
+    r.run(CONTROL_PERIOD_MS);
+  }
+  CHECK(!r.c.enabled() && r.torque_on() == 0);
+  Rig alive;
+  CHECK(alive.c.begin(alive.now) && alive.cmd("E"));
+  for (int i = 0; i < 30; i++) {
+    CHECK(alive.cmd("H"));
+    alive.run(CONTROL_PERIOD_MS);
+  }
+  CHECK(alive.c.enabled() && alive.torque_on() == NUM_JOINTS);
+}
+
+static void test_stop_and_bus_failure_release() {
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E") && r.cmd("X"));
+  CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "stop"));
+  CHECK(r.cmd("E"));
+  r.bus.fail_frames = 100;
+  for (int i = 0; i < 5; i++) {
+    CHECK(r.cmd("H"));
+    r.run(CONTROL_PERIOD_MS);
+  }
+  CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "bus"));
+}
+
+static void test_servos_stop_alone_if_the_controller_dies() {
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E"));
+  char line[256];
+  r.all("T", 200.0, line);
+  CHECK(r.cmd(line));
+  r.run(30);
+  for (auto &s : r.bus.servo) CHECK(s.watchdog * 20 == SERVO_BUS_WATCHDOG_MS && s.driving() && s.goal == 200);
+  r.bus.advance(SERVO_BUS_WATCHDOG_MS + CONTROL_PERIOD_MS);  // no ticks: the controller has hung or lost power
+  for (auto &s : r.bus.servo) CHECK(!s.driving());
+}
+
+static void test_position_goals_are_clamped_slewed_and_capped() {
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E"));
+  char line[256];
+  r.all("P", 500.0, line);  // far outside every range
+  CHECK(r.cmd(line));
+  r.run(CONTROL_PERIOD_MS);
+  // one tick of slew is 3.6 deg: the PD asks for 108 mA, nowhere near a 500 deg step
+  CHECK(r.bus.servo[0].goal > 0 && r.bus.servo[0].goal <= (int)(POSITION_KP_MA_PER_DEG * SLEW_DEG_PER_S * 0.01) + 1);
+  for (int i = 0; i < 50; i++) {
+    CHECK(r.cmd("H"));
+    r.run(CONTROL_PERIOD_MS);
+  }
+  for (int j = 0; j < NUM_JOINTS; j++) {  // the target stops at the joint's limit; the PD output stops at the cap
+    const int pd = (int)(POSITION_KP_MA_PER_DEG * JOINTS[j].hi + 0.5);
+    CHECK(r.bus.servo[j].goal == (pd < WORN_CURRENT_CAP_MA ? pd : WORN_CURRENT_CAP_MA));
+  }
+  CHECK(r.bus.max_goal == WORN_CURRENT_CAP_MA);
+}
+
+static void test_home_capture_and_parsing() {
+  Rig r;
+  CHECK(r.c.begin(r.now));
+  r.bus.servo[2].position = glove1::HOME_COUNTS + 100;
+  CHECK(r.cmd("Z") && strstr(reply, "OK 2048 2048 2148"));
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.c.angle(2) == 0.0);
+  r.bus.servo[3].position = glove1::HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS + 1;
+  CHECK(!r.cmd("Z") && strstr(reply, "ERR home"));
+  CHECK(r.cmd("Z ?") && strstr(reply, "OK 2048 2048 2148 2048"));  // a refused capture changes nothing
+  CHECK(r.cmd("E") && !r.cmd("Z") && strstr(reply, "ERR release"));
+  CHECK(!r.cmd("T 1 2 3") && !r.cmd("T 1 2 3 4 5 6 7 8 9 10 11 12 nan") && !r.cmd("T 1 2 3 4 5 6 7 8 9 10 11 12 13 14"));
+  CHECK(!r.cmd("") && !r.cmd("TT") && !r.cmd("E now"));
+  CHECK(r.cmd("T 1 2 3 4 5 6 7 8 9 10 11 12 13") && !strncmp(reply, "S ", 2));
+  CHECK(r.cmd("Q") && strstr(reply, "en=1 reason=none mode=worn cap_ma=478"));
+  CHECK(r.cmd("L") && strstr(reply, "index_abd=-16.00:19.00"));
+}
+
+int main() {
+  test_begin_configures_every_servo();
+  test_a_servo_that_does_not_confirm_blocks_enable();
+  test_torque_cap(false);
+  test_torque_cap(true);
+  test_never_pushes_a_joint_past_its_range();
+  test_link_loss_releases_every_joint();
+  test_garbage_does_not_keep_the_link_alive();
+  test_stop_and_bus_failure_release();
+  test_servos_stop_alone_if_the_controller_dies();
+  test_position_goals_are_clamped_slewed_and_capped();
+  test_home_capture_and_parsing();
+  printf("%d failures\n", failures);
+  return failures ? 1 : 0;
+}

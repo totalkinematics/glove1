@@ -64,7 +64,6 @@ LINK_TIMEOUT_MS = 100  # no valid host command for this long: torque off on ever
 CONTROL_PERIOD_MS = 10  # controller tick: read, clamp, write
 SERVO_BUS_WATCHDOG_MS = 100  # each servo stops by itself if the controller goes quiet (20 ms units)
 RELEASE_TIME_MS = LINK_TIMEOUT_MS + 2 * CONTROL_PERIOD_MS  # stated worst case, tested in firmware
-MCU_WATCHDOG_MS = 500
 PINCH_CLEARANCE = 2.0  # no glove part comes closer than this to a finger it is not strapped to
 SCISSOR_MIN_DEG = 15.0  # no two links close to less than this angle at a pivot
 POSITION_KP_MA_PER_DEG, POSITION_KD_MA_PER_DEG_S = 30.0, 0.6  # firmware PD for position goals
