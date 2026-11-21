@@ -1,0 +1,89 @@
+"""glove1 command line.
+
+  uv run python -m app.main info     [--sim | --port PORT]
+  uv run python -m app.main record   OUT.npz --seconds 10 [--sim | --port PORT] [--camera] [--tracker]
+  uv run python -m app.main teleop   --hand1-port PORT [--sim | --port PORT] [--gain 1.0] [--seconds 60]
+  uv run python -m app.main run      POLICY --seconds 10 [--sim | --port PORT]
+
+--sim runs everything against the simulated glove (and, for teleop, a simulated hand1), with no hardware.
+--size picks the hand model (M or L) used to turn servo angles into the operator's joint angles.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import time
+from pathlib import Path
+
+from app.link import GloveClient, SerialLink, SimLink
+from app.policy import Runner, load_policy
+from app.recorder import RealSenseCamera, Recorder, SimCamera, SimTracker, ViveTracker
+from app.sim import SimGlove
+from app.teleop import Bridge, Hand1, SimHand1
+from cad import parameters as P
+
+
+def demo_operator(t: float) -> dict[str, float]:
+    """A hand that opens and closes once every four seconds, for --sim."""
+    k = 0.5 - 0.5 * math.cos(math.tau * t / 4.0)
+    q = {f"{f}_mcp": 70.0 * k for f in P.FINGERS} | {f"{f}_pip": 80.0 * k for f in P.FINGERS}
+    return q | {"thumb_opp": 30.0 + 40.0 * k, "thumb_mcp": 10.0 + 30.0 * k}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="glove1: record, teleoperate hand1, run a policy")
+    ap.add_argument("command", choices=("info", "record", "teleop", "run"))
+    ap.add_argument("target", nargs="?", help="record: output .npz; run: policy (.npz episode or module:factory)")
+    ap.add_argument("--sim", action="store_true")
+    ap.add_argument("--port")
+    ap.add_argument("--hand1-port")
+    ap.add_argument("--size", choices=P.SIZES, default="M")
+    ap.add_argument("--seconds", type=float, default=10.0)
+    ap.add_argument("--gain", type=float, default=1.0, help="teleop: operator N.m per hand1 N.m")
+    ap.add_argument("--camera", action="store_true", help="record the RealSense wrist camera")
+    ap.add_argument("--tracker", action="store_true", help="record the VIVE wrist tracker")
+    args = ap.parse_args(argv)
+    if not args.sim and not args.port:
+        ap.error("give --port for the controller, or --sim")
+    worn = args.command != "run"  # a policy runs with nothing in the glove
+    link = SimLink(SimGlove(demo_operator if worn else None, args.size, execution_mode=not worn)) if args.sim else SerialLink(args.port)
+    glove = GloveClient(link)
+    print(glove.version())
+    glove.check()
+    try:
+        if args.command == "info":
+            print(glove.query())
+        elif args.command == "record":
+            if not args.target:
+                ap.error("record needs an output file")
+            camera = SimCamera(lambda: glove.heartbeat().angles) if args.sim else (RealSenseCamera() if args.camera else None)
+            tracker = SimTracker(time.monotonic_ns) if args.sim else (ViveTracker() if args.tracker else None)
+            recorder = Recorder(glove, camera, tracker, args.size)
+            recorder.record(args.seconds)
+            print(f"{len(recorder.joint)} joint samples, {len(recorder.frames)} frames, {len(recorder.poses)} poses"
+                  f" -> {recorder.save(Path(args.target))}")  # fmt: skip
+        elif args.command == "teleop":
+            if not args.sim and not args.hand1_port:
+                ap.error("teleop needs --hand1-port, or --sim")
+            hand1 = Hand1(SimHand1(lambda: time.monotonic_ns() // 1_000_000) if args.sim else SerialLink(args.hand1_port, 115200))
+            bridge = Bridge(glove, hand1, args.size, args.gain)
+            bridge.start()
+            end = time.monotonic() + args.seconds
+            while time.monotonic() < end:
+                _, goals, _ = bridge.step()
+                time.sleep(P.CONTROL_PERIOD_MS / 1000.0)
+            bridge.stop()
+            print("last hand1 goals:", {k: round(v, 1) for k, v in goals.items()})
+        else:
+            if not args.target:
+                ap.error("run needs a policy")
+            states = Runner(glove, load_policy(args.target), size=args.size).run(args.seconds)
+            print(f"{len(states)} steps; final servo angles {[round(a, 1) for a in states[-1].angles]}")
+    finally:
+        link.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

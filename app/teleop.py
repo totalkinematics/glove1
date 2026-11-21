@@ -1,0 +1,142 @@
+"""Joint-level teleoperation of hand1 with force feedback (docs/decisions.md A1, A3).
+
+Each cycle: read the glove, turn its servo angles into the operator's joint angles through the linkage,
+map them to hand1's 18 joints, send them; read hand1's joint load, map it back to the operator's joints and
+through the linkage to servo currents, send those to the glove. The glove's controller clamps whatever
+arrives to its cap, so nothing here is a safety limit; the bridge scales each arm's currents to fit under
+the cap only so that a strong load keeps its direction instead of being clipped servo by servo.
+
+hand1 as built has hobby servos and no load sensor. Hand1.loads() therefore reports a tracking load:
+stiffness times how far each joint's estimate lags its target (hand1 decisions E5). On the real hand1 that
+shows a joint still travelling, not a joint pressed on an object; contact feedback needs hand1 to measure
+position or current (README: what is left).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+from app.link import GloveClient, State
+from app.mapping import HAND1, HAND1_NAMES, feedback_torques, servo_currents, to_hand1
+from cad import kinematics as K
+from cad import parameters as P
+
+HAND1_SLEW_DEG_PER_S, HAND1_TIMEOUT_MS, HAND1_PERIOD_MS = 360.0, 300, 10  # hand1 decisions E3, E5
+ARM_JOINTS = [[i for i, n in enumerate(P.JOINT_NAMES) if n.startswith(arm)] for arm in (*P.FINGERS, "thumb")]
+
+
+class Hand1:
+    """hand1 over its own line protocol (hand1 decisions E2): E, X, P <18 deg>, Q."""
+
+    STIFFNESS_NM_PER_DEG = 0.01  # tracking load per degree of lag
+
+    def __init__(self, link) -> None:
+        self.link = link
+
+    def _ok(self, line: str) -> str:
+        reply = self.link.request(line)
+        if not reply.startswith(("OK", "Q ")):
+            raise RuntimeError(f"hand1 {line[:1]}: {reply}")
+        return reply
+
+    def enable(self) -> None:
+        self._ok("E")
+
+    def stop(self) -> None:
+        self._ok("X")
+
+    def command(self, goals: Mapping[str, float]) -> None:
+        self._ok("P " + " ".join(f"{goals[n]:.2f}" for n in HAND1_NAMES))
+
+    def loads(self) -> dict[str, float]:
+        targets, estimates = self._ok("Q").split("|")
+        target = [float(v) for v in targets.split()[4:]]
+        estimate = [float(v) for v in estimates.split()]
+        return {n: self.STIFFNESS_NM_PER_DEG * (t - e) for n, t, e in zip(HAND1_NAMES, target, estimate)}
+
+
+class SimHand1:
+    """A stand-in for hand1 that speaks the same four commands: goals slew, and an obstacle can hold a joint.
+
+    blocked: hand1 joint -> the angle it cannot pass (an object in the grasp). Use it as a link:
+    Hand1(SimHand1(...)). Time comes from the given millisecond clock.
+    """
+
+    def __init__(self, clock_ms, blocked: Mapping[str, float] | None = None) -> None:
+        self.clock_ms, self.blocked = clock_ms, dict(blocked or {})
+        self.enabled = False
+        self.goal = dict.fromkeys(HAND1_NAMES, 0.0)
+        self.target, self.estimate = dict(self.goal), dict(self.goal)
+        self._last = self._last_cmd = clock_ms()
+
+    def _run(self) -> None:
+        now = self.clock_ms()
+        while self._last + HAND1_PERIOD_MS <= now:
+            self._last += HAND1_PERIOD_MS
+            if self.enabled and self._last - self._last_cmd > HAND1_TIMEOUT_MS:
+                self.enabled = False
+            if not self.enabled:
+                continue
+            step = HAND1_SLEW_DEG_PER_S * HAND1_PERIOD_MS / 1000.0
+            for n in HAND1_NAMES:
+                self.target[n] += min(max(self.goal[n] - self.target[n], -step), step)
+                self.estimate[n] = min(self.target[n], self.blocked.get(n, 1e9))
+
+    def request(self, line: str) -> str:
+        self._run()
+        cmd, _, args = line.partition(" ")
+        if cmd == "E":
+            self.enabled = True
+        elif cmd == "X":
+            self.enabled = False
+        elif cmd == "P":
+            values = [float(v) for v in args.split()]
+            if len(values) != len(HAND1_NAMES):
+                return "ERR bad pose"
+            for n, v in zip(HAND1_NAMES, values):
+                if not HAND1[n][1] <= v <= HAND1[n][2]:
+                    return f"ERR bad angle for {HAND1[n][0]}"
+            self.goal = dict(zip(HAND1_NAMES, values))
+        elif cmd == "Q":
+            t = " ".join(f"{self.target[n]:.2f}" for n in HAND1_NAMES)
+            e = " ".join(f"{self.estimate[n]:.2f}" for n in HAND1_NAMES)
+            return f"Q {int(self.enabled)} none 0 {t} | {e}"
+        else:
+            return "ERR unknown command"
+        self._last_cmd = self.clock_ms()
+        return f"OK {cmd}"
+
+
+class Bridge:
+    """One operator, one glove, one hand1."""
+
+    def __init__(self, glove: GloveClient, hand1: Hand1, size: str = "M", feedback_gain: float = 1.0) -> None:
+        self.glove, self.hand1, self.hand, self.gain = glove, hand1, P.HANDS[size], feedback_gain
+        self.currents = [0.0] * len(P.JOINTS)
+        self.cap_ma = float(P.WORN_CURRENT_CAP_MA)
+
+    def start(self) -> None:
+        self.glove.check()
+        self.cap_ma = float(self.glove.query()["cap_ma"])
+        self.glove.enable()
+        self.hand1.enable()
+
+    def step(self) -> tuple[State, dict[str, float], dict[str, float]]:
+        """One cycle. Returns the glove state, the goals sent to hand1 and the torque asked on the operator."""
+        state = self.glove.torque(self.currents)  # last cycle's feedback out, this cycle's angles back
+        operator = K.hand_angles(self.hand, state.named())
+        goals = to_hand1(operator)
+        self.hand1.command(goals)
+        torque = feedback_torques(self.hand1.loads(), self.gain)
+        currents = servo_currents(self.hand, operator, torque)
+        for arm in ARM_JOINTS:  # one arm's servos share a linkage: scale them together
+            peak = max(abs(currents[j]) for j in arm)
+            if peak > self.cap_ma:
+                for j in arm:
+                    currents[j] *= self.cap_ma / peak
+        self.currents = currents
+        return state, goals, torque
+
+    def stop(self) -> None:
+        self.glove.stop()
+        self.hand1.stop()

@@ -1,0 +1,235 @@
+"""App acceptance (docs/spec.md): the simulated glove is the firmware; recording on one clock; the hand1
+bridge with force feedback; the policy runner. Everything here runs without hardware."""
+
+from __future__ import annotations
+
+import math
+import subprocess
+
+import numpy as np
+import pytest
+
+from app import main as cli
+from app.link import GloveClient, GloveError, LinkError, ManualClock, SimLink
+from app.mapping import HAND1_NAMES
+from app.policy import ReplayPolicy, Runner
+from app.recorder import CAMERA_HZ, JOINT_HZ, Recorder, SimCamera, SimTracker
+from app.sim import SimBus, SimController, SimGlove
+from app.teleop import Bridge, Hand1, SimHand1
+from cad import kinematics as K
+from cad import parameters as P
+from tests.test_firmware import build
+
+N = len(P.JOINTS)
+
+
+class Rig:
+    """A simulated glove on a clock the test turns by hand."""
+
+    def __init__(self, operator=None, execution_mode: bool = False, size: str = "M") -> None:
+        self.clock = ManualClock(5_000_000_000)
+        self.sim = SimGlove(operator, size, execution_mode)
+        self.link = SimLink(self.sim, self.clock)
+        self.glove = GloveClient(self.link, self.clock)
+
+    def sleep(self, seconds: float) -> None:
+        self.clock.advance_ms(seconds * 1000)
+        self.link.poll()
+
+    def ms(self) -> int:
+        return self.clock() // 1_000_000
+
+    def torque_on(self) -> int:
+        return sum(1 for s in self.sim.bus.servo if s.torque)
+
+
+def closing_hand(t: float) -> dict[str, float]:
+    k = min(t / 2.0, 1.0)
+    return {"index_mcp": 80 * k, "index_pip": 70 * k, "middle_mcp": 60 * k, "thumb_opp": 30 + 30 * k}
+
+
+# --- The simulator is the firmware ---------------------------------------------------------------
+def replay_script() -> list[str]:
+    rng = np.random.default_rng(5)
+    lines = ["V", "Q", "L", "T " + " ".join(["0"] * N), "E", "@ 30", "H", "Z", "X", "Z", "Z ?", "E"]
+    for i in range(120):
+        values = rng.uniform(-900, 900, N) if i % 4 else rng.uniform(-60, 60, N)
+        lines.append(("P " if i % 5 == 0 else "T ") + " ".join(f"{v:.1f}" for v in values))
+        lines.append(f"! {rng.integers(0, N)} {2048 + int(rng.integers(-700, 700))}")
+        lines.append(f"@ {int(rng.choice([10, 10, 20, 50]))}")
+        if i % 17 == 0:
+            lines += ["Q", "bogus", "T 1 2", "H now", f"@ {int(rng.choice([90, 110, 250]))}", "H", "Q", "E"]
+    lines += ["X", "Z 2048 2048 2148 " + " ".join(["2048"] * 10), "Z 1 2 3", "Z ?", "E", "P " + " ".join(["500"] * N), "@ 400", "Q"]
+    return lines
+
+
+@pytest.mark.parametrize("execution", [False, True])
+def test_simulator_and_firmware_give_the_same_replies(tmp_path, execution):
+    """One script through firmware/src/controller.cpp and through app/sim.py: every reply must match."""
+    script = (["# execution"] if execution else []) + replay_script()
+    exe = build(tmp_path, "firmware_replay.cpp")
+    firmware = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60).stdout.splitlines()
+    bus = SimBus()
+    sim, now, mine = SimController(bus, execution), 0, []
+    mine.append("BEGIN ok" if sim.begin(now) else "BEGIN fault")
+    for line in script:
+        if line.startswith("#"):
+            continue
+        if line.startswith("@"):
+            for _ in range(0, int(line[1:]), P.CONTROL_PERIOD_MS):
+                now += P.CONTROL_PERIOD_MS
+                bus.advance(P.CONTROL_PERIOD_MS)
+                sim.tick(now)
+        elif line.startswith("!"):
+            j, counts = (int(v) for v in line[1:].split())
+            bus.servo[j].position = counts
+        else:
+            mine.append(sim.handle(line, now)[1])
+    assert len(firmware) == len(mine) > 150
+    assert firmware == mine
+    assert bus.max_goal == sim.cap_ma and bus.refused == 0
+
+
+# --- Client, cap and link loss, as the app sees them -------------------------------------------------
+def test_client_reads_the_glove_and_checks_it_matches_this_checkout():
+    rig = Rig(closing_hand)
+    assert rig.glove.version().startswith("glove1 0.1.0 XL330-M077-T worn cap_ma=478")
+    rig.glove.check()
+    rig.sleep(1.0)
+    state = rig.glove.heartbeat()
+    want = K.servo_angles(P.HANDS["M"], closing_hand(1.0))
+    assert not state.enabled and state.glove_ms == rig.ms()
+    assert max(abs(state.named()[n] - want[n]) for n in P.JOINT_NAMES) < 1.5  # the sim lags the hand a little
+    back = K.hand_angles(P.HANDS["M"], state.named())
+    assert back["index_mcp"] == pytest.approx(40.0, abs=2.0) and back["ring_mcp"] == pytest.approx(0.0, abs=0.5)
+
+
+def test_no_command_from_the_app_can_exceed_the_cap():
+    rig = Rig(closing_hand)
+    rig.glove.enable()
+    for _ in range(30):
+        state = rig.glove.torque([5000.0, -5000.0] * 6 + [5000.0])
+        rig.sleep(0.01)
+    assert max(abs(c) for c in state.currents) == P.WORN_CURRENT_CAP_MA == rig.sim.bus.max_goal
+    assert all(s.current_limit == P.WORN_CURRENT_CAP_MA for s in rig.sim.bus.servo)
+    with pytest.raises(GloveError):
+        rig.glove.position([float("nan")] * N)
+
+
+def test_a_lost_usb_link_releases_every_joint_within_the_stated_time():
+    rig = Rig(closing_hand)
+    rig.glove.enable()
+    rig.glove.torque([200.0] * N)
+    rig.sleep(P.LINK_TIMEOUT_MS / 1000)
+    assert rig.torque_on() == N
+    rig.link.close()  # the cable comes out: the app can say nothing more
+    rig.sleep((P.RELEASE_TIME_MS - P.LINK_TIMEOUT_MS) / 1000)
+    assert rig.torque_on() == 0 and rig.sim.controller.reason == "link"
+    with pytest.raises(LinkError):
+        rig.glove.heartbeat()
+
+
+# --- Recorder --------------------------------------------------------------------------------------
+def test_recorder_puts_joints_camera_and_tracker_on_one_clock(tmp_path):
+    rig = Rig(closing_hand)
+    recorder = Recorder(rig.glove, SimCamera(lambda: rig.glove.heartbeat().angles), SimTracker(rig.clock), clock=rig.clock,
+                        sleep=lambda s: rig.sleep(max(s, 0.001)))  # fmt: skip
+    start = rig.clock()
+    recorder.record(2.0)
+    data = np.load(recorder.save(tmp_path / "episode.npz"))
+    assert len(data["t_joint"]) == pytest.approx(2 * JOINT_HZ, abs=3) and len(data["t_camera"]) == pytest.approx(2 * CAMERA_HZ, abs=2)
+    assert len(data["t_tracker"]) == len(data["pose"]) and data["frames"].shape[1:] == (48, 64, 3)
+    for stream in ("t_joint", "t_camera", "t_tracker"):  # one clock: every stamp inside the same two seconds
+        t = data[stream]
+        assert np.all(np.diff(t) > 0) and start <= t[0] and t[-1] <= start + 2.01e9
+    # the controller's own clock runs with the host's: the two differ by a constant
+    offset = data["t_joint"] / 1e6 - data["glove_ms"]
+    assert np.ptp(offset) <= P.CONTROL_PERIOD_MS
+    # and the recording is the hand that was moving: index MCP closes at 40 deg/s
+    k = np.argmin(np.abs(data["t_joint"] - (start + 1e9)))
+    index_mcp = list(data["hand_names"]).index("index_mcp")
+    assert data["hand_deg"][k, index_mcp] == pytest.approx(40.0, abs=2.0)
+    assert data["frames"][-1].sum() != data["frames"][0].sum()  # the picture moved too
+    assert rig.torque_on() == 0  # recording never switches a joint on
+
+
+# --- Teleoperation of hand1 ----------------------------------------------------------------------------
+def teleop(blocked: dict[str, float] | None, seconds: float = 2.5):
+    rig = Rig(closing_hand)
+    hand1 = SimHand1(rig.ms, blocked)
+    bridge = Bridge(rig.glove, Hand1(hand1))
+    bridge.start()
+    history = []
+    for _ in range(int(seconds * 100)):
+        history.append(bridge.step())
+        rig.sleep(0.01)
+    return rig, hand1, history
+
+
+def test_teleop_drives_hand1_joint_for_joint():
+    rig, hand1, history = teleop(None)
+    _, goals, torque = history[-1]
+    assert set(goals) == set(HAND1_NAMES)
+    assert goals["index_mcp_flex"] == pytest.approx(80.0, abs=2.0) and goals["index_pip_flex"] == pytest.approx(70.0, abs=2.0)
+    assert goals["middle_mcp_flex"] == pytest.approx(60.0, abs=2.0) and goals["thumb_cmc_rot"] == pytest.approx(60.0, abs=2.0)
+    assert abs(goals["ring_mcp_flex"]) < 1.0 and goals["pinky_mcp_flex"] == goals["ring_mcp_flex"]
+    assert hand1.estimate["index_mcp_flex"] == pytest.approx(80.0, abs=2.0)  # hand1 got there
+    assert max(abs(v) for v in torque.values()) < 0.005  # at rest on a free hand1 nothing pushes back
+
+
+def test_teleop_feeds_hand1_load_back_to_the_same_joint_under_the_cap():
+    rig, hand1, history = teleop({"index_mcp_flex": 30.0})  # an object stops hand1's index MCP at 30 deg
+    state, goals, torque = history[-1]
+    assert hand1.estimate["index_mcp_flex"] == 30.0 and goals["index_mcp_flex"] > 50.0  # the operator is still pushing past it
+    # the operator's index MCP is pushed back towards extension, and no other joint is
+    assert torque["index_mcp"] < -0.2
+    assert all(abs(v) < 0.005 for name, v in torque.items() if name != "index_mcp")
+    # the bridge scales the index arm's three currents together to fit the cap, so the push keeps its direction
+    index = [P.JOINT_NAMES.index(n) for n in ("index_abd", "index_mcp", "index_pip")]
+    assert max(abs(state.currents[j]) for j in index) == P.WORN_CURRENT_CAP_MA == rig.sim.bus.max_goal
+    assert all(state.currents[j] == 0 for j in range(N) if j not in index)
+    servo_nm = np.array(state.currents) / 1000.0 * P.TORQUE_PER_AMP
+    operator = K.hand_angles(P.HANDS["M"], state.named())
+    felt = dict(zip(K.HAND_NAMES, K.jacobian(P.HANDS["M"], operator).T @ servo_nm))
+    assert felt["index_mcp"] < -0.02 and abs(felt["index_pip"]) < 0.01 and abs(felt["index_abd"]) < 0.01
+    # and the push shows: the simulated finger gives, so the glove reads less flexion than the hand asked for
+    free = K.hand_angles(P.HANDS["M"], teleop(None)[2][-1][0].named())["index_mcp"]
+    assert operator["index_mcp"] < free - 1.0
+
+
+# --- Policy runner -------------------------------------------------------------------------------------
+def test_policy_runner_replays_a_recording_and_releases_at_the_end(tmp_path):
+    source = Rig(closing_hand)
+    recorder = Recorder(source.glove, clock=source.clock, sleep=lambda s: source.sleep(max(s, 0.001)))
+    recorder.record(2.5)
+    episode = recorder.save(tmp_path / "demo.npz")
+
+    rig = Rig(None, execution_mode=True)  # nothing in the glove: the servos move it
+    runner = Runner(rig.glove, ReplayPolicy(episode), clock=rig.clock, sleep=lambda s: rig.sleep(max(s, 0.001)))
+    states = runner.run(3.0)
+    want = K.servo_angles(P.HANDS["M"], closing_hand(2.5))
+    assert max(abs(states[-1].named()[n] - want[n]) for n in P.JOINT_NAMES) < 2.0  # it ends where the demonstration did
+    assert rig.sim.bus.max_goal <= P.EXEC_CURRENT_CAP_MA
+    assert rig.torque_on() == 0 and rig.sim.controller.reason == "stop"
+
+
+def test_policy_runner_rejects_a_bad_action_and_still_releases():
+    class Broken:
+        def act(self, observation):
+            return [0.0] * 12
+
+    rig = Rig(None, execution_mode=True)
+    with pytest.raises(ValueError):
+        Runner(rig.glove, Broken(), clock=rig.clock, sleep=lambda s: rig.sleep(max(s, 0.001))).run(1.0)
+    assert rig.torque_on() == 0
+
+
+def test_command_line_runs_every_mode_in_simulation(tmp_path, capsys):
+    out = tmp_path / "cli.npz"
+    assert cli.main(["info", "--sim"]) == 0
+    assert cli.main(["record", str(out), "--sim", "--seconds", "0.5"]) == 0 and out.exists()
+    assert cli.main(["teleop", "--sim", "--seconds", "0.3"]) == 0
+    assert cli.main(["run", str(out), "--sim", "--seconds", "0.5"]) == 0
+    text = capsys.readouterr().out
+    assert "joint samples" in text and "last hand1 goals" in text and "execution cap_ma=683" in text
+    assert math.isfinite(float(np.load(out)["servo_deg"].sum()))
