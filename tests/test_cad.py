@@ -184,7 +184,7 @@ def test_stls_are_what_the_source_builds(tmp_path):
 
 
 def test_almost_no_mass_rides_on_the_fingers():
-    """Decisions D2: the servos stay on the back of the hand; a finger carries its cap only."""
+    """Decisions O2: the servos stay on the back of the hand; a finger carries its cap only."""
     mass = {r["part"]: float(r["mass_g"]) for r in MANIFEST}
     for size in P.SIZES:
         assert mass[f"saddle_{size}"] < 3.0

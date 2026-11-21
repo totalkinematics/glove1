@@ -18,18 +18,16 @@ from dataclasses import dataclass
 
 # --- Printer and fits (decisions M9) -------------------------------------------------
 PRINT_BED = (220.0, 220.0, 250.0)
-CLEARANCE = 0.3  # sliding fit, per side
 PIN_D = 3.0  # every pivot is a 3 mm stainless dowel
 PIN_BORE = PIN_D + 0.15  # running fit
 PIN_PRESS = PIN_D - 0.05  # press fit
 M2_CLEAR, M2_TAP, M2_INSERT_D, M2_INSERT_DEPTH = 2.4, 1.7, 3.2, 4.0
 M3_CLEAR, M3_INSERT_D, M3_INSERT_DEPTH = 3.4, 4.2, 5.0
-MIN_WALL = 1.6
 STL_TOLERANCE, STL_ANGULAR_TOLERANCE = 0.02, 0.1
 PETG_DENSITY, TPU_DENSITY = 1.27e-3, 1.21e-3  # g/mm^3
 
 
-# --- Servo: DYNAMIXEL XL330-M077-T (decisions S1) -------------------------------------
+# --- Servo: DYNAMIXEL XL330-M077-T (decisions O1) -------------------------------------
 @dataclass(frozen=True)
 class Servo:
     w: float  # body, across the output axis (short side of the horn face)
@@ -80,7 +78,6 @@ ZERO_TRIM_LIMIT_DEG = 20.0  # largest stored zero offset per joint
 
 # --- Hand sizes (decisions M2) -----------------------------------------------------------
 FINGERS = ("index", "middle", "ring")
-BYSTANDERS = ("pinky",)  # not instrumented; modelled so nothing can pinch it
 
 
 @dataclass(frozen=True)
@@ -153,7 +150,7 @@ SHOULDER_Z = 26.0  # shoulder axle (G1) ahead of the abduction axis
 SHOULDER_Y = HORN_TOP_Y + 1.5  # 48.5: the mast runs forward from the carriage plate
 RACK_SHAFT_Y = SERVO_Y + XL330.h - XL330.shaft_from_end  # 42.5: rack servos stand shaft end up
 LINK1, LINK2 = 72.0, 66.0  # shoulder to elbow, elbow to saddle ball
-LINK_W, LINK_T = 7.0, 3.5  # link section: in-plane depth, lateral thickness
+LINK_W = 7.0  # link width in its plane
 HUB_R = 4.5
 PLATE_LINK_T = 2.5  # every arm part is a flat plate this thick
 LINK1_X, IDLER_X, COUPLER_X, LINK2_X = 3.0, -3.0, 0.0, 0.0  # lateral plane of each plate; the mast is at 0
@@ -207,8 +204,8 @@ THUMB_TIP_TAB_Z = (11.0, 23.0)  # the tip link's strap tab along the distal phal
 # --- Accessories -------------------------------------------------------------------------------
 ARM_FLANGE_PCD, ARM_FLANGE_BOLT_D, ARM_FLANGE_D = 50.0, 6.6, 63.0  # ISO 9409-1-50-4-M6
 CUFF_SIZE = (86.0, 70.0, 3.0)
-OPENRB_SIZE, OPENRB_HOLES = (66.0, 25.5), (60.0, 19.5)  # nominal
-PHB_SIZE, PHB_HOLES = (48.0, 36.0), (42.0, 30.0)  # U2D2 power hub board, nominal
+OPENRB_HOLES = (60.0, 19.5)  # controller mounting holes, nominal
+PHB_HOLES = (42.0, 30.0)  # U2D2 power hub board mounting holes, nominal
 CAMERA_BOLT_SPACING = 20.0  # two M3 on the camera boss
 
 

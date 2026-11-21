@@ -7,7 +7,7 @@ arrives to its cap, so nothing here is a safety limit; the bridge scales each ar
 the cap only so that a strong load keeps its direction instead of being clipped servo by servo.
 
 hand1 as built has hobby servos and no load sensor. Hand1.loads() therefore reports a tracking load:
-stiffness times how far each joint's estimate lags its target (hand1 decisions E5). On the real hand1 that
+stiffness times how far each joint's estimate lags its target (hand1 rule E5). On the real hand1 that
 shows a joint still travelling, not a joint pressed on an object; contact feedback needs hand1 to measure
 position or current (README: what is left).
 """
@@ -21,12 +21,12 @@ from app.mapping import HAND1, HAND1_NAMES, feedback_torques, servo_currents, to
 from cad import kinematics as K
 from cad import parameters as P
 
-HAND1_SLEW_DEG_PER_S, HAND1_TIMEOUT_MS, HAND1_PERIOD_MS = 360.0, 300, 10  # hand1 decisions E3, E5
+HAND1_SLEW_DEG_PER_S, HAND1_TIMEOUT_MS, HAND1_PERIOD_MS = 360.0, 300, 10  # hand1 rules E3 and E5
 ARM_JOINTS = [[i for i, n in enumerate(P.JOINT_NAMES) if n.startswith(arm)] for arm in (*P.FINGERS, "thumb")]
 
 
 class Hand1:
-    """hand1 over its own line protocol (hand1 decisions E2): E, X, P <18 deg>, Q."""
+    """hand1 over its own line protocol (hand1 rule E2): E, X, P <18 deg>, Q."""
 
     STIFFNESS_NM_PER_DEG = 0.01  # tracking load per degree of lag
 

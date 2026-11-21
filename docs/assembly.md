@@ -1,0 +1,78 @@
+# Assembly
+
+Print list and quantities: `stl/manifest.csv`. Bought parts: `bom/bom.csv`. Wiring: `docs/wiring.md`. Do step 0 before printing anything.
+
+## 0. Measure the bought parts
+
+These dimensions in `cad/parameters.py` are nominal: the XL330 drawing could not be read when the design was made. Measure one servo and one ball link, correct the numbers, then run `uv run python cad/build_all.py` and `uv run pytest`.
+
+| Parameter | Nominal | Measure |
+|---|---|---|
+| `XL330.w, h, d` | 20 x 34 x 26 mm | the case |
+| `XL330.shaft_from_end` | 9.5 mm | output axis to the near end of the 34 mm side |
+| `XL330.horn_d`, `horn_t` | 16 mm, 3 mm | horn diameter; how far it stands above the case |
+| `XL330.horn_pcd` | 11 mm | pitch circle of the horn's four screw holes |
+| `BALL_LINK_D` | 7 mm | ball-link body diameter |
+| `OPENRB_HOLES`, `PHB_HOLES` | 60 x 19.5 mm, 42 x 30 mm | mounting-hole spacing of the controller and the hub |
+
+## 1. Print
+
+PETG, 0.4 mm nozzle, 0.2 mm layers, four perimeters. Flat plates (links, idlers, couplers, cranks) lie on the bed. Print `rack_cover` upside down, posts up. Print the finger caps and thumb saddles with the finger axis vertical. `standin_hand_M` is TPU 95A, back of the hand on the bed, and is needed only for execution mode. A medium hand needs the `_M` parts, a large hand the `_L` parts; everything else is common.
+
+Press M3 inserts into the four cover posts and M2 inserts into the two legs of `a_clamp`. Line the deck's underside with 3 mm foam and the caps and saddles with foam split to 1 mm.
+
+## 2. Servos
+
+1. Give each servo its id (`docs/wiring.md`). Mark it on the case.
+2. With DYNAMIXEL Wizard, turn every servo to 2048 counts, then switch torque off. Do not turn the horns again before step 5.
+3. Seat the three abduction servos (ids 1, 4, 7) in their pockets over the knuckles, horn up, short end forward. Seat the swing servo (id 10) between its rails on the radial edge, horn outward. Screw `a_clamp` down over them with two M2 screws from below.
+4. Stand the six rack servos in their pockets, shaft end up, horns facing as the pockets allow (front row ids 2, 5, 8; back row 3, 6, 9).
+
+## 3. Finger arms (three)
+
+1. Press a 3 mm dowel, cut to 10 mm, into the carriage's shoulder boss. Slide the idler on one side and link 1 on the other. They must turn freely.
+2. Pin link 2 to link 1 at the elbow with a 9 mm dowel. Pin the coupler to the idler's arm and to link 2's arm with 6 mm dowels. Retain each dowel with a drop of cyanoacrylate on one plate only.
+3. Screw a ball stud into the tip of link 1's drive arm and into the tip of the idler's arm, pointing away from the mast. Thread a 12 mm M2 stud into the tip of link 2 and a ball link onto it.
+4. Screw the carriage to the abduction servo's horn with the horn's M2x6 screws.
+
+## 4. Rack and pushrods
+
+Screw a `crank_b` to each front-row horn and a `crank_c` to each back-row horn, arm up, with a ball stud at the tip pointing away from the servo body. Make six pushrods from M2 threaded rod with a ball link on each end. Lengths are ball centre to ball centre:
+
+| Finger | MCP rod (front row to link 1) | PIP rod (back row to idler) |
+|---|---|---|
+| Index | 66.2 mm | 89.3 mm |
+| Middle | 69.7 mm | 92.9 mm |
+| Ring | 64.2 mm | 87.4 mm |
+
+Snap each rod on. Fit `rack_cover` over the rack with four M3 screws from below through the deck; its pads hold the six servos down.
+
+## 5. Home
+
+Set every arm to the home pose and check it against these dimensions (medium hand, measured from the top face of the deck plate and its front edge):
+
+| Arm | Ball centre above the plate | Ball centre ahead of the front edge |
+|---|---|---|
+| Index | 2.8 mm | 25.0 mm |
+| Middle | 2.8 mm | 32.0 mm |
+| Ring | 2.8 mm | 23.0 mm |
+
+The elbows then stand 32 to 40 mm above the plate and 82 to 86 mm ahead of its edge. If an arm is off by more than 2 mm, move its crank one position on the horn or adjust the rod length. Final home is taken in software (`docs/calibration.md`).
+
+## 6. Thumb arm
+
+1. Screw `thumb_carriage` to the swing servo's horn. Lay the shoulder servo (id 11) on its bed, horn towards the arm, and tie it down with two cable ties through the slots.
+2. Screw `thumb_link1` to the shoulder horn. Seat the elbow servo (id 12) in the frame at its far end, horn through the plate, and tie it. Screw `thumb_link2` to the elbow horn, with a 12 mm M2 stud and a ball link at its tip.
+3. On the thumb saddle: tie the IP servo (id 13) to the bed, long end towards the thumb tip, horn on the back of the thumb. Screw `crank_ip` to its horn. Pin `thumb_ip_coupler` to the crank and to `thumb_ip_link` with 6 mm dowels. Screw a ball stud into the saddle's fin.
+
+## 7. Wear
+
+1. Thread a 20 mm strap through each pair of deck slots (wrist, palm) and two through the cuff. Thread 10 mm one-wrap through each cap, the thumb saddle and the tip link.
+2. Mount the controller and the hub on the cuff's bosses with M2 screws. Wire as `docs/wiring.md`.
+3. Put the deck on the back of the hand with the abduction servos over the knuckles. Strap the wrist, then the palm (the strap comes up through the thumb web). Strap the cuff on the forearm.
+4. Strap each cap on the middle phalanx, 5 mm past the PIP crease, fin towards the knuckle. Snap each arm's ball link onto its cap. Do the same for the thumb saddle on the proximal phalanx and the tip link over the thumb tip.
+5. Bolt the tracker to the rack cover with a 1/4-20 screw from below and the camera to the tab with two M3 screws.
+
+## Execution mode
+
+Take the glove off. Strap `standin_hand_M` in its place, with the caps on its fingers. Put `arm_adapter` under the deck and fasten it with the four cover-post screws; bolt its flange to the arm with four M6 screws on the 50 mm circle. Fit the 10 A fuse and the D2 jumper. Remove both before anyone wears the glove again.

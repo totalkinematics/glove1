@@ -1,0 +1,106 @@
+"""The documents say what the code does (docs/spec.md deliverables): every guide exists, every decision the
+code cites is recorded, and the numbers a builder or wearer acts on match cad/parameters.py and the BOM."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+from bom import total as T
+from cad import kinematics as K
+from cad import parameters as P
+from tests.test_cad import worst_force_per_torque  # noqa: F401  (fixture)
+
+ROOT = Path(__file__).resolve().parents[1]
+DOCS = {name: (ROOT / "docs" / f"{name}.md").read_text() for name in ("spec", "decisions", "assembly", "wiring", "calibration", "safety")}
+README = (ROOT / "README.md").read_text()
+SOURCES = [p for d in ("cad", "app", "bom", "firmware", "tests") for p in (ROOT / d).rglob("*") if p.suffix in
+           (".py", ".csv", ".h", ".cpp", ".hpp", ".ino")]  # fmt: skip
+
+
+def cited(kind: str) -> set[str]:
+    """Codes cited as 'decisions M5', 'decisions F1-F6', 'safety S1, S2' anywhere in the sources."""
+    out = set()
+    for path in SOURCES:
+        for run in re.findall(rf"{kind}(?:\.md)? ((?:[A-Z]\d+(?:-[A-Z]?\d+)?(?:, | and )?)+)", path.read_text(), re.I):
+            for item in re.findall(r"[A-Z]\d+(?:-[A-Z]?\d+)?", run):
+                letter, first, last = item[0], *([int(n) for n in re.findall(r"\d+", item)] * 2)[:2]
+                out |= {f"{letter}{n}" for n in range(first, last + 1)}
+    return out
+
+
+def test_every_guide_exists_and_is_not_a_stub():
+    for name, text in DOCS.items():
+        assert len(text) > 1500, name
+
+
+def test_every_decision_and_safety_rule_the_code_cites_is_written_down():
+    decisions = set(re.findall(r"^\| ([A-Z]\d+) \|", DOCS["decisions"], re.M))
+    assert {"O1", "O2", "O3", "O4"} <= decisions  # the brief's four open questions
+    assert cited("decisions") - decisions == set() and len(cited("decisions")) > 20
+    rules = set(re.findall(r"^## (S\d)\.", DOCS["safety"], re.M))
+    assert cited("safety") <= rules and {"S1", "S2", "S3"} <= rules
+
+
+def test_safety_numbers_match_the_parameters(worst_force_per_torque):  # noqa: F811
+    s = DOCS["safety"]
+    assert f"**{P.WORN_CURRENT_CAP_MA} mA, which is {P.WORN_TORQUE_CAP_NM} N·m**" in s
+    assert f"{P.EXEC_TORQUE_CAP_NM:.2f} N·m ({P.EXEC_CURRENT_CAP_MA} mA)" in s
+    assert f"**{P.LINK_TIMEOUT_MS} ms**" in s and f"**within {P.RELEASE_TIME_MS} ms**" in s
+    assert f"**{P.PINCH_CLEARANCE} mm**" in s and f"{P.ISO_FINGER_FORCE_N:.0f} N" in s
+    for torque in (P.WORN_TORQUE_CAP_NM, P.EXEC_TORQUE_CAP_NM, P.SERVO_STALL_TORQUE_NM):
+        force = worst_force_per_torque * torque
+        assert f"| {force:.1f} N | {100 * force / P.ISO_FINGER_FORCE_N:.0f} % |" in s
+    for text in (README, DOCS["decisions"]):
+        assert f"{worst_force_per_torque * P.WORN_TORQUE_CAP_NM:.1f} N" in text
+    assert f"{P.FUSE_A:g} A" in s and f"{P.FUSE_A:g} A fuse" in DOCS["wiring"]
+
+
+def test_bom_total_and_servo_price_match_the_documents():
+    total = f"USD {T.total(T.load())}"
+    assert total in README and total in DOCS["decisions"]
+    servo = next(line for line in T.load() if P.SERVO_MODEL in line.part)
+    assert f"USD {servo.unit_price} each" in DOCS["decisions"]
+    assert f"USD {servo.unit_price * len(P.JOINTS)}" in DOCS["decisions"]
+
+
+def test_wiring_lists_every_joint_with_its_id_and_every_command():
+    w = DOCS["wiring"]
+    for j in P.JOINTS:
+        assert re.search(rf"\| {j.code} {j.name} \| {j.dxl_id} \|", w), j.name
+    assert f"{P.DXL_BAUD:,}".replace(",", " ") in w
+    for command in "VEXHTPQLZ":
+        assert f"| `{command}`" in w
+    assert f"index_abd={P.JOINTS[0].lo:.2f}:{P.JOINTS[0].hi:.2f}" in w
+
+
+def test_assembly_and_calibration_dimensions_match_the_kinematics():
+    a = DOCS["assembly"]
+    for f in P.FINGERS:
+        b, c = K.RODS[f, "B"].length, K.RODS[f, "C"].length
+        assert f"| {f.capitalize()} | {b:.1f} mm | {c:.1f} mm |" in a
+        ball = K.hand_balls(P.HANDS["M"], K.HAND_HOME)[f]
+        assert f"| {f.capitalize()} | {ball[1] - P.SERVO_Y:.1f} mm | {ball[2] - P.PLATE_Z[1]:.1f} mm |" in a
+    thumb = K.hand_balls(P.HANDS["M"], K.HAND_HOME)["thumb"]
+    c = DOCS["calibration"]
+    assert f"{thumb[0]:.1f} mm radial" in c and f"{P.SERVO_Y - thumb[1]:.1f} mm below" in c and f"{P.PLATE_Z[1] - thumb[2]:.1f} mm behind" in c
+    assert f"{P.ZERO_TRIM_LIMIT_DEG:.0f} deg" in c
+    for nominal in ("shaft_from_end", "horn_pcd", "BALL_LINK_D"):
+        assert nominal in a
+
+
+def test_decisions_state_the_design_numbers():
+    d = DOCS["decisions"]
+    for value in (f"{P.LINK1:.0f} mm", f"{P.LINK2:.0f} mm", f"{P.THUMB_LINK1:.0f} mm", f"{P.THUMB_LINK2:.0f} mm",
+                  f"{P.SADDLE_RHO:.0f} mm", f"{P.SADDLE_ETA_DEG:.0f} deg", f"{P.COUPLER_PHASE_DEG} deg",
+                  f"{P.WORN_CURRENT_CAP_MA} mA", f"{P.EXEC_CURRENT_CAP_MA} mA", f"{P.SERVO_STALL_TORQUE_NM} N·m",
+                  f"{P.THUMB_OPP[0]:.0f} to {P.THUMB_OPP[1]:.0f} deg", f"{P.POSITION_KP_MA_PER_DEG:.0f} mA/deg"):  # fmt: skip
+        assert value in d, value
+    assert "trimi-hand.github.io" in README and "original" in README
+
+
+@pytest.mark.parametrize("command", re.findall(r"^uv run python (\S+\.py)", README, re.M))
+def test_readme_commands_point_at_real_files(command):
+    assert (ROOT / command).exists()

@@ -1,17 +1,20 @@
 """glove1 command line.
 
   uv run python -m app.main info     [--sim | --port PORT]
+  uv run python -m app.main home     --home FILE [--sim | --port PORT]     (docs/calibration.md)
   uv run python -m app.main record   OUT.npz --seconds 10 [--sim | --port PORT] [--camera] [--tracker]
   uv run python -m app.main teleop   --hand1-port PORT [--sim | --port PORT] [--gain 1.0] [--seconds 60]
   uv run python -m app.main run      POLICY --seconds 10 [--sim | --port PORT]
 
 --sim runs everything against the simulated glove (and, for teleop, a simulated hand1), with no hardware.
 --size picks the hand model (M or L) used to turn servo angles into the operator's joint angles.
+--home FILE restores the home counts that the home command saved; the controller keeps none itself.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import time
 from pathlib import Path
@@ -21,6 +24,7 @@ from app.policy import Runner, load_policy
 from app.recorder import RealSenseCamera, Recorder, SimCamera, SimTracker, ViveTracker
 from app.sim import SimGlove
 from app.teleop import Bridge, Hand1, SimHand1
+from cad import kinematics as K
 from cad import parameters as P
 
 
@@ -33,12 +37,13 @@ def demo_operator(t: float) -> dict[str, float]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="glove1: record, teleoperate hand1, run a policy")
-    ap.add_argument("command", choices=("info", "record", "teleop", "run"))
+    ap.add_argument("command", choices=("info", "home", "record", "teleop", "run"))
     ap.add_argument("target", nargs="?", help="record: output .npz; run: policy (.npz episode or module:factory)")
     ap.add_argument("--sim", action="store_true")
     ap.add_argument("--port")
     ap.add_argument("--hand1-port")
     ap.add_argument("--size", choices=P.SIZES, default="M")
+    ap.add_argument("--home", type=Path, help="home counts file")
     ap.add_argument("--seconds", type=float, default=10.0)
     ap.add_argument("--gain", type=float, default=1.0, help="teleop: operator N.m per hand1 N.m")
     ap.add_argument("--camera", action="store_true", help="record the RealSense wrist camera")
@@ -52,8 +57,17 @@ def main(argv: list[str] | None = None) -> int:
     print(glove.version())
     glove.check()
     try:
+        if args.command == "home":
+            if not args.home:
+                ap.error("home needs --home FILE to write")
+            args.home.write_text(json.dumps(glove.set_home()))
+            print(f"home counts -> {args.home}")
+        elif args.home:
+            glove.set_home(json.loads(args.home.read_text()))
         if args.command == "info":
             print(glove.query())
+            hand = K.hand_angles(P.HANDS[args.size], glove.heartbeat().named())
+            print("operator joints, deg:", {name: round(v) for name, v in hand.items()})
         elif args.command == "record":
             if not args.target:
                 ap.error("record needs an output file")
@@ -75,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(P.CONTROL_PERIOD_MS / 1000.0)
             bridge.stop()
             print("last hand1 goals:", {k: round(v, 1) for k, v in goals.items()})
-        else:
+        elif args.command == "run":
             if not args.target:
                 ap.error("run needs a policy")
             states = Runner(glove, load_policy(args.target), size=args.size).run(args.seconds)

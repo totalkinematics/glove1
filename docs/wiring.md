@@ -1,0 +1,72 @@
+# Wiring
+
+One power input, one USB link, one servo bus. Decisions E1 to E4 give the reasons.
+
+```
+5 V 10 A supply --2.1 mm jack adapter--[7.5 A fuse]-- 16 AWG --> power hub (switch) --> 4 servo chains
+                                                                     |
+PC <------------------ USB A to C ---------------- OpenRB-150 --X3P cable (data, ground)
+```
+
+## Power
+
+| Step | What | Check |
+|---|---|---|
+| W1 | Screw the female 2.1 mm jack adapter onto 16 AWG red and black wire. Splice the inline blade fuse holder into the red wire, within 150 mm of the jack. Fit the 7.5 A fuse (10 A only for execution mode). | Continuity from the jack's centre pin through the fuse to the red wire's end. |
+| W2 | Screw the two wires into the power hub's terminal block: black to the left (−), red to the right (+), as the hub's manual shows. Mount the hub on the forearm cuff with its switch outward. | With the switch on and no servo plugged in: 5.0 V between VDD and GND on a hub socket, centre positive at the jack. |
+| W3 | Join the controller to the hub with the 100 mm X3P cable from the hub's box. Take the controller's power-source jumper off, so the board does not feed the bus from USB and the bus does not feed the board. | Hub switch on, USB unplugged: the controller's power LED is off. USB plugged, hub off: 0 V on the hub's VDD. If either fails, cut the middle (VDD) wire of this one cable. |
+
+Servo power must not pass through the controller: its ports carry 3 A, the bus can draw 6.2 A at the worn cap.
+
+## Servo bus
+
+DYNAMIXEL protocol 2.0, TTL half duplex, 1 000 000 baud. Give each servo its id with DYNAMIXEL Wizard before it is fitted (they ship as id 1, 57 600 baud): set the id and the baud rate, nothing else. The controller sets the operating mode and the current limit itself at every boot.
+
+Four chains leave the hub, one per arm, each with the 180 mm cables that come with the servos. If the hub has fewer than five TTL sockets, run the ring finger's chain on from the end of the middle finger's (six servos, 2.9 A at the worn cap).
+
+| Chain | Order from the hub | Joint | Id | Servo's place |
+|---|---|---|---|---|
+| Index | 1 | G01 index_abd | 1 | deck, over the index knuckle |
+| | 2 | G02 index_mcp | 2 | rack, front row, radial |
+| | 3 | G03 index_pip | 3 | rack, back row, radial |
+| Middle | 1 | G04 middle_abd | 4 | deck, over the middle knuckle |
+| | 2 | G05 middle_mcp | 5 | rack, front row, centre |
+| | 3 | G06 middle_pip | 6 | rack, back row, centre |
+| Ring | 1 | G07 ring_abd | 7 | deck, over the ring knuckle |
+| | 2 | G08 ring_mcp | 8 | rack, front row, ulnar |
+| | 3 | G09 ring_pip | 9 | rack, back row, ulnar |
+| Thumb | 1 | G10 thumb_yaw | 10 | deck, radial edge (swing servo) |
+| | 2 | G11 thumb_shoulder | 11 | on the swing servo's carriage |
+| | 3 | G12 thumb_elbow | 12 | on the thumb arm's link 1 |
+| | 4 | G13 thumb_ip | 13 | on the thumb saddle |
+
+Leave a loop of cable at each moving joint of the thumb arm and tie the cables to the links.
+
+## Controller
+
+| Pin | Use |
+|---|---|
+| USB-C | The one link to the PC |
+| DYNAMIXEL port | To the hub: data and ground |
+| D2 | Mode jumper: open is worn mode; a jumper wire to GND is execution mode. Read once at boot. |
+| LED | On while torque is enabled |
+
+Build and flash: `README.md`, Firmware.
+
+## Commands
+
+One line per command over USB serial; one line back. Values are in joint order G01 to G13.
+
+| Command | Does | Reply |
+|---|---|---|
+| `V` | Name, version, servo, mode, cap | `OK glove1 0.1.0 XL330-M077-T worn cap_ma=478` |
+| `E` | Enable torque. Needed after boot, `X` or a release | state line |
+| `X` | Release: torque off on every joint | `OK` |
+| `H` | Heartbeat | state line |
+| `T` + 13 x mA | Joint currents. Clamped to the cap | state line |
+| `P` + 13 x deg | Position goals, held by the controller. Clamped to the joint limits | state line |
+| `Q` | Status | `OK en=1 reason=none mode=worn cap_ma=478 age_ms=3` |
+| `L` | Joint limits | `OK index_abd=-16.00:19.00 ...` |
+| `Z` | Take the present pose as home (disabled only). `Z` + 13 counts sets it; `Z ?` lists it | `OK 2048 2048 ...` |
+
+The state line is `S <controller ms> <enabled> <13 angles, deg from home> <13 measured currents, mA>`. Errors answer `ERR ...`. With no accepted command for 100 ms the controller releases every joint (safety S2); release reasons are `boot`, `stop`, `link`, `bus`, `fault`.

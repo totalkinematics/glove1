@@ -1,7 +1,91 @@
 # glove1
 
-A wearable 13-degree-of-freedom hand interface with three modes on the same hardware: record demonstrations by
-hand, teleoperate a robot hand joint by joint with haptic feedback, and run learned policies on a robot. Inspired
-by TriMI (UCLA RoMeLa, https://trimi-hand.github.io); all files here are original work.
+A wearable 13-degree-of-freedom hand interface with three modes on the same hardware: record demonstrations by hand, teleoperate a robot hand joint by joint with haptic feedback, and run learned policies on a robot. Inspired by TriMI (UCLA RoMeLa, https://trimi-hand.github.io); all files here are original work.
 
-The design brief is `docs/spec.md`. Status: specified, not yet designed.
+The design brief is `docs/spec.md`. Status: first complete design, verified in simulation and by the test suite. Nothing has been built yet.
+
+## What it is
+
+Thirteen DYNAMIXEL XL330-M077-T servos, each reading and driving one joint. Nine stand on a deck on the back of the hand and work three finger arms through pushrods; four work the thumb. A finger carries only a 1.3 g cap, and the fingertips stay bare. An OpenRB-150 controller caps the torque at 0.07 N·m per actuator (at most 11.3 N on a finger, 8 % of the ISO/TS 15066 limit) and lets go of every joint within 120 ms of losing its USB link. The bill of materials is USD 652.78 against a ceiling of USD 800, without the wrist tracker and camera.
+
+| Read | For |
+|---|---|
+| `docs/decisions.md` | every choice and its numbers, including the brief's four open questions |
+| `docs/safety.md` | the torque cap, the link-loss release, the pinch check; read before wearing |
+| `docs/assembly.md`, `docs/wiring.md`, `docs/calibration.md` | building it |
+
+## Layout
+
+| Folder | Holds |
+|---|---|
+| `cad/` | `parameters.py` (every dimension, limit and safety number), `kinematics.py` (hand, arms, pushrods), `parts.py` (CadQuery parts), `assembly.py` and `check.py` (posed clash and pinch checks), `build_all.py` |
+| `stl/` | the generated prints and `manifest.csv` |
+| `bom/` | `bom.csv`, `excluded.csv` (tracker and camera), `total.py` |
+| `firmware/` | `src/controller.cpp` (the rules, hardware-free), `firmware.ino` (OpenRB-150 sketch), `config.h` (generated) |
+| `app/` | `sim.py` (simulated glove), `link.py`, `recorder.py`, `mapping.py` and `teleop.py` (hand1 bridge), `policy.py`, `main.py` |
+| `docs/` | spec, decisions, assembly, wiring, calibration, safety |
+| `tests/` | the pytest acceptance suite and the firmware host tests |
+
+## Use
+
+```
+uv sync
+uv run pytest                          # the acceptance suite, about a minute
+uv run python cad/build_all.py         # regenerate stl/
+uv run python cad/check.py             # clash and pinch at the home pose, both sizes
+uv run python bom/total.py             # the BOM total against the ceiling
+uv run python firmware/gen_config.py   # after changing cad/parameters.py
+```
+
+Without hardware, `--sim` runs every mode against the simulated glove:
+
+```
+uv run python -m app.main info --sim
+uv run python -m app.main record demo.npz --sim --seconds 5
+uv run python -m app.main teleop --sim --seconds 5
+uv run python -m app.main run demo.npz --sim --seconds 5
+```
+
+With the glove, replace `--sim` with `--port PORT --home home.json` (and `--hand1-port PORT` for teleoperation).
+
+## Firmware
+
+```
+arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/ROBOTIS-GIT/OpenRB-150/master/package_openrb_index.json
+arduino-cli core install arduino:samd OpenRB-150:samd
+arduino-cli lib install Dynamixel2Arduino
+arduino-cli compile -b OpenRB-150:samd:OpenRB-150 firmware
+arduino-cli upload -b OpenRB-150:samd:OpenRB-150 -p PORT firmware
+```
+
+The rules (cap, range, link loss, protocol) are in `firmware/src/controller.cpp` and are compiled and tested on the host. The sketch has not been compiled for the board yet: the board package was not installed where this was written, and `tests/test_firmware.py` skips that check until it is.
+
+## What the tests hold
+
+- BOM: every line linked, and either read on a dated page or marked an estimate; total at most USD 800; tracker and camera outside it.
+- CAD: 25 watertight prints that fit the bed and match the source; kinematics exact both ways; joint limits equal to the operator's ranges through the linkage; linkages clear of their dead points.
+- Clash and pinch: every joint range, 16 grasps, 220 random poses and fingers closed until they touch, for the medium and the large hand.
+- Firmware: the cap in both modes under 2000 hostile commands; the servos' own limit set and confirmed; all 13 joints released within 120 ms of link loss; servos stop alone if the controller dies.
+- App: the simulator and the compiled firmware give identical replies; recording on one clock; hand1 mapping and force feedback; policy replay.
+
+## What is left
+
+Needs hardware:
+- Compile and flash the sketch; confirm the Dynamixel2Arduino sync calls on the board.
+- Measure the XL330's horn and output-axis dimensions and the ball link (assembly step 0): they are nominal.
+- Measure the force at a cap at the cap current, the release time, and the servo's refusal of an over-limit current (`docs/safety.md`).
+- Tune the position loop; measure how freely the arms back-drive.
+- Prove the servo retention (cover pads, clamp bar, cable ties) and the single-sided horn mounts under load.
+- Run the RealSense and VIVE adapters, which have never seen their devices.
+
+Needs a vendor:
+- XL330-M077-T, OpenRB-150 and the power hub were sold out at ROBOTIS US on 2026-11-21 (servo lead time: end of November).
+- Amazon refused automated reads that day: 17 BOM lines are estimates until read in a browser.
+- The hub's count of TTL sockets (`docs/wiring.md`).
+
+Known limits of this design:
+- hand1 has no load sensor, so force feedback from it shows lag, not contact (decisions A3).
+- The thumb cannot lie flat in the plane of the palm (opposition below 15 deg), and the hand cannot close the thumb under the fingers.
+- The deck with its cover stands about 60 mm above the back of the hand.
+- The hand models are typical dimensions, not measurements; a left glove is the mirror image and has not been generated.
+- There is no printed gauge for the home pose yet (`docs/calibration.md`).

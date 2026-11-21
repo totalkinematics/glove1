@@ -3,6 +3,7 @@ bridge with force feedback; the policy runner. Everything here runs without hard
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 
@@ -227,6 +228,9 @@ def test_policy_runner_rejects_a_bad_action_and_still_releases():
 def test_command_line_runs_every_mode_in_simulation(tmp_path, capsys):
     out = tmp_path / "cli.npz"
     assert cli.main(["info", "--sim"]) == 0
+    home = tmp_path / "home.json"
+    assert cli.main(["home", "--sim", "--home", str(home)]) == 0 and len(json.loads(home.read_text())) == N
+    assert cli.main(["info", "--sim", "--home", str(home)]) == 0
     assert cli.main(["record", str(out), "--sim", "--seconds", "0.5"]) == 0 and out.exists()
     assert cli.main(["teleop", "--sim", "--seconds", "0.3"]) == 0
     assert cli.main(["run", str(out), "--sim", "--seconds", "0.5"]) == 0
