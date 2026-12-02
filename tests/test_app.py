@@ -296,6 +296,35 @@ def test_hand1_replies_that_are_short_or_malformed_stop_the_bridge():  # Neon re
             Hand1(Canned(reply)).loads()
 
 
+def test_simulated_hand1_answers_as_hand1s_firmware_does():  # Neon review 2026-12-02, cross-repo; hand1 6fdccd0
+    """tkhand firmware/src/controller.cpp at 7ca5544: E from off goes straight to the latest pose, and after a stop only
+    once a new P has come; P refuses a value that is not a number; Q neither drives nor keeps the hand on, and reports
+    the ms since the last command; a board or rail fault stops the hand with that reason."""
+    now = [0]
+    hand1 = SimHand1(lambda: now[0])
+    n = len(HAND1_NAMES)
+    assert hand1.request("P " + " ".join(["50"] * n)).startswith("OK P")
+    assert hand1.request("E") == "OK E"
+    assert hand1.target == hand1.goal  # unslewed, as hand1 does from off
+    assert hand1.request("P " + " ".join(["nan"] + ["10"] * (n - 1))) == "ERR bad angle for J01"
+    assert hand1.goal["index_mcp_flex"] == 50.0  # all-or-nothing
+    now[0] += 50
+    assert hand1.request("Q").split()[3] == "50"
+    for _ in range(40):  # only Q for 400 ms: hand1 times out
+        now[0] += 10
+        hand1.request("Q")
+    assert hand1.request("Q").split()[1:3] == ["0", "timeout"]
+    assert hand1.request("E").startswith("ERR send P first")  # the goals may be the grasp it stopped in
+    assert hand1.request("P " + " ".join(["0"] * n)).startswith("OK P") and hand1.request("E") == "OK E"
+    for reason in ("board", "rail"):
+        hand1.fail(reason)
+        now[0] += 10
+        with pytest.raises(RuntimeError, match=reason):
+            Hand1(hand1).loads()
+        hand1.fail(None)
+        assert hand1.request("P " + " ".join(["0"] * n)).startswith("OK P") and hand1.request("E") == "OK E"
+
+
 def test_teleop_feeds_a_simulated_hand1_obstacle_back_to_the_same_joint_under_the_cap():
     rig, hand1, history = teleop({"index_mcp_flex": 30.0})  # an object stops hand1's index MCP at 30 deg
     state, goals, torque = history[-1]

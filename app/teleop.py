@@ -67,7 +67,12 @@ class Hand1:
 
 
 class SimHand1:
-    """A stand-in for hand1 that speaks the same four commands: goals slew, and an obstacle can hold a joint.
+    """A stand-in for hand1 that answers the bridge's commands (E, X, P <18 deg>, Q) as hand1's firmware does
+    (tkhand firmware/src/controller.cpp at 7ca5544): goals slew at hand1's rate; E from off goes straight to the
+    latest pose, unslewed, and after a stop only once a new P has come; P refuses a value that is not a number and
+    changes nothing; only E and P keep the hand on, not Q, whose third field is the ms since the last of them;
+    fail("board") or fail("rail") stops it within one period with that reason (hand1 6fdccd0). An obstacle can hold
+    a joint, which real hand1 cannot sense.
 
     blocked: hand1 joint -> the angle it cannot pass (an object in the grasp). Use it as a link:
     Hand1(SimHand1(...)). Time comes from the given millisecond clock.
@@ -75,46 +80,82 @@ class SimHand1:
 
     def __init__(self, clock_ms, blocked: Mapping[str, float] | None = None) -> None:
         self.clock_ms, self.blocked = clock_ms, dict(blocked or {})
-        self.enabled, self.reason = False, "boot"
+        self.enabled, self.reason, self.need_pose, self.fault = False, "boot", False, None  # boot goals are home
         self.goal = dict.fromkeys(HAND1_NAMES, 0.0)
         self.target, self.estimate = dict(self.goal), dict(self.goal)
         self._last = self._last_cmd = clock_ms()
+
+    def fail(self, reason: str | None) -> None:
+        """A servo board that stops answering ("board") or a servo rail that drops ("rail"); None clears it."""
+        self.fault = reason
+
+    def _stop(self, reason: str) -> None:
+        self.enabled, self.reason, self.need_pose = False, reason, True  # the goals stay; the next E waits for a new P
+
+    def _hold(self) -> None:
+        self.estimate = {n: min(self.target[n], self.blocked.get(n, 1e9)) for n in HAND1_NAMES}
 
     def _run(self) -> None:
         now = self.clock_ms()
         while self._last + HAND1_PERIOD_MS <= now:
             self._last += HAND1_PERIOD_MS
-            if self.enabled and self._last - self._last_cmd > HAND1_TIMEOUT_MS:
-                self.enabled, self.reason = False, "timeout"
             if not self.enabled:
+                continue
+            if self._last - self._last_cmd > HAND1_TIMEOUT_MS:
+                self._stop("timeout")
+                continue
+            if self.fault:
+                self._stop(self.fault)
                 continue
             step = HAND1_SLEW_DEG_PER_S * HAND1_PERIOD_MS / 1000.0
             for n in HAND1_NAMES:
                 self.target[n] += min(max(self.goal[n] - self.target[n], -step), step)
-                self.estimate[n] = min(self.target[n], self.blocked.get(n, 1e9))
+            self._hold()
 
     def request(self, line: str) -> str:
         self._run()
         cmd, _, args = line.partition(" ")
+        now = self.clock_ms()
         if cmd == "E":
-            self.enabled, self.reason = True, "none"
-        elif cmd == "X":
-            self.enabled, self.reason = False, "host"
-        elif cmd == "P":
-            values = [float(v) for v in args.split()]
-            if len(values) != len(HAND1_NAMES):
-                return "ERR bad pose"
+            if self.fault == "board":
+                if self.enabled:
+                    self._stop("board")
+                return "ERR board A not answering"
+            if self.fault == "rail":
+                if self.enabled:
+                    self._stop("rail")
+                return "ERR no servo power"
+            if not self.enabled and self.need_pose:
+                return "ERR send P first: after a stop E needs a new pose"
+            if not self.enabled:
+                self.target = dict(self.goal)  # straight to the latest pose sent, unslewed, as hand1 does from off
+                self._hold()
+            self.enabled, self.reason, self._last_cmd = True, "none", now
+            return "OK E"
+        if cmd == "X":
+            self._stop("host")
+            return "OK X"
+        if cmd == "P":
+            tokens = args.split()
+            if len(tokens) != len(HAND1_NAMES):
+                return "ERR unknown command or wrong arguments"
+            values = []
+            for n, t in zip(HAND1_NAMES, tokens):
+                try:
+                    v = float(t)
+                except ValueError:
+                    v = math.nan
+                if not math.isfinite(v):  # all-or-nothing, as hand1 does
+                    return f"ERR bad angle for {HAND1[n][0]}"
+                values.append(v)
             self.goal = {n: min(max(v, HAND1[n][1]), HAND1[n][2]) for n, v in zip(HAND1_NAMES, values)}  # as hand1 does
-            self._last_cmd = self.clock_ms()
+            self.need_pose, self._last_cmd = False, now
             return f"OK P clamped={sum(self.goal[n] != v for n, v in zip(HAND1_NAMES, values))}"
-        elif cmd == "Q":
+        if cmd == "Q":  # a query neither drives the hand nor keeps it on (hand1 M16)
             t = " ".join(f"{self.target[n]:.2f}" for n in HAND1_NAMES)
             e = " ".join(f"{self.estimate[n]:.2f}" for n in HAND1_NAMES)
-            return f"Q {int(self.enabled)} {self.reason} 0 {t} | {e}"
-        else:
-            return "ERR unknown command"
-        self._last_cmd = self.clock_ms()
-        return f"OK {cmd}"
+            return f"Q {int(self.enabled)} {self.reason} {now - self._last_cmd} {t} | {e}"
+        return "ERR unknown command or wrong arguments"
 
 
 class Bridge:
