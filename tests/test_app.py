@@ -187,6 +187,22 @@ def test_teleop_drives_hand1_joint_for_joint():
     assert max(abs(v) for v in torque.values()) < 0.005  # at rest on a free hand1 nothing pushes back
 
 
+def test_teleop_poses_hand1_before_enabling_it_and_stops_when_hand1_stops():
+    rig = Rig(closing_hand)
+    hand1 = SimHand1(rig.ms)
+    sent = []
+    bridge = Bridge(rig.glove, Hand1(type("Log", (), {"request": lambda _, line: sent.append(line[0]) or hand1.request(line)})()))
+    bridge.start()
+    assert sent == ["P", "E"]  # hand1's E goes to the last pose it was sent: the operator's, not an old one
+    bridge.step()
+    hand1.enabled, hand1.reason = False, "timeout"
+    with pytest.raises(RuntimeError, match="timeout"):
+        bridge.step()
+    bridge.stop()
+    assert rig.torque_on() == 0 and sent[-1] == "X"
+    assert hand1.request("P " + " ".join(["500"] * len(HAND1_NAMES))) == f"OK P clamped={len(HAND1_NAMES)}"  # clamps, as hand1 does
+
+
 def test_teleop_feeds_a_simulated_hand1_obstacle_back_to_the_same_joint_under_the_cap():
     rig, hand1, history = teleop({"index_mcp_flex": 30.0})  # an object stops hand1's index MCP at 30 deg
     state, goals, torque = history[-1]

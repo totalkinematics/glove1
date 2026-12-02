@@ -96,12 +96,14 @@ def main(argv: list[str] | None = None) -> int:
             hand1 = Hand1(SimHand1(lambda: time.monotonic_ns() // 1_000_000) if args.sim else SerialLink(args.hand1_port, 115200))
             bridge = Bridge(glove, hand1, args.size, args.gain)
             print("hand1 measures no load: the glove gives no force feedback from it (decisions A3)")
-            bridge.start()
-            end = time.monotonic() + args.seconds
-            while time.monotonic() < end:
-                _, goals, _ = bridge.step()
-                time.sleep(P.CONTROL_PERIOD_MS / 1000.0)
-            bridge.stop()
+            try:  # whatever ends the loop, both hands get their stop
+                bridge.start()
+                end = time.monotonic() + args.seconds
+                while time.monotonic() < end:
+                    _, goals, _ = bridge.step()
+                    time.sleep(P.CONTROL_PERIOD_MS / 1000.0)
+            finally:
+                bridge.stop()
             print("last hand1 goals:", {k: round(v, 1) for k, v in goals.items()})
         elif args.command == "hold":  # one joint's current for the bench checks; the others at zero
             name, _, ma = (args.target or "").partition("=")

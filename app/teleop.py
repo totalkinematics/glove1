@@ -50,7 +50,10 @@ class Hand1:
 
     def loads(self) -> dict[str, float]:
         targets, estimates = self._ok("Q").split("|")
-        target = [float(v) for v in targets.split()[4:]]
+        head = targets.split()
+        if head[1] != "1":  # hand1 stopped itself (timeout, host, boot): stop, rather than drive a limp hand
+            raise RuntimeError(f"hand1 is not enabled: {head[2]}")
+        target = [float(v) for v in head[4:]]
         estimate = [float(v) for v in estimates.split()]
         return {n: self.STIFFNESS_NM_PER_DEG * (t - e) for n, t, e in zip(HAND1_NAMES, target, estimate)}
 
@@ -64,7 +67,7 @@ class SimHand1:
 
     def __init__(self, clock_ms, blocked: Mapping[str, float] | None = None) -> None:
         self.clock_ms, self.blocked = clock_ms, dict(blocked or {})
-        self.enabled = False
+        self.enabled, self.reason = False, "boot"
         self.goal = dict.fromkeys(HAND1_NAMES, 0.0)
         self.target, self.estimate = dict(self.goal), dict(self.goal)
         self._last = self._last_cmd = clock_ms()
@@ -74,7 +77,7 @@ class SimHand1:
         while self._last + HAND1_PERIOD_MS <= now:
             self._last += HAND1_PERIOD_MS
             if self.enabled and self._last - self._last_cmd > HAND1_TIMEOUT_MS:
-                self.enabled = False
+                self.enabled, self.reason = False, "timeout"
             if not self.enabled:
                 continue
             step = HAND1_SLEW_DEG_PER_S * HAND1_PERIOD_MS / 1000.0
@@ -86,21 +89,20 @@ class SimHand1:
         self._run()
         cmd, _, args = line.partition(" ")
         if cmd == "E":
-            self.enabled = True
+            self.enabled, self.reason = True, "none"
         elif cmd == "X":
-            self.enabled = False
+            self.enabled, self.reason = False, "host"
         elif cmd == "P":
             values = [float(v) for v in args.split()]
             if len(values) != len(HAND1_NAMES):
                 return "ERR bad pose"
-            for n, v in zip(HAND1_NAMES, values):
-                if not HAND1[n][1] <= v <= HAND1[n][2]:
-                    return f"ERR bad angle for {HAND1[n][0]}"
-            self.goal = dict(zip(HAND1_NAMES, values))
+            self.goal = {n: min(max(v, HAND1[n][1]), HAND1[n][2]) for n, v in zip(HAND1_NAMES, values)}  # as hand1 does
+            self._last_cmd = self.clock_ms()
+            return f"OK P clamped={sum(self.goal[n] != v for n, v in zip(HAND1_NAMES, values))}"
         elif cmd == "Q":
             t = " ".join(f"{self.target[n]:.2f}" for n in HAND1_NAMES)
             e = " ".join(f"{self.estimate[n]:.2f}" for n in HAND1_NAMES)
-            return f"Q {int(self.enabled)} none 0 {t} | {e}"
+            return f"Q {int(self.enabled)} {self.reason} 0 {t} | {e}"
         else:
             return "ERR unknown command"
         self._last_cmd = self.clock_ms()
@@ -118,7 +120,8 @@ class Bridge:
     def start(self) -> None:
         self.glove.check()
         self.cap_ma = float(self.glove.query()["cap_ma"])
-        self.glove.enable()
+        state = self.glove.enable()
+        self.hand1.command(to_hand1(K.hand_angles(self.hand, state.named())))  # E sends hand1 to its last pose: make that this one
         self.hand1.enable()
 
     def step(self) -> tuple[State, dict[str, float], dict[str, float]]:
@@ -138,5 +141,7 @@ class Bridge:
         return state, goals, torque
 
     def stop(self) -> None:
-        self.glove.stop()
-        self.hand1.stop()
+        try:
+            self.hand1.stop()
+        finally:
+            self.glove.stop()
