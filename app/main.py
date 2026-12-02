@@ -1,7 +1,7 @@
 """glove1 command line.
 
   uv run python -m app.main info     [--sim | --port PORT]
-  uv run python -m app.main home     --home FILE [--sim | --port PORT]     (docs/calibration.md)
+  uv run python -m app.main home     --home FILE [--arm ARM] [--sim | --port PORT]     (docs/calibration.md)
   uv run python -m app.main record   OUT.npz --seconds 10 [--sim | --port PORT] [--camera] [--tracker]
   uv run python -m app.main teleop   --hand1-port PORT [--sim | --port PORT] [--gain 1.0] [--seconds 60]
   uv run python -m app.main run      POLICY --seconds 10 [--sim | --port PORT]
@@ -45,6 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hand1-port")
     ap.add_argument("--size", choices=P.SIZES, default="M")
     ap.add_argument("--home", type=Path, help="home counts file")
+    ap.add_argument("--arm", choices=(*P.FINGERS, "thumb"), help="home: take this arm's home only, keep the rest of FILE")
     ap.add_argument("--seconds", type=float, default=10.0)
     ap.add_argument("--gain", type=float, default=1.0, help="teleop: operator N.m per hand1 N.m")
     ap.add_argument("--camera", action="store_true", help="record the RealSense wrist camera")
@@ -61,7 +62,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "home":
             if not args.home:
                 ap.error("home needs --home FILE to write")
-            args.home.write_text(json.dumps(glove.set_home()))
+            if args.arm:  # this arm's present pose; the other arms keep FILE's home, or mid travel
+                start = json.loads(args.home.read_text()) if args.home.exists() else [P.SERVO_COUNTS_PER_REV // 2] * len(P.JOINTS)
+                glove.set_home(start)
+                now = glove.present_counts()
+                counts = glove.set_home([n if name.startswith(args.arm) else s for name, n, s in zip(P.JOINT_NAMES, now, start)])
+            else:
+                counts = glove.set_home()
+            args.home.write_text(json.dumps(counts))
             print(f"home counts -> {args.home}")
         elif args.home:
             glove.set_home(json.loads(args.home.read_text()))

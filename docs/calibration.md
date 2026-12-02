@@ -7,9 +7,9 @@ Three things are set: the mechanism's home, the hand size, and the checks that t
 Home is the pose in which every servo angle is zero: the medium hand's fingers straight and together, thumb at opposition 30, splay 20, MCP 10, IP 10 deg (decisions K3).
 
 1. Nothing in the glove, hub switched on, no jumper on D2.
-2. Hold each finger arm's ball at its home position with the dimensions of `docs/assembly.md` step 5. Hold the thumb arm's ball 63.9 mm radial of the middle knuckle line, 39.3 mm below the top of the plate and 62.5 mm behind its front edge. A printed gauge for this is not designed yet; use calipers.
-3. Run `uv run python -m app.main home --home home.json --port PORT`. The controller takes the present counts as home and the app writes them to `home.json`.
-4. The controller refuses a home more than 20 deg (228 counts) from mid travel on any joint. If it does, a horn is on the wrong spline: refit it (assembly step 2).
+2. Home is taken one arm at a time, so one person can hold it. Hold one finger arm's ball at its home position with the dimensions of `docs/assembly.md` step 5, or the thumb arm's ball 63.9 mm radial of the middle knuckle line, 39.3 mm below the top of the plate and 62.5 mm behind its front edge. A printed gauge for this is not designed yet; use calipers.
+3. Run `uv run python -m app.main home --arm index --home home.json --port PORT` (then `middle`, `ring`, `thumb`). The app takes that arm's present counts as its home, keeps the other arms' home from `home.json` (mid travel if there is no file yet), sends all 13 to the controller and writes them back. Without `--arm` it takes all 13 at once.
+4. The controller refuses a home more than 50 deg (569 counts) from mid travel on any joint. If it does, that part went on its horn more than 45 deg from where Wizard left the servo: refit it one hole position nearer (assembly step 2.2).
 
 Pass `--home home.json` to every later command.
 

@@ -24,7 +24,7 @@ Press M3 inserts into the four cover posts and M2 inserts into the two legs of `
 ## 2. Servos
 
 1. Give each servo its id (`docs/wiring.md`). Mark it on the case.
-2. With DYNAMIXEL Wizard, turn every servo to 2048 counts, then switch torque off. Do not turn the horns again before step 5.
+2. With DYNAMIXEL Wizard, turn every servo to 2048 counts (mid travel), then switch torque off. From here a horn is turned by hand only to line up its holes with the part that goes on it, and never more than 45 deg either way: a horn's four holes repeat every 90 deg, so one position always lies within 45 deg, and the controller refuses a home further than 50 deg from mid travel (`docs/calibration.md` section 1).
 3. Seat the three abduction servos (ids 1, 4, 7) in their pockets over the knuckles, horn up, short end forward. Seat the swing servo (id 10) between its rails on the radial edge, horn outward. Screw `a_clamp` down over them with two M2 screws from below.
 4. Stand the six rack servos in their pockets, shaft end up, horns facing as the pockets allow (front row ids 2, 5, 8; back row 3, 6, 9).
 
@@ -33,11 +33,11 @@ Press M3 inserts into the four cover posts and M2 inserts into the two legs of `
 1. Press a 3 mm dowel, cut to 10 mm, into the carriage's shoulder boss. Slide the idler on one side and link 1 on the other. They must turn freely.
 2. Pin link 2 to link 1 at the elbow with a 9 mm dowel. Pin the coupler to the idler's arm and to link 2's arm with 6 mm dowels. Retain each dowel with a drop of cyanoacrylate on one plate only.
 3. Screw a ball stud into the tip of link 1's drive arm and into the tip of the idler's arm, pointing away from the mast. Thread a 12 mm M2 stud into the tip of link 2 and a ball link onto it.
-4. Screw the carriage to the abduction servo's horn with the horn's M2x6 screws.
+4. Screw the carriage to the abduction servo's horn with the horn's M2x6 screws, the carriage pointing straight along its finger's lane and the horn turned to the nearest position where the holes line up (step 2.2).
 
 ## 4. Rack and pushrods
 
-Screw a `crank_b` to each front-row horn and a `crank_c` to each back-row horn, arm up, with a ball stud at the tip pointing away from the servo body. Make six pushrods from M2 threaded rod with a ball link on each end. Lengths are ball centre to ball centre:
+Make six pushrods from M2 threaded rod with a ball link on each end. Lengths are ball centre to ball centre:
 
 | Finger | MCP rod (front row to link 1) | PIP rod (back row to idler) |
 |---|---|---|
@@ -45,11 +45,13 @@ Screw a `crank_b` to each front-row horn and a `crank_c` to each back-row horn, 
 | Middle | 69.7 mm | 92.9 mm |
 | Ring | 64.2 mm | 87.4 mm |
 
-Snap each rod on. Fit `rack_cover` over the rack with four M3 screws from below through the deck; its pads hold the six servos down.
+Put a ball stud in the tip of each `crank_b` (front row) and `crank_c` (back row), pointing away from the servo body, and snap each rod between its crank and its arm. Then, one finger at a time, hold the arm's ball at its home position (the table in step 5), turn each of its two rack horns by hand to the nearest position where the horn's holes line up with its crank's, and screw the crank on. At home the cranks do not stand straight up: the front-row cranks lean 14.5 deg (middle 20.8 deg) back from upright and the back-row cranks 35.3 deg (middle 27.4 deg) forward.
+
+Fit `rack_cover` over the rack with four M3 screws from below through the deck; its pads hold the six servos down.
 
 ## 5. Home
 
-Set every arm to the home pose and check it against these dimensions (medium hand, measured from the top face of the deck plate and its front edge):
+The home pose of each finger arm puts its ball at these dimensions (medium hand, measured from the top face of the deck plate and its front edge):
 
 | Arm | Ball centre above the plate | Ball centre ahead of the front edge |
 |---|---|---|
@@ -57,9 +59,11 @@ Set every arm to the home pose and check it against these dimensions (medium han
 | Middle | 2.8 mm | 32.0 mm |
 | Ring | 2.8 mm | 23.0 mm |
 
-The elbows then stand 32 to 40 mm above the plate and 82 to 86 mm ahead of its edge. If an arm is off by more than 2 mm, move its crank one position on the horn or adjust the rod length. Final home is taken in software (`docs/calibration.md`).
+The elbows then stand 32 to 40 mm above the plate and 82 to 86 mm ahead of its edge. If an arm is off by more than 2 mm with its ball held at these dimensions, a rod is the wrong length: adjust it (a crank one hole position out is 90 deg out, not 2 mm). Final home is taken in software, one arm at a time (`docs/calibration.md` section 1).
 
 ## 6. Thumb arm
+
+Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/calibration.md` section 1), at the nearest hole position (step 2.2).
 
 1. Screw `thumb_carriage` to the swing servo's horn. Lay the shoulder servo (id 11) on its bed, horn towards the arm, and tie it down with two cable ties through the slots.
 2. Screw `thumb_link1` to the shoulder horn. Seat the elbow servo (id 12) in the frame at its far end, horn through the plate, and tie it. Screw `thumb_link2` to the elbow horn, with a 12 mm M2 stud and a ball link at its tip.

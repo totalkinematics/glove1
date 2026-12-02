@@ -52,6 +52,10 @@ def test_config_h_carries_the_joint_table_and_the_safety_numbers():
                  "SERVO_BUS_WATCHDOG_MS"):  # fmt: skip
         assert f"#define {name} {getattr(P, name)} " in text or f"#define {name} {getattr(P, name)}\n" in text, name
     assert P.SERVO_BUS_WATCHDOG_MS % 20 == 0  # the servo counts its watchdog in 20 ms units
+    # a part goes on its horn at the hole position nearest mid travel, so within 45 deg (docs/assembly.md);
+    # with the joint's travel added the counts must still not wrap past 0 or 4095
+    travel = max(max(-j.lo, j.hi) for j in P.JOINTS)
+    assert 45.0 < P.ZERO_TRIM_LIMIT_DEG and P.ZERO_TRIM_LIMIT_DEG + travel < 180.0
 
 
 def test_torque_cap_link_loss_release_and_protocol_on_the_host(tmp_path: Path):

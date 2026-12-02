@@ -130,6 +130,15 @@ def test_a_silent_host_releases_every_joint_within_the_stated_time():
         rig.glove.heartbeat()
 
 
+def test_present_counts_read_back_every_servo():
+    """Home is taken one arm at a time (docs/calibration.md section 1): the app reads the counts back."""
+    rig = Rig(None)
+    rig.glove.set_home([2048 + 30 * j for j in range(N)])
+    rig.sim.deg = [7.5 * (j - 6) for j in range(N)]
+    rig.sleep(0.02)
+    assert rig.glove.present_counts() == [s.position for s in rig.sim.bus.servo] != [2048] * N
+
+
 # --- Recorder --------------------------------------------------------------------------------------
 def test_recorder_puts_joints_camera_and_tracker_on_one_clock(tmp_path):
     rig = Rig(closing_hand)
@@ -229,7 +238,9 @@ def test_command_line_runs_every_mode_in_simulation(tmp_path, capsys):
     out = tmp_path / "cli.npz"
     assert cli.main(["info", "--sim"]) == 0
     home = tmp_path / "home.json"
-    assert cli.main(["home", "--sim", "--home", str(home)]) == 0 and len(json.loads(home.read_text())) == N
+    assert cli.main(["home", "--sim", "--home", str(home)]) == 0 and len(first := json.loads(home.read_text())) == N
+    assert cli.main(["home", "--sim", "--home", str(home), "--arm", "thumb"]) == 0
+    assert json.loads(home.read_text())[:9] == first[:9]  # the finger arms keep their home
     assert cli.main(["info", "--sim", "--home", str(home)]) == 0
     assert cli.main(["record", str(out), "--sim", "--seconds", "0.5"]) == 0 and out.exists()
     assert cli.main(["teleop", "--sim", "--seconds", "0.3"]) == 0

@@ -90,7 +90,7 @@ DXL_BAUD = 1_000_000
 USB_BAUD = 115200  # USB CDC ignores it; kept for serial adapters
 MODE_PIN = 2  # OpenRB-150 D2: open (pulled up) = worn, jumper to GND = execution
 FIRMWARE_NAME, FIRMWARE_VERSION = "glove1", "0.1.0"
-ZERO_TRIM_LIMIT_DEG = 20.0  # largest stored zero offset per joint
+ZERO_TRIM_LIMIT_DEG = 50.0  # largest home offset from mid travel: a horn's four holes put a part within 45 deg
 
 # --- Hand sizes (decisions M2) -----------------------------------------------------------
 FINGERS = ("index", "middle", "ring")
