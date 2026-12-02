@@ -1,4 +1,5 @@
 // Host tests for the controller core (docs/safety.md S1, S2; decisions F1-F6). Build: see tests/test_firmware.py.
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -349,9 +350,28 @@ static void test_a_byte_flood_cannot_starve_the_tick() {  // Neon review 2026-12
   CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));  // the flood is not a command
 }
 
+static void test_enable_reads_the_pose_before_torque_comes_on() {  // Neon review 2026-12-02, M20
+  // Servo power comes up after the controller: every angle it holds is a stale zero. E must read the real pose
+  // before torque comes on and answer with it, because the host poses hand1 from E's state line.
+  Rig r;
+  r.bus.power = false;
+  CHECK(!r.c.begin(r.now));
+  r.run(30);
+  for (auto &s : r.bus.servo) s.position = glove1::HOME_COUNTS + 100;
+  r.bus.power = true;
+  CHECK(r.cmd("E") && r.c.enabled());
+  const double deg = 100 * 360.0 / COUNTS_PER_REV;  // 8.79
+  for (int j = 0; j < NUM_JOINTS; j++) CHECK(fabs(r.c.angle(j) - JOINTS[j].sign * deg) < 1e-9);
+  CHECK(!strncmp(reply, "S ", 2) && strstr(reply, " 1 8.79 "));
+  CHECK(r.cmd("X"));
+  r.bus.fail_frames = 1;  // the read fails: no torque, and the host is told
+  CHECK(!r.cmd("E") && strstr(reply, "ERR bus") && !r.c.enabled() && r.torque_on() == 0);
+}
+
 int main() {
   test_begin_configures_every_servo();
   test_a_byte_flood_cannot_starve_the_tick();
+  test_enable_reads_the_pose_before_torque_comes_on();
   test_a_servo_that_does_not_confirm_blocks_enable();
   test_a_reset_lets_go_of_a_servo_that_missed_its_torque_off();
   test_torque_never_comes_on_before_a_zero_goal();

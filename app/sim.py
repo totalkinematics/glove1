@@ -224,6 +224,18 @@ class SimController:
         self.enabled, self.reason = False, reason
         self.want_ma = [0.0] * N
 
+    def _read_angles(self, dt: float) -> bool:
+        state = self.bus.read_state()
+        if state is None:
+            return False
+        self.bus_errors, self.fresh = 0, True
+        position, self.measured_ma = state
+        for j, joint in enumerate(P.JOINTS):
+            deg = joint.sign * (position[j] - self.zero[j]) * DEG_PER_COUNT
+            self.rate[j] = (deg - self.angle[j]) / dt if dt > 0.0 else 0.0
+            self.angle[j] = deg
+        return True
+
     def tick(self, now_ms: int) -> None:
         dt = (now_ms - self.last_tick_ms) / 1000.0
         self.last_tick_ms = now_ms
@@ -237,15 +249,7 @@ class SimController:
         self.fresh = False
         if pending:
             return
-        state = self.bus.read_state()
-        if state is not None:
-            self.bus_errors, self.fresh = 0, True
-            position, self.measured_ma = state
-            for j, joint in enumerate(P.JOINTS):
-                deg = joint.sign * (position[j] - self.zero[j]) * DEG_PER_COUNT
-                self.rate[j] = (deg - self.angle[j]) / dt if dt > 0.0 else 0.0
-                self.angle[j] = deg
-        else:
+        if not self._read_angles(dt):
             self.bus_errors += 1
             if self.bus_errors >= BUS_ERROR_LIMIT and self.enabled:
                 self.release("bus")
@@ -295,6 +299,9 @@ class SimController:
             if self.fault:
                 self.release("fault")
                 ok, reply = False, "ERR fault: a servo did not confirm its current limit"
+            elif not self._read_angles(0.0):  # the pose the goals start from, and the one E answers with
+                self.release("bus")
+                ok, reply = False, "ERR bus: the servos' angles could not be read"
             else:
                 on = True
                 for j, joint in enumerate(P.JOINTS):

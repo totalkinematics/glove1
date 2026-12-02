@@ -147,6 +147,20 @@ void Controller::release(const char *reason) {
   for (int j = 0; j < NUM_JOINTS; j++) want_ma_[j] = 0.0;
 }
 
+// One Sync Read of every servo: angles, rates over dt (0 when dt is 0), measured currents. False if any servo failed.
+bool Controller::read_angles(double dt) {
+  int32_t position[NUM_JOINTS];
+  if (!bus_.read_state(position, measured_ma_)) return false;
+  bus_errors_ = 0;
+  fresh_ = true;
+  for (int j = 0; j < NUM_JOINTS; j++) {
+    const double deg = JOINTS[j].sign * (position[j] - zero_[j]) * DEG_PER_COUNT;
+    rate_[j] = dt > 0.0 ? (deg - angle_[j]) / dt : 0.0;
+    angle_[j] = deg;
+  }
+  return true;
+}
+
 void Controller::tick(uint32_t now_ms) {
   const double dt = (now_ms - last_tick_ms_) / 1000.0;
   last_tick_ms_ = now_ms;
@@ -162,18 +176,7 @@ void Controller::tick(uint32_t now_ms) {
   fresh_ = false;
   if (pending) return;
 
-  int32_t position[NUM_JOINTS];
-  if (bus_.read_state(position, measured_ma_)) {
-    bus_errors_ = 0;
-    fresh_ = true;
-    for (int j = 0; j < NUM_JOINTS; j++) {
-      const double deg = JOINTS[j].sign * (position[j] - zero_[j]) * DEG_PER_COUNT;
-      rate_[j] = dt > 0.0 ? (deg - angle_[j]) / dt : 0.0;
-      angle_[j] = deg;
-    }
-  } else if (++bus_errors_ >= BUS_ERROR_LIMIT && enabled_) {
-    release("bus");
-  }
+  if (!read_angles(dt) && ++bus_errors_ >= BUS_ERROR_LIMIT && enabled_) release("bus");
   if (!enabled_) return;
 
   int16_t out[NUM_JOINTS];
@@ -259,6 +262,10 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       release("fault");
       ok = false;
       put(p, end, "ERR fault: a servo did not confirm its current limit");
+    } else if (!read_angles(0.0)) {  // the pose the goals start from, and the one E answers with, is read now
+      release("bus");
+      ok = false;
+      put(p, end, "ERR bus: the servos' angles could not be read");
     } else {
       bool on = true;
       for (int j = 0; j < NUM_JOINTS; j++) {  // Goal Current reads 0 on every servo before any torque comes on

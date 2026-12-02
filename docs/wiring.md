@@ -60,7 +60,7 @@ One line per command over USB serial; one line back. Values are in joint order G
 | Command | Does | Reply |
 |---|---|---|
 | `V` | Name, version, servo, mode, cap | `OK glove1 0.1.0 XL330-M077-T worn cap_ma=155` |
-| `E` | Set and check every servo's mode, Current Limit and a goal of zero, then enable torque. Needed after boot, `X` or a release | state line |
+| `E` | Set and check every servo's mode, Current Limit and a goal of zero, read every angle afresh, then enable torque. Needed after boot, `X` or a release. `ERR bus` if the angles cannot be read: no torque comes on | state line, with the angles just read |
 | `X` | Release: torque off on every joint | `OK` |
 | `H` | Heartbeat | state line |
 | `T` + 13 x mA | Joint currents. Clamped to the cap | state line |
