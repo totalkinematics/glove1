@@ -76,7 +76,7 @@ def test_servo_currents_produce_the_asked_joint_torque(size):
         assert got == pytest.approx([want[n] for n in K.HAND_NAMES], abs=1e-6)
 
 
-def test_hand1_table_matches_the_hand1_checkout():
+def hand1_parameters():
     params = HAND1_REPO / "cad" / "parameters.py"
     if not params.exists():
         pytest.skip(f"no hand1 checkout at {HAND1_REPO}")
@@ -86,5 +86,20 @@ def test_hand1_table_matches_the_hand1_checkout():
 
     sys.modules["hand1_parameters"] = hand1  # dataclasses look the module up while it loads
     spec.loader.exec_module(hand1)
+    return hand1
+
+
+def test_hand1_as_built_gives_no_force_feedback_and_the_documents_say_so():
+    """hand1's Q estimate chases its slewed target faster than the target moves on every joint the glove
+    drives, so the two halves of Q are equal there and Hand1.loads() is zero (decisions A3)."""
+    hand1 = hand1_parameters()
+    driven = {h for h, gains in M.MAP.items() if gains}
+    assert len(driven) == 15 and all(hand1.SERVO_SPEED_DEG_PER_S[j.servo] / j.ratio >= hand1.SLEW_DEG_PER_S for j in hand1.JOINTS if j.name in driven)
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    assert "no force feedback from hand1" in readme
+
+
+def test_hand1_table_matches_the_hand1_checkout():
+    hand1 = hand1_parameters()
     assert {j.name: (j.code, j.lo, j.hi) for j in hand1.JOINTS} == M.HAND1
     assert hand1.THUMB_IP_RATIO == M.HAND1_THUMB_IP_PER_MCP

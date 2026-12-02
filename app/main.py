@@ -95,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
                 ap.error("teleop needs --hand1-port, or --sim")
             hand1 = Hand1(SimHand1(lambda: time.monotonic_ns() // 1_000_000) if args.sim else SerialLink(args.hand1_port, 115200))
             bridge = Bridge(glove, hand1, args.size, args.gain)
+            print("hand1 measures no load: the glove gives no force feedback from it (decisions A3)")
             bridge.start()
             end = time.monotonic() + args.seconds
             while time.monotonic() < end:

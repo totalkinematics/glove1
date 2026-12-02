@@ -1,4 +1,4 @@
-"""Joint-level teleoperation of hand1 with force feedback (docs/decisions.md A1, A3).
+"""Joint-level teleoperation of hand1, with a force-feedback path (docs/decisions.md A1, A3).
 
 Each cycle: read the glove, turn its servo angles into the operator's joint angles through the linkage,
 map them to hand1's 18 joints, send them; read hand1's joint load, map it back to the operator's joints and
@@ -6,10 +6,10 @@ through the linkage to servo currents, send those to the glove. The glove's cont
 arrives to its cap, so nothing here is a safety limit; the bridge scales each arm's currents to fit under
 the cap only so that a strong load keeps its direction instead of being clipped servo by servo.
 
-hand1 as built has hobby servos and no load sensor. Hand1.loads() therefore reports a tracking load:
-stiffness times how far each joint's estimate lags its target (hand1 rule E5). On the real hand1 that
-shows a joint still travelling, not a joint pressed on an object; contact feedback needs hand1 to measure
-position or current (README: what is left).
+hand1 as built has hobby servos and measures nothing. Hand1.loads() reports stiffness times how far each
+joint's estimate lags its target, and hand1's estimate catches its slewed target within every tick on the
+joints the glove drives, so with the real hand1 the load, and the feedback, are zero. Only SimHand1's
+`blocked` makes them otherwise. Feedback from the real hand needs hand1 to measure position or current.
 """
 
 from __future__ import annotations

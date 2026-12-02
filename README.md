@@ -1,6 +1,6 @@
 # glove1
 
-A wearable 13-degree-of-freedom hand interface with three modes on the same hardware: record demonstrations by hand, teleoperate a robot hand joint by joint with haptic feedback, and run learned policies on a robot. Inspired by TriMI (UCLA RoMeLa, https://trimi-hand.github.io); all files here are original work.
+A wearable 13-degree-of-freedom hand interface with three modes on the same hardware: record demonstrations by hand, teleoperate a robot hand joint by joint (with a force-feedback path that hand1 as built cannot feed: it measures nothing), and run learned policies on a robot. Inspired by TriMI (UCLA RoMeLa, https://trimi-hand.github.io); all files here are original work.
 
 The design brief is `docs/spec.md`. Status: first complete design, verified in simulation and by the test suite. Nothing has been built yet.
 
@@ -66,7 +66,7 @@ The rules (cap, range, link loss, protocol) are in `firmware/src/controller.cpp`
 - CAD: 25 watertight prints that fit the bed and match the source; kinematics exact both ways; joint limits equal to the operator's ranges through the linkage; linkages clear of their dead points.
 - Clash and pinch: every joint range, 16 grasps, 220 random poses and fingers closed until they touch, for the medium and the large hand.
 - Firmware: the cap in both modes under 2000 hostile commands; the servos' own limit set and confirmed at boot and at every enable, with a goal of zero before torque comes on; all 13 joints released within 120 ms of link loss; a lost torque-off retried; servos stop alone if the controller dies; the sketch compiles for the OpenRB-150.
-- App: the simulator and the compiled firmware give identical replies; recording on one clock; hand1 mapping and force feedback; policy replay.
+- App: the simulator and the compiled firmware give identical replies; recording on one clock; hand1 mapping, and force feedback from a simulated hand1's obstacle; policy replay.
 
 ## What is left
 
@@ -83,7 +83,7 @@ Needs a vendor:
 - Amazon refused automated reads that day: 17 BOM lines are estimates until read in a browser.
 
 Known limits of this design:
-- hand1 has no load sensor, so force feedback from it shows lag, not contact (decisions A3).
+- There is no force feedback from hand1 as built: it measures neither position nor current, and its estimate of each joint the glove drives always equals its target, so the bridge sends zero current and the operator feels nothing when hand1 closes on an object (decisions A3). Only the simulated hand1's obstacle exercises the feedback path.
 - The thumb cannot lie flat in the plane of the palm (opposition below 15 deg), and the hand cannot close the thumb under the fingers.
 - The deck with its cover stands about 60 mm above the back of the hand.
 - The PIP reading is poorly conditioned towards a fist, where the cap's ball leads the PIP axis by only 20 deg (decisions M7): 1 mm of cap slip, foam or hand-model error is about 2.4 deg of PIP with the finger straight and about 10 deg at PIP 100. A hand between the two models (index proximal phalanx 45 mm) reads PIP about 20 deg wrong in a fist with either, and a medium hand read with the large model about 30 deg wrong; MCP and abduction stay within a few degrees, and so does PIP with the hand open. Recordings, and hand1's goals in teleoperation, carry that error whenever the hand closes. Moving the ball's lead from 120 to 140 or 150 deg halves it, but breaks the clash checks, so the arms need reworking first: an open decision.

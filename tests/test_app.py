@@ -1,5 +1,5 @@
 """App acceptance (docs/spec.md): the simulated glove is the firmware; recording on one clock; the hand1
-bridge with force feedback; the policy runner. Everything here runs without hardware."""
+bridge, with force feedback from a simulated hand1's obstacle; the policy runner. Everything here runs without hardware."""
 
 from __future__ import annotations
 
@@ -187,7 +187,7 @@ def test_teleop_drives_hand1_joint_for_joint():
     assert max(abs(v) for v in torque.values()) < 0.005  # at rest on a free hand1 nothing pushes back
 
 
-def test_teleop_feeds_hand1_load_back_to_the_same_joint_under_the_cap():
+def test_teleop_feeds_a_simulated_hand1_obstacle_back_to_the_same_joint_under_the_cap():
     rig, hand1, history = teleop({"index_mcp_flex": 30.0})  # an object stops hand1's index MCP at 30 deg
     state, goals, torque = history[-1]
     assert hand1.estimate["index_mcp_flex"] == 30.0 and goals["index_mcp_flex"] > 50.0  # the operator is still pushing past it
