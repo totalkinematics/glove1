@@ -354,6 +354,25 @@ def test_policy_runner_replays_a_recording_and_releases_at_the_end(tmp_path):
     assert rig.torque_on() == 0 and rig.sim.controller.reason == "stop"
 
 
+def test_replay_policy_and_runner_refuse_what_they_cannot_run(tmp_path):  # Neon review 2026-12-02, glove1 minor
+    """An episode recorded with another joint table, with no joint samples, or the wrong width is refused when it is
+    loaded, and a runner slower than the controller's link timeout is refused before it enables anything."""
+    good = {"t_joint": np.array([0, 10_000_000], np.int64), "servo_deg": np.zeros((2, N)), "joint_names": np.array(P.JOINT_NAMES)}
+    np.savez(tmp_path / "good.npz", **good)
+    assert ReplayPolicy(tmp_path / "good.npz").act({"t": 0.005}).shape == (N,)
+    np.savez(tmp_path / "names.npz", **(good | {"joint_names": np.array(list(reversed(P.JOINT_NAMES)))}))
+    np.savez(tmp_path / "empty.npz", **(good | {"t_joint": np.array([], np.int64), "servo_deg": np.zeros((0, N))}))
+    np.savez(tmp_path / "shape.npz", **(good | {"servo_deg": np.zeros((2, N - 1))}))
+    for bad in ("names", "empty", "shape"):
+        with pytest.raises(ValueError, match="episode"):
+            ReplayPolicy(tmp_path / f"{bad}.npz")
+    rig = Rig(None, execution_mode=True)
+    for hz in (1000 / P.LINK_TIMEOUT_MS, 5.0, 0.0, float("nan")):
+        with pytest.raises(ValueError, match="hz"):
+            Runner(rig.glove, ReplayPolicy(tmp_path / "good.npz"), hz=hz, allow_execution=True)
+    assert rig.torque_on() == 0
+
+
 def test_policy_runner_rejects_a_bad_action_and_still_releases():
     class Broken:
         def act(self, observation):
