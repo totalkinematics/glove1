@@ -124,3 +124,6 @@ def test_hand1_table_matches_the_hand1_checkout():
     hand1 = hand1_parameters()
     assert {j.name: (j.code, j.lo, j.hi) for j in hand1.JOINTS} == M.HAND1
     assert hand1.THUMB_IP_RATIO == M.HAND1_THUMB_IP_PER_MCP
+    from app.teleop import HAND1_EST_DEG_PER_S  # how fast hand1's Q estimate follows its target (glove1-code-6 F1)
+
+    assert HAND1_EST_DEG_PER_S == {j.name: round(hand1.SERVO_SPEED_DEG_PER_S[j.servo] / j.ratio, 1) for j in hand1.JOINTS}

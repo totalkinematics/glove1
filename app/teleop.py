@@ -7,9 +7,11 @@ arrives to its cap, so nothing here is a safety limit; the bridge scales each ar
 the cap only so that a strong load keeps its direction instead of being clipped servo by servo.
 
 hand1 as built has hobby servos and measures nothing. Hand1.loads() reports stiffness times how far each
-joint's estimate lags its target, and hand1's estimate catches its slewed target within every tick on the
-joints the glove drives, so with the real hand1 the load, and the feedback, are zero. Only SimHand1's
-`blocked` makes them otherwise. Feedback from the real hand needs hand1 to measure position or current.
+joint's estimate lags its target, counted on a joint only once its estimate has reached its target since E:
+hand1's estimate catches its slewed target within every tick on the joints the glove drives, but E from off jumps
+the target to the pose and the estimate then follows at servo speed for up to about 0.2 s, and that travel is not a load
+(Neon re-check 2026-12-02, glove1-code-6 F1: it pushed the wearer at the full cap). So with the real hand1 the
+load, and the feedback, are zero. Only SimHand1's `blocked` makes them otherwise. Feedback from the real hand needs hand1 to measure position or current.
 """
 
 from __future__ import annotations
@@ -23,6 +25,9 @@ from cad import kinematics as K
 from cad import parameters as P
 
 HAND1_SLEW_DEG_PER_S, HAND1_TIMEOUT_MS, HAND1_PERIOD_MS = 360.0, 300, 10  # hand1 rules E3 and E5
+# How fast hand1's estimate follows its target, joint degrees per second: servo speed over ratio (tkhand
+# firmware/src/controller.cpp tick(), cad/parameters.py); tests/test_mapping.py holds it to a hand1 checkout.
+HAND1_EST_DEG_PER_S = {"index_mcp_abd": 763.9, "index_mcp_flex": 1010.6, "index_pip_flex": 1103.5, "middle_mcp_abd": 734.7, "middle_mcp_flex": 963.2, "middle_pip_flex": 1053.8, "ring_mcp_abd": 763.9, "ring_mcp_flex": 1008.5, "ring_pip_flex": 1102.3, "pinky_mcp_abd": 908.1, "pinky_mcp_flex": 1173.4, "pinky_pip_flex": 1284.6, "thumb_cmc_rot": 458.3, "thumb_cmc_abd": 824.3, "thumb_mcp_flex": 908.3, "wrist_pitch": 205.6, "wrist_yaw": 114.1, "forearm_roll": 364.9}
 ARM_JOINTS = [[i for i, n in enumerate(P.JOINT_NAMES) if n.startswith(arm)] for arm in (*P.FINGERS, "thumb")]
 
 
@@ -33,6 +38,7 @@ class Hand1:
 
     def __init__(self, link) -> None:
         self.link = link
+        self._settled = [False] * len(HAND1_NAMES)  # per joint: its estimate has reached its target since E
 
     def _ok(self, line: str, prefixes: tuple[str, ...] = ("OK", "Q ")) -> str:
         reply = self.link.request(line)
@@ -41,6 +47,7 @@ class Hand1:
         return reply
 
     def enable(self) -> None:
+        self._settled = [False] * len(HAND1_NAMES)  # E from off jumps the target: the estimate's travel is no load
         self._ok("E")
 
     def stop(self) -> None:
@@ -79,13 +86,15 @@ class Hand1:
         n = len(HAND1_NAMES)
         if len(target) != n or len(estimate) != n or not all(math.isfinite(v) for v in target + estimate):
             raise RuntimeError(f"hand1 Q: malformed reply {reply[:60]!r}")
-        return {name: self.STIFFNESS_NM_PER_DEG * (t - e) for name, t, e in zip(HAND1_NAMES, target, estimate)}
+        self._settled = [s or abs(t - e) < 0.005 for s, t, e in zip(self._settled, target, estimate)]  # Q prints 2 decimals
+        return {name: self.STIFFNESS_NM_PER_DEG * (t - e) if s else 0.0
+                for name, t, e, s in zip(HAND1_NAMES, target, estimate, self._settled)}  # fmt: skip
 
 
 class SimHand1:
     """A stand-in for hand1 that answers the bridge's commands (E, X, P <18 deg>, Q) as hand1's firmware does
-    (tkhand firmware/src/controller.cpp at 7ca5544): goals slew at hand1's rate; E from off goes straight to the
-    latest pose, unslewed, and after a stop only once a new P has come; P refuses a value that is not a number and
+    (tkhand firmware/src/controller.cpp at 7ca5544): goals slew at hand1's rate and the estimate follows them at
+    servo speed; E from off goes straight to the latest pose, unslewed, and after a stop only once a new P has come; P refuses a value that is not a number and
     changes nothing; only E and P keep the hand on, not Q, whose third field is the ms since the last of them;
     fail("board") or fail("rail") stops it within one period with that reason (hand1 6fdccd0). An obstacle can hold
     a joint, which real hand1 cannot sense.
@@ -112,9 +121,6 @@ class SimHand1:
     def _stop(self, reason: str) -> None:
         self.enabled, self.reason, self.need_pose = False, reason, True  # the goals stay; the next E waits for a new P
 
-    def _hold(self) -> None:
-        self.estimate = {n: min(self.target[n], self.blocked.get(n, 1e9)) for n in HAND1_NAMES}
-
     def _run(self) -> None:
         now = self.clock_ms()
         while self._last + HAND1_PERIOD_MS <= now:
@@ -130,7 +136,8 @@ class SimHand1:
             step = HAND1_SLEW_DEG_PER_S * HAND1_PERIOD_MS / 1000.0
             for n in HAND1_NAMES:
                 self.target[n] += min(max(self.goal[n] - self.target[n], -step), step)
-            self._hold()
+                est = HAND1_EST_DEG_PER_S[n] * HAND1_PERIOD_MS / 1000.0  # the estimate follows at servo speed, as hand1's does
+                self.estimate[n] += min(max(min(self.target[n], self.blocked.get(n, 1e9)) - self.estimate[n], -est), est)
 
     def request(self, line: str) -> str:
         self._run()
@@ -148,8 +155,7 @@ class SimHand1:
             if not self.enabled and self.need_pose:
                 return "ERR send P first: after a stop E needs a new pose"
             if not self.enabled:
-                self.target = dict(self.goal)  # straight to the latest pose sent, unslewed, as hand1 does from off
-                self._hold()
+                self.target = dict(self.goal)  # straight to the latest pose sent, unslewed, as hand1 does from off; the estimate follows
             self.enabled, self.reason, self._last_cmd = True, "none", now
             return "OK E"
         if cmd == "X":

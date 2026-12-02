@@ -400,10 +400,14 @@ def test_simulated_hand1_answers_as_hand1s_firmware_does():  # Neon review 2026-
     assert hand1.request("P " + " ".join(["50"] * n)).startswith("OK P")
     assert hand1.request("E") == "OK E"
     assert hand1.target == hand1.goal  # unslewed, as hand1 does from off
+    assert hand1.estimate["thumb_cmc_rot"] == 0.0  # the estimate has not moved yet: it follows at servo speed
+    now[0] += 10
+    hand1.request("Q")
+    assert hand1.estimate["thumb_cmc_rot"] == pytest.approx(4.583, abs=1e-3)  # 458.3 joint deg/s for one 10 ms period
     assert hand1.request("P " + " ".join(["nan"] + ["10"] * (n - 1))) == "ERR bad angle for J01"
     assert hand1.goal["index_mcp_flex"] == 50.0  # all-or-nothing
-    now[0] += 50
-    assert hand1.request("Q").split()[3] == "50"
+    now[0] += 40
+    assert hand1.request("Q").split()[3] == "50"  # Q is not a command: 10 + 40 ms since E
     for _ in range(40):  # only Q for 400 ms: hand1 times out
         now[0] += 10
         hand1.request("Q")
@@ -417,6 +421,31 @@ def test_simulated_hand1_answers_as_hand1s_firmware_does():  # Neon review 2026-
             Hand1(hand1).loads()
         hand1.fail(None)
         assert hand1.request("P " + " ".join(["0"] * n)).startswith("OK P") and hand1.request("E") == "OK E"
+
+
+def curled_then_open(t: float) -> dict[str, float]:
+    return {"index_mcp": 70, "index_pip": 60, "middle_mcp": 65, "ring_mcp": 60, "thumb_opp": 70} if t < 1.0 else {}
+
+
+def test_teleop_start_and_restart_push_nothing_while_hand1_catches_up():  # Neon re-check 2026-12-02, glove1-code-6 F1
+    """hand1's E from off jumps its target to the operator's pose and its estimate follows at servo speed, up to about
+    0.2 s; that lag is travel, not a load. Started curled, and restarted open after stopping curled (the lag then
+    points the other way, closing the hand), the glove must push nothing on the wearer while hand1 catches up."""
+    rig = Rig(curled_then_open)
+    hand1 = SimHand1(rig.ms)
+    bridge = Bridge(rig.glove, Hand1(hand1))
+    for _ in range(2):  # at 0 s, curled; then at 1.4 s, open after a stop at 0.4 s with hand1 still curled
+        bridge.start()
+        lag = max(abs(hand1.target[n] - hand1.estimate[n]) for n in HAND1_NAMES)
+        assert lag > 20.0  # the simulated hand1 lags after E as hand1 does: the case is exercised
+        for _ in range(40):
+            state, _, torque = bridge.step()
+            assert all(v == 0.0 for v in torque.values()) and all(c == 0 for c in state.currents)
+            rig.sleep(0.01)
+        assert all(abs(hand1.target[n] - hand1.estimate[n]) < 0.01 for n in HAND1_NAMES)  # caught up
+        bridge.stop()
+        rig.sleep(1.0)
+    assert rig.sim.bus.max_goal == 0
 
 
 def test_teleop_feeds_a_simulated_hand1_obstacle_back_to_the_same_joint_under_the_cap():
