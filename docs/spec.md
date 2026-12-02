@@ -32,7 +32,7 @@ everything here is original work, and no files from it may be used.
 ## Targets
 
 - First robot hand: hand1 (totalkinematics/hand1). Its joint set differs (18 DoF), so the mapping is explicit.
-- Later: TK1, once it has a hand beyond the SO-101 gripper.
+- Later: tk1, once it has a hand beyond the SO-101 gripper.
 
 ## Deliverables (same layout as dog1 and hand1)
 

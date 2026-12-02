@@ -143,6 +143,16 @@ def test_decisions_state_the_design_numbers():
     assert "trimi-hand.github.io" in README and "original" in README
 
 
+def test_tk1_is_written_in_lower_case():
+    """The robot is tk1 in anything a person reads; only names a program matches on keep the capitals."""
+    allowed = ("TK1Face",)  # the phone app's target, ios/TK1Face in the robot's repo
+    for path in [ROOT / "README.md", *(ROOT / "docs").glob("*.md"), *(ROOT / "bom").glob("*.csv")]:
+        text = path.read_text()
+        for name in allowed:
+            text = text.replace(name, "")
+        assert "TK1" not in text, path.name
+
+
 @pytest.mark.parametrize("command", re.findall(r"^uv run python (\S+\.py)", README, re.M))
 def test_readme_commands_point_at_real_files(command):
     assert (ROOT / command).exists()
