@@ -10,7 +10,7 @@ These dimensions in `cad/parameters.py` are nominal: the XL330 drawing could not
 |---|---|---|
 | `XL330.w, h, d` | 20 x 34 x 26 mm | the case |
 | `XL330.shaft_from_end` | 9.5 mm | output axis to the near end of the 34 mm side |
-| `XL330.horn_d`, `horn_t` | 16 mm, 3 mm | horn diameter; how far it stands above the case |
+| `XL330.horn_d`, `horn_t` | 16 mm, 3 mm | horn diameter; how far it stands above the case, which is as deep as a horn screw may reach below the part |
 | `XL330.horn_pcd` | 11 mm | pitch circle of the horn's four screw holes |
 | `BALL_LINK_D` | 7 mm | ball-link body diameter |
 | `OPENRB_HOLES`, `PHB_HOLES` | 60 x 19.5 mm, 42 x 30 mm | mounting-hole spacing and diameter of the controller and the hub (the hub comes with plastic supporters and rivets, not screws; step 7.2 uses M2 screws) |
@@ -33,7 +33,7 @@ Press M3 inserts into the four cover posts and M2 inserts into the two legs of `
 1. Press a 3 mm dowel, cut to 10 mm, into the carriage's shoulder boss. Slide the idler on one side and link 1 on the other. They must turn freely.
 2. Pin link 2 to link 1 at the elbow with a 9 mm dowel. Pin the coupler to the idler's arm and to link 2's arm with 6 mm dowels. Retain each dowel with a drop of cyanoacrylate on one plate only.
 3. Screw a ball stud into the tip of link 1's drive arm and into the tip of the idler's arm, pointing away from the mast. Thread a 12 mm M2 stud into the tip of link 2 and a ball link onto it.
-4. Screw the carriage to the abduction servo's horn with the horn's M2x6 screws, the carriage pointing straight along its finger's lane and the horn turned to the nearest position where the holes line up (step 2.2).
+4. Screw the carriage to the abduction servo's horn with the horn's M2x6 screws, two M2 flat washers (0.3 mm each) under each head: the carriage is 2.5 mm thick and the horn 3 mm, so a bare 6 mm screw would reach 0.5 mm past the horn into the case and drag the output. The carriage points straight along its finger's lane, with the horn turned to the nearest position where the holes line up (step 2.2).
 
 ## 4. Rack and pushrods
 
@@ -66,7 +66,7 @@ The elbows then stand 32 to 40 mm above the plate and 82 to 86 mm ahead of its e
 Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/calibration.md` section 1), at the nearest hole position (step 2.2).
 
 1. Screw `thumb_carriage` to the swing servo's horn. Lay the shoulder servo (id 11) on its bed, horn towards the arm, and tie it down with two cable ties through the slots.
-2. Screw `thumb_link1` to the shoulder horn. Seat the elbow servo (id 12) in the frame at its far end, horn through the plate, and tie it. Screw `thumb_link2` to the elbow horn, with a 12 mm M2 stud and a ball link at its tip.
+2. Screw `thumb_link1` to the shoulder horn, with two M2 flat washers under each screw head as in step 3.4 (it is 2.5 mm thick there too). Seat the elbow servo (id 12) in the frame at its far end, horn through the plate, and tie it. Screw `thumb_link2` to the elbow horn, washers as for `thumb_link1`, with a 12 mm M2 stud and a ball link at its tip.
 3. On the thumb saddle: tie the IP servo (id 13) to the bed, long end towards the thumb tip, horn on the back of the thumb. Screw `crank_ip` to its horn. Pin `thumb_ip_coupler` to the crank and to `thumb_ip_link` with 6 mm dowels. Screw a ball stud into the saddle's fin.
 
 ## 7. Wear

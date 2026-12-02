@@ -98,6 +98,13 @@ def test_servo_ids_are_set_through_the_controller_before_its_sketch():
     assert "It has no USB interface: the OpenRB-150 is DYNAMIXEL Wizard's bridge" in (ROOT / "bom" / "bom.csv").read_text()
 
 
+def test_horn_screws_stop_inside_the_horn():
+    """The servo's M2x6 horn screws pass through the part into the horn; washers make up a part thinner than
+    6 mm less the horn, or the screw reaches the case."""
+    short = 6.0 - P.XL330.horn_t - min(P.CARRIAGE_T, P.PLATE_LINK_T)
+    assert short <= 2 * 0.3 and "two M2 flat washers (0.3 mm each) under each head" in DOCS["assembly"]
+
+
 def test_assembly_and_calibration_dimensions_match_the_kinematics():
     a = DOCS["assembly"]
     for f in P.FINGERS:
