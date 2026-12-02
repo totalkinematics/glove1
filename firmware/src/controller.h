@@ -16,7 +16,8 @@
 //   H                 heartbeat
 //   T <13 x mA>       joint currents (torque); all-or-nothing
 //   P <13 x deg>      joint position goals, held by the PD loop here; all-or-nothing
-//   Q                 enabled, release reason, mode, cap, ms since the last command, servo bus ok or down
+//   Q                 enabled, release reason, mode, cap, ms since the last command, servo bus ok or down, us the last
+//                     state read took
 //   L                 joint limits
 //   Z                 take the present pose as home (disabled only); Z <13 x counts> sets it; Z ? lists it
 // T, P, H and E answer with the state line:  S <ms> <enabled> <13 x deg> <13 x mA measured>
@@ -32,6 +33,7 @@ namespace glove1 {
 
 // XL330 control table (ROBOTIS e-manual).
 enum : uint16_t {
+  ADDR_RETURN_DELAY_TIME = 9,
   ADDR_DRIVE_MODE = 10,
   ADDR_OPERATING_MODE = 11,
   ADDR_CURRENT_LIMIT = 38,
@@ -42,6 +44,10 @@ enum : uint16_t {
   ADDR_PRESENT_POSITION = 132,
 };
 const uint32_t MODE_CURRENT = 0;
+// Return Delay Time (9), in 2 us units: each servo's wait before its status packet. The factory 250 (500 us) makes a
+// 13-servo Sync Read plus Sync Write 10.03 ms on the wire, the whole tick; 5 (10 us) makes it 3.66 ms and still leaves
+// the controller's half-duplex port time to turn round. docs/calibration.md section 4 times the real read (Q read_us).
+const uint32_t RETURN_DELAY_2US = 5;
 const int32_t HOME_COUNTS = COUNTS_PER_REV / 2;  // horns are fitted at mid travel in the home jig
 
 class Bus {
@@ -52,6 +58,8 @@ class Bus {
   // One frame each, every control tick, for all joints in order.
   virtual bool read_state(int32_t *position, int16_t *current_ma) = 0;
   virtual bool write_currents(const int16_t *current_ma) = 0;
+  // Microseconds the last read_state() took, for the bench; 0 where nothing measures it.
+  virtual uint32_t read_us() const { return 0; }
 };
 
 class Controller {

@@ -11,6 +11,7 @@
 
 struct FakeServo {
   uint32_t drive = 0, mode = 3, current_limit = 1750, torque = 0, watchdog = 0;  // as shipped: position mode
+  uint32_t return_delay = 250;                                                   // as shipped: 500 us
   int32_t position = glove1::HOME_COUNTS;
   int16_t goal = 0;
   uint32_t quiet_ms = 0;  // since the last instruction
@@ -62,6 +63,11 @@ struct FakeBus : glove1::Bus {
     s.quiet_ms = 0;
     switch (addr) {
       case glove1::ADDR_TORQUE_ENABLE: s.torque = value; return true;
+      case glove1::ADDR_RETURN_DELAY_TIME:
+        if (s.torque) return false;
+        eeprom_writes++;
+        s.return_delay = value;
+        return true;
       case glove1::ADDR_DRIVE_MODE:
         if (s.torque) return false;
         eeprom_writes++;
@@ -89,6 +95,7 @@ struct FakeBus : glove1::Bus {
     FakeServo &s = servo[j];
     s.quiet_ms = 0;
     switch (addr) {
+      case glove1::ADDR_RETURN_DELAY_TIME: value = s.return_delay; return true;
       case glove1::ADDR_DRIVE_MODE: value = s.drive; return true;
       case glove1::ADDR_OPERATING_MODE: value = s.mode; return true;
       case glove1::ADDR_CURRENT_LIMIT: value = s.current_limit; return true;

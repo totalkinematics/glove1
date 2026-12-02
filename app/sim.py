@@ -21,7 +21,8 @@ HOME_COUNTS = P.SERVO_COUNTS_PER_REV // 2
 DEG_PER_COUNT = 360.0 / P.SERVO_COUNTS_PER_REV
 ZERO_TRIM_LIMIT_COUNTS = round(P.ZERO_TRIM_LIMIT_DEG * P.SERVO_COUNTS_PER_REV / 360)
 BUS_ERROR_LIMIT = 3
-ADDR = {"drive": 10, "mode": 11, "current_limit": 38, "torque": 64, "watchdog": 98, "goal": 102, "position": 132}
+RETURN_DELAY_2US = 5  # firmware/src/controller.h; tests/test_firmware.py holds the two equal
+ADDR = {"return_delay": 9, "drive": 10, "mode": 11, "current_limit": 38, "torque": 64, "watchdog": 98, "goal": 102, "position": 132}
 CURRENT_MODE = 0
 BLANK = " \t\r\n,"
 _NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)")
@@ -48,6 +49,7 @@ def clamp(v: float, lo: float, hi: float) -> float:
 class Servo:
     def __init__(self) -> None:
         self.drive, self.mode, self.current_limit, self.torque, self.watchdog = 0, 3, 1750, 0, 0  # as shipped
+        self.return_delay = 250  # as shipped: 500 us
         self.position, self.goal, self.quiet_ms, self.tripped = HOME_COUNTS, 0, 0, False
 
     def driving(self) -> bool:
@@ -99,7 +101,7 @@ class SimBus:
         s.quiet_ms = 0
         if addr == ADDR["torque"]:
             s.torque = value
-        elif addr in (ADDR["drive"], ADDR["mode"], ADDR["current_limit"]):
+        elif addr in (ADDR["return_delay"], ADDR["drive"], ADDR["mode"], ADDR["current_limit"]):
             if s.torque:
                 return False
             self.eeprom_writes += 1
@@ -107,6 +109,8 @@ class SimBus:
                 s.mode, s.goal = value, s.current_limit  # a change of mode sets Goal Current to the Current Limit
             elif addr == ADDR["drive"]:
                 s.drive = value
+            elif addr == ADDR["return_delay"]:
+                s.return_delay = value
             else:
                 s.current_limit = value
         elif addr == ADDR["goal"]:
@@ -125,7 +129,7 @@ class SimBus:
             return None
         s = self.servo[j]
         s.quiet_ms = 0
-        return {ADDR["drive"]: s.drive, ADDR["mode"]: s.mode, ADDR["current_limit"]: s.current_limit, ADDR["goal"]: s.goal, ADDR["position"]: s.position}.get(addr)
+        return {ADDR["return_delay"]: s.return_delay, ADDR["drive"]: s.drive, ADDR["mode"]: s.mode, ADDR["current_limit"]: s.current_limit, ADDR["goal"]: s.goal, ADDR["position"]: s.position}.get(addr)
 
     def _frame(self) -> bool:
         if self.fail_frames > 0:
@@ -136,6 +140,9 @@ class SimBus:
         for s in self.servo:
             s.quiet_ms = 0
         return self.dead < 0
+
+    def read_us(self) -> int:
+        return 0  # nothing measures it here, as in tests/fake_bus.hpp
 
     def read_state(self) -> tuple[list[int], list[int]] | None:
         if not self._frame():
@@ -167,24 +174,29 @@ class SimController:
     def configure(self, dxl_id: int) -> bool:
         bus = self.bus
 
+        keys = ("return_delay", "drive", "mode", "current_limit")
+
         def read_back() -> tuple[int | None, ...]:
             out = []
-            for key in ("drive", "mode", "current_limit"):
+            for key in keys:
                 out.append(bus.read(dxl_id, ADDR[key]))
                 if out[-1] is None:
                     break
-            return (*out, *[None] * (3 - len(out)))
+            return (*out, *[None] * (len(keys) - len(out)))
+
+        def right() -> bool:
+            return delay == RETURN_DELAY_2US and drive == 0 and mode == CURRENT_MODE and limit == self.cap_ma
 
         ok = bus.write(dxl_id, ADDR["torque"], 0) and bus.write(dxl_id, ADDR["watchdog"], 0)
-        drive, mode, limit = read_back() if ok else (None, None, None)
+        delay, drive, mode, limit = read_back() if ok else (None,) * 4
         ok = limit is not None
-        if ok and (drive != 0 or mode != CURRENT_MODE or limit != self.cap_ma):  # EEPROM: written only when wrong
-            ok = (bus.write(dxl_id, ADDR["drive"], 0) and bus.write(dxl_id, ADDR["current_limit"], self.cap_ma)
-                  and bus.write(dxl_id, ADDR["mode"], CURRENT_MODE))  # fmt: skip
-            drive, mode, limit = read_back() if ok else (None, None, None)
+        if ok and not right():  # EEPROM: written only when wrong
+            ok = (bus.write(dxl_id, ADDR["return_delay"], RETURN_DELAY_2US) and bus.write(dxl_id, ADDR["drive"], 0)
+                  and bus.write(dxl_id, ADDR["current_limit"], self.cap_ma) and bus.write(dxl_id, ADDR["mode"], CURRENT_MODE))  # fmt: skip
+            delay, drive, mode, limit = read_back() if ok else (None,) * 4
             ok = limit is not None
         goal = bus.read(dxl_id, ADDR["goal"]) if ok and bus.write(dxl_id, ADDR["goal"], 0) else None
-        return goal == 0 and drive == 0 and mode == CURRENT_MODE and limit == self.cap_ma
+        return goal == 0 and right()
 
     def begin(self, now_ms: int) -> bool:
         self.last_cmd_ms = self.last_tick_ms = now_ms
@@ -314,7 +326,7 @@ class SimController:
                 state = True
         elif cmd == "Q" and bare:
             reply = (f"OK en={1 if self.enabled else 0} reason={self.reason} mode={mode} cap_ma={self.cap_ma}"
-                     f" age_ms={now_ms - self.last_cmd_ms} bus={'ok' if self.fresh else 'down'}")  # fmt: skip
+                     f" age_ms={now_ms - self.last_cmd_ms} bus={'ok' if self.fresh else 'down'} read_us={self.bus.read_us()}")  # fmt: skip
         elif cmd == "L" and bare:
             reply = "OK " + " ".join(f"{j.name}={fixed2(j.lo)}:{fixed2(j.hi)}" for j in P.JOINTS)
         elif cmd == "Z":

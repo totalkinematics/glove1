@@ -45,6 +45,7 @@ On the bench, nothing in the glove. Unclip the rod from G03's crank (index PIP r
 | Check | Do | Expect |
 |---|---|---|
 | Mode | `info` | `worn cap_ma=155`, `bus=ok` |
+| Bus timing (gate) | Hub on, all 13 servos on their chains: `info` five times | `read_us` at most 5000 every time. The wire time of a 13-servo read at the 10 µs return delay is 3130 µs (`tests/test_firmware.py`). Near 9500 means the servos kept the factory 500 µs delay. Over 5000 leaves the 10 ms tick less than 5 ms for the 0.53 ms Sync Write and the arithmetic: do not wear the glove until it is explained. `bus=down` with every servo powered means one answered later than the 3 ms the controller waits |
 | Cap | `hold` | at most 375 g: the controller and the servo hold the cap |
 | Host silent | `hold`, then Ctrl-C: the app stops without sending `X` | the scale falls to zero at once (the controller lets go within 120 ms); `info` shows `reason=link` |
 | USB pulled (gate) | `hold`, then pull the USB cable; then the same holding the controller's reset button instead | the scale falls to zero within about 100 ms; after reconnecting, `info` shows `reason=boot`. The controller dies with its USB power (`docs/wiring.md` W3), so only the servo's bus watchdog acts here. If the scale still reads, a servo whose watchdog has run out keeps its current: do not wear the glove (safety S2) |

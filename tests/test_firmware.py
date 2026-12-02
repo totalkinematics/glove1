@@ -58,6 +58,34 @@ def test_config_h_carries_the_joint_table_and_the_safety_numbers():
     assert 45.0 < P.ZERO_TRIM_LIMIT_DEG and P.ZERO_TRIM_LIMIT_DEG + travel < 180.0
 
 
+def test_a_control_tick_fits_its_period_on_the_wire():  # Neon review 2026-12-02, C1
+    """Protocol 2.0 at DXL_BAUD, 10 bits a byte. Every packet is 10 bytes of frame (FF FF FD, reserved, id, length x2,
+    instruction, CRC x2) plus its parameters. In a Sync Read each servo waits its Return Delay Time (2 us units)
+    after the packet before it, then sends error + the block (current 2, velocity 4, position 4). The factory delay,
+    250, fills the 10 ms tick; the controller sets its own and checks it."""
+    n, byte_us, block = len(P.JOINTS), 10 * 1e6 / P.DXL_BAUD, 2 + 4 + 4
+    sync_read, status, sync_write = 10 + 4 + n, 10 + 1 + block, 10 + 4 + n * (1 + 2)
+    assert (sync_read, status, sync_write) == (27, 21, 53)
+
+    def wire_us(delay_2us: int) -> float:
+        return byte_us * (sync_read + n * status + sync_write) + n * 2 * delay_2us
+
+    period_us = P.CONTROL_PERIOD_MS * 1000
+    assert wire_us(250) > 0.95 * period_us  # 10.03 ms at the factory delay
+    delay = int(re.search(r"RETURN_DELAY_2US = (\d+);", (FW / "src" / "controller.h").read_text()).group(1))
+    assert 0 < delay and wire_us(delay) < 0.4 * period_us  # 3.66 ms at 10 us; not 0, so the port has time to turn round
+    from app.sim import RETURN_DELAY_2US as SIM_DELAY
+
+    assert SIM_DELAY == delay
+    # Dynamixel2Arduino's syncRead timeout is per status packet and timed on millis(), so t ms can fire after t - 1.
+    # It must cover the first packet even at the factory delay (the instruction still going out, the delay, the
+    # status), and a dead servo then costs that much of the tick, not the library's default 10 ms.
+    sketch = (FW / "firmware.ino").read_text()
+    timeout = int(re.search(r"DXL_SYNC_READ_TIMEOUT_MS = (\d+);", sketch).group(1))
+    assert "syncRead(&sync_read, DXL_SYNC_READ_TIMEOUT_MS)" in sketch
+    assert (timeout - 1) * 1000 > byte_us * (sync_read + status) + 2 * 250 and timeout < P.CONTROL_PERIOD_MS / 2
+
+
 def test_torque_cap_link_loss_release_and_protocol_on_the_host(tmp_path: Path):
     """The C++ suite: cap never exceeded in either mode or command, servos' own limit set and confirmed,
     link loss releases all thirteen joints within RELEASE_TIME_MS, a dead controller trips the servos'

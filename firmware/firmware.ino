@@ -14,6 +14,10 @@
 #define DXL_SERIAL Serial1
 const int DXL_DIR_PIN = -1;  // the OpenRB-150 switches direction itself
 const uint32_t DXL_TIMEOUT_MS = 5;
+// Sync Read: Dynamixel2Arduino times out each status packet on its own, on millis(), so 3 ms can fire after 2. That
+// covers the first packet even at the factory return delay (about 1 ms), and a dead servo costs 3 ms of the tick, not
+// the library's default 10 (tests/test_firmware.py works the numbers).
+const uint32_t DXL_SYNC_READ_TIMEOUT_MS = 3;
 
 using namespace ControlTableItem;
 
@@ -43,7 +47,10 @@ class DxlBus : public glove1::Bus {
     return dxl.read(id, addr, size, (uint8_t *)&value, sizeof value, DXL_TIMEOUT_MS) == size;
   }
   bool read_state(int32_t *position, int16_t *current_ma) override {
-    if (dxl.syncRead(&sync_read) != NUM_JOINTS) return false;
+    const uint32_t t0 = micros();
+    const uint8_t answered = dxl.syncRead(&sync_read, DXL_SYNC_READ_TIMEOUT_MS);
+    read_us_ = micros() - t0;
+    if (answered != NUM_JOINTS) return false;
     for (int j = 0; j < NUM_JOINTS; j++) {
       position[j] = state_block[j].position;
       current_ma[j] = state_block[j].current;
@@ -55,6 +62,10 @@ class DxlBus : public glove1::Bus {
     sync_write.is_info_changed = true;
     return dxl.syncWrite(&sync_write);
   }
+  uint32_t read_us() const override { return read_us_; }
+
+ private:
+  uint32_t read_us_ = 0;
 };
 
 static DxlBus bus;

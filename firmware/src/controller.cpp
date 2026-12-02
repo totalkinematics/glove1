@@ -92,23 +92,27 @@ Controller::Controller(Bus &bus, bool execution_mode)
   }
 }
 
-// One servo: torque off, its bus watchdog cleared, Drive Mode 0, current mode with Current Limit = cap, Goal Current
+// One servo: torque off, its bus watchdog cleared, Return Delay Time RETURN_DELAY_2US, Drive Mode 0, current mode with Current Limit = cap, Goal Current
 // 0, all read back. A tripped watchdog makes Goal Current read-only, so it is cleared first. Drive Mode 0 counts up
 // anticlockwise facing the horn, as the joint signs assume, and does not let a goal write switch torque on. The
 // limit goes before the mode, because a change of mode sets Goal Current to the Current Limit (e-manual, Operating
 // Mode(11)). The EEPROM registers are written only when they read wrong, so that enabling does not wear them.
 bool Controller::configure(uint8_t id) {
-  uint32_t drive = 99, mode = 99, limit = 0xFFFF, goal = 0xFFFF;
+  uint32_t delay = 0xFF, drive = 99, mode = 99, limit = 0xFFFF, goal = 0xFFFF;
   auto read_back = [&]() {
-    return bus_.read(id, ADDR_DRIVE_MODE, 1, drive) && bus_.read(id, ADDR_OPERATING_MODE, 1, mode) &&
-           bus_.read(id, ADDR_CURRENT_LIMIT, 2, limit);
+    return bus_.read(id, ADDR_RETURN_DELAY_TIME, 1, delay) && bus_.read(id, ADDR_DRIVE_MODE, 1, drive) &&
+           bus_.read(id, ADDR_OPERATING_MODE, 1, mode) && bus_.read(id, ADDR_CURRENT_LIMIT, 2, limit);
+  };
+  auto right = [&]() {
+    return delay == RETURN_DELAY_2US && drive == 0 && mode == MODE_CURRENT && limit == (uint32_t)cap_ma_;
   };
   bool ok = bus_.write(id, ADDR_TORQUE_ENABLE, 0, 1) && bus_.write(id, ADDR_BUS_WATCHDOG, 0, 1) && read_back();
-  if (ok && (drive != 0 || mode != MODE_CURRENT || limit != (uint32_t)cap_ma_))
-    ok = bus_.write(id, ADDR_DRIVE_MODE, 0, 1) && bus_.write(id, ADDR_CURRENT_LIMIT, (uint32_t)cap_ma_, 2) &&
+  if (ok && !right())
+    ok = bus_.write(id, ADDR_RETURN_DELAY_TIME, RETURN_DELAY_2US, 1) && bus_.write(id, ADDR_DRIVE_MODE, 0, 1) &&
+         bus_.write(id, ADDR_CURRENT_LIMIT, (uint32_t)cap_ma_, 2) &&
          bus_.write(id, ADDR_OPERATING_MODE, MODE_CURRENT, 1) && read_back();
   ok = ok && bus_.write(id, ADDR_GOAL_CURRENT, 0, 2) && bus_.read(id, ADDR_GOAL_CURRENT, 2, goal);
-  return ok && drive == 0 && mode == MODE_CURRENT && limit == (uint32_t)cap_ma_ && goal == 0;
+  return ok && right() && goal == 0;
 }
 
 // After a reset the hub may still be on, with servos enabled and holding their last goal. Every goal goes to zero in
@@ -303,6 +307,8 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
     put(p, end, " age_ms=");
     put_int(p, end, (long)(now_ms - last_cmd_ms_));
     put(p, end, fresh_ ? " bus=ok" : " bus=down");
+    put(p, end, " read_us=");
+    put_int(p, end, (long)bus_.read_us());
   } else if (cmd == 'L' && at_end(args)) {
     put(p, end, "OK");
     for (int j = 0; j < NUM_JOINTS; j++) {

@@ -45,6 +45,7 @@ static void test_begin_configures_every_servo() {
   Rig r;
   CHECK(r.c.begin(r.now) && !r.c.fault() && !r.c.enabled());
   for (auto &s : r.bus.servo) CHECK(s.mode == glove1::MODE_CURRENT && s.current_limit == WORN_CURRENT_CAP_MA && !s.torque);
+  for (auto &s : r.bus.servo) CHECK(s.return_delay == glove1::RETURN_DELAY_2US);  // Neon review 2026-12-02, C1
   char want[64];
   snprintf(want, sizeof want, "worn cap_ma=%d", WORN_CURRENT_CAP_MA);
   CHECK(r.cmd("V") && strstr(reply, want));
@@ -134,6 +135,7 @@ static void test_servo_power_may_come_up_after_the_controller() {  // review 202
   r.bus.servo[7].drive = 9;      // one set up elsewhere: reverse, and torque on by a goal write
   CHECK(r.cmd("E"));
   CHECK(r.bus.servo[6].mode == glove1::MODE_CURRENT && r.bus.servo[6].current_limit == WORN_CURRENT_CAP_MA);
+  CHECK(r.bus.servo[6].return_delay == glove1::RETURN_DELAY_2US);
   CHECK(r.bus.servo[7].drive == 0);
 }
 
