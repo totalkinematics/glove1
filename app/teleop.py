@@ -119,6 +119,7 @@ class Bridge:
 
     def start(self) -> None:
         self.glove.check()  # teleop is worn: an execution-mode controller (D2 jumper left on) is refused here
+        self.currents = [0.0] * len(P.JOINTS)  # a reused bridge sends no feedback left over from its last run
         self.cap_ma = float(self.glove.query()["cap_ma"])
         state = self.glove.enable()
         self.hand1.command(to_hand1(K.hand_angles(self.hand, state.named())))  # E sends hand1 to its last pose: make that this one
@@ -141,7 +142,8 @@ class Bridge:
         return state, goals, torque
 
     def stop(self) -> None:
+        """The glove on the wearer's hand first: a hung hand1 link would hold its release for a whole serial timeout."""
         try:
-            self.hand1.stop()
-        finally:
             self.glove.stop()
+        finally:
+            self.hand1.stop()

@@ -203,6 +203,30 @@ def test_teleop_poses_hand1_before_enabling_it_and_stops_when_hand1_stops():
     assert hand1.request("P " + " ".join(["500"] * len(HAND1_NAMES))) == f"OK P clamped={len(HAND1_NAMES)}"  # clamps, as hand1 does
 
 
+def test_bridge_stop_lets_go_of_the_worn_glove_before_it_waits_on_hand1():  # Neon review 2026-12-02, M22
+    """A hung hand1 link costs its whole serial timeout. The glove on the wearer's hand is released first."""
+    rig = Rig(closing_hand)
+    hand1 = SimHand1(rig.ms)
+    glove_on_at_hand1_stop = []
+
+    class Hung:
+        def request(self, line):
+            if line[0] == "X":
+                glove_on_at_hand1_stop.append(rig.torque_on())
+                raise LinkError("no reply to 'X'")
+            return hand1.request(line)
+
+    bridge = Bridge(rig.glove, Hand1(Hung()))
+    bridge.currents = [100.0] * N  # left over from an earlier run of the same bridge
+    bridge.start()
+    assert bridge.currents == [0.0] * N  # step 1 sends no stale feedback
+    bridge.step()
+    assert rig.torque_on() == N
+    with pytest.raises(LinkError):
+        bridge.stop()
+    assert glove_on_at_hand1_stop == [0] and rig.torque_on() == 0
+
+
 def test_teleop_feeds_a_simulated_hand1_obstacle_back_to_the_same_joint_under_the_cap():
     rig, hand1, history = teleop({"index_mcp_flex": 30.0})  # an object stops hand1's index MCP at 30 deg
     state, goals, torque = history[-1]
