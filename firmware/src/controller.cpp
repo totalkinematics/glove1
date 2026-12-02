@@ -196,6 +196,26 @@ void Controller::state_line(uint32_t now_ms, char *reply, size_t cap) const {
   *p = 0;
 }
 
+bool Controller::feed(char c, uint32_t now_ms, char *reply, size_t cap) {
+  if (c != '\n') {
+    if (line_len_ + 1 < sizeof line_) line_[line_len_++] = c;
+    else overlong_ = true;
+    return false;
+  }
+  line_[line_len_] = 0;
+  const bool overlong = overlong_;
+  line_len_ = 0;
+  overlong_ = false;
+  if (overlong) {
+    char *p = reply;
+    put(p, reply + cap - 1, "ERR line too long");
+    *p = 0;
+  } else {
+    handle(line_, now_ms, reply, cap);
+  }
+  return true;
+}
+
 bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t cap) {
   char *p = reply, *end = reply + cap - 1;
   while (blank(*line)) line++;

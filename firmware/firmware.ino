@@ -59,8 +59,7 @@ class DxlBus : public glove1::Bus {
 
 static DxlBus bus;
 static glove1::Controller *controller;
-static char line[512], reply[512];
-static size_t line_len;
+static char reply[512];
 static uint32_t next_tick_ms;
 
 // The SAMD21's own watchdog. A loop that stops for WATCHDOG_MS resets the controller, and setup() then switches
@@ -122,17 +121,9 @@ void setup() {
 void loop() {
   watchdog_feed();
   while (Serial.available()) {
-    const char c = (char)Serial.read();
-    if (c == '\n') {
-      line[line_len] = 0;
-      controller->handle(line, millis(), reply, sizeof reply);
+    if (controller->feed((char)Serial.read(), millis(), reply, sizeof reply)) {
       Serial.println(reply);
-      line_len = 0;
       break;  // one line per pass: a host that writes faster than this reads cannot starve tick()
-    } else if (line_len + 1 < sizeof line) {
-      line[line_len++] = c;
-    } else {
-      line_len = 0;  // an over-long line is dropped whole
     }
   }
   const uint32_t now = millis();

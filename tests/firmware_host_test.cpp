@@ -210,6 +210,20 @@ static void test_garbage_does_not_keep_the_link_alive() {
   CHECK(alive.c.enabled() && alive.torque_on() == NUM_JOINTS);
 }
 
+static void test_an_overlong_line_is_dropped_whole() {  // review 2026-12-01, G1-14
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E"));
+  r.run(90);
+  bool answered = false;
+  for (int i = 0; i < 600; i++) answered |= r.c.feed('x', r.now, reply, sizeof reply);
+  for (const char *p = "H\n"; *p; p++) answered = r.c.feed(*p, r.now, reply, sizeof reply);
+  CHECK(answered && !strncmp(reply, "ERR", 3));
+  r.run(20);  // the H at its end was not a heartbeat: 110 ms without a command lets go
+  CHECK(!r.c.enabled() && r.torque_on() == 0);
+  for (const char *p = "E\n"; *p; p++) answered = r.c.feed(*p, r.now, reply, sizeof reply);
+  CHECK(answered && r.c.enabled());  // the next line is read as itself
+}
+
 static void test_stop_and_bus_failure_release() {
   Rig r;
   CHECK(r.c.begin(r.now) && r.cmd("E") && r.cmd("X"));
@@ -290,6 +304,7 @@ int main() {
   test_never_pushes_a_joint_past_its_range();
   test_link_loss_releases_every_joint();
   test_garbage_does_not_keep_the_link_alive();
+  test_an_overlong_line_is_dropped_whole();
   test_stop_and_bus_failure_release();
   test_servos_stop_alone_if_the_controller_dies();
   test_position_goals_are_clamped_slewed_and_capped();

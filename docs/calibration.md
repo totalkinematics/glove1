@@ -33,10 +33,10 @@ Choose `--size M` or `--size L`: the hand model that turns servo angles into the
 The caps rest on a model of how the XL330 turns its supply current into torque (safety S1). Measure it while the OpenRB-150 still runs its factory `usb_to_dynamixel` sketch, the USB bridge that DYNAMIXEL Wizard needs, with one servo on the hub:
 
 1. Screw a PIP-row crank (`crank_c`) onto the horn: its ball is 19.0 mm from the servo's axis. Clamp the servo so the crank lies level with its ball on a kitchen scale, and tare the scale.
-2. In DYNAMIXEL Wizard: Operating Mode 0 (current), Current Limit 1750, Torque Enable 1. Set Goal Current to 50, 100, 155, 250, 318 and 478 mA in turn and read the scale at each. Torque Enable 0.
+2. In DYNAMIXEL Wizard, with Torque Enable 0: Operating Mode 0 (current), Current Limit 1750, then Goal Current 0, and read it back as 0. Changing the mode sets the goal to the limit, so a servo enabled before this pushes with all it has, about three times the worn cap. Only then Torque Enable 1. Set Goal Current to 50, 100, 155, 250, 318 and 478 mA in turn and read the scale at each. Torque Enable 0.
 3. The torque is the reading in kilograms × 9.81 × 0.019 m. The model gives 0.070 N·m at 155 mA, 0.100 N·m at 318 mA and 0.123 N·m (658 g) at 478 mA; the straight stall line would give a third of that at 155 mA.
 4. **Gate:** at most **375 g at 155 mA** (0.07 N·m) and at most **536 g at 318 mA** (0.10 N·m). If either reads more, the servo gives more torque per milliampere than the model: do not wear the glove; put the measured curve into `servo_torque_nm` and `servo_current_ma` in `cad/parameters.py`, regenerate `firmware/config.h` and reflash. If both read less, the caps may be raised to the measured current for 0.07 and 0.10 N·m by the same route, with the readings written into decisions F1.
-5. Torque Enable 0, Current Limit 155, Torque Enable 1, then ask for a Goal Current of 300 mA: the servo must refuse it (Wizard reports a Data Range Error).
+5. Torque Enable 0, Current Limit 155, Goal Current 0 (read it back as 0), Torque Enable 1, then ask for a Goal Current of 300 mA: the servo must refuse it (Wizard reports a Data Range Error).
 
 ### On the glove
 

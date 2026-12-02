@@ -62,6 +62,9 @@ class Controller {
   bool begin(uint32_t now_ms);
   // Handle one command line; write a reply without a newline. True if it was accepted.
   bool handle(const char *line, uint32_t now_ms, char *reply, size_t cap);
+  // Take one byte from the host. True when a line has ended and `reply` holds its answer. A line too long for the
+  // buffer is dropped whole, its end included: it is answered with an error and nothing in it is handled.
+  bool feed(char c, uint32_t now_ms, char *reply, size_t cap);
   // Call every CONTROL_PERIOD_MS: link timeout, read, limit, write.
   void tick(uint32_t now_ms);
 
@@ -91,6 +94,9 @@ class Controller {
   double want_ma_[NUM_JOINTS];              // T command
   double goal_[NUM_JOINTS], target_[NUM_JOINTS];  // P command and its slewed target
   int16_t measured_ma_[NUM_JOINTS];
+  char line_[512];
+  size_t line_len_ = 0;
+  bool overlong_ = false;
 };
 
 }  // namespace glove1
