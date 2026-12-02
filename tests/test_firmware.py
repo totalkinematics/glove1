@@ -102,7 +102,7 @@ def test_only_one_path_reaches_the_servos():
     calls = re.findall(r"write_currents\((\w+)\)", core)
     assert calls.count("out") == 1 and set(calls) == {"ZERO_MA", "out"} and "limit(j, want, angle_[j])" in core
     assert re.findall(r"\bwrite\([^()]*ADDR_GOAL_CURRENT[^()]*\)", core) == ["write(id, ADDR_GOAL_CURRENT, 0, 2)"]  # zeroes only
-    assert sketch.count("ADDR_GOAL_CURRENT") == 1 and "controller->feed(" in sketch
+    assert sketch.count("ADDR_GOAL_CURRENT") == 1 and "controller->pump(Serial," in sketch and "Serial.read" not in sketch
     assert "digitalRead(MODE_PIN)" in sketch and sketch.count("MODE_PIN") == 2  # read once, at boot
 
 

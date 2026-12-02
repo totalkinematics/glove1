@@ -48,6 +48,9 @@ const uint32_t MODE_CURRENT = 0;
 // 13-servo Sync Read plus Sync Write 10.03 ms on the wire, the whole tick; 5 (10 us) makes it 3.66 ms and still leaves
 // the controller's half-duplex port time to turn round. docs/calibration.md section 4 times the real read (Q read_us).
 const uint32_t RETURN_DELAY_2US = 5;
+// Bytes one pass of the sketch's loop() may take from USB. A host streaming bytes with no newline would otherwise keep
+// loop() reading and never reach tick(), so the link timeout could not release (Neon review 2026-12-02, M20).
+const int SERIAL_BYTES_PER_PASS = 256;
 const int32_t HOME_COUNTS = COUNTS_PER_REV / 2;  // horns are fitted at mid travel in the home jig
 
 class Bus {
@@ -73,6 +76,14 @@ class Controller {
   // Take one byte from the host. True when a line has ended and `reply` holds its answer. A line too long for the
   // buffer is dropped whole, its end included: it is answered with an error and nothing in it is handled.
   bool feed(char c, uint32_t now_ms, char *reply, size_t cap);
+  // Take bytes from `in` (anything with available() and read(), such as Serial) until a line ends or
+  // SERIAL_BYTES_PER_PASS have been taken. True when `reply` holds that line's answer. Call once per loop pass.
+  template <class Source>
+  bool pump(Source &in, uint32_t now_ms, char *reply, size_t cap) {
+    for (int n = 0; n < SERIAL_BYTES_PER_PASS && in.available() > 0; n++)
+      if (feed((char)in.read(), now_ms, reply, cap)) return true;
+    return false;
+  }
   // Call every CONTROL_PERIOD_MS: link timeout, read, limit, write.
   void tick(uint32_t now_ms);
 

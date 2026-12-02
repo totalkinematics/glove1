@@ -324,8 +324,34 @@ static void test_a_reset_lets_go_of_a_servo_that_missed_its_torque_off() {  // N
   }
 }
 
+struct Flood {  // a host that streams bytes and never sends a newline
+  long taken = 0;
+  int available() const { return 1; }
+  int read() {
+    taken++;
+    return 'x';
+  }
+};
+
+static void test_a_byte_flood_cannot_starve_the_tick() {  // Neon review 2026-12-02, M20
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E"));
+  char line[256];
+  r.all("T", 100.0, line);
+  CHECK(r.cmd(line));
+  Flood flood;
+  CHECK(!r.c.pump(flood, r.now, reply, sizeof reply));
+  CHECK(flood.taken == glove1::SERIAL_BYTES_PER_PASS);  // one pass takes a bounded number of bytes, then returns
+  for (int i = 0; i < RELEASE_TIME_MS / CONTROL_PERIOD_MS; i++) {  // so loop() still reaches tick() every pass
+    CHECK(!r.c.pump(flood, r.now, reply, sizeof reply));
+    r.run(CONTROL_PERIOD_MS);
+  }
+  CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));  // the flood is not a command
+}
+
 int main() {
   test_begin_configures_every_servo();
+  test_a_byte_flood_cannot_starve_the_tick();
   test_a_servo_that_does_not_confirm_blocks_enable();
   test_a_reset_lets_go_of_a_servo_that_missed_its_torque_off();
   test_torque_never_comes_on_before_a_zero_goal();

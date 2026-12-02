@@ -131,12 +131,9 @@ void setup() {
 
 void loop() {
   watchdog_feed();
-  while (Serial.available()) {
-    if (controller->feed((char)Serial.read(), millis(), reply, sizeof reply)) {
-      Serial.println(reply);
-      break;  // one line per pass: a host that writes faster than this reads cannot starve tick()
-    }
-  }
+  // At most one line and SERIAL_BYTES_PER_PASS bytes per pass: a host that writes faster than this reads, or streams
+  // bytes with no newline, cannot keep loop() from tick() and the link timeout.
+  if (controller->pump(Serial, millis(), reply, sizeof reply)) Serial.println(reply);
   const uint32_t now = millis();
   if ((int32_t)(now - next_tick_ms) >= 0) {
     next_tick_ms += CONTROL_PERIOD_MS;
