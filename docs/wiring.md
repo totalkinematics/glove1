@@ -3,7 +3,7 @@
 One power input, one USB link, one servo bus. Decisions E1 to E4 give the reasons.
 
 ```
-5 V 10 A supply --2.1 mm jack adapter--[7.5 A fuse]-- 16 AWG --> power hub (switch) --> 4 servo chains
+5 V 10 A supply --2.1 mm jack adapter--[7.5 A fuse]-- 16 AWG --> power hub (switch) --> 2 servo chains
                                                                      |
 PC <------------------ USB A to C ---------------- OpenRB-150 --X3P cable (data, ground)
 ```
@@ -22,23 +22,23 @@ Servo power must not pass through the controller: its ports carry 3 A, the bus d
 
 DYNAMIXEL protocol 2.0, TTL half duplex, 1 000 000 baud. Give each servo its id with DYNAMIXEL Wizard before it is fitted (they ship as id 1, 57 600 baud): set the id and the baud rate, nothing else. The controller sets the operating mode and the current limit itself at every boot.
 
-Four chains leave the hub, one per arm, each with the 180 mm cables that come with the servos. If the hub has fewer than five TTL sockets, run the ring finger's chain on from the end of the middle finger's (six servos, 0.9 A at the worn cap).
+The hub has three TTL sockets (the 3-pin J3 to J5; its three 4-pin sockets are RS-485 and stay empty). Socket 1 takes the controller's 100 mm cable. The thirteen servos hang on sockets 2 and 3 in two chains of the 180 mm cables that come with them, each chain starting at the servo nearest the cuff; a servo passes the bus on from its second connector. A socket's JST EH contact carries 3 A: the radial chain, seven servos, draws 2.35 A at the execution cap (1.2 A worn), with each servo's 17 mA standby. If the hub on the cuff does not reach a chain's first servo, about 65 mm behind the back row, use a longer 3-pin JST EH cable for that first hop.
 
 | Chain | Order from the hub | Joint | Id | Servo's place |
 |---|---|---|---|---|
-| Index | 1 | G01 index_abd | 1 | deck, over the index knuckle |
+| Radial (hub socket 2) | 1 | G03 index_pip | 3 | rack, back row, radial |
 | | 2 | G02 index_mcp | 2 | rack, front row, radial |
-| | 3 | G03 index_pip | 3 | rack, back row, radial |
-| Middle | 1 | G04 middle_abd | 4 | deck, over the middle knuckle |
+| | 3 | G01 index_abd | 1 | deck, over the index knuckle |
+| | 4 | G10 thumb_yaw | 10 | deck, radial edge (swing servo) |
+| | 5 | G11 thumb_shoulder | 11 | on the swing servo's carriage |
+| | 6 | G12 thumb_elbow | 12 | on the thumb arm's link 1 |
+| | 7 | G13 thumb_ip | 13 | on the thumb saddle |
+| Ulnar (hub socket 3) | 1 | G06 middle_pip | 6 | rack, back row, centre |
 | | 2 | G05 middle_mcp | 5 | rack, front row, centre |
-| | 3 | G06 middle_pip | 6 | rack, back row, centre |
-| Ring | 1 | G07 ring_abd | 7 | deck, over the ring knuckle |
-| | 2 | G08 ring_mcp | 8 | rack, front row, ulnar |
-| | 3 | G09 ring_pip | 9 | rack, back row, ulnar |
-| Thumb | 1 | G10 thumb_yaw | 10 | deck, radial edge (swing servo) |
-| | 2 | G11 thumb_shoulder | 11 | on the swing servo's carriage |
-| | 3 | G12 thumb_elbow | 12 | on the thumb arm's link 1 |
-| | 4 | G13 thumb_ip | 13 | on the thumb saddle |
+| | 3 | G04 middle_abd | 4 | deck, over the middle knuckle |
+| | 4 | G07 ring_abd | 7 | deck, over the ring knuckle |
+| | 5 | G08 ring_mcp | 8 | rack, front row, ulnar |
+| | 6 | G09 ring_pip | 9 | rack, back row, ulnar |
 
 Leave a loop of cable at each moving joint of the thumb arm and tie the cables to the links.
 
@@ -47,7 +47,7 @@ Leave a loop of cable at each moving joint of the thumb arm and tie the cables t
 | Pin | Use |
 |---|---|
 | USB-C | The one link to the PC |
-| DYNAMIXEL port | To the hub: data and ground |
+| DYNAMIXEL port | To the hub's TTL socket 1: data and ground |
 | D2 | Mode jumper: open is worn mode; a jumper wire to GND is execution mode. Read once at boot. |
 | LED | On while torque is enabled |
 

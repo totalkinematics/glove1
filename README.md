@@ -81,7 +81,6 @@ Needs hardware:
 Needs a vendor:
 - XL330-M077-T, OpenRB-150 and the power hub were sold out at ROBOTIS US on 2026-11-21 (servo lead time: end of November).
 - Amazon refused automated reads that day: 17 BOM lines are estimates until read in a browser.
-- The hub's count of TTL sockets (`docs/wiring.md`).
 
 Known limits of this design:
 - hand1 has no load sensor, so force feedback from it shows lag, not contact (decisions A3).

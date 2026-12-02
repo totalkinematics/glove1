@@ -89,6 +89,8 @@ FUSE_A = 7.5  # ATC blade fuse, worn mode; 10 A in execution mode
 DXL_BAUD = 1_000_000
 USB_BAUD = 115200  # USB CDC ignores it; kept for serial adapters
 MODE_PIN = 2  # OpenRB-150 D2: open (pulled up) = worn, jumper to GND = execution
+HUB_TTL_SOCKETS = 3  # U2D2 Power Hub Board, J3 to J5 (e-manual layout); one is the controller's
+JST_EH_A = 3.0  # per contact: the hub's sockets and the servos' connectors
 FIRMWARE_NAME, FIRMWARE_VERSION = "glove1", "0.1.0"
 ZERO_TRIM_LIMIT_DEG = 50.0  # largest home offset from mid travel: a horn's four holes put a part within 45 deg
 

@@ -80,6 +80,18 @@ def test_wiring_lists_every_joint_with_its_id_and_every_command():
     assert f"index_abd={P.JOINTS[0].lo:.2f}:{P.JOINTS[0].hi:.2f}" in w
 
 
+def test_each_hub_socket_carries_less_than_its_contact_rating():
+    """Decisions E2: the hub's TTL sockets take the controller and the servo chains of docs/wiring.md, and no
+    chain draws more than a JST EH contact carries at the execution cap."""
+    chains: list[int] = []
+    for head in re.findall(r"^\|\s*([^|]*?)\s*\|\s*\d+\s*\|\s*G\d\d ", DOCS["wiring"], re.M):
+        chains += [0] if head else []
+        chains[-1] += 1
+    assert sum(chains) == len(P.JOINTS) and len(chains) + 1 <= P.HUB_TTL_SOCKETS
+    assert max(chains) * (P.EXEC_CURRENT_CAP_MA + P.SERVO_STANDBY_MA) / 1000 <= P.JST_EH_A
+    assert f"{max(chains) * (P.EXEC_CURRENT_CAP_MA + P.SERVO_STANDBY_MA) / 1000:.2f} A at the execution cap" in DOCS["wiring"]
+
+
 def test_assembly_and_calibration_dimensions_match_the_kinematics():
     a = DOCS["assembly"]
     for f in P.FINGERS:
