@@ -20,10 +20,11 @@ Choose `--size M` or `--size L`: the hand model that turns servo angles into the
 ## 3. Fit check (each wearer, joints released)
 
 1. Hub switched on, so that the servos can report their angles, and the joints released: `info` never enables torque, so every joint is free. Wear the glove. Run `uv run python -m app.main info --home home.json --size M --port PORT`: it prints the wearer's 13 joint angles as the glove reads them, or says that the servo bus does not answer. Run it at each pose below.
-2. Flat hand, fingers together: every finger's abduction, MCP and PIP should read within 5 deg of zero.
-3. Fist: MCP near 90 deg and PIP near 100 deg.
-4. If a finger reads wrong at both poses, its cap is misplaced: it belongs 5 mm past the PIP crease. If all fingers read wrong the same way, the deck has slid: the abduction servos belong over the knuckles.
-5. Open and close slowly through the whole range and watch each arm. Nothing may touch a finger except its cap (safety S3).
+2. Close each finger slowly from flat, then spread it: its MCP and PIP readings must rise as it closes, and its abduction must rise as it moves towards the thumb. A reading that moves the other way means that servo counts against its sign in `cad/parameters.py` (four of the thirteen count down, decisions F5): check that its horn faces the way `cad/assembly.py` draws it before going on.
+3. Flat hand, fingers together: every finger's abduction, MCP and PIP should read within 5 deg of zero.
+4. Fist: MCP near 90 deg and PIP near 100 deg.
+5. If a finger reads wrong at both poses, its cap is misplaced: it belongs 5 mm past the PIP crease. If all fingers read wrong the same way, the deck has slid: the abduction servos belong over the knuckles.
+6. Open and close slowly through the whole range and watch each arm. Nothing may touch a finger except its cap (safety S3).
 
 ## 4. Safety checks (before the first powered wear, and after any firmware change)
 

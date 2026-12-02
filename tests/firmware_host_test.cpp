@@ -131,8 +131,10 @@ static void test_servo_power_may_come_up_after_the_controller() {  // review 202
   CHECK(r.cmd("Q") && strstr(reply, "bus=ok"));
   CHECK(r.cmd("X"));
   r.bus.servo[6] = FakeServo();  // a servo swapped in while the controller ran: position mode, limit 1750
+  r.bus.servo[7].drive = 9;      // one set up elsewhere: reverse, and torque on by a goal write
   CHECK(r.cmd("E"));
   CHECK(r.bus.servo[6].mode == glove1::MODE_CURRENT && r.bus.servo[6].current_limit == WORN_CURRENT_CAP_MA);
+  CHECK(r.bus.servo[7].drive == 0);
 }
 
 static void test_torque_cap(bool execution) {
@@ -228,7 +230,10 @@ static void test_servos_stop_alone_if_the_controller_dies() {
   r.all("T", 200.0, line);
   CHECK(r.cmd(line));
   r.run(30);
-  for (auto &s : r.bus.servo) CHECK(s.watchdog * 20 == SERVO_BUS_WATCHDOG_MS && s.driving() && s.goal == WORN_CURRENT_CAP_MA);
+  for (int j = 0; j < NUM_JOINTS; j++) {
+    const FakeServo &s = r.bus.servo[j];
+    CHECK(s.watchdog * 20 == SERVO_BUS_WATCHDOG_MS && s.driving() && s.goal == JOINTS[j].sign * WORN_CURRENT_CAP_MA);
+  }
   r.bus.advance(SERVO_BUS_WATCHDOG_MS + CONTROL_PERIOD_MS);  // no ticks: the controller has hung or lost power
   for (auto &s : r.bus.servo) CHECK(!s.driving());
 }
@@ -248,7 +253,7 @@ static void test_position_goals_are_clamped_slewed_and_capped() {
   }
   for (int j = 0; j < NUM_JOINTS; j++) {  // the target stops at the joint's limit; the PD output stops at the cap
     const int pd = (int)(POSITION_KP_MA_PER_DEG * JOINTS[j].hi + 0.5);
-    CHECK(r.bus.servo[j].goal == (pd < WORN_CURRENT_CAP_MA ? pd : WORN_CURRENT_CAP_MA));
+    CHECK(r.bus.servo[j].goal == JOINTS[j].sign * (pd < WORN_CURRENT_CAP_MA ? pd : WORN_CURRENT_CAP_MA));
   }
   CHECK(r.bus.max_goal == WORN_CURRENT_CAP_MA);
 }

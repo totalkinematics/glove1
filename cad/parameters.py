@@ -237,10 +237,14 @@ class Joint:
 
 
 def _finger(n0: int, f: str, abd: tuple, mcp: tuple, pip: tuple) -> list[Joint]:
+    # An XL330 counts up anticlockwise seen facing its horn (Drive Mode 0). Crank angles run from +Z towards +Y,
+    # a turn about -X, so a rack servo whose horn faces +X counts against them. tests/test_cad.py derives every
+    # sign from the posed assembly.
+    b, c = (-(RACK.get(f"{f}_{row}") or RACK[f])[1] for row in "BC")
     return [
         Joint(f"G{n0:02d}", f"{f}_abd", n0, *abd, 1),
-        Joint(f"G{n0 + 1:02d}", f"{f}_mcp", n0 + 1, *mcp, 1),
-        Joint(f"G{n0 + 2:02d}", f"{f}_pip", n0 + 2, *pip, 1),
+        Joint(f"G{n0 + 1:02d}", f"{f}_mcp", n0 + 1, *mcp, b),
+        Joint(f"G{n0 + 2:02d}", f"{f}_pip", n0 + 2, *pip, c),
     ]
 
 
@@ -254,7 +258,7 @@ JOINTS: list[Joint] = [
     Joint("G10", "thumb_yaw", 10, -29.0, 17.0, 1),
     Joint("G11", "thumb_shoulder", 11, -31.0, 30.0, 1),
     Joint("G12", "thumb_elbow", 12, -20.0, 67.0, 1),
-    Joint("G13", "thumb_ip", 13, -13.0, 73.0, 1),
+    Joint("G13", "thumb_ip", 13, -13.0, 73.0, -1),  # its crank turns against the IP joint (cad/assembly.py)
 ]
 JOINT_NAMES = tuple(j.name for j in JOINTS)
 

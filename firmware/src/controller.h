@@ -32,6 +32,7 @@ namespace glove1 {
 
 // XL330 control table (ROBOTIS e-manual).
 enum : uint16_t {
+  ADDR_DRIVE_MODE = 10,
   ADDR_OPERATING_MODE = 11,
   ADDR_CURRENT_LIMIT = 38,
   ADDR_TORQUE_ENABLE = 64,

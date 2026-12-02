@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import trimesh
 
+from cad import assembly as A
 from cad import build_all
 from cad import kinematics as K
 from cad import parameters as P
@@ -148,6 +149,34 @@ def test_worn_torque_cap_keeps_saddle_force_far_below_the_iso_limit(worst_force_
     assert worn / P.SADDLE_PAD_AREA_CM2 <= 0.10 * P.ISO_BACK_OF_HAND_PRESSURE_N_CM2
     # with the firmware bypassed and every servo stalled the force still stays under the limit
     assert worst_force_per_torque * P.SERVO_STALL_TORQUE_NM < 0.30 * P.ISO_FINGER_FORCE_N
+
+
+# The servo behind each joint and the body it turns (cad/assembly.py names).
+DRIVES = {
+    **{f"{f}_abd": (f"servo_{f}_abd", f"{f}_carriage") for f in P.FINGERS},
+    **{f"{f}_{k}": (f"servo_{f}_{k}", f"{f}_crank_{row}") for f in P.FINGERS for k, row in (("mcp", "B"), ("pip", "C"))},
+    "thumb_yaw": ("servo_thumb_yaw", "thumb_carriage"), "thumb_shoulder": ("servo_thumb_shoulder", "thumb_link1"),
+    "thumb_elbow": ("servo_thumb_elbow", "thumb_link2"), "thumb_ip": ("servo_thumb_ip", "thumb_ip_crank"),
+}  # fmt: skip
+
+
+def test_joint_signs_follow_from_how_each_servo_is_mounted():
+    """Decisions F5: an XL330 counts up anticlockwise seen facing its horn, which is about +Z of its frame in
+    cad/assembly.py. Turn each servo alone a little, through the hand, and see which way its body turns."""
+    servos = {i.name: i for i in A.instances("M")}
+    jac = K.jacobian(P.HANDS["M"], K.HAND_HOME)
+    for n, joint in enumerate(P.JOINTS):
+        dq = np.linalg.solve(jac, np.eye(len(P.JOINTS))[n])  # the hand motion that turns this servo alone by 1 deg
+        q = {name: K.HAND_HOME[name] + 0.5 * dq[k] for k, name in enumerate(K.HAND_NAMES)}
+        servo, body = DRIVES[joint.name]
+        turned = []
+        for pose in (K.HAND_HOME, q):
+            frames = A.link_frames("M", pose)
+            mount = frames[servos[servo].link] @ servos[servo].local
+            turned.append((np.linalg.inv(mount) @ frames[body])[:3, :3])
+        r = turned[1] @ turned[0].T  # the body's turn, in the servo's frame
+        about_horn = r[1, 0] - r[0, 1]  # 2 sin(angle) about the servo's +Z
+        assert abs(about_horn) > 1e-3 and np.sign(about_horn) == joint.sign, joint.name
 
 
 def test_current_caps_follow_from_the_torque_caps():
