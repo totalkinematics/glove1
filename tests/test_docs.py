@@ -124,6 +124,15 @@ def test_assembly_and_calibration_dimensions_match_the_kinematics():
         assert nominal in a
 
 
+def test_the_readme_states_the_mass_on_the_hand():
+    """The servos and the medium hand's hand-borne prints from the manifest, plus about 80 g of cables, rods,
+    screws, foam and straps (an estimate until weighed)."""
+    rows = [line.split(",") for line in (ROOT / "stl" / "manifest.csv").read_text().splitlines()[1:]]
+    prints = sum(int(r[2]) * float(r[9]) for r in rows if r[4] == "both" and not r[0].endswith("_L"))
+    grams = len(P.JOINTS) * P.XL330.mass_g + prints + 80
+    assert f"About {round(grams, -1):.0f} g sits on the back of the hand" in README and f"prints {prints:.0f} g" in README
+
+
 def test_decisions_state_the_design_numbers():
     d = DOCS["decisions"]
     for value in (f"{P.LINK1:.0f} mm", f"{P.LINK2:.0f} mm", f"{P.THUMB_LINK1:.0f} mm", f"{P.THUMB_LINK2:.0f} mm",
