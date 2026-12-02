@@ -189,8 +189,10 @@ class SimController:
     def begin(self, now_ms: int) -> bool:
         self.last_cmd_ms = self.last_tick_ms = now_ms
         self.enabled, self.fault = False, False
-        for j in P.JOINTS:
-            if not self.configure(j.dxl_id):
+        self.bus.write_currents([0] * N)  # a reset under a live hub: every goal to zero first
+        for j, joint in enumerate(P.JOINTS):
+            self.off[j] = not self.configure(joint.dxl_id)  # retried by tick(), which polls nobody meanwhile
+            if self.off[j]:
                 self.fault = True
         self.reason = "fault" if self.fault else "boot"
         self.tick(now_ms)

@@ -111,12 +111,18 @@ bool Controller::configure(uint8_t id) {
   return ok && drive == 0 && mode == MODE_CURRENT && limit == (uint32_t)cap_ma_ && goal == 0;
 }
 
+// After a reset the hub may still be on, with servos enabled and holding their last goal. Every goal goes to zero in
+// one frame first, and a servo whose configure() fails stays marked off, as after a release: tick() asks it for
+// torque-off again and polls nobody until it confirms, so a servo that cannot hear is stopped by its own bus watchdog.
 bool Controller::begin(uint32_t now_ms) {
   last_cmd_ms_ = last_tick_ms_ = now_ms;
   enabled_ = false;
   fault_ = false;
-  for (int j = 0; j < NUM_JOINTS; j++)
-    if (!configure(JOINTS[j].id)) fault_ = true;
+  bus_.write_currents(ZERO_MA);
+  for (int j = 0; j < NUM_JOINTS; j++) {
+    off_[j] = !configure(JOINTS[j].id);
+    if (off_[j]) fault_ = true;
+  }
   reason_ = fault_ ? "fault" : "boot";
   tick(now_ms);  // read the angles once, so the first state line is a reading
   return !fault_;

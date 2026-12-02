@@ -57,8 +57,8 @@ class Bus {
 class Controller {
  public:
   Controller(Bus &bus, bool execution_mode);
-  // configure() every servo. False, with a fault that refuses E until a later E configures them all, if any
-  // servo does not confirm.
+  // Zero every goal in one frame, then configure() every servo. False, with a fault that refuses E until a later E
+  // configures them all, if any servo does not confirm; that servo's torque-off is retried every tick, as after X.
   bool begin(uint32_t now_ms);
   // Handle one command line; write a reply without a newline. True if it was accepted.
   bool handle(const char *line, uint32_t now_ms, char *reply, size_t cap);

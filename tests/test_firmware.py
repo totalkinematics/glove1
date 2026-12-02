@@ -71,7 +71,8 @@ def test_only_one_path_reaches_the_servos():
     goal current in exactly one place, after limit(). Every other goal it writes is zero."""
     core = (FW / "src" / "controller.cpp").read_text()
     sketch = (FW / "firmware.ino").read_text()
-    assert re.findall(r"write_currents\((\w+)\)", core) == ["ZERO_MA", "out"] and "limit(j, want, angle_[j])" in core
+    calls = re.findall(r"write_currents\((\w+)\)", core)
+    assert calls.count("out") == 1 and set(calls) == {"ZERO_MA", "out"} and "limit(j, want, angle_[j])" in core
     assert re.findall(r"\bwrite\([^()]*ADDR_GOAL_CURRENT[^()]*\)", core) == ["write(id, ADDR_GOAL_CURRENT, 0, 2)"]  # zeroes only
     assert sketch.count("ADDR_GOAL_CURRENT") == 1 and "controller->feed(" in sketch
     assert "digitalRead(MODE_PIN)" in sketch and sketch.count("MODE_PIN") == 2  # read once, at boot

@@ -292,9 +292,40 @@ static void test_home_capture_and_parsing() {
   CHECK(r.cmd("L") && strstr(reply, "index_abd=-16.00:19.00"));
 }
 
+static void test_a_reset_lets_go_of_a_servo_that_missed_its_torque_off() {  // Neon review 2026-12-02, C2
+  // The controller resets (brownout, its own watchdog, USB) while the hub stays on: every servo is still enabled
+  // and holding its last goal. One misses begin()'s torque-off: once, or for good with the zero frame lost too.
+  const int losts[] = {1, 100000};
+  for (int lost : losts) {
+    Rig r;
+    for (auto &s : r.bus.servo) {
+      s.mode = glove1::MODE_CURRENT;
+      s.current_limit = WORN_CURRENT_CAP_MA;
+      s.torque = 1;
+      s.watchdog = SERVO_BUS_WATCHDOG_MS / 20;
+      s.goal = 100;
+    }
+    r.bus.deaf = 5;
+    r.bus.deaf_writes = lost;
+    if (lost > 1) r.bus.fail_frames = 1;
+    CHECK(!r.c.begin(r.now) && r.c.fault());
+    if (lost == 1) {
+      CHECK(r.bus.servo[5].goal == 0);  // the zero frame reached the servo that missed its own writes
+      CHECK(r.torque_on() == 0);        // and begin's tick asked it again
+      CHECK(r.cmd("E") && r.c.enabled());
+    } else {
+      CHECK(r.bus.servo[5].goal == 100);
+      r.run(SERVO_BUS_WATCHDOG_MS + CONTROL_PERIOD_MS);  // nobody is polled, so its own watchdog stops it
+      CHECK(!r.bus.servo[5].driving());
+      CHECK(r.cmd("Q") && strstr(reply, "bus=down"));
+    }
+  }
+}
+
 int main() {
   test_begin_configures_every_servo();
   test_a_servo_that_does_not_confirm_blocks_enable();
+  test_a_reset_lets_go_of_a_servo_that_missed_its_torque_off();
   test_torque_never_comes_on_before_a_zero_goal();
   test_a_lost_torque_off_is_retried_until_it_lands();
   test_a_servo_deaf_to_its_release_stops_by_its_own_watchdog();
