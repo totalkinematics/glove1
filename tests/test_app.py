@@ -223,6 +223,28 @@ def test_teleop_feeds_a_simulated_hand1_obstacle_back_to_the_same_joint_under_th
     assert operator["index_mcp"] < free - 1.0
 
 
+def test_worn_workflows_refuse_an_execution_mode_glove():  # Neon review 2026-12-02, C3
+    """The D2 jumper left on after a bench run doubles the cap. Teleop is worn: it must refuse, before any torque."""
+    rig = Rig(closing_hand, execution_mode=True)
+    with pytest.raises(GloveError, match="execution"):
+        rig.glove.check()
+    rig.glove.check(allow_execution=True)  # a bench run with nothing in the glove asks for it by name
+    bridge = Bridge(rig.glove, Hand1(SimHand1(rig.ms)))
+    with pytest.raises(GloveError, match="execution"):
+        bridge.start()
+    assert rig.torque_on() == 0 and not rig.sim.controller.enabled
+
+    class Still:
+        def act(self, observation):
+            return [0.0] * N
+
+    with pytest.raises(GloveError, match="execution"):
+        Runner(rig.glove, Still(), clock=rig.clock, sleep=lambda s: rig.sleep(max(s, 0.001))).run(0.1)
+    assert rig.torque_on() == 0
+    with pytest.raises(SystemExit):  # the command line will not even ask for it on teleop
+        cli.main(["teleop", "--sim", "--execution", "--seconds", "0.1"])
+
+
 # --- Policy runner -------------------------------------------------------------------------------------
 def test_policy_runner_replays_a_recording_and_releases_at_the_end(tmp_path):
     source = Rig(closing_hand)
@@ -231,7 +253,7 @@ def test_policy_runner_replays_a_recording_and_releases_at_the_end(tmp_path):
     episode = recorder.save(tmp_path / "demo.npz")
 
     rig = Rig(None, execution_mode=True)  # nothing in the glove: the servos move it
-    runner = Runner(rig.glove, ReplayPolicy(episode), clock=rig.clock, sleep=lambda s: rig.sleep(max(s, 0.001)))
+    runner = Runner(rig.glove, ReplayPolicy(episode), clock=rig.clock, sleep=lambda s: rig.sleep(max(s, 0.001)), allow_execution=True)
     states = runner.run(3.0)
     want = K.servo_angles(P.HANDS["M"], closing_hand(2.5))
     assert max(abs(states[-1].named()[n] - want[n]) for n in P.JOINT_NAMES) < 2.0  # it ends where the demonstration did
@@ -246,7 +268,7 @@ def test_policy_runner_rejects_a_bad_action_and_still_releases():
 
     rig = Rig(None, execution_mode=True)
     with pytest.raises(ValueError):
-        Runner(rig.glove, Broken(), clock=rig.clock, sleep=lambda s: rig.sleep(max(s, 0.001))).run(1.0)
+        Runner(rig.glove, Broken(), clock=rig.clock, sleep=lambda s: rig.sleep(max(s, 0.001)), allow_execution=True).run(1.0)
     assert rig.torque_on() == 0
 
 
@@ -260,7 +282,7 @@ def test_command_line_runs_every_mode_in_simulation(tmp_path, capsys):
     assert cli.main(["info", "--sim", "--home", str(home)]) == 0
     assert cli.main(["record", str(out), "--sim", "--seconds", "0.5"]) == 0 and out.exists()
     assert cli.main(["teleop", "--sim", "--seconds", "0.3"]) == 0
-    assert cli.main(["run", str(out), "--sim", "--seconds", "0.5"]) == 0
+    assert cli.main(["run", str(out), "--sim", "--execution", "--seconds", "0.5"]) == 0
     assert cli.main(["hold", "index_pip=5000", "--sim", "--seconds", "0.2"]) == 0
     text = capsys.readouterr().out
     assert f"index_pip: {P.WORN_CURRENT_CAP_MA} mA measured" in text and "'bus': 'ok'" in text

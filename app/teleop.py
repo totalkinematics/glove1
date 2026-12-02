@@ -118,7 +118,7 @@ class Bridge:
         self.cap_ma = float(P.WORN_CURRENT_CAP_MA)
 
     def start(self) -> None:
-        self.glove.check()
+        self.glove.check()  # teleop is worn: an execution-mode controller (D2 jumper left on) is refused here
         self.cap_ma = float(self.glove.query()["cap_ma"])
         state = self.glove.enable()
         self.hand1.command(to_hand1(K.hand_angles(self.hand, state.named())))  # E sends hand1 to its last pose: make that this one

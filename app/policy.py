@@ -42,8 +42,11 @@ def load_policy(spec: str):
 
 class Runner:
     def __init__(self, glove: GloveClient, policy, camera=None, tracker=None, size: str = "M", hz: float = 50.0,
-                 clock: Callable[[], int] = time.monotonic_ns, sleep: Callable[[float], None] = time.sleep) -> None:  # fmt: skip
+                 clock: Callable[[], int] = time.monotonic_ns, sleep: Callable[[float], None] = time.sleep,
+                 allow_execution: bool = False) -> None:  # fmt: skip
+        """allow_execution: accept a controller in execution mode, for a bench run with nothing in the glove."""
         self.glove, self.policy, self.camera, self.tracker = glove, policy, camera, tracker
+        self.allow_execution = allow_execution
         self.hand, self.period_ns, self.clock, self.sleep = P.HANDS[size], 1e9 / hz, clock, sleep
 
     def observe(self, state: State, t: float) -> dict:
@@ -57,7 +60,7 @@ class Runner:
 
     def run(self, seconds: float) -> list[State]:
         """Run the policy for `seconds`, then release the joints. Returns the states seen."""
-        self.glove.check()
+        self.glove.check(allow_execution=self.allow_execution)
         state, states = self.glove.enable(), []
         start = self.clock()
         try:

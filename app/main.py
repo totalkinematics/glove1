@@ -4,8 +4,11 @@
   uv run python -m app.main home     --home FILE [--arm ARM] [--sim | --port PORT]     (docs/calibration.md)
   uv run python -m app.main record   OUT.npz --seconds 10 [--sim | --port PORT] [--camera] [--tracker]
   uv run python -m app.main teleop   --hand1-port PORT [--sim | --port PORT] [--gain 1.0] [--seconds 60]
-  uv run python -m app.main run      POLICY --seconds 10 [--sim | --port PORT]
-  uv run python -m app.main hold     JOINT=mA --seconds 10 [--sim | --port PORT]   (docs/calibration.md section 4)
+  uv run python -m app.main run      POLICY --seconds 10 [--execution] [--sim | --port PORT]
+  uv run python -m app.main hold     JOINT=mA --seconds 10 [--execution] [--sim | --port PORT]   (docs/calibration.md section 4)
+
+--execution lets run and hold use a controller with the D2 jumper fitted (318 mA cap), on the bench with nothing in
+the glove. Without it they refuse one, and teleop always does: the glove is never worn in execution mode.
 
 --sim runs everything against the simulated glove (and, for teleop, a simulated hand1), with no hardware.
 --size picks the hand model (M or L) used to turn servo angles into the operator's joint angles.
@@ -50,14 +53,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gain", type=float, default=1.0, help="teleop: operator N.m per hand1 N.m")
     ap.add_argument("--camera", action="store_true", help="record the RealSense wrist camera")
     ap.add_argument("--tracker", action="store_true", help="record the VIVE wrist tracker")
+    ap.add_argument("--execution", action="store_true",
+                    help="run, hold: accept a controller in execution mode (D2 jumper; bench only, nothing in the glove)")  # fmt: skip
     args = ap.parse_args(argv)
     if not args.sim and not args.port:
         ap.error("give --port for the controller, or --sim")
-    worn = args.command != "run"  # a policy runs with nothing in the glove
-    link = SimLink(SimGlove(demo_operator if worn else None, args.size, execution_mode=not worn)) if args.sim else SerialLink(args.port)
+    if args.execution and args.command not in ("run", "hold"):
+        ap.error("--execution is for run and hold on the bench: the glove is never worn in execution mode (safety S1)")
+    torque = args.command in ("teleop", "run", "hold")
+    operator = None if args.command == "run" else demo_operator  # a policy runs with nothing in the glove
+    link = SimLink(SimGlove(operator, args.size, execution_mode=args.execution)) if args.sim else SerialLink(args.port)
     glove = GloveClient(link)
     print(glove.version())
-    glove.check()
+    glove.check(allow_execution=args.execution or not torque)  # info, home and record never enable torque
     try:
         if args.command == "home":
             if not args.home:
@@ -120,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "run":
             if not args.target:
                 ap.error("run needs a policy")
-            states = Runner(glove, load_policy(args.target), size=args.size).run(args.seconds)
+            states = Runner(glove, load_policy(args.target), size=args.size, allow_execution=args.execution).run(args.seconds)
             print(f"{len(states)} steps; final servo angles {[round(a, 1) for a in states[-1].angles]}")
     finally:
         link.close()

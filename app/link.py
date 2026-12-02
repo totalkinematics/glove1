@@ -132,12 +132,16 @@ class GloveClient:
             out[name] = tuple(float(v) for v in span.split(":"))
         return out
 
-    def check(self) -> None:
-        """Refuse to run against a controller whose joint table or cap differs from this checkout's."""
+    def check(self, allow_execution: bool = False) -> None:
+        """Refuse to run against a controller whose joint table or cap differs from this checkout's, and, unless
+        allow_execution, one in execution mode: its cap is for the bench with nothing in the glove (safety S1)."""
         want = {j.name: (j.lo, j.hi) for j in P.JOINTS}
         if self.limits() != want:
             raise GloveError("the controller's joint limits differ from cad/parameters.py: reflash it")
         mode = self.query()
+        if mode["mode"] != "worn" and not (allow_execution and mode["mode"] == "execution"):
+            raise GloveError(f"the controller is in {mode['mode']} mode (cap {mode['cap_ma']} mA), not worn: take the "
+                             "jumper off D2 and reset it; only a bench run with nothing in the glove asks for execution mode")  # fmt: skip
         cap = P.EXEC_CURRENT_CAP_MA if mode["mode"] == "execution" else P.WORN_CURRENT_CAP_MA
         if int(mode["cap_ma"]) != cap:
             raise GloveError(f"the controller's cap {mode['cap_ma']} mA is not this checkout's {cap} mA")
