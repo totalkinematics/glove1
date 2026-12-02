@@ -102,6 +102,8 @@ def test_assembly_and_calibration_dimensions_match_the_kinematics():
     thumb = K.hand_balls(P.HANDS["M"], K.HAND_HOME)["thumb"]
     c = DOCS["calibration"]
     assert f"{thumb[0]:.1f} mm radial" in c and f"{P.SERVO_Y - thumb[1]:.1f} mm below" in c and f"{P.PLATE_Z[1] - thumb[2]:.1f} mm behind" in c
+    for size, hand in P.HANDS.items():  # the fit check names the model's proximal phalanges
+        assert f"{size}: " + ", ".join(f"{f} {hand.lengths[f][0]:.0f}" for f in P.FINGERS) + " mm" in c
     assert f"{P.ZERO_TRIM_LIMIT_DEG:.0f} deg" in c and f"{P.ZERO_TRIM_LIMIT_DEG:.0f} deg" in a
     for f in ("index", "middle"):  # how far each crank leans off upright at home, so it can be fitted there
         assert f"{K.RODS[f, 'B'].home - 90:.1f} deg" in a and f"{90 - K.RODS[f, 'C'].home:.1f} deg" in a

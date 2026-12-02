@@ -86,5 +86,6 @@ Known limits of this design:
 - hand1 has no load sensor, so force feedback from it shows lag, not contact (decisions A3).
 - The thumb cannot lie flat in the plane of the palm (opposition below 15 deg), and the hand cannot close the thumb under the fingers.
 - The deck with its cover stands about 60 mm above the back of the hand.
+- The PIP reading is poorly conditioned towards a fist, where the cap's ball leads the PIP axis by only 20 deg (decisions M7): 1 mm of cap slip, foam or hand-model error is about 2.4 deg of PIP with the finger straight and about 10 deg at PIP 100. A hand between the two models (index proximal phalanx 45 mm) reads PIP about 20 deg wrong in a fist with either, and a medium hand read with the large model about 30 deg wrong; MCP and abduction stay within a few degrees, and so does PIP with the hand open. Recordings, and hand1's goals in teleoperation, carry that error whenever the hand closes. Moving the ball's lead from 120 to 140 or 150 deg halves it, but breaks the clash checks, so the arms need reworking first: an open decision.
 - The hand models are typical dimensions, not measurements; a left glove is the mirror image and has not been generated.
 - There is no printed gauge for the home pose yet (`docs/calibration.md`).
