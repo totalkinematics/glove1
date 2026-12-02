@@ -14,6 +14,7 @@ joints the glove drives, so with the real hand1 the load, and the feedback, are 
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 
 from app.link import GloveClient, State
@@ -49,13 +50,20 @@ class Hand1:
         self._ok("P " + " ".join(f"{goals[n]:.2f}" for n in HAND1_NAMES))
 
     def loads(self) -> dict[str, float]:
-        targets, estimates = self._ok("Q").split("|")
-        head = targets.split()
-        if head[1] != "1":  # hand1 stopped itself (timeout, host, boot): stop, rather than drive a limp hand
+        reply = self._ok("Q")
+        halves = reply.split("|")
+        head = halves[0].split()
+        if len(head) >= 3 and head[1] != "1":  # hand1 stopped itself (timeout, host, rail, board): stop, not drive a limp hand
             raise RuntimeError(f"hand1 is not enabled: {head[2]}")
-        target = [float(v) for v in head[4:]]
-        estimate = [float(v) for v in estimates.split()]
-        return {n: self.STIFFNESS_NM_PER_DEG * (t - e) for n, t, e in zip(HAND1_NAMES, target, estimate)}
+        try:  # a reply cut short by a timeout, or carrying nan, is not a load on fewer joints
+            target = [float(v) for v in head[4:]]
+            estimate = [float(v) for v in halves[1].split()] if len(halves) == 2 else []
+        except ValueError:
+            target = estimate = []
+        n = len(HAND1_NAMES)
+        if len(target) != n or len(estimate) != n or not all(math.isfinite(v) for v in target + estimate):
+            raise RuntimeError(f"hand1 Q: malformed reply {reply[:60]!r}")
+        return {name: self.STIFFNESS_NM_PER_DEG * (t - e) for name, t, e in zip(HAND1_NAMES, target, estimate)}
 
 
 class SimHand1:

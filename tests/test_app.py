@@ -227,6 +227,30 @@ def test_bridge_stop_lets_go_of_the_worn_glove_before_it_waits_on_hand1():  # Ne
     assert glove_on_at_hand1_stop == [0] and rig.torque_on() == 0
 
 
+def test_hand1_replies_that_are_short_or_malformed_stop_the_bridge():  # Neon review 2026-12-02, cross-repo
+    """A Q reply cut short by a timeout, or carrying nan, must not become a load on fewer joints."""
+    n = len(HAND1_NAMES)
+    good = "Q 1 none 0 " + " ".join(["1.00"] * n) + " | " + " ".join(["1.00"] * n)
+    bad = [
+        "Q 1 none 0 " + " ".join(["1.00"] * n) + " | " + " ".join(["1.00"] * (n - 3)),  # estimate cut short
+        "Q 1 none 0 " + " ".join(["1.00"] * (n - 1)) + " | " + " ".join(["1.00"] * n),  # target short
+        "Q 1 none 0 " + " ".join(["1.00"] * n),  # no estimate half
+        "Q 1 none 0 " + " ".join(["nan"] * n) + " | " + " ".join(["1.00"] * n),
+    ]
+
+    class Canned:
+        def __init__(self, reply):
+            self.reply = reply
+
+        def request(self, line):
+            return self.reply
+
+    assert Hand1(Canned(good)).loads() == dict.fromkeys(HAND1_NAMES, 0.0)
+    for reply in bad:
+        with pytest.raises(RuntimeError, match="hand1 Q"):
+            Hand1(Canned(reply)).loads()
+
+
 def test_teleop_feeds_a_simulated_hand1_obstacle_back_to_the_same_joint_under_the_cap():
     rig, hand1, history = teleop({"index_mcp_flex": 30.0})  # an object stops hand1's index MCP at 30 deg
     state, goals, torque = history[-1]
