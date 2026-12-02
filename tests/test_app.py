@@ -208,6 +208,56 @@ def test_recorder_puts_joints_camera_and_tracker_on_one_clock(tmp_path):
     assert rig.torque_on() == 0  # recording never switches a joint on
 
 
+def test_recorder_sleeps_between_joint_samples_when_there_is_no_camera_or_tracker():  # Neon review 2026-12-02, M22 group
+    """The default recording is joints alone: the loop must sleep until the next joint sample, not spin at zero."""
+    rig = Rig(closing_hand)
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        if len(sleeps) > 1000:
+            raise RuntimeError("the recorder is spinning")
+        rig.sleep(s)
+
+    recorder = Recorder(rig.glove, clock=rig.clock, sleep=sleep)
+    recorder.record(0.5)
+    assert len(recorder.joint) == pytest.approx(0.5 * JOINT_HZ, abs=2)
+    assert sum(1 for s in sleeps if s <= 0.0) <= 1 and len(sleeps) <= 0.5 * JOINT_HZ + 2
+
+
+def test_tracker_quaternion_is_unit_at_every_rotation_including_half_turns():  # Neon review 2026-12-02, M22 group
+    from app.recorder import quaternion
+
+    half_z = np.diag([-1.0, -1.0, 1.0])  # 180 deg about z: the trace formula divided by zero here
+    assert np.allclose(np.abs(quaternion(half_z)), [0.0, 0.0, 1.0, 0.0])
+    rng = np.random.default_rng(2)
+    for _ in range(200):
+        q = rng.normal(size=4)
+        q /= np.linalg.norm(q)
+        x, y, z, w = q
+        r = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                      [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])  # fmt: skip
+        got = np.array(quaternion(r))
+        assert np.linalg.norm(got) == pytest.approx(1.0) and min(np.abs(got - q).max(), np.abs(got + q).max()) < 1e-9
+
+
+def test_realsense_frame_is_copied_out_of_the_librealsense_buffer(monkeypatch):  # Neon review 2026-12-02, M22 group
+    import sys
+    import types
+
+    buffer = np.arange(12, dtype=np.uint8).reshape(2, 2, 3)
+    rs = types.SimpleNamespace(stream=types.SimpleNamespace(color=0), format=types.SimpleNamespace(rgb8=0))
+    frame = types.SimpleNamespace(get_color_frame=lambda: types.SimpleNamespace(get_data=lambda: buffer))
+    rs.pipeline = lambda: types.SimpleNamespace(start=lambda config: None, wait_for_frames=lambda: frame)
+    rs.config = lambda: types.SimpleNamespace(enable_stream=lambda *a: None)
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
+    from app.recorder import RealSenseCamera
+
+    image = RealSenseCamera().read()
+    assert np.array_equal(image, buffer) and not np.shares_memory(image, buffer)  # the frame is freed after read()
+
+
 # --- Teleoperation of hand1 ----------------------------------------------------------------------------
 def teleop(blocked: dict[str, float] | None, seconds: float = 2.5):
     rig = Rig(closing_hand)

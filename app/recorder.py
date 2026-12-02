@@ -26,6 +26,31 @@ from cad import parameters as P
 JOINT_HZ, CAMERA_HZ, TRACKER_HZ = 100, 30, 100
 
 
+def quaternion(r) -> tuple[float, float, float, float]:
+    """Rotation matrix -> unit quaternion (x, y, z, w), by Shepperd's method: it divides by the largest of the four
+    candidates, so it holds at half turns, where the trace alone goes to zero."""
+    r = np.asarray(r, float)
+    t = r[0, 0] + r[1, 1] + r[2, 2]
+    if t >= max(r[0, 0], r[1, 1], r[2, 2]):
+        w = math.sqrt(max(0.0, 1.0 + t)) / 2
+        k = 4 * w
+        q = ((r[2, 1] - r[1, 2]) / k, (r[0, 2] - r[2, 0]) / k, (r[1, 0] - r[0, 1]) / k, w)
+    elif r[0, 0] >= r[1, 1] and r[0, 0] >= r[2, 2]:
+        x = math.sqrt(max(0.0, 1.0 + r[0, 0] - r[1, 1] - r[2, 2])) / 2
+        k = 4 * x
+        q = (x, (r[0, 1] + r[1, 0]) / k, (r[0, 2] + r[2, 0]) / k, (r[2, 1] - r[1, 2]) / k)
+    elif r[1, 1] >= r[2, 2]:
+        y = math.sqrt(max(0.0, 1.0 - r[0, 0] + r[1, 1] - r[2, 2])) / 2
+        k = 4 * y
+        q = ((r[0, 1] + r[1, 0]) / k, y, (r[1, 2] + r[2, 1]) / k, (r[0, 2] - r[2, 0]) / k)
+    else:
+        z = math.sqrt(max(0.0, 1.0 - r[0, 0] - r[1, 1] + r[2, 2])) / 2
+        k = 4 * z
+        q = ((r[0, 2] + r[2, 0]) / k, (r[1, 2] + r[2, 1]) / k, z, (r[1, 0] - r[0, 1]) / k)
+    n = math.sqrt(sum(v * v for v in q))  # a tracker's matrix is only nearly orthonormal
+    return tuple(float(v / n) for v in q)
+
+
 class SimCamera:
     """A synthetic wrist view: one bar per joint, as long as the joint is flexed. read() -> uint8 [48, 64, 3]."""
 
@@ -62,7 +87,8 @@ class RealSenseCamera:
         self._pipe.start(config)
 
     def read(self) -> np.ndarray:
-        return np.asanyarray(self._pipe.wait_for_frames().get_color_frame().get_data())
+        # get_data() is a view into a frame librealsense frees once the frameset goes: copy it out
+        return np.array(self._pipe.wait_for_frames().get_color_frame().get_data(), copy=True)
 
 
 class ViveTracker:
@@ -79,9 +105,7 @@ class ViveTracker:
         poses = self._vr.getDeviceToAbsoluteTrackingPose(self._openvr.TrackingUniverseStanding, 0.0,
                                                          self._openvr.k_unMaxTrackedDeviceCount)  # fmt: skip
         m = np.array(poses[self._index].mDeviceToAbsoluteTracking.m)  # 3 x 4
-        r, w = m[:, :3], math.sqrt(max(0.0, 1.0 + m[0, 0] + m[1, 1] + m[2, 2])) / 2
-        k = 4 * w or 1.0
-        return (*m[:, 3], (r[2, 1] - r[1, 2]) / k, (r[0, 2] - r[2, 0]) / k, (r[1, 0] - r[0, 1]) / k, w)
+        return (*(float(v) for v in m[:, 3]), *quaternion(m[:, :3]))
 
 
 class Recorder:
@@ -104,18 +128,24 @@ class Recorder:
     def record(self, seconds: float) -> None:
         """Run the loop for `seconds` of the clock. Each stream is taken when its next time comes up."""
         start = self.clock()
-        due = {"joint": start, "camera": start, "tracker": start}
-        period = {"joint": 1e9 / JOINT_HZ, "camera": 1e9 / CAMERA_HZ, "tracker": 1e9 / TRACKER_HZ}
+        # only the streams that are there: an absent one left due at start, and the loop slept for zero, spinning
+        period = {"joint": 1e9 / JOINT_HZ}
+        if self.camera is not None:
+            period["camera"] = 1e9 / CAMERA_HZ
+        if self.tracker is not None:
+            period["tracker"] = 1e9 / TRACKER_HZ
+        due = dict.fromkeys(period, start)
         while (now := self.clock()) - start < seconds * 1e9:
-            if now >= due["joint"]:
-                self.sample_joints()
-                due["joint"] += period["joint"]
-            if self.camera is not None and now >= due["camera"]:
-                self.frames.append((self.clock(), self.camera.read()))
-                due["camera"] += period["camera"]
-            if self.tracker is not None and now >= due["tracker"]:
-                self.poses.append((self.clock(), self.tracker.read()))
-                due["tracker"] += period["tracker"]
+            for stream in due:
+                if now < due[stream]:
+                    continue
+                if stream == "joint":
+                    self.sample_joints()
+                elif stream == "camera":
+                    self.frames.append((self.clock(), self.camera.read()))
+                else:
+                    self.poses.append((self.clock(), self.tracker.read()))
+                due[stream] = max(due[stream] + period[stream], now)  # a slow read is no burst of catch-up samples
             self.sleep(max(0.0, (min(due.values()) - self.clock()) / 1e9))
 
     def save(self, path: Path) -> Path:
