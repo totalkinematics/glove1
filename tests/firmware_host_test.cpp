@@ -63,6 +63,78 @@ static void test_a_servo_that_does_not_confirm_blocks_enable() {
   CHECK(r.torque_on() == 0 && !r.c.enabled());
 }
 
+static void test_torque_never_comes_on_before_a_zero_goal() {  // review 2026-12-01, G1-05
+  Rig r;  // factory servos: a mode change sets Goal Current to the Current Limit
+  CHECK(r.c.begin(r.now));
+  for (auto &s : r.bus.servo) CHECK(s.goal == 0 && s.current_limit == WORN_CURRENT_CAP_MA);
+  for (auto &s : r.bus.servo) s.goal = WORN_CURRENT_CAP_MA;  // whatever a servo last held
+  CHECK(r.cmd("E"));
+  for (auto &s : r.bus.servo) CHECK(s.driving() && s.goal == 0);  // before the first tick writes anything
+  char line[256];
+  r.all("T", 100.0, line);
+  CHECK(r.cmd(line));
+  r.run(20);
+  CHECK(r.cmd("X") && r.cmd("E"));  // after a release too
+  for (auto &s : r.bus.servo) CHECK(s.driving() && s.goal == 0);
+  const int eeprom = r.bus.eeprom_writes;
+  for (int i = 0; i < 5; i++) CHECK(r.cmd("X") && r.cmd("E"));
+  CHECK(r.bus.eeprom_writes == eeprom);  // enabling rewrites the EEPROM only when it reads wrong
+}
+
+static void test_a_lost_torque_off_is_retried_until_it_lands() {  // review 2026-12-01, G1-04
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E"));
+  char line[256];
+  r.all("T", 100.0, line);
+  CHECK(r.cmd(line));
+  r.run(20);
+  r.bus.deaf = 5;
+  r.bus.deaf_writes = 1;
+  CHECK(r.cmd("X") && !r.c.enabled());
+  CHECK(r.torque_on() == 1 && r.bus.servo[5].goal == 0);  // its torque-off was lost; the zero frame was not
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.torque_on() == 0);
+}
+
+static void test_a_servo_deaf_to_its_release_stops_by_its_own_watchdog() {  // review 2026-12-01, G1-04
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E"));
+  char line[256];
+  r.all("T", 100.0, line);
+  CHECK(r.cmd(line));
+  r.run(20);
+  r.bus.deaf = 5;
+  r.bus.deaf_writes = 100000;
+  r.bus.fail_frames = 1;  // the zero frame is lost too
+  CHECK(r.cmd("X"));
+  CHECK(r.bus.servo[5].driving() && r.bus.servo[5].goal == 100);
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("Q") && strstr(reply, "bus=down"));  // not polled: the angles are stale and say so
+  r.run(SERVO_BUS_WATCHDOG_MS + CONTROL_PERIOD_MS);  // the controller polls nobody, so the bus goes quiet
+  CHECK(!r.bus.servo[5].driving());
+  r.bus.deaf_writes = 0;
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("Q") && strstr(reply, "bus=ok") && r.torque_on() == 0);
+}
+
+static void test_servo_power_may_come_up_after_the_controller() {  // review 2026-12-01, G1-06, G1-12
+  Rig r;
+  r.bus.power = false;  // hub switched off when the controller boots
+  CHECK(!r.c.begin(r.now) && r.c.fault());
+  r.run(30);
+  CHECK(r.cmd("Q") && strstr(reply, "bus=down"));
+  CHECK(!r.cmd("E") && strstr(reply, "ERR fault"));
+  r.bus.power = true;
+  CHECK(r.cmd("E") && r.c.enabled() && !r.c.fault() && r.torque_on() == NUM_JOINTS);
+  for (auto &s : r.bus.servo) CHECK(s.mode == glove1::MODE_CURRENT && s.current_limit == WORN_CURRENT_CAP_MA && s.goal == 0);
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("Q") && strstr(reply, "bus=ok"));
+  CHECK(r.cmd("X"));
+  r.bus.servo[6] = FakeServo();  // a servo swapped in while the controller ran: position mode, limit 1750
+  CHECK(r.cmd("E"));
+  CHECK(r.bus.servo[6].mode == glove1::MODE_CURRENT && r.bus.servo[6].current_limit == WORN_CURRENT_CAP_MA);
+}
+
 static void test_torque_cap(bool execution) {
   Rig r(execution);
   const int cap = execution ? EXEC_CURRENT_CAP_MA : WORN_CURRENT_CAP_MA;
@@ -204,6 +276,10 @@ static void test_home_capture_and_parsing() {
 int main() {
   test_begin_configures_every_servo();
   test_a_servo_that_does_not_confirm_blocks_enable();
+  test_torque_never_comes_on_before_a_zero_goal();
+  test_a_lost_torque_off_is_retried_until_it_lands();
+  test_a_servo_deaf_to_its_release_stops_by_its_own_watchdog();
+  test_servo_power_may_come_up_after_the_controller();
   test_torque_cap(false);
   test_torque_cap(true);
   test_never_pushes_a_joint_past_its_range();

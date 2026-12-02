@@ -17,9 +17,9 @@ Pass `--home home.json` to every later command.
 
 Choose `--size M` or `--size L`: the hand model that turns servo angles into the wearer's joint angles. A hand between the two uses the nearer.
 
-## 3. Fit check (each wearer, power off)
+## 3. Fit check (each wearer, joints released)
 
-1. Wear the glove with the hub switched off. Run `uv run python -m app.main info --home home.json --size M --port PORT`: it prints the wearer's 13 joint angles as the glove reads them. Run it at each pose below.
+1. Hub switched on, so that the servos can report their angles, and the joints released: `info` never enables torque, so every joint is free. Wear the glove. Run `uv run python -m app.main info --home home.json --size M --port PORT`: it prints the wearer's 13 joint angles as the glove reads them, or says that the servo bus does not answer. Run it at each pose below.
 2. Flat hand, fingers together: every finger's abduction, MCP and PIP should read within 5 deg of zero.
 3. Fist: MCP near 90 deg and PIP near 100 deg.
 4. If a finger reads wrong at both poses, its cap is misplaced: it belongs 5 mm past the PIP crease. If all fingers read wrong the same way, the deck has slid: the abduction servos belong over the knuckles.
@@ -39,15 +39,15 @@ The caps rest on a model of how the XL330 turns its supply current into torque (
 
 ### On the glove
 
-On the bench, nothing in the glove:
+On the bench, nothing in the glove. Unclip the rod from G03's crank (index PIP row) and lay the deck on its side so that the crank's ball, 19.0 mm from the servo's axis, rests on the kitchen scale; tare it. `hold` is `uv run python -m app.main hold index_pip=5000 --seconds 30 --port PORT`: it enables, asks for 5000 mA on G03 every 10 ms, and sends `X` at the end.
 
 | Check | Do | Expect |
 |---|---|---|
-| Mode | `info` | `worn cap_ma=155` |
-| Cap | Enable, command 5000 mA on one joint, hold its link against a kitchen scale at a known arm | at most 0.07 N·m; at a cap, at most 11.3 N |
-| Link loss | Enable, command a torque, pull the USB cable | every arm limp within 120 ms; reason `link` after reconnecting |
-| Servo watchdog | Enable, command a torque, hold the controller in reset | every arm limp within about 100 ms |
-| Range | Push a joint past its limit by hand while commanding a torque outward | no push outward beyond the limit |
+| Mode | `info` | `worn cap_ma=155`, `bus=ok` |
+| Cap | `hold` | at most 375 g: the controller and the servo hold the cap |
+| Host silent | `hold`, then Ctrl-C: the app stops without sending `X` | the scale falls to zero at once (the controller lets go within 120 ms); `info` shows `reason=link` |
+| USB pulled (gate) | `hold`, then pull the USB cable; then the same holding the controller's reset button instead | the scale falls to zero within about 100 ms; after reconnecting, `info` shows `reason=boot`. The controller dies with its USB power (`docs/wiring.md` W3), so only the servo's bus watchdog acts here. If the scale still reads, a servo whose watchdog has run out keeps its current: do not wear the glove (safety S2) |
+| Range | `hold`, and turn the crank by hand past G03's upper limit (`L` lists it) | no push beyond the limit |
 
 ## 5. Still to calibrate on hardware
 

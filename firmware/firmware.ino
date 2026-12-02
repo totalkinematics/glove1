@@ -63,6 +63,27 @@ static char line[512], reply[512];
 static size_t line_len;
 static uint32_t next_tick_ms;
 
+// The SAMD21's own watchdog. A loop that stops for WATCHDOG_MS resets the controller, and setup() then switches
+// every servo's torque off: a hung controller lets go by itself, not only through the servos' bus watchdog.
+const uint32_t WATCHDOG_MS = 500;  // the slowest pass, E with no servo answering, takes about 130 ms
+
+static void watchdog_begin() {
+  // GCLK2 from the 32.768 kHz ultra-low-power oscillator, divided by 2^(4+1): 1.024 kHz for the WDT.
+  GCLK->GENDIV.reg = GCLK_GENDIV_ID(2) | GCLK_GENDIV_DIV(4);
+  GCLK->GENCTRL.reg = GCLK_GENCTRL_ID(2) | GCLK_GENCTRL_GENEN | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_DIVSEL;
+  while (GCLK->STATUS.bit.SYNCBUSY) {
+  }
+  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;
+  WDT->CONFIG.reg = WDT_CONFIG_PER_512;  // 512 cycles of 1.024 kHz: WATCHDOG_MS
+  WDT->CTRL.reg = WDT_CTRL_ENABLE;
+  while (WDT->STATUS.bit.SYNCBUSY) {
+  }
+}
+
+static void watchdog_feed() {
+  if (!WDT->STATUS.bit.SYNCBUSY) WDT->CLEAR.reg = WDT_CLEAR_CLEAR_KEY;  // a clear still syncing counts already
+}
+
 void setup() {
   pinMode(MODE_PIN, INPUT_PULLUP);
   pinMode(LED_BUILTIN, OUTPUT);
@@ -95,9 +116,11 @@ void setup() {
   controller = &the_controller;
   controller->begin(millis());
   next_tick_ms = millis() + CONTROL_PERIOD_MS;
+  watchdog_begin();
 }
 
 void loop() {
+  watchdog_feed();
   while (Serial.available()) {
     const char c = (char)Serial.read();
     if (c == '\n') {
@@ -105,6 +128,7 @@ void loop() {
       controller->handle(line, millis(), reply, sizeof reply);
       Serial.println(reply);
       line_len = 0;
+      break;  // one line per pass: a host that writes faster than this reads cannot starve tick()
     } else if (line_len + 1 < sizeof line) {
       line[line_len++] = c;
     } else {

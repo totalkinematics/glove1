@@ -22,6 +22,7 @@ DEG_PER_COUNT = 360.0 / P.SERVO_COUNTS_PER_REV
 ZERO_TRIM_LIMIT_COUNTS = round(P.ZERO_TRIM_LIMIT_DEG * P.SERVO_COUNTS_PER_REV / 360)
 BUS_ERROR_LIMIT = 3
 ADDR = {"mode": 11, "current_limit": 38, "torque": 64, "watchdog": 98, "goal": 102, "position": 132}
+CURRENT_MODE = 0
 BLANK = " \t\r\n,"
 _NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)")
 _SEP = re.compile(r"[ \t\r\n,]+")
@@ -59,6 +60,8 @@ class SimBus:
     def __init__(self) -> None:
         self.servo = [Servo() for _ in range(N)]
         self.dead = -1
+        self.power = True
+        self.deaf, self.deaf_writes, self.eeprom_writes = -1, 0, 0
         self.fail_frames = 0
         self.max_goal = 0
         self.refused = 0
@@ -66,36 +69,46 @@ class SimBus:
     def _find(self, dxl_id: int) -> int:
         for j, joint in enumerate(P.JOINTS):
             if joint.dxl_id == dxl_id:
-                return -1 if j == self.dead else j
+                return -1 if j == self.dead or not self.power else j
         return -1
 
     def advance(self, ms: int) -> None:
         for s in self.servo:
             s.quiet_ms += ms
-            if s.watchdog and s.quiet_ms > s.watchdog * 20:
+            if s.torque and s.watchdog and s.quiet_ms > s.watchdog * 20:
                 s.tripped = True
 
-    def _goal(self, s: Servo, ma: int) -> None:
+    def _goal(self, s: Servo, ma: int) -> bool:
         self.max_goal = max(self.max_goal, abs(ma))
         if abs(ma) > s.current_limit:
             self.refused += 1
-        else:
-            s.goal = ma
+            return False
+        if s.tripped:
+            return False
+        s.goal = ma
+        return True
 
     def write(self, dxl_id: int, addr: int, value: int) -> bool:
         j = self._find(dxl_id)
         if j < 0:
             return False
+        if j == self.deaf and self.deaf_writes > 0:
+            self.deaf_writes -= 1
+            return False
         s = self.servo[j]
         s.quiet_ms = 0
         if addr == ADDR["torque"]:
             s.torque = value
-            if not value:
-                s.goal = 0
         elif addr in (ADDR["mode"], ADDR["current_limit"]):
             if s.torque:
                 return False
-            setattr(s, "mode" if addr == ADDR["mode"] else "current_limit", value)
+            self.eeprom_writes += 1
+            if addr == ADDR["mode"]:
+                s.mode, s.goal = value, s.current_limit  # a change of mode sets Goal Current to the Current Limit
+            else:
+                s.current_limit = value
+        elif addr == ADDR["goal"]:
+            return self._goal(s, value)
         elif addr == ADDR["watchdog"]:
             s.watchdog = value
             if not value:
@@ -110,11 +123,13 @@ class SimBus:
             return None
         s = self.servo[j]
         s.quiet_ms = 0
-        return {ADDR["mode"]: s.mode, ADDR["current_limit"]: s.current_limit, ADDR["position"]: s.position}.get(addr)
+        return {ADDR["mode"]: s.mode, ADDR["current_limit"]: s.current_limit, ADDR["goal"]: s.goal, ADDR["position"]: s.position}.get(addr)
 
     def _frame(self) -> bool:
         if self.fail_frames > 0:
             self.fail_frames -= 1
+            return False
+        if not self.power:
             return False
         for s in self.servo:
             s.quiet_ms = 0
@@ -139,24 +154,36 @@ class SimController:
     def __init__(self, bus: SimBus, execution_mode: bool = False) -> None:
         self.bus, self.execution = bus, execution_mode
         self.cap_ma = P.EXEC_CURRENT_CAP_MA if execution_mode else P.WORN_CURRENT_CAP_MA
-        self.enabled = self.fault = self.position_mode = False
+        self.enabled = self.fault = self.position_mode = self.fresh = False
+        self.off = [False] * N  # released, but its torque-off not yet confirmed
         self.reason = "boot"
         self.last_cmd_ms = self.last_tick_ms = self.bus_errors = 0
         self.zero = [HOME_COUNTS] * N
         self.angle, self.rate, self.want_ma = [0.0] * N, [0.0] * N, [0.0] * N
         self.goal, self.target, self.measured_ma = [0.0] * N, [0.0] * N, [0] * N
 
+    def configure(self, dxl_id: int) -> bool:
+        bus = self.bus
+        ok = bus.write(dxl_id, ADDR["torque"], 0) and bus.write(dxl_id, ADDR["watchdog"], 0)
+        mode = bus.read(dxl_id, ADDR["mode"]) if ok else None
+        limit = bus.read(dxl_id, ADDR["current_limit"]) if mode is not None else None
+        ok = limit is not None
+        if ok and (mode != CURRENT_MODE or limit != self.cap_ma):  # EEPROM: written only when it reads wrong
+            ok = bus.write(dxl_id, ADDR["current_limit"], self.cap_ma) and bus.write(dxl_id, ADDR["mode"], CURRENT_MODE)
+            mode = bus.read(dxl_id, ADDR["mode"]) if ok else None
+            limit = bus.read(dxl_id, ADDR["current_limit"]) if mode is not None else None
+            ok = limit is not None
+        goal = bus.read(dxl_id, ADDR["goal"]) if ok and bus.write(dxl_id, ADDR["goal"], 0) else None
+        return goal == 0 and mode == CURRENT_MODE and limit == self.cap_ma
+
     def begin(self, now_ms: int) -> bool:
         self.last_cmd_ms = self.last_tick_ms = now_ms
-        self.enabled, self.reason, self.fault = False, "boot", False
+        self.enabled, self.fault = False, False
         for j in P.JOINTS:
-            ok = self.bus.write(j.dxl_id, ADDR["torque"], 0)
-            ok = ok and self.bus.write(j.dxl_id, ADDR["mode"], 0)
-            ok = ok and self.bus.write(j.dxl_id, ADDR["current_limit"], self.cap_ma)
-            if not ok or self.bus.read(j.dxl_id, ADDR["mode"]) != 0 or self.bus.read(j.dxl_id, ADDR["current_limit"]) != self.cap_ma:
+            if not self.configure(j.dxl_id):
                 self.fault = True
-        if self.fault:
-            self.reason = "fault"
+        self.reason = "fault" if self.fault else "boot"
+        self.tick(now_ms)
         return not self.fault
 
     def limit(self, j: int, want: float, deg: float) -> float:
@@ -168,8 +195,8 @@ class SimController:
         return ma
 
     def release(self, reason: str) -> None:
-        for j in P.JOINTS:
-            self.bus.write(j.dxl_id, ADDR["torque"], 0)
+        self.bus.write_currents([0] * N)
+        self.off = [not self.bus.write(j.dxl_id, ADDR["torque"], 0) for j in P.JOINTS]
         self.enabled, self.reason = False, reason
         self.want_ma = [0.0] * N
 
@@ -178,9 +205,17 @@ class SimController:
         self.last_tick_ms = now_ms
         if self.enabled and now_ms - self.last_cmd_ms > P.LINK_TIMEOUT_MS:
             self.release("link")
+        pending = False
+        for j, joint in enumerate(P.JOINTS):
+            if self.off[j]:
+                self.off[j] = not self.bus.write(joint.dxl_id, ADDR["torque"], 0)
+            pending = pending or self.off[j]
+        self.fresh = False
+        if pending:
+            return
         state = self.bus.read_state()
         if state is not None:
-            self.bus_errors = 0
+            self.bus_errors, self.fresh = 0, True
             position, self.measured_ma = state
             for j, joint in enumerate(P.JOINTS):
                 deg = joint.sign * (position[j] - self.zero[j]) * DEG_PER_COUNT
@@ -227,14 +262,20 @@ class SimController:
             self.release("stop")
             reply = "OK"
         elif cmd == "E" and bare:
+            self.fault = False
+            for j, joint in enumerate(P.JOINTS):
+                if self.configure(joint.dxl_id):
+                    self.off[j] = False
+                else:
+                    self.fault = True
             if self.fault:
+                self.release("fault")
                 ok, reply = False, "ERR fault: a servo did not confirm its current limit"
             else:
                 on = True
                 for j, joint in enumerate(P.JOINTS):
                     self.want_ma[j] = 0.0
                     self.goal[j] = self.target[j] = self.angle[j]
-                    on = on and self.bus.write(joint.dxl_id, ADDR["watchdog"], 0)
                     on = on and self.bus.write(joint.dxl_id, ADDR["watchdog"], P.SERVO_BUS_WATCHDOG_MS // 20)
                     on = on and self.bus.write(joint.dxl_id, ADDR["torque"], 1)
                 self.position_mode = False
@@ -261,7 +302,7 @@ class SimController:
                 state = True
         elif cmd == "Q" and bare:
             reply = (f"OK en={1 if self.enabled else 0} reason={self.reason} mode={mode} cap_ma={self.cap_ma}"
-                     f" age_ms={now_ms - self.last_cmd_ms}")  # fmt: skip
+                     f" age_ms={now_ms - self.last_cmd_ms} bus={'ok' if self.fresh else 'down'}")  # fmt: skip
         elif cmd == "L" and bare:
             reply = "OK " + " ".join(f"{j.name}={fixed2(j.lo)}:{fixed2(j.hi)}" for j in P.JOINTS)
         elif cmd == "Z":

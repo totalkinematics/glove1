@@ -63,12 +63,12 @@ def test_torque_cap_link_loss_release_and_protocol_on_the_host(tmp_path: Path):
 
 
 def test_only_one_path_reaches_the_servos():
-    """Safety S1 by construction: the sketch has no command handling of its own, and the core writes a goal
-    current in exactly one place, after limit()."""
+    """Safety S1 by construction: the sketch has no command handling of its own, and the core writes a non-zero
+    goal current in exactly one place, after limit(). Every other goal it writes is zero."""
     core = (FW / "src" / "controller.cpp").read_text()
     sketch = (FW / "firmware.ino").read_text()
-    assert core.count("write_currents(") == 1 and "limit(j, want, angle_[j])" in core
-    assert "ADDR_GOAL_CURRENT" not in core  # no single-servo goal writes
+    assert re.findall(r"write_currents\((\w+)\)", core) == ["ZERO_MA", "out"] and "limit(j, want, angle_[j])" in core
+    assert re.findall(r"\bwrite\([^()]*ADDR_GOAL_CURRENT[^()]*\)", core) == ["write(id, ADDR_GOAL_CURRENT, 0, 2)"]  # zeroes only
     assert sketch.count("ADDR_GOAL_CURRENT") == 1 and "controller->handle(" in sketch
     assert "digitalRead(MODE_PIN)" in sketch and sketch.count("MODE_PIN") == 2  # read once, at boot
 

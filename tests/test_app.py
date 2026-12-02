@@ -117,13 +117,13 @@ def test_no_command_from_the_app_can_exceed_the_cap():
         rig.glove.position([float("nan")] * N)
 
 
-def test_a_lost_usb_link_releases_every_joint_within_the_stated_time():
+def test_a_silent_host_releases_every_joint_within_the_stated_time():
     rig = Rig(closing_hand)
     rig.glove.enable()
     rig.glove.torque([200.0] * N)
     rig.sleep(P.LINK_TIMEOUT_MS / 1000)
     assert rig.torque_on() == N
-    rig.link.close()  # the cable comes out: the app can say nothing more
+    rig.link.close()  # the app dies with the controller still powered (a pulled cable kills the controller: safety S2)
     rig.sleep((P.RELEASE_TIME_MS - P.LINK_TIMEOUT_MS) / 1000)
     assert rig.torque_on() == 0 and rig.sim.controller.reason == "link"
     with pytest.raises(LinkError):
@@ -234,6 +234,8 @@ def test_command_line_runs_every_mode_in_simulation(tmp_path, capsys):
     assert cli.main(["record", str(out), "--sim", "--seconds", "0.5"]) == 0 and out.exists()
     assert cli.main(["teleop", "--sim", "--seconds", "0.3"]) == 0
     assert cli.main(["run", str(out), "--sim", "--seconds", "0.5"]) == 0
+    assert cli.main(["hold", "index_pip=5000", "--sim", "--seconds", "0.2"]) == 0
     text = capsys.readouterr().out
+    assert f"index_pip: {P.WORN_CURRENT_CAP_MA} mA measured" in text and "'bus': 'ok'" in text
     assert "joint samples" in text and "last hand1 goals" in text and f"execution cap_ma={P.EXEC_CURRENT_CAP_MA}" in text
     assert math.isfinite(float(np.load(out)["servo_deg"].sum()))

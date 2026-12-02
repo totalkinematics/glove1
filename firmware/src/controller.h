@@ -4,17 +4,19 @@
 // The host never talks to a servo. Every current that reaches one goes through limit() here:
 //   - it is clamped to the mode's cap (WORN_CURRENT_CAP_MA or EXEC_CURRENT_CAP_MA: 0.07 or 0.10 N.m);
 //   - it is zeroed if it would push a joint further past its range;
-// and begin() writes the same cap into each servo's own Current Limit, so the servo refuses more.
-// With no valid command for LINK_TIMEOUT_MS every servo's torque is switched off, and stays off until E.
+// and begin() and every E write the same cap into each servo's own Current Limit, so the servo refuses more,
+// and zero its Goal Current before torque comes on. A release zeroes every goal in one frame, then switches each
+// servo's torque off and retries any servo that missed it every tick, polling nobody meanwhile so that servo's
+// own bus watchdog runs out. With no valid command for LINK_TIMEOUT_MS every joint is released until E.
 //
 // Commands, one per line; values are in joint order G01..G13:
 //   V                 name, version, servo, mode, cap
-//   E                 enable torque (needed after boot, X, or a release)
+//   E                 configure every servo again, then enable torque (needed after boot, X, or a release)
 //   X                 release: torque off on every joint
 //   H                 heartbeat
 //   T <13 x mA>       joint currents (torque); all-or-nothing
 //   P <13 x deg>      joint position goals, held by the PD loop here; all-or-nothing
-//   Q                 enabled, release reason, mode, cap, ms since the last command
+//   Q                 enabled, release reason, mode, cap, ms since the last command, servo bus ok or down
 //   L                 joint limits
 //   Z                 take the present pose as home (disabled only); Z <13 x counts> sets it; Z ? lists it
 // T, P, H and E answer with the state line:  S <ms> <enabled> <13 x deg> <13 x mA measured>
@@ -54,8 +56,8 @@ class Bus {
 class Controller {
  public:
   Controller(Bus &bus, bool execution_mode);
-  // Put every servo in current mode with torque off and write the cap into its Current Limit, then read
-  // both back. False (and a latched fault) if any servo does not confirm.
+  // configure() every servo. False, with a fault that refuses E until a later E configures them all, if any
+  // servo does not confirm.
   bool begin(uint32_t now_ms);
   // Handle one command line; write a reply without a newline. True if it was accepted.
   bool handle(const char *line, uint32_t now_ms, char *reply, size_t cap);
@@ -71,13 +73,15 @@ class Controller {
   double limit(int j, double want, double deg) const;
 
  private:
+  bool configure(uint8_t id);
   void release(const char *reason);
   void state_line(uint32_t now_ms, char *reply, size_t cap) const;
 
   Bus &bus_;
   const bool execution_;
   const int cap_ma_;
-  bool enabled_, fault_, position_mode_;
+  bool enabled_, fault_, position_mode_, fresh_;  // fresh_: the last tick read every servo
+  bool off_[NUM_JOINTS];                          // released, but its torque-off not yet confirmed
   const char *reason_;
   uint32_t last_cmd_ms_, last_tick_ms_;
   int bus_errors_;

@@ -36,11 +36,11 @@ The host software is not one of the layers. It sends requests; the controller de
 
 If the controller accepts no command for **100 ms**, it switches torque off on all 13 joints. The control tick is 10 ms, so every joint is free **within 120 ms** of the last command. The joints stay free until the host sends `E` again. A line the controller rejects does not count as a command.
 
-A pulled USB cable is one case of this. If the controller itself stops (hung, or its power lost with the cable), each servo's own bus watchdog, armed at enable, stops that servo after 100 ms of silence on the bus.
+A host that stops talking (an app that crashed or hung, or Ctrl-C) is this case. A pulled USB cable is not: the controller takes its power from the cable (`docs/wiring.md` W3) and dies with it, so it sends nothing more. Then, as when the controller hangs, each servo's own bus watchdog, armed at enable, stops that servo after 100 ms of silence on the bus; a hung controller is also reset by its own watchdog after 500 ms, and switches every servo's torque off as it starts again. The e-manual says a servo whose bus watchdog runs out "will stop" without saying what that means in current mode, so the pulled cable is proven only by the bench gate in `docs/calibration.md` section 4.
 
-`X` releases at once. Three failed bus frames in a row release with reason `bus`.
+`X` releases at once. Three failed bus frames in a row release with reason `bus`. A release sets every goal current to zero in one frame, then switches each servo's torque off; a servo that misses its torque-off is asked again every 10 ms, and no servo is polled meanwhile, so that one that cannot hear is stopped by its own bus watchdog. `E` sets and reads back every servo's mode, Current Limit and a goal current of zero before any torque comes on, so a servo powered after the controller, or swapped, is checked too.
 
-**Tests.** `test_link_loss_releases_every_joint` (still enabled at 100 ms, all 13 off by 120 ms, stays off, refuses commands), `test_garbage_does_not_keep_the_link_alive`, `test_servos_stop_alone_if_the_controller_dies`, and `test_a_lost_usb_link_releases_every_joint_within_the_stated_time` in the app tests.
+**Tests.** `test_link_loss_releases_every_joint` (still enabled at 100 ms, all 13 off by 120 ms, stays off, refuses commands), `test_garbage_does_not_keep_the_link_alive`, `test_servos_stop_alone_if_the_controller_dies`, `test_a_lost_torque_off_is_retried_until_it_lands`, `test_a_servo_deaf_to_its_release_stops_by_its_own_watchdog`, `test_torque_never_comes_on_before_a_zero_goal`, `test_servo_power_may_come_up_after_the_controller`, and `test_a_silent_host_releases_every_joint_within_the_stated_time` in the app tests. The servos in these tests follow the e-manual's rules; what a tripped servo does in current mode is the bench's to show.
 
 ## S3. Nothing pinches a finger
 
@@ -64,12 +64,12 @@ A pulled USB cable is one case of this. If the controller itself stops (hung, or
 
 ## S5. Before wearing: every time
 
-1. No jumper on D2. `uv run python -m app.main info --port PORT` prints `worn cap_ma=155`.
+1. No jumper on D2. `uv run python -m app.main info --port PORT` prints `worn cap_ma=155` and `bus=ok`.
 2. The 7.5 A fuse is fitted.
-3. Enable on the bench with nothing in the glove, send a torque, pull the USB cable: every arm goes limp at once.
-4. Put the glove on with the hub's switch off. Open and close the hand fully. Nothing touches a finger except the caps.
-5. Switch on. Keep the other hand near the switch.
+3. On the bench with nothing in the glove, run `uv run python -m app.main hold index_pip=5000 --seconds 30 --port PORT` and press Ctrl-C: the arm goes limp at once. Run it again and pull the USB cable instead: the arm goes limp at once.
+4. Hub on, joints released: `info` and recording never enable torque. Put the glove on. Open and close the hand fully. Nothing touches a finger except the caps.
+5. Keep the other hand near the hub's switch from here on.
 
 ## Not yet proven on hardware
 
-Everything above is computed or run against simulated servos. Before a person wears a powered glove, measure on the bench: torque against current on one servo, which the caps rest on (at 155 mA at most 0.07 N·m), the time from pulling the cable to limp joints (expected under 120 ms), and that a servo refuses a goal current above its Current Limit.
+Everything above is computed or run against simulated servos. Before a person wears a powered glove, measure on the bench: torque against current on one servo, which the caps rest on (at 155 mA at most 0.07 N·m), that a servo refuses a goal current above its Current Limit, and that a servo whose bus watchdog runs out in current mode lets go (the pulled cable rests on it).

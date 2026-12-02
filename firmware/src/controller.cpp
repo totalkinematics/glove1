@@ -9,6 +9,7 @@ namespace {
 
 const double DEG_PER_COUNT = 360.0 / COUNTS_PER_REV;
 const int BUS_ERROR_LIMIT = 3;  // consecutive failed frames before the joints are released
+const int16_t ZERO_MA[NUM_JOINTS] = {};
 
 void put(char *&p, char *end, const char *s) {
   while (*s && p < end) *p++ = *s++;
@@ -78,6 +79,7 @@ Controller::Controller(Bus &bus, bool execution_mode)
       enabled_(false),
       fault_(false),
       position_mode_(false),
+      fresh_(false),
       reason_("boot"),
       last_cmd_ms_(0),
       last_tick_ms_(0),
@@ -86,24 +88,33 @@ Controller::Controller(Bus &bus, bool execution_mode)
     zero_[j] = HOME_COUNTS;
     angle_[j] = rate_[j] = want_ma_[j] = goal_[j] = target_[j] = 0.0;
     measured_ma_[j] = 0;
+    off_[j] = false;
   }
+}
+
+// One servo: torque off, its bus watchdog cleared, current mode with Current Limit = cap, Goal Current 0, all read
+// back. A tripped watchdog makes Goal Current read-only, so it is cleared first. The limit goes before the mode,
+// because a change of mode sets Goal Current to the Current Limit (e-manual, Operating Mode(11)). The two EEPROM
+// registers are written only when they read wrong, so that enabling does not wear the servo's EEPROM.
+bool Controller::configure(uint8_t id) {
+  uint32_t mode = 99, limit = 0xFFFF, goal = 0xFFFF;
+  bool ok = bus_.write(id, ADDR_TORQUE_ENABLE, 0, 1) && bus_.write(id, ADDR_BUS_WATCHDOG, 0, 1) &&
+            bus_.read(id, ADDR_OPERATING_MODE, 1, mode) && bus_.read(id, ADDR_CURRENT_LIMIT, 2, limit);
+  if (ok && (mode != MODE_CURRENT || limit != (uint32_t)cap_ma_))
+    ok = bus_.write(id, ADDR_CURRENT_LIMIT, (uint32_t)cap_ma_, 2) && bus_.write(id, ADDR_OPERATING_MODE, MODE_CURRENT, 1) &&
+         bus_.read(id, ADDR_OPERATING_MODE, 1, mode) && bus_.read(id, ADDR_CURRENT_LIMIT, 2, limit);
+  ok = ok && bus_.write(id, ADDR_GOAL_CURRENT, 0, 2) && bus_.read(id, ADDR_GOAL_CURRENT, 2, goal);
+  return ok && mode == MODE_CURRENT && limit == (uint32_t)cap_ma_ && goal == 0;
 }
 
 bool Controller::begin(uint32_t now_ms) {
   last_cmd_ms_ = last_tick_ms_ = now_ms;
   enabled_ = false;
-  reason_ = "boot";
   fault_ = false;
-  for (int j = 0; j < NUM_JOINTS; j++) {
-    const uint8_t id = JOINTS[j].id;
-    uint32_t mode = 99, limit = 0xFFFF;
-    bool ok = bus_.write(id, ADDR_TORQUE_ENABLE, 0, 1);  // the two writes below need torque off
-    ok = ok && bus_.write(id, ADDR_OPERATING_MODE, MODE_CURRENT, 1);
-    ok = ok && bus_.write(id, ADDR_CURRENT_LIMIT, (uint32_t)cap_ma_, 2);
-    ok = ok && bus_.read(id, ADDR_OPERATING_MODE, 1, mode) && bus_.read(id, ADDR_CURRENT_LIMIT, 2, limit);
-    if (!ok || mode != MODE_CURRENT || limit != (uint32_t)cap_ma_) fault_ = true;
-  }
-  if (fault_) reason_ = "fault";
+  for (int j = 0; j < NUM_JOINTS; j++)
+    if (!configure(JOINTS[j].id)) fault_ = true;
+  reason_ = fault_ ? "fault" : "boot";
+  tick(now_ms);  // read the angles once, so the first state line is a reading
   return !fault_;
 }
 
@@ -115,7 +126,8 @@ double Controller::limit(int j, double want, double deg) const {
 }
 
 void Controller::release(const char *reason) {
-  for (int j = 0; j < NUM_JOINTS; j++) bus_.write(JOINTS[j].id, ADDR_TORQUE_ENABLE, 0, 1);  // try every joint
+  bus_.write_currents(ZERO_MA);  // one frame, no reply: every goal to zero whatever becomes of the writes below
+  for (int j = 0; j < NUM_JOINTS; j++) off_[j] = !bus_.write(JOINTS[j].id, ADDR_TORQUE_ENABLE, 0, 1);  // tick() retries
   enabled_ = false;
   reason_ = reason;
   for (int j = 0; j < NUM_JOINTS; j++) want_ma_[j] = 0.0;
@@ -126,9 +138,20 @@ void Controller::tick(uint32_t now_ms) {
   last_tick_ms_ = now_ms;
   if (enabled_ && now_ms - last_cmd_ms_ > LINK_TIMEOUT_MS) release("link");
 
+  // A servo that missed its torque-off is asked again every tick, and nobody is polled until it confirms: the
+  // Sync Read would reset its bus watchdog, and with the bus quiet the watchdog stops it if the retries cannot.
+  bool pending = false;
+  for (int j = 0; j < NUM_JOINTS; j++) {
+    if (off_[j]) off_[j] = !bus_.write(JOINTS[j].id, ADDR_TORQUE_ENABLE, 0, 1);
+    pending = pending || off_[j];
+  }
+  fresh_ = false;
+  if (pending) return;
+
   int32_t position[NUM_JOINTS];
   if (bus_.read_state(position, measured_ma_)) {
     bus_errors_ = 0;
+    fresh_ = true;
     for (int j = 0; j < NUM_JOINTS; j++) {
       const double deg = JOINTS[j].sign * (position[j] - zero_[j]) * DEG_PER_COUNT;
       rate_[j] = dt > 0.0 ? (deg - angle_[j]) / dt : 0.0;
@@ -190,16 +213,24 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
     release("stop");
     put(p, end, "OK");
   } else if (cmd == 'E' && at_end(args)) {
+    // Every servo again: its power may have come up after the controller's, or a servo been swapped.
+    fault_ = false;
+    for (int j = 0; j < NUM_JOINTS; j++) {
+      if (configure(JOINTS[j].id))
+        off_[j] = false;
+      else
+        fault_ = true;
+    }
     if (fault_) {
+      release("fault");
       ok = false;
       put(p, end, "ERR fault: a servo did not confirm its current limit");
     } else {
       bool on = true;
-      for (int j = 0; j < NUM_JOINTS; j++) {
+      for (int j = 0; j < NUM_JOINTS; j++) {  // Goal Current reads 0 on every servo before any torque comes on
         want_ma_[j] = 0.0;
         goal_[j] = target_[j] = angle_[j];
         const uint8_t id = JOINTS[j].id;
-        on = on && bus_.write(id, ADDR_BUS_WATCHDOG, 0, 1);  // clear a tripped watchdog, then arm it
         on = on && bus_.write(id, ADDR_BUS_WATCHDOG, SERVO_BUS_WATCHDOG_MS / 20, 1);
         on = on && bus_.write(id, ADDR_TORQUE_ENABLE, 1, 1);
       }
@@ -241,6 +272,7 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
     put_int(p, end, cap_ma_);
     put(p, end, " age_ms=");
     put_int(p, end, (long)(now_ms - last_cmd_ms_));
+    put(p, end, fresh_ ? " bus=ok" : " bus=down");
   } else if (cmd == 'L' && at_end(args)) {
     put(p, end, "OK");
     for (int j = 0; j < NUM_JOINTS; j++) {

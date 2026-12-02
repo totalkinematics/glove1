@@ -60,13 +60,13 @@ One line per command over USB serial; one line back. Values are in joint order G
 | Command | Does | Reply |
 |---|---|---|
 | `V` | Name, version, servo, mode, cap | `OK glove1 0.1.0 XL330-M077-T worn cap_ma=155` |
-| `E` | Enable torque. Needed after boot, `X` or a release | state line |
+| `E` | Set and check every servo's mode, Current Limit and a goal of zero, then enable torque. Needed after boot, `X` or a release | state line |
 | `X` | Release: torque off on every joint | `OK` |
 | `H` | Heartbeat | state line |
 | `T` + 13 x mA | Joint currents. Clamped to the cap | state line |
 | `P` + 13 x deg | Position goals, held by the controller. Clamped to the joint limits | state line |
-| `Q` | Status | `OK en=1 reason=none mode=worn cap_ma=155 age_ms=3` |
+| `Q` | Status | `OK en=1 reason=none mode=worn cap_ma=155 age_ms=3 bus=ok` |
 | `L` | Joint limits | `OK index_abd=-16.00:19.00 ...` |
 | `Z` | Take the present pose as home (disabled only). `Z` + 13 counts sets it; `Z ?` lists it | `OK 2048 2048 ...` |
 
-The state line is `S <controller ms> <enabled> <13 angles, deg from home> <13 measured currents, mA>`. Errors answer `ERR ...`. With no accepted command for 100 ms the controller releases every joint (safety S2); release reasons are `boot`, `stop`, `link`, `bus`, `fault`.
+The state line is `S <controller ms> <enabled> <13 angles, deg from home> <13 measured currents, mA>`. Errors answer `ERR ...`. With no accepted command for 100 ms the controller releases every joint (safety S2); release reasons are `boot`, `stop`, `link`, `bus`, `fault`. `bus=down` in `Q` means the last tick read no angles (hub off, or a released servo has not yet confirmed its torque-off): the angles in the state line are then old.

@@ -1,6 +1,7 @@
 // Thirteen pretend XL330 servos on a bus, for the host tests. Register level, with the rules of the real
-// control table that the safety checks lean on: EEPROM writes need torque off, a Goal Current over the
-// Current Limit is refused, and a servo whose Bus Watchdog runs out stops driving until it is cleared.
+// control table that the safety checks lean on: EEPROM writes need torque off, a change of mode sets Goal
+// Current to the Current Limit, torque off leaves Goal Current as it was, a Goal Current over the Current Limit
+// is refused, and a servo whose Bus Watchdog runs out stops driving, with its goals read-only, until it is cleared.
 // The plant is still: a servo holds its position, and reports the current it is driving.
 #pragma once
 
@@ -20,6 +21,10 @@ struct FakeServo {
 struct FakeBus : glove1::Bus {
   FakeServo servo[NUM_JOINTS];
   int dead = -1;           // index of a servo that never answers
+  bool power = true;       // false: the hub is switched off, nothing answers
+  int deaf = -1;           // index of a servo that loses the next deaf_writes writes addressed to it
+  int deaf_writes = 0;
+  int eeprom_writes = 0;
   int fail_frames = 0;     // the next read_state / write_currents calls fail
   int max_goal = 0;        // largest |Goal Current| the controller ever asked for
   int refused = 0;         // Goal Current writes a servo refused (over its Current Limit)
@@ -27,34 +32,49 @@ struct FakeBus : glove1::Bus {
 
   int find(uint8_t id) const {
     for (int j = 0; j < NUM_JOINTS; j++)
-      if (JOINTS[j].id == id) return j == dead ? -1 : j;
+      if (JOINTS[j].id == id) return j == dead || !power ? -1 : j;
     return -1;
   }
   void advance(uint32_t ms) {
     for (auto &s : servo) {
       s.quiet_ms += ms;
-      if (s.watchdog && s.quiet_ms > s.watchdog * 20) s.tripped = true;
+      if (s.torque && s.watchdog && s.quiet_ms > s.watchdog * 20) s.tripped = true;
     }
   }
-  void goal(FakeServo &s, int ma) {
+  bool goal(FakeServo &s, int ma) {
     if (abs(ma) > max_goal) max_goal = abs(ma);
     if ((uint32_t)abs(ma) > s.current_limit) {
       refused++;
-      return;
+      return false;
     }
+    if (s.tripped) return false;
     s.goal = (int16_t)ma;
+    return true;
   }
   bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t) override {
     const int j = find(id);
     if (j < 0) return false;
+    if (j == deaf && deaf_writes > 0) {
+      deaf_writes--;
+      return false;
+    }
     FakeServo &s = servo[j];
     s.quiet_ms = 0;
     switch (addr) {
-      case glove1::ADDR_TORQUE_ENABLE: s.torque = value; if (!value) s.goal = 0; return true;
-      case glove1::ADDR_OPERATING_MODE: if (s.torque) return false; s.mode = value; return true;
-      case glove1::ADDR_CURRENT_LIMIT: if (s.torque) return false; s.current_limit = value; return true;
+      case glove1::ADDR_TORQUE_ENABLE: s.torque = value; return true;
+      case glove1::ADDR_OPERATING_MODE:
+        if (s.torque) return false;
+        eeprom_writes++;
+        s.mode = value;
+        s.goal = (int16_t)s.current_limit;
+        return true;
+      case glove1::ADDR_CURRENT_LIMIT:
+        if (s.torque) return false;
+        eeprom_writes++;
+        s.current_limit = value;
+        return true;
       case glove1::ADDR_BUS_WATCHDOG: s.watchdog = value; if (!value) s.tripped = false; return true;
-      case glove1::ADDR_GOAL_CURRENT: goal(s, (int16_t)value); return true;
+      case glove1::ADDR_GOAL_CURRENT: return goal(s, (int16_t)value);
     }
     return false;
   }
@@ -66,6 +86,7 @@ struct FakeBus : glove1::Bus {
     switch (addr) {
       case glove1::ADDR_OPERATING_MODE: value = s.mode; return true;
       case glove1::ADDR_CURRENT_LIMIT: value = s.current_limit; return true;
+      case glove1::ADDR_GOAL_CURRENT: value = (uint16_t)s.goal; return true;
       case glove1::ADDR_PRESENT_POSITION: value = (uint32_t)s.position; return true;
     }
     return false;
@@ -76,6 +97,7 @@ struct FakeBus : glove1::Bus {
       fail_frames--;
       return false;
     }
+    if (!power) return false;
     for (auto &s : servo) s.quiet_ms = 0;
     return dead < 0;
   }

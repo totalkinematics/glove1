@@ -67,7 +67,7 @@ class SimLink:
 class SerialLink:
     """USB serial link to the controller."""
 
-    def __init__(self, port: str, baud: int = P.USB_BAUD, timeout_s: float = 0.2) -> None:
+    def __init__(self, port: str, baud: int = P.USB_BAUD, timeout_s: float = 0.5) -> None:  # E configures 13 servos
         import serial  # pyserial
 
         self._port = serial.Serial(port, baud, timeout=timeout_s)

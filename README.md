@@ -58,20 +58,20 @@ arduino-cli compile -b OpenRB-150:samd:OpenRB-150 firmware
 arduino-cli upload -b OpenRB-150:samd:OpenRB-150 -p PORT firmware
 ```
 
-The rules (cap, range, link loss, protocol) are in `firmware/src/controller.cpp` and are compiled and tested on the host. The sketch has not been compiled for the board yet: the board package was not installed where this was written, and `tests/test_firmware.py` skips that check until it is.
+The rules (cap, range, link loss, protocol) are in `firmware/src/controller.cpp` and are compiled and tested on the host. The sketch compiles for the board (OpenRB-150:samd 0.2.1, Dynamixel2Arduino 0.8.1, on 2026-12-01); `tests/test_firmware.py` compiles it whenever the board package is installed and skips that check otherwise. It has not yet run on a board.
 
 ## What the tests hold
 
 - BOM: every line linked, and either read on a dated page or marked an estimate; total at most USD 800; tracker and camera outside it.
 - CAD: 25 watertight prints that fit the bed and match the source; kinematics exact both ways; joint limits equal to the operator's ranges through the linkage; linkages clear of their dead points.
 - Clash and pinch: every joint range, 16 grasps, 220 random poses and fingers closed until they touch, for the medium and the large hand.
-- Firmware: the cap in both modes under 2000 hostile commands; the servos' own limit set and confirmed; all 13 joints released within 120 ms of link loss; servos stop alone if the controller dies.
+- Firmware: the cap in both modes under 2000 hostile commands; the servos' own limit set and confirmed at boot and at every enable, with a goal of zero before torque comes on; all 13 joints released within 120 ms of link loss; a lost torque-off retried; servos stop alone if the controller dies; the sketch compiles for the OpenRB-150.
 - App: the simulator and the compiled firmware give identical replies; recording on one clock; hand1 mapping and force feedback; policy replay.
 
 ## What is left
 
 Needs hardware:
-- Compile and flash the sketch; confirm the Dynamixel2Arduino sync calls on the board.
+- Flash the sketch; confirm the Dynamixel2Arduino sync calls and the SAMD21 watchdog on the board.
 - Measure the XL330's horn and output-axis dimensions and the ball link (assembly step 0): they are nominal.
 - Measure torque against current on one servo (`docs/calibration.md` section 4): the caps rest on a model until then. Measure the release time and the servo's refusal of an over-limit current (`docs/safety.md`).
 - Tune the position loop; measure how freely the arms back-drive.

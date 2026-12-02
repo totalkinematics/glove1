@@ -5,6 +5,7 @@
   uv run python -m app.main record   OUT.npz --seconds 10 [--sim | --port PORT] [--camera] [--tracker]
   uv run python -m app.main teleop   --hand1-port PORT [--sim | --port PORT] [--gain 1.0] [--seconds 60]
   uv run python -m app.main run      POLICY --seconds 10 [--sim | --port PORT]
+  uv run python -m app.main hold     JOINT=mA --seconds 10 [--sim | --port PORT]   (docs/calibration.md section 4)
 
 --sim runs everything against the simulated glove (and, for teleop, a simulated hand1), with no hardware.
 --size picks the hand model (M or L) used to turn servo angles into the operator's joint angles.
@@ -37,8 +38,8 @@ def demo_operator(t: float) -> dict[str, float]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="glove1: record, teleoperate hand1, run a policy")
-    ap.add_argument("command", choices=("info", "home", "record", "teleop", "run"))
-    ap.add_argument("target", nargs="?", help="record: output .npz; run: policy (.npz episode or module:factory)")
+    ap.add_argument("command", choices=("info", "home", "record", "teleop", "run", "hold"))
+    ap.add_argument("target", nargs="?", help="record: output .npz; run: policy (.npz episode or module:factory); hold: JOINT=mA")
     ap.add_argument("--sim", action="store_true")
     ap.add_argument("--port")
     ap.add_argument("--hand1-port")
@@ -65,9 +66,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.home:
             glove.set_home(json.loads(args.home.read_text()))
         if args.command == "info":
-            print(glove.query())
-            hand = K.hand_angles(P.HANDS[args.size], glove.heartbeat().named())
-            print("operator joints, deg:", {name: round(v) for name, v in hand.items()})
+            status = glove.query()
+            print(status)
+            if status.get("bus") != "ok":
+                print("the servo bus does not answer (hub switched off?): no joint angles to show")
+            else:
+                hand = K.hand_angles(P.HANDS[args.size], glove.heartbeat().named())
+                print("operator joints, deg:", {name: round(v) for name, v in hand.items()})
         elif args.command == "record":
             if not args.target:
                 ap.error("record needs an output file")
@@ -89,6 +94,18 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(P.CONTROL_PERIOD_MS / 1000.0)
             bridge.stop()
             print("last hand1 goals:", {k: round(v, 1) for k, v in goals.items()})
+        elif args.command == "hold":  # one joint's current for the bench checks; the others at zero
+            name, _, ma = (args.target or "").partition("=")
+            if name not in P.JOINT_NAMES:
+                ap.error(f"hold needs JOINT=mA, JOINT one of {', '.join(P.JOINT_NAMES)}")
+            currents = [float(ma) if n == name else 0.0 for n in P.JOINT_NAMES]
+            glove.enable()
+            end = time.monotonic() + args.seconds
+            while time.monotonic() < end:  # Ctrl-C leaves without X, so the controller's link timer lets go
+                state = glove.torque(currents)
+                time.sleep(P.CONTROL_PERIOD_MS / 1000.0)
+            glove.stop()
+            print(f"{name}: {state.currents[P.JOINT_NAMES.index(name)]:.0f} mA measured at the end")
         elif args.command == "run":
             if not args.target:
                 ap.error("run needs a policy")
