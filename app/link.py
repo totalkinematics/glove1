@@ -70,15 +70,27 @@ class SerialLink:
     def __init__(self, port: str, baud: int = P.USB_BAUD, timeout_s: float = 0.5) -> None:  # E configures 13 servos
         import serial  # pyserial
 
-        self._port = serial.Serial(port, baud, timeout=timeout_s)
+        self._serial_error = serial.SerialException  # SerialTimeoutException (a blocked write) is one too
+        try:  # a write that cannot go out times out as a read does, rather than block the caller's release
+            self._port = serial.Serial(port, baud, timeout=timeout_s, write_timeout=timeout_s)
+        except serial.SerialException as e:
+            raise LinkError(f"cannot open {port}: {e}") from e
 
     def poll(self) -> None:
         pass
 
     def request(self, line: str) -> str:
-        self._port.reset_input_buffer()
-        self._port.write((line + "\n").encode())
-        reply = self._port.readline().decode(errors="replace").strip()
+        try:
+            self._port.reset_input_buffer()
+            self._port.write((line + "\n").encode())
+            raw = self._port.readline()
+        except self._serial_error as e:  # unplugged, or a write that timed out
+            raise LinkError(f"{line[:1]!r}: {e}") from e
+        if not raw:
+            raise LinkError(f"no reply to {line[:1]!r}")
+        if not raw.endswith(b"\n"):  # the read timed out mid-line: part of a reply is not a reply
+            raise LinkError(f"reply to {line[:1]!r} cut short: {raw[:40]!r}")
+        reply = raw.decode(errors="replace").strip()
         if not reply:
             raise LinkError(f"no reply to {line[:1]!r}")
         return reply

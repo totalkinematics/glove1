@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from app import main as cli
-from app.link import GloveClient, GloveError, LinkError, ManualClock, SimLink
+from app.link import GloveClient, GloveError, LinkError, ManualClock, SerialLink, SimLink
 from app.mapping import HAND1_NAMES
 from app.policy import ReplayPolicy, Runner
 from app.recorder import CAMERA_HZ, JOINT_HZ, Recorder, SimCamera, SimTracker
@@ -128,6 +128,51 @@ def test_a_silent_host_releases_every_joint_within_the_stated_time():
     assert rig.torque_on() == 0 and rig.sim.controller.reason == "link"
     with pytest.raises(LinkError):
         rig.glove.heartbeat()
+
+
+def test_serial_link_turns_port_faults_and_cut_lines_into_link_errors(monkeypatch):  # Neon review 2026-12-02, minor
+    """The same SerialLink drives hand1 in teleop: a write that blocks, a line cut short by the read timeout, or an
+    unplugged port must each come out as LinkError, so the caller's finally releases the glove."""
+    import serial
+
+    opened = {}
+
+    class Port:
+        def __init__(self, port, baud, timeout=None, write_timeout=None):
+            opened.update(timeout=timeout, write_timeout=write_timeout)
+            self.replies, self.fail_write, self.fail_read = [], False, False
+
+        def reset_input_buffer(self):
+            pass
+
+        def write(self, data):
+            if self.fail_write:
+                raise serial.SerialTimeoutException("Write timeout")
+            return len(data)
+
+        def readline(self):
+            if self.fail_read:
+                raise serial.SerialException("device reports readiness to read but returned no data")
+            return self.replies.pop(0) if self.replies else b""
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(serial, "Serial", Port)
+    link = SerialLink("/dev/fake")
+    assert opened["write_timeout"] is not None and opened["write_timeout"] == opened["timeout"]
+    link._port.replies = [b"OK\r\n", b"OK P clam"]
+    assert link.request("X") == "OK"
+    with pytest.raises(LinkError, match="cut short"):  # the read timed out mid-line
+        link.request("P")
+    with pytest.raises(LinkError):  # nothing at all
+        link.request("Q")
+    link._port.fail_write = True
+    with pytest.raises(LinkError):
+        link.request("X")
+    link._port.fail_write, link._port.fail_read = False, True
+    with pytest.raises(LinkError):
+        link.request("X")
 
 
 def test_present_counts_read_back_every_servo():
