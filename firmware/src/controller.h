@@ -107,7 +107,7 @@ class Controller {
   bool enabled_, fault_, position_mode_, fresh_;  // fresh_: the last tick read every servo
   bool off_[NUM_JOINTS];                          // released, but its torque-off not yet confirmed
   const char *reason_;
-  uint32_t last_cmd_ms_, last_tick_ms_;
+  uint32_t last_cmd_ms_, last_tick_ms_, last_read_ms_;  // last_read_ms_: the last tick or E that read every servo
   int bus_errors_;
   int32_t zero_[NUM_JOINTS];
   double angle_[NUM_JOINTS], rate_[NUM_JOINTS];

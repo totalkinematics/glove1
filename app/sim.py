@@ -65,6 +65,7 @@ class SimBus:
         self.power = True
         self.deaf, self.deaf_writes, self.eeprom_writes = -1, 0, 0
         self.fail_frames = 0
+        self.fail_reads = 0  # the next read_state calls fail; writes still land (tests/fake_bus.hpp)
         self.max_goal = 0
         self.refused = 0
 
@@ -145,6 +146,9 @@ class SimBus:
         return 0  # nothing measures it here, as in tests/fake_bus.hpp
 
     def read_state(self) -> tuple[list[int], list[int]] | None:
+        if self.fail_reads > 0:
+            self.fail_reads -= 1
+            return None
         if not self._frame():
             return None
         return [s.position for s in self.servo], [s.goal if s.driving() else 0 for s in self.servo]
@@ -166,7 +170,7 @@ class SimController:
         self.enabled = self.fault = self.position_mode = self.fresh = False
         self.off = [False] * N  # released, but its torque-off not yet confirmed
         self.reason = "boot"
-        self.last_cmd_ms = self.last_tick_ms = self.bus_errors = 0
+        self.last_cmd_ms = self.last_tick_ms = self.last_read_ms = self.bus_errors = 0
         self.zero = [HOME_COUNTS] * N
         self.angle, self.rate, self.want_ma = [0.0] * N, [0.0] * N, [0.0] * N
         self.goal, self.target, self.measured_ma = [0.0] * N, [0.0] * N, [0] * N
@@ -199,7 +203,7 @@ class SimController:
         return goal == 0 and right()
 
     def begin(self, now_ms: int) -> bool:
-        self.last_cmd_ms = self.last_tick_ms = now_ms
+        self.last_cmd_ms = self.last_tick_ms = self.last_read_ms = now_ms
         self.enabled, self.fault = False, False
         self.bus.write_currents([0] * N)  # a reset under a live hub: every goal to zero first
         for j, joint in enumerate(P.JOINTS):
@@ -249,11 +253,16 @@ class SimController:
         self.fresh = False
         if pending:
             return
-        if not self._read_angles(dt):
+        if self._read_angles((now_ms - self.last_read_ms) / 1000.0):  # rate over the time since the last good read
+            self.last_read_ms = now_ms
+        else:
             self.bus_errors += 1
             if self.bus_errors >= BUS_ERROR_LIMIT and self.enabled:
                 self.release("bus")
         if not self.enabled:
+            return
+        if not self.fresh:  # nothing is driven from an angle this tick did not read
+            self.bus.write_currents([0] * N)
             return
         out = []
         for j, joint in enumerate(P.JOINTS):
@@ -303,6 +312,7 @@ class SimController:
                 self.release("bus")
                 ok, reply = False, "ERR bus: the servos' angles could not be read"
             else:
+                self.last_read_ms = now_ms
                 on = True
                 for j, joint in enumerate(P.JOINTS):
                     self.want_ma[j] = 0.0

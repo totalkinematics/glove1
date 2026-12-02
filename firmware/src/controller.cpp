@@ -83,6 +83,7 @@ Controller::Controller(Bus &bus, bool execution_mode)
       reason_("boot"),
       last_cmd_ms_(0),
       last_tick_ms_(0),
+      last_read_ms_(0),
       bus_errors_(0) {
   for (int j = 0; j < NUM_JOINTS; j++) {
     zero_[j] = HOME_COUNTS;
@@ -119,7 +120,7 @@ bool Controller::configure(uint8_t id) {
 // one frame first, and a servo whose configure() fails stays marked off, as after a release: tick() asks it for
 // torque-off again and polls nobody until it confirms, so a servo that cannot hear is stopped by its own bus watchdog.
 bool Controller::begin(uint32_t now_ms) {
-  last_cmd_ms_ = last_tick_ms_ = now_ms;
+  last_cmd_ms_ = last_tick_ms_ = last_read_ms_ = now_ms;
   enabled_ = false;
   fault_ = false;
   bus_.write_currents(ZERO_MA);
@@ -176,8 +177,16 @@ void Controller::tick(uint32_t now_ms) {
   fresh_ = false;
   if (pending) return;
 
-  if (!read_angles(dt) && ++bus_errors_ >= BUS_ERROR_LIMIT && enabled_) release("bus");
+  // The rate is taken over the time since the last good read, so a read lost in between is no derivative kick.
+  if (read_angles((now_ms - last_read_ms_) / 1000.0))
+    last_read_ms_ = now_ms;
+  else if (++bus_errors_ >= BUS_ERROR_LIMIT && enabled_)
+    release("bus");
   if (!enabled_) return;
+  if (!fresh_) {  // nothing is driven from an angle this tick did not read: the range rule needs the real pose
+    bus_.write_currents(ZERO_MA);
+    return;
+  }
 
   int16_t out[NUM_JOINTS];
   for (int j = 0; j < NUM_JOINTS; j++) {
@@ -267,6 +276,7 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       ok = false;
       put(p, end, "ERR bus: the servos' angles could not be read");
     } else {
+      last_read_ms_ = now_ms;
       bool on = true;
       for (int j = 0; j < NUM_JOINTS; j++) {  // Goal Current reads 0 on every servo before any torque comes on
         want_ma_[j] = 0.0;

@@ -27,6 +27,7 @@ struct FakeBus : glove1::Bus {
   int deaf_writes = 0;
   int eeprom_writes = 0;
   int fail_frames = 0;     // the next read_state / write_currents calls fail
+  int fail_reads = 0;      // the next read_state calls fail; writes still land
   int max_goal = 0;        // largest |Goal Current| the controller ever asked for
   int refused = 0;         // Goal Current writes a servo refused (over its Current Limit)
   int frames = 0;
@@ -115,6 +116,11 @@ struct FakeBus : glove1::Bus {
     return dead < 0;
   }
   bool read_state(int32_t *position, int16_t *current_ma) override {
+    if (fail_reads > 0) {
+      fail_reads--;
+      frames++;
+      return false;
+    }
     if (!frame()) return false;
     for (int j = 0; j < NUM_JOINTS; j++) {
       position[j] = servo[j].position;

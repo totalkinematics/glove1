@@ -368,10 +368,37 @@ static void test_enable_reads_the_pose_before_torque_comes_on() {  // Neon revie
   CHECK(!r.cmd("E") && strstr(reply, "ERR bus") && !r.c.enabled() && r.torque_on() == 0);
 }
 
+static void test_a_missed_read_writes_no_stale_current_and_no_derivative_kick() {  // Neon review 2026-12-02, M20
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E"));
+  char line[256];
+  r.all("P", 0.0, line);  // hold the pose E read: every target 0
+  CHECK(r.cmd(line));
+  auto step = [&](int reads_lost) {
+    r.bus.fail_reads = reads_lost;
+    r.bus.servo[0].position += 2;  // joint 0 keeps moving, 2 counts a tick (17.6 deg/s)
+    r.run(CONTROL_PERIOD_MS);
+  };
+  for (int i = 0; i < 3; i++) step(0);
+  CHECK(r.bus.servo[0].goal < 0);  // the PD pushes back
+  for (int i = 0; i < 2; i++) {
+    step(1);
+    CHECK(r.bus.servo[0].goal == 0);  // nothing is driven from an angle the tick did not read
+  }
+  step(0);
+  CHECK(r.c.enabled());
+  // The rate is the 6 counts moved over the 30 ms since the last good read, not over the 10 ms tick (3x).
+  const double deg = 12 * 360.0 / COUNTS_PER_REV, rate = 6 * 360.0 / COUNTS_PER_REV / 0.030;
+  const long want = lround(-POSITION_KP_MA_PER_DEG * deg - POSITION_KD_MA_PER_DEG_S * rate);  // -42
+  CHECK(fabs(r.c.angle(0) - deg) < 1e-9);
+  CHECK(labs(r.bus.servo[0].goal - want) <= 1);
+}
+
 int main() {
   test_begin_configures_every_servo();
   test_a_byte_flood_cannot_starve_the_tick();
   test_enable_reads_the_pose_before_torque_comes_on();
+  test_a_missed_read_writes_no_stale_current_and_no_derivative_kick();
   test_a_servo_that_does_not_confirm_blocks_enable();
   test_a_reset_lets_go_of_a_servo_that_missed_its_torque_off();
   test_torque_never_comes_on_before_a_zero_goal();
