@@ -394,8 +394,18 @@ static void test_a_missed_read_writes_no_stale_current_and_no_derivative_kick() 
   CHECK(labs(r.bus.servo[0].goal - want) <= 1);
 }
 
+static void test_a_servo_in_hardware_shutdown_blocks_enable() {  // Neon review 2026-12-02, glove1 minor
+  Rig r;
+  CHECK(r.c.begin(r.now));
+  r.bus.servo[3].hw_error = 0x20;  // overload shutdown, latched: it takes Torque Enable 1 and stays limp
+  CHECK(!r.cmd("E") && !strncmp(reply, "ERR", 3) && !r.c.enabled() && r.torque_on() == 0);
+  r.bus.servo[3].hw_error = 0;  // power-cycled
+  CHECK(r.cmd("E") && r.c.enabled() && r.torque_on() == NUM_JOINTS);
+}
+
 int main() {
   test_begin_configures_every_servo();
+  test_a_servo_in_hardware_shutdown_blocks_enable();
   test_a_byte_flood_cannot_starve_the_tick();
   test_enable_reads_the_pose_before_torque_comes_on();
   test_a_missed_read_writes_no_stale_current_and_no_derivative_kick();

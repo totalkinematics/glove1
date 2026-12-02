@@ -22,7 +22,7 @@ DEG_PER_COUNT = 360.0 / P.SERVO_COUNTS_PER_REV
 ZERO_TRIM_LIMIT_COUNTS = round(P.ZERO_TRIM_LIMIT_DEG * P.SERVO_COUNTS_PER_REV / 360)
 BUS_ERROR_LIMIT = 3
 RETURN_DELAY_2US = 5  # firmware/src/controller.h; tests/test_firmware.py holds the two equal
-ADDR = {"return_delay": 9, "drive": 10, "mode": 11, "current_limit": 38, "torque": 64, "watchdog": 98, "goal": 102, "position": 132}
+ADDR = {"hw_error": 70, "return_delay": 9, "drive": 10, "mode": 11, "current_limit": 38, "torque": 64, "watchdog": 98, "goal": 102, "position": 132}
 CURRENT_MODE = 0
 BLANK = " \t\r\n,"
 _NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)")
@@ -50,6 +50,7 @@ class Servo:
     def __init__(self) -> None:
         self.drive, self.mode, self.current_limit, self.torque, self.watchdog = 0, 3, 1750, 0, 0  # as shipped
         self.return_delay = 250  # as shipped: 500 us
+        self.hw_error = 0  # Hardware Error Status: a servo in shutdown acknowledges Torque Enable 1 and stays off
         self.position, self.goal, self.quiet_ms, self.tripped = HOME_COUNTS, 0, 0, False
 
     def driving(self) -> bool:
@@ -101,7 +102,8 @@ class SimBus:
         s = self.servo[j]
         s.quiet_ms = 0
         if addr == ADDR["torque"]:
-            s.torque = value
+            if not (value and s.hw_error):
+                s.torque = value
         elif addr in (ADDR["return_delay"], ADDR["drive"], ADDR["mode"], ADDR["current_limit"]):
             if s.torque:
                 return False
@@ -130,7 +132,7 @@ class SimBus:
             return None
         s = self.servo[j]
         s.quiet_ms = 0
-        return {ADDR["return_delay"]: s.return_delay, ADDR["drive"]: s.drive, ADDR["mode"]: s.mode, ADDR["current_limit"]: s.current_limit, ADDR["goal"]: s.goal, ADDR["position"]: s.position}.get(addr)
+        return {ADDR["torque"]: s.torque, ADDR["hw_error"]: s.hw_error, ADDR["return_delay"]: s.return_delay, ADDR["drive"]: s.drive, ADDR["mode"]: s.mode, ADDR["current_limit"]: s.current_limit, ADDR["goal"]: s.goal, ADDR["position"]: s.position}.get(addr)
 
     def _frame(self) -> bool:
         if self.fail_frames > 0:
@@ -200,7 +202,8 @@ class SimController:
             delay, drive, mode, limit = read_back() if ok else (None,) * 4
             ok = limit is not None
         goal = bus.read(dxl_id, ADDR["goal"]) if ok and bus.write(dxl_id, ADDR["goal"], 0) else None
-        return goal == 0 and right()
+        hw = bus.read(dxl_id, ADDR["hw_error"]) if goal is not None else None  # a servo latched in shutdown is refused
+        return goal == 0 and hw == 0 and right()
 
     def begin(self, now_ms: int) -> bool:
         self.last_cmd_ms = self.last_tick_ms = self.last_read_ms = now_ms
@@ -307,7 +310,7 @@ class SimController:
                     self.fault = True
             if self.fault:
                 self.release("fault")
-                ok, reply = False, "ERR fault: a servo did not confirm its current limit"
+                ok, reply = False, "ERR fault: a servo did not confirm its setup or reports a hardware error"
             elif not self._read_angles(0.0):  # the pose the goals start from, and the one E answers with
                 self.release("bus")
                 ok, reply = False, "ERR bus: the servos' angles could not be read"
@@ -319,6 +322,7 @@ class SimController:
                     self.goal[j] = self.target[j] = self.angle[j]
                     on = on and self.bus.write(joint.dxl_id, ADDR["watchdog"], P.SERVO_BUS_WATCHDOG_MS // 20)
                     on = on and self.bus.write(joint.dxl_id, ADDR["torque"], 1)
+                    on = on and self.bus.read(joint.dxl_id, ADDR["torque"]) == 1  # acknowledged is not switched on
                 self.position_mode = False
                 if on:
                     self.enabled, self.reason, state = True, "none", True

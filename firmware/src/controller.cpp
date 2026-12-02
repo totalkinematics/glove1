@@ -112,8 +112,11 @@ bool Controller::configure(uint8_t id) {
     ok = bus_.write(id, ADDR_RETURN_DELAY_TIME, RETURN_DELAY_2US, 1) && bus_.write(id, ADDR_DRIVE_MODE, 0, 1) &&
          bus_.write(id, ADDR_CURRENT_LIMIT, (uint32_t)cap_ma_, 2) &&
          bus_.write(id, ADDR_OPERATING_MODE, MODE_CURRENT, 1) && read_back();
-  ok = ok && bus_.write(id, ADDR_GOAL_CURRENT, 0, 2) && bus_.read(id, ADDR_GOAL_CURRENT, 2, goal);
-  return ok && right() && goal == 0;
+  // A servo latched in shutdown (overload, overheat, voltage) acknowledges Torque Enable 1 and stays limp: refuse it.
+  uint32_t hw = 0xFF;
+  ok = ok && bus_.write(id, ADDR_GOAL_CURRENT, 0, 2) && bus_.read(id, ADDR_GOAL_CURRENT, 2, goal) &&
+       bus_.read(id, ADDR_HARDWARE_ERROR_STATUS, 1, hw);
+  return ok && right() && goal == 0 && hw == 0;
 }
 
 // After a reset the hub may still be on, with servos enabled and holding their last goal. Every goal goes to zero in
@@ -270,7 +273,7 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
     if (fault_) {
       release("fault");
       ok = false;
-      put(p, end, "ERR fault: a servo did not confirm its current limit");
+      put(p, end, "ERR fault: a servo did not confirm its setup or reports a hardware error");
     } else if (!read_angles(0.0)) {  // the pose the goals start from, and the one E answers with, is read now
       release("bus");
       ok = false;
@@ -284,6 +287,8 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
         const uint8_t id = JOINTS[j].id;
         on = on && bus_.write(id, ADDR_BUS_WATCHDOG, SERVO_BUS_WATCHDOG_MS / 20, 1);
         on = on && bus_.write(id, ADDR_TORQUE_ENABLE, 1, 1);
+        uint32_t torque = 0;
+        on = on && bus_.read(id, ADDR_TORQUE_ENABLE, 1, torque) && torque == 1;  // acknowledged is not switched on
       }
       position_mode_ = false;
       if (on) {
