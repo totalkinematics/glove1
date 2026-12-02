@@ -34,9 +34,9 @@ class Hand1:
     def __init__(self, link) -> None:
         self.link = link
 
-    def _ok(self, line: str) -> str:
+    def _ok(self, line: str, prefixes: tuple[str, ...] = ("OK", "Q ")) -> str:
         reply = self.link.request(line)
-        if not reply.startswith(("OK", "Q ")):
+        if not reply.startswith(prefixes):
             raise RuntimeError(f"hand1 {line[:1]}: {reply}")
         return reply
 
@@ -48,6 +48,22 @@ class Hand1:
 
     def command(self, goals: Mapping[str, float]) -> None:
         self._ok("P " + " ".join(f"{goals[n]:.2f}" for n in HAND1_NAMES))
+
+    def limits(self) -> dict[str, tuple[str, float, float]]:
+        """The joint table flashed on hand1, as app.mapping.HAND1 holds it: name -> (code, lo, hi). hand1's L answers
+        `L <code> <name> <lo> <hi> <home>; ...` (tkhand firmware/src/controller.cpp)."""
+        reply = self._ok("L", ("L ",))
+        out = {}
+        for row in reply[1:].split(";"):
+            tokens = row.split()
+            try:
+                if len(tokens) != 5:
+                    raise ValueError(row)
+                code, name, lo, hi = tokens[0], tokens[1], float(tokens[2]), float(tokens[3])
+            except ValueError:
+                raise RuntimeError(f"hand1 L: malformed reply {reply[:60]!r}") from None
+            out[name] = (code, lo, hi)
+        return out
 
     def loads(self) -> dict[str, float]:
         reply = self._ok("Q")
@@ -83,11 +99,15 @@ class SimHand1:
         self.enabled, self.reason, self.need_pose, self.fault = False, "boot", False, None  # boot goals are home
         self.goal = dict.fromkeys(HAND1_NAMES, 0.0)
         self.target, self.estimate = dict(self.goal), dict(self.goal)
+        self.limits = dict(HAND1)  # the joint table flashed on this hand: L reports it; a test may make it stale
         self._last = self._last_cmd = clock_ms()
 
     def fail(self, reason: str | None) -> None:
         """A servo board that stops answering ("board") or a servo rail that drops ("rail"); None clears it."""
         self.fault = reason
+
+    def close(self) -> None:
+        """Nothing to free: here so teleop closes a simulated hand1 as it does a serial one."""
 
     def _stop(self, reason: str) -> None:
         self.enabled, self.reason, self.need_pose = False, reason, True  # the goals stay; the next E waits for a new P
@@ -151,6 +171,8 @@ class SimHand1:
             self.goal = {n: min(max(v, HAND1[n][1]), HAND1[n][2]) for n, v in zip(HAND1_NAMES, values)}  # as hand1 does
             self.need_pose, self._last_cmd = False, now
             return f"OK P clamped={sum(self.goal[n] != v for n, v in zip(HAND1_NAMES, values))}"
+        if cmd == "L":  # hand1's form; the home column is not modelled here
+            return "L" + ";".join(f" {code} {n} {lo:.2f} {hi:.2f} 0.00" for n, (code, lo, hi) in self.limits.items())
         if cmd == "Q":  # a query neither drives the hand nor keeps it on (hand1 M16)
             t = " ".join(f"{self.target[n]:.2f}" for n in HAND1_NAMES)
             e = " ".join(f"{self.estimate[n]:.2f}" for n in HAND1_NAMES)
@@ -169,6 +191,11 @@ class Bridge:
     def start(self) -> None:
         self.glove.check()  # teleop is worn: an execution-mode controller (D2 jumper left on) is refused here
         self.currents = [0.0] * len(P.JOINTS)  # a reused bridge sends no feedback left over from its last run
+        flashed = self.hand1.limits()  # before anything is enabled: a hand1 flashed from another table is refused
+        if flashed != HAND1:
+            wrong = sorted(n for n in set(flashed) | set(HAND1) if flashed.get(n) != HAND1.get(n))
+            raise RuntimeError(f"hand1's flashed limits differ from app/mapping.py HAND1 on {', '.join(wrong)}: "
+                               "reflash hand1 or update the table")  # fmt: skip
         self.cap_ma = float(self.glove.query()["cap_ma"])
         state = self.glove.enable()
         self.hand1.command(to_hand1(K.hand_angles(self.hand, state.named())))  # E sends hand1 to its last pose: make that this one

@@ -288,7 +288,7 @@ def test_teleop_poses_hand1_before_enabling_it_and_stops_when_hand1_stops():
     sent = []
     bridge = Bridge(rig.glove, Hand1(type("Log", (), {"request": lambda _, line: sent.append(line[0]) or hand1.request(line)})()))
     bridge.start()
-    assert sent == ["P", "E"]  # hand1's E goes to the last pose it was sent: the operator's, not an old one
+    assert sent == ["L", "P", "E"]  # its limits checked; hand1's E goes to the last pose it was sent: the operator's
     bridge.step()
     hand1.enabled, hand1.reason = False, "timeout"
     with pytest.raises(RuntimeError, match="timeout"):
@@ -344,6 +344,50 @@ def test_hand1_replies_that_are_short_or_malformed_stop_the_bridge():  # Neon re
     for reply in bad:
         with pytest.raises(RuntimeError, match="hand1 Q"):
             Hand1(Canned(reply)).loads()
+
+
+def test_bridge_checks_hand1s_flashed_limits_before_it_enables_anything():  # Neon review 2026-12-02, cross-repo
+    """A hand1 flashed from an older joint table would be driven against limits this checkout does not hold."""
+    from app.mapping import HAND1
+
+    rig = Rig(closing_hand)
+    hand1 = SimHand1(rig.ms)
+    assert Hand1(hand1).limits() == HAND1
+    hand1.limits = dict(HAND1, index_mcp_flex=("J02", 0.0, 80.0))  # an older table on the hand
+    sent = []
+
+    class Log:
+        def request(self, line):
+            sent.append(line[0])
+            return hand1.request(line)
+
+    with pytest.raises(RuntimeError, match="limits"):
+        Bridge(rig.glove, Hand1(Log())).start()
+    assert sent == ["L"] and rig.torque_on() == 0 and not hand1.enabled
+    with pytest.raises(RuntimeError, match="hand1 L"):
+        Hand1(type("Cut", (), {"request": lambda _, line: "L J01 index_mcp_abd -15.00"})()).limits()
+
+
+def test_teleop_closes_both_serial_links(monkeypatch):  # Neon review 2026-12-02, cross-repo
+    import time
+
+    closed = []
+
+    class FakeSerial:
+        def __init__(self, port, baud=P.USB_BAUD):
+            self.port = port
+            self.inner = (SimLink(SimGlove(cli.demo_operator)) if port == "glove"
+                          else SimHand1(lambda: time.monotonic_ns() // 1_000_000))  # fmt: skip
+
+        def request(self, line):
+            return self.inner.request(line)
+
+        def close(self):
+            closed.append(self.port)
+
+    monkeypatch.setattr(cli, "SerialLink", FakeSerial)
+    assert cli.main(["teleop", "--port", "glove", "--hand1-port", "hand1", "--seconds", "0.1"]) == 0
+    assert sorted(closed) == ["glove", "hand1"]
 
 
 def test_simulated_hand1_answers_as_hand1s_firmware_does():  # Neon review 2026-12-02, cross-repo; hand1 6fdccd0
