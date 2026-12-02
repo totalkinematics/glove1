@@ -6,7 +6,7 @@ The design brief is `docs/spec.md`. Status: first complete design, verified in s
 
 ## What it is
 
-Thirteen DYNAMIXEL XL330-M077-T servos, each reading and driving one joint. Nine stand on a deck on the back of the hand and work three finger arms through pushrods; four work the thumb. A finger carries only a 1.3 g cap, and the fingertips stay bare. An OpenRB-150 controller caps the torque at 0.07 N·m per actuator (at most 11.3 N on a finger, 8 % of the ISO/TS 15066 limit) and lets go of every joint within 120 ms of losing its USB link. The bill of materials is USD 652.78 against a ceiling of USD 800, without the wrist tracker and camera.
+Thirteen DYNAMIXEL XL330-M077-T servos, each reading and driving one joint. Nine stand on a deck on the back of the hand and work three finger arms through pushrods; four work the thumb. A finger carries only a 1.3 g cap, and the fingertips stay bare. An OpenRB-150 controller caps the torque at 0.07 N·m per actuator (155 mA; at most 11.3 N on a finger, 8 % of the ISO/TS 15066 limit; the servo's current-to-torque curve is a model until the bench check in `docs/calibration.md` measures it) and lets go of every joint within 120 ms of losing its USB link. The bill of materials is USD 652.78 against a ceiling of USD 800, without the wrist tracker and camera.
 
 | Read | For |
 |---|---|
@@ -73,7 +73,7 @@ The rules (cap, range, link loss, protocol) are in `firmware/src/controller.cpp`
 Needs hardware:
 - Compile and flash the sketch; confirm the Dynamixel2Arduino sync calls on the board.
 - Measure the XL330's horn and output-axis dimensions and the ball link (assembly step 0): they are nominal.
-- Measure the force at a cap at the cap current, the release time, and the servo's refusal of an over-limit current (`docs/safety.md`).
+- Measure torque against current on one servo (`docs/calibration.md` section 4): the caps rest on a model until then. Measure the release time and the servo's refusal of an over-limit current (`docs/safety.md`).
 - Tune the position loop; measure how freely the arms back-drive.
 - Prove the servo retention (cover pads, clamp bar, cable ties) and the single-sided horn mounts under load.
 - Run the RealSense and VIVE adapters, which have never seen their devices.

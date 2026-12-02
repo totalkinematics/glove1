@@ -4,15 +4,19 @@ The glove puts motors on a person's hand. These are the rules that keep it from 
 
 ## S1. Torque is capped in the controller, and again in each servo
 
-**The number.** In worn mode no actuator is ever asked for more than **478 mA, which is 0.07 N·m**. The servo's stall line gives the conversion: 0.215 N·m at 1.47 A, so 0.146 N·m/A. That line passes through zero and so overstates torque at a given current; the true torque is lower.
+**The number.** In worn mode no actuator is ever asked for more than **155 mA, which is 0.07 N·m**. The XL330 measures its current at the supply input, not in the motor (ROBOTIS e-manual, notes to Current Limit(38) and Goal Current(102)). Stalled at a PWM duty D, the winding carries D times the stall current and gives D times the stall torque, while the supply carries D² times the stall current. So the torque at a supply current I is 0.215 N·m × √(I / 1.47 A), which is above the straight stall line (0.146 N·m/A) at every current below stall. The caps are set from that curve (`servo_current_ma` in `cad/parameters.py`) until the bench measures the real one (`docs/calibration.md` section 4), and are raised only from that measurement.
+
+The first design set the caps from the straight line, at 478 and 683 mA, and said the true torque would be lower. By the curve it is higher: about 0.123 N·m at 478 mA, 19.8 N on a finger (14 % of 140 N, over the design line of 14 N), and 0.147 N·m at 683 mA.
 
 **Where it comes from.** ISO/TS 15066:2016, table A.2, allows 140 N of quasi-static force on hands and fingers, and at least 190 N/cm² of pressure anywhere on the hand. The glove touches a finger through its cap. `tests/test_cad.py` computes, over every pose of both hand sizes, the largest force that three servos at the cap can put on a cap through the linkage:
 
 | Case | Per actuator | Worst force on a finger | Share of 140 N |
 |---|---|---|---|
-| Worn mode cap | 0.07 N·m (478 mA) | 11.3 N | 8 % |
-| Execution mode cap (not worn) | 0.10 N·m (683 mA) | 16.1 N | 12 % |
+| Worn mode cap | 0.07 N·m (155 mA) | 11.3 N | 8 % |
+| Execution mode cap (not worn) | 0.10 N·m (318 mA) | 16.1 N | 12 % |
 | Firmware bypassed, every servo stalled | 0.215 N·m (1.47 A) | 34.6 N | 25 % |
+
+These are stall forces. When the wearer pushes a joint back against a driving servo, the gearbox's friction adds to the motor's torque instead of taking from it, so the glove resists a moving finger harder than a scale reads at stall; the bench check of `docs/calibration.md` section 4 measures the stall case only.
 
 At the worn cap the pressure under the smallest cap (2 cm² of lined contact) is 5.6 N/cm², 3 % of the limit. The torque on any one of the wearer's joints is at most 0.17 N·m (abduction), 0.12 N·m (MCP and PIP) and 0.14 N·m (thumb). A finger's own grip is tens of times stronger than this: the wearer can always overpower the glove.
 
@@ -24,7 +28,7 @@ At the worn cap the pressure under the smallest cap (2 cm² of lined contact) is
 
 The host software is not one of the layers. It sends requests; the controller decides.
 
-**Execution mode** raises the cap to 683 mA. It is selected by a jumper from pin D2 to GND, read once at boot. Never wear the glove with the jumper fitted. `V` and `Q` report the mode.
+**Execution mode** raises the cap to 318 mA. It is selected by a jumper from pin D2 to GND, read once at boot. Never wear the glove with the jumper fitted. `V` and `Q` report the mode.
 
 **Tests.** `tests/firmware_host_test.cpp` sends 2000 random and extreme torque and position commands in each mode and checks that the largest current ever written equals the cap and that no servo had to refuse one. `tests/test_app.py` does the same through the app.
 
@@ -54,13 +58,13 @@ A pulled USB cable is one case of this. If the controller itself stops (hung, or
 ## S4. Electrical
 
 - 5 V only, from a 5 V 10 A desktop supply. No mains near the wearer.
-- A 7.5 A blade fuse in the positive lead (10 A in execution mode). Thirteen servos at the worn cap draw 6.2 A.
+- A 7.5 A blade fuse in the positive lead (10 A in execution mode). Thirteen servos at the worn cap draw 2.0 A (4.1 A at the execution cap).
 - The power switch on the hub, on the forearm cuff, cuts servo power. The wearer reaches it with the other hand.
 - Servo power does not pass through the controller board (`docs/wiring.md` W3).
 
 ## S5. Before wearing: every time
 
-1. No jumper on D2. `uv run python -m app.main info --port PORT` prints `worn cap_ma=478`.
+1. No jumper on D2. `uv run python -m app.main info --port PORT` prints `worn cap_ma=155`.
 2. The 7.5 A fuse is fitted.
 3. Enable on the bench with nothing in the glove, send a torque, pull the USB cable: every arm goes limp at once.
 4. Put the glove on with the hub's switch off. Open and close the hand fully. Nothing touches a finger except the caps.
@@ -68,4 +72,4 @@ A pulled USB cable is one case of this. If the controller itself stops (hung, or
 
 ## Not yet proven on hardware
 
-Everything above is computed or run against simulated servos. Before a person wears a powered glove, measure on the bench: the force at a cap at 478 mA (expected at most 11.3 N), the time from pulling the cable to limp joints (expected under 120 ms), and that a servo refuses a goal current above its Current Limit.
+Everything above is computed or run against simulated servos. Before a person wears a powered glove, measure on the bench: torque against current on one servo, which the caps rest on (at 155 mA at most 0.07 N·m), the time from pulling the cable to limp joints (expected under 120 ms), and that a servo refuses a goal current above its Current Limit.

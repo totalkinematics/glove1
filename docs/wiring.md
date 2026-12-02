@@ -16,13 +16,13 @@ PC <------------------ USB A to C ---------------- OpenRB-150 --X3P cable (data,
 | W2 | Screw the two wires into the power hub's terminal block: black to the left (−), red to the right (+), as the hub's manual shows. Mount the hub on the forearm cuff with its switch outward. | With the switch on and no servo plugged in: 5.0 V between VDD and GND on a hub socket, centre positive at the jack. |
 | W3 | Join the controller to the hub with the 100 mm X3P cable from the hub's box. Take the controller's power-source jumper off, so the board does not feed the bus from USB and the bus does not feed the board. | Hub switch on, USB unplugged: the controller's power LED is off. USB plugged, hub off: 0 V on the hub's VDD. If either fails, cut the middle (VDD) wire of this one cable. |
 
-Servo power must not pass through the controller: its ports carry 3 A, the bus can draw 6.2 A at the worn cap.
+Servo power must not pass through the controller: its ports carry 3 A, the bus draws up to 4.1 A at the execution cap.
 
 ## Servo bus
 
 DYNAMIXEL protocol 2.0, TTL half duplex, 1 000 000 baud. Give each servo its id with DYNAMIXEL Wizard before it is fitted (they ship as id 1, 57 600 baud): set the id and the baud rate, nothing else. The controller sets the operating mode and the current limit itself at every boot.
 
-Four chains leave the hub, one per arm, each with the 180 mm cables that come with the servos. If the hub has fewer than five TTL sockets, run the ring finger's chain on from the end of the middle finger's (six servos, 2.9 A at the worn cap).
+Four chains leave the hub, one per arm, each with the 180 mm cables that come with the servos. If the hub has fewer than five TTL sockets, run the ring finger's chain on from the end of the middle finger's (six servos, 0.9 A at the worn cap).
 
 | Chain | Order from the hub | Joint | Id | Servo's place |
 |---|---|---|---|---|
@@ -59,13 +59,13 @@ One line per command over USB serial; one line back. Values are in joint order G
 
 | Command | Does | Reply |
 |---|---|---|
-| `V` | Name, version, servo, mode, cap | `OK glove1 0.1.0 XL330-M077-T worn cap_ma=478` |
+| `V` | Name, version, servo, mode, cap | `OK glove1 0.1.0 XL330-M077-T worn cap_ma=155` |
 | `E` | Enable torque. Needed after boot, `X` or a release | state line |
 | `X` | Release: torque off on every joint | `OK` |
 | `H` | Heartbeat | state line |
 | `T` + 13 x mA | Joint currents. Clamped to the cap | state line |
 | `P` + 13 x deg | Position goals, held by the controller. Clamped to the joint limits | state line |
-| `Q` | Status | `OK en=1 reason=none mode=worn cap_ma=478 age_ms=3` |
+| `Q` | Status | `OK en=1 reason=none mode=worn cap_ma=155 age_ms=3` |
 | `L` | Joint limits | `OK index_abd=-16.00:19.00 ...` |
 | `Z` | Take the present pose as home (disabled only). `Z` + 13 counts sets it; `Z ?` lists it | `OK 2048 2048 ...` |
 

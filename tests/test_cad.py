@@ -151,7 +151,12 @@ def test_worn_torque_cap_keeps_saddle_force_far_below_the_iso_limit(worst_force_
 
 
 def test_current_caps_follow_from_the_torque_caps():
-    assert P.WORN_CURRENT_CAP_MA * P.TORQUE_PER_AMP / 1000 <= P.WORN_TORQUE_CAP_NM
+    """Safety S1: the XL330's current registers read supply current, so torque goes as its square root."""
+    assert P.servo_torque_nm(P.WORN_CURRENT_CAP_MA) <= P.WORN_TORQUE_CAP_NM < P.servo_torque_nm(P.WORN_CURRENT_CAP_MA + 1)
+    assert P.servo_torque_nm(P.EXEC_CURRENT_CAP_MA) <= P.EXEC_TORQUE_CAP_NM < P.servo_torque_nm(P.EXEC_CURRENT_CAP_MA + 1)
+    line = P.SERVO_STALL_TORQUE_NM / P.SERVO_STALL_CURRENT_A / 1000  # N.m per mA, the stall line through zero
+    assert all(P.servo_torque_nm(ma) >= ma * line for ma in range(1, 1470))  # the model never reads lower
+    assert P.servo_torque_nm(478) > 1.7 * P.WORN_TORQUE_CAP_NM  # the first design's cap, from the line
     assert P.WORN_TORQUE_CAP_NM < P.EXEC_TORQUE_CAP_NM < P.SERVO_STALL_TORQUE_NM
     assert len(P.JOINTS) * P.WORN_CURRENT_CAP_MA / 1000 < P.FUSE_A <= P.SUPPLY_A
     assert len(P.JOINTS) * P.EXEC_CURRENT_CAP_MA / 1000 < P.SUPPLY_A

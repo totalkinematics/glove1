@@ -45,7 +45,9 @@ static void test_begin_configures_every_servo() {
   Rig r;
   CHECK(r.c.begin(r.now) && !r.c.fault() && !r.c.enabled());
   for (auto &s : r.bus.servo) CHECK(s.mode == glove1::MODE_CURRENT && s.current_limit == WORN_CURRENT_CAP_MA && !s.torque);
-  CHECK(r.cmd("V") && strstr(reply, "worn cap_ma=478"));
+  char want[64];
+  snprintf(want, sizeof want, "worn cap_ma=%d", WORN_CURRENT_CAP_MA);
+  CHECK(r.cmd("V") && strstr(reply, want));
   Rig e(true);
   CHECK(e.c.begin(e.now));
   for (auto &s : e.bus.servo) CHECK(s.current_limit == EXEC_CURRENT_CAP_MA);
@@ -90,14 +92,14 @@ static void test_never_pushes_a_joint_past_its_range() {
   const int j = 1;
   r.bus.servo[j].position = glove1::HOME_COUNTS + (int)((JOINTS[j].hi + 2.0) * COUNTS_PER_REV / 360.0);
   char line[256];
-  r.all("T", 300.0, line);
+  r.all("T", 100.0, line);
   CHECK(r.cmd(line));
   r.run(20);
-  CHECK(r.bus.servo[j].goal == 0 && r.bus.servo[0].goal == 300);  // outward push dropped, others unaffected
-  r.all("T", -300.0, line);
+  CHECK(r.bus.servo[j].goal == 0 && r.bus.servo[0].goal == 100);  // outward push dropped, others unaffected
+  r.all("T", -100.0, line);
   CHECK(r.cmd(line));
   r.run(20);
-  CHECK(r.bus.servo[j].goal == -300);  // back towards the range is allowed
+  CHECK(r.bus.servo[j].goal == -100);  // back towards the range is allowed
 }
 
 static void test_link_loss_releases_every_joint() {
@@ -154,7 +156,7 @@ static void test_servos_stop_alone_if_the_controller_dies() {
   r.all("T", 200.0, line);
   CHECK(r.cmd(line));
   r.run(30);
-  for (auto &s : r.bus.servo) CHECK(s.watchdog * 20 == SERVO_BUS_WATCHDOG_MS && s.driving() && s.goal == 200);
+  for (auto &s : r.bus.servo) CHECK(s.watchdog * 20 == SERVO_BUS_WATCHDOG_MS && s.driving() && s.goal == WORN_CURRENT_CAP_MA);
   r.bus.advance(SERVO_BUS_WATCHDOG_MS + CONTROL_PERIOD_MS);  // no ticks: the controller has hung or lost power
   for (auto &s : r.bus.servo) CHECK(!s.driving());
 }
@@ -193,7 +195,9 @@ static void test_home_capture_and_parsing() {
   CHECK(!r.cmd("T 1 2 3") && !r.cmd("T 1 2 3 4 5 6 7 8 9 10 11 12 nan") && !r.cmd("T 1 2 3 4 5 6 7 8 9 10 11 12 13 14"));
   CHECK(!r.cmd("") && !r.cmd("TT") && !r.cmd("E now"));
   CHECK(r.cmd("T 1 2 3 4 5 6 7 8 9 10 11 12 13") && !strncmp(reply, "S ", 2));
-  CHECK(r.cmd("Q") && strstr(reply, "en=1 reason=none mode=worn cap_ma=478"));
+  char want[64];
+  snprintf(want, sizeof want, "en=1 reason=none mode=worn cap_ma=%d", WORN_CURRENT_CAP_MA);
+  CHECK(r.cmd("Q") && strstr(reply, want));
   CHECK(r.cmd("L") && strstr(reply, "index_abd=-16.00:19.00"));
 }
 

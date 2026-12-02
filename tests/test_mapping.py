@@ -71,7 +71,7 @@ def test_servo_currents_produce_the_asked_joint_torque(size):
     for _ in range(20):
         q = random_pose(rng)
         want = {name: rng.uniform(-0.05, 0.05) for name in K.HAND_NAMES}
-        servo_nm = np.array(M.servo_currents(hand, q, want)) / 1000.0 * P.TORQUE_PER_AMP
+        servo_nm = np.array([P.servo_torque_nm(ma) for ma in M.servo_currents(hand, q, want)])
         got = K.jacobian(hand, q).T @ servo_nm
         assert got == pytest.approx([want[n] for n in K.HAND_NAMES], abs=1e-6)
 

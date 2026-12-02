@@ -7,8 +7,8 @@
 #define GLOVE1_VERSION "0.1.0"
 #define GLOVE1_SERVO "XL330-M077-T"
 #define NUM_JOINTS 13
-#define WORN_CURRENT_CAP_MA 478  // 0.07 N.m per actuator (docs/safety.md S1)
-#define EXEC_CURRENT_CAP_MA 683  // 0.1 N.m, execution-mode jumper fitted
+#define WORN_CURRENT_CAP_MA 155  // 0.07 N.m per actuator (docs/safety.md S1)
+#define EXEC_CURRENT_CAP_MA 318  // 0.1 N.m, execution-mode jumper fitted
 #define LINK_TIMEOUT_MS 100
 #define CONTROL_PERIOD_MS 10
 #define SERVO_BUS_WATCHDOG_MS 100

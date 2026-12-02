@@ -65,4 +65,4 @@ def servo_currents(hand: P.Hand, operator: Mapping[str, float], torque: Mapping[
     """
     j = K.jacobian(hand, operator)
     servo_nm = np.linalg.solve(j.T, np.array([torque[o] for o in K.HAND_NAMES]))
-    return (servo_nm / P.TORQUE_PER_AMP * 1000.0).tolist()
+    return [P.servo_current_ma(float(nm)) for nm in servo_nm]

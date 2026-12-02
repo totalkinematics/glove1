@@ -2,7 +2,7 @@
 // Hardware-free: the sketch passes in a Bus that talks to the servos; the host tests pass a fake.
 //
 // The host never talks to a servo. Every current that reaches one goes through limit() here:
-//   - it is clamped to the mode's cap (worn 478 mA = 0.07 N.m, execution 683 mA = 0.10 N.m);
+//   - it is clamped to the mode's cap (WORN_CURRENT_CAP_MA or EXEC_CURRENT_CAP_MA: 0.07 or 0.10 N.m);
 //   - it is zeroed if it would push a joint further past its range;
 // and begin() writes the same cap into each servo's own Current Limit, so the servo refuses more.
 // With no valid command for LINK_TIMEOUT_MS every servo's torque is switched off, and stays off until E.

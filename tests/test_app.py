@@ -94,7 +94,7 @@ def test_simulator_and_firmware_give_the_same_replies(tmp_path, execution):
 # --- Client, cap and link loss, as the app sees them -------------------------------------------------
 def test_client_reads_the_glove_and_checks_it_matches_this_checkout():
     rig = Rig(closing_hand)
-    assert rig.glove.version().startswith("glove1 0.1.0 XL330-M077-T worn cap_ma=478")
+    assert rig.glove.version().startswith(f"glove1 0.1.0 XL330-M077-T worn cap_ma={P.WORN_CURRENT_CAP_MA}")
     rig.glove.check()
     rig.sleep(1.0)
     state = rig.glove.heartbeat()
@@ -189,7 +189,7 @@ def test_teleop_feeds_hand1_load_back_to_the_same_joint_under_the_cap():
     index = [P.JOINT_NAMES.index(n) for n in ("index_abd", "index_mcp", "index_pip")]
     assert max(abs(state.currents[j]) for j in index) == P.WORN_CURRENT_CAP_MA == rig.sim.bus.max_goal
     assert all(state.currents[j] == 0 for j in range(N) if j not in index)
-    servo_nm = np.array(state.currents) / 1000.0 * P.TORQUE_PER_AMP
+    servo_nm = np.array([P.servo_torque_nm(ma) for ma in state.currents])
     operator = K.hand_angles(P.HANDS["M"], state.named())
     felt = dict(zip(K.HAND_NAMES, K.jacobian(P.HANDS["M"], operator).T @ servo_nm))
     assert felt["index_mcp"] < -0.02 and abs(felt["index_pip"]) < 0.01 and abs(felt["index_abd"]) < 0.01
@@ -235,5 +235,5 @@ def test_command_line_runs_every_mode_in_simulation(tmp_path, capsys):
     assert cli.main(["teleop", "--sim", "--seconds", "0.3"]) == 0
     assert cli.main(["run", str(out), "--sim", "--seconds", "0.5"]) == 0
     text = capsys.readouterr().out
-    assert "joint samples" in text and "last hand1 goals" in text and "execution cap_ma=683" in text
+    assert "joint samples" in text and "last hand1 goals" in text and f"execution cap_ma={P.EXEC_CURRENT_CAP_MA}" in text
     assert math.isfinite(float(np.load(out)["servo_deg"].sum()))

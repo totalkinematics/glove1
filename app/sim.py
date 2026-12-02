@@ -337,7 +337,7 @@ class SimGlove:
         else:
             q = K.full(self.operator((now_ms - self.start_ms) / 1000.0))
             if any(drive):  # torque on the hand's joints = J^T (servo torque)
-                servo_nm = [i / 1000.0 * P.TORQUE_PER_AMP for i in drive]
+                servo_nm = [P.servo_torque_nm(i) for i in drive]
                 for name, nm in zip(K.HAND_NAMES, K.jacobian(self.hand, q).T @ servo_nm):
                     q[name] = clamp(q[name] + self.YIELD_DEG_PER_NM * float(nm), *K.HAND_RANGE[name])
             held = K.servo_angles(self.hand, q)

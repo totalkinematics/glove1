@@ -46,7 +46,23 @@ SERVO_STALL_TORQUE_NM, SERVO_STALL_CURRENT_A = 0.215, 1.47  # at 5.0 V (ROBOTIS 
 SERVO_NO_LOAD_RPM, SERVO_GEAR_RATIO = 383.0, 77.5
 SERVO_COUNTS_PER_REV = 4096
 SERVO_POCKET_CLEAR = 0.25  # per side, around a servo body in its cradle
-TORQUE_PER_AMP = SERVO_STALL_TORQUE_NM / SERVO_STALL_CURRENT_A  # 0.146 N.m/A, stall line through zero
+SERVO_STANDBY_MA = 17  # e-manual
+
+
+# The XL330 measures current at its supply input, not in the motor (e-manual, notes to Current Limit(38) and
+# Goal Current(102)). Stalled at PWM duty D the winding carries D x the stall current, so the torque is
+# D x the stall torque, and the supply carries D^2 x the stall current. Torque therefore grows with the
+# square root of the register, which lies above the straight stall line at every current below stall: the
+# caps are set from this curve until docs/calibration.md section 4 measures the real one (safety S1).
+def servo_torque_nm(ma: float) -> float:
+    """Stalled torque (N.m, signed) at a supply current (mA, signed)."""
+    return math.copysign(SERVO_STALL_TORQUE_NM * math.sqrt(abs(ma) / 1000.0 / SERVO_STALL_CURRENT_A), ma)
+
+
+def servo_current_ma(nm: float) -> float:
+    """Supply current (mA, signed) that stalls at this torque (N.m, signed): the inverse of servo_torque_nm."""
+    return math.copysign(SERVO_STALL_CURRENT_A * 1000.0 * (nm / SERVO_STALL_TORQUE_NM) ** 2, nm)
+
 
 # --- Safety (docs/safety.md, decisions F1-F4) ------------------------------------------
 # ISO/TS 15066:2016 table A.2, body region "hands and fingers", quasi-static contact.
@@ -54,8 +70,8 @@ ISO_FINGER_FORCE_N = 140.0
 ISO_BACK_OF_HAND_PRESSURE_N_CM2 = 190.0  # the lowest pressure limit in the hand region
 WORN_TORQUE_CAP_NM = 0.07  # per actuator, worn mode
 EXEC_TORQUE_CAP_NM = 0.10  # per actuator, execution mode (mode jumper fitted, not worn)
-WORN_CURRENT_CAP_MA = int(WORN_TORQUE_CAP_NM / TORQUE_PER_AMP * 1000)  # 478 mA
-EXEC_CURRENT_CAP_MA = int(EXEC_TORQUE_CAP_NM / TORQUE_PER_AMP * 1000)  # 683 mA
+WORN_CURRENT_CAP_MA = int(servo_current_ma(WORN_TORQUE_CAP_NM))  # 155 mA
+EXEC_CURRENT_CAP_MA = int(servo_current_ma(EXEC_TORQUE_CAP_NM))  # 318 mA
 SADDLE_FORCE_LIMIT_N = 14.0  # 10 % of ISO_FINGER_FORCE_N; tests hold the worn worst case below this
 SADDLE_PAD_AREA_CM2 = 2.0  # padded contact area of the smallest saddle
 LINK_TIMEOUT_MS = 100  # no valid host command for this long: torque off on every joint
