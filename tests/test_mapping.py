@@ -4,6 +4,7 @@ checked against hand1's own joint table when a hand1 checkout sits beside this r
 from __future__ import annotations
 
 import importlib.util
+import os
 import random
 from pathlib import Path
 
@@ -15,7 +16,27 @@ from cad import kinematics as K
 from cad import parameters as P
 from tests.test_cad import random_pose
 
-HAND1_REPO = Path(__file__).resolve().parents[2] / "tkhand"  # totalkinematics/hand1's local folder
+def find_hand1_repo(env, parent: Path) -> Path:
+    """totalkinematics/hand1's checkout: $HAND1_REPO, else a sibling folder named hand1 or (the old name) tkhand."""
+    if env.get("HAND1_REPO"):
+        return Path(env["HAND1_REPO"])
+    for name in ("hand1", "tkhand"):
+        if (parent / name / "cad" / "parameters.py").exists():
+            return parent / name
+    return parent / "hand1"
+
+
+HAND1_REPO = find_hand1_repo(os.environ, Path(__file__).resolve().parents[2])
+
+
+def test_the_hand1_checkout_is_found_under_its_own_name_or_the_old_one(tmp_path):  # Neon review 2026-12-02, minor
+    """The cross-repo tests below skipped whenever hand1 was cloned under its canonical name."""
+    assert find_hand1_repo({}, tmp_path) == tmp_path / "hand1"  # nothing there: the skip names the canonical folder
+    for name in ("tkhand", "hand1"):
+        (tmp_path / name / "cad").mkdir(parents=True)
+        (tmp_path / name / "cad" / "parameters.py").write_text("")
+        assert find_hand1_repo({}, tmp_path) == tmp_path / name  # tkhand alone, then hand1 preferred
+    assert find_hand1_repo({"HAND1_REPO": str(tmp_path / "elsewhere")}, tmp_path) == tmp_path / "elsewhere"
 
 
 def test_every_hand1_joint_has_a_stated_source():
