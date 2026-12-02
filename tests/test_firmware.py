@@ -106,6 +106,20 @@ def test_only_one_path_reaches_the_servos():
     assert "digitalRead(MODE_PIN)" in sketch and sketch.count("MODE_PIN") == 2  # read once, at boot
 
 
+def test_the_board_watchdog_and_the_mode_jumper_are_set_up_safely():  # Neon review 2026-12-02, glove1 minor
+    """SAMD21: a WDT CONFIG write is synchronised into the watchdog's 1 kHz clock domain, so CTRL waits for it. The
+    mode jumper is sampled several times at boot and execution mode needs every sample low: a glitch keeps worn."""
+    sketch = (FW / "firmware.ino").read_text()
+    body = sketch[sketch.index("static void watchdog_begin()") : sketch.index("static void watchdog_feed()")]
+    clk, config, ctrl = body.index("GCLK->CLKCTRL.reg"), body.index("WDT->CONFIG.reg"), body.index("WDT->CTRL.reg")
+    assert "while (GCLK->STATUS.bit.SYNCBUSY)" in body[clk:config]
+    assert "while (WDT->STATUS.bit.SYNCBUSY)" in body[config:ctrl]
+    m = re.search(r"static bool execution_jumper\(\) \{(.*?)\n\}", sketch, re.S)
+    assert m and "digitalRead(MODE_PIN) != LOW" in m.group(1) and "return false" in m.group(1)
+    assert int(re.search(r"MODE_SAMPLES = (\d+);", sketch).group(1)) >= 5
+    assert "Controller the_controller(bus, execution_jumper())" in sketch
+
+
 def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):
     cli = shutil.which("arduino-cli")
     if not cli:

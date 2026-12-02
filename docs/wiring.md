@@ -48,7 +48,7 @@ Leave a loop of cable at each moving joint of the thumb arm and tie the cables t
 |---|---|
 | USB-C | The one link to the PC |
 | DYNAMIXEL port | To the hub's TTL socket 1: data and ground |
-| D2 | Mode jumper: open is worn mode; a jumper wire to GND is execution mode. Read once at boot. |
+| D2 | Mode jumper: open is worn mode; a jumper wire to GND is execution mode. Read at boot only, five times about 1 ms apart: execution mode needs all five low, so a glitch keeps worn mode. |
 | LED | On while torque is enabled |
 
 Build and flash: `README.md`, Firmware.

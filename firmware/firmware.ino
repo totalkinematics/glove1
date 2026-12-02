@@ -84,10 +84,26 @@ static void watchdog_begin() {
   while (GCLK->STATUS.bit.SYNCBUSY) {
   }
   GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;
+  while (GCLK->STATUS.bit.SYNCBUSY) {
+  }
   WDT->CONFIG.reg = WDT_CONFIG_PER_512;  // 512 cycles of 1.024 kHz: WATCHDOG_MS
+  while (WDT->STATUS.bit.SYNCBUSY) {  // CONFIG crosses into the 1 kHz domain: enable only once it has landed
+  }
   WDT->CTRL.reg = WDT_CTRL_ENABLE;
   while (WDT->STATUS.bit.SYNCBUSY) {
   }
+}
+
+// The mode jumper (D2 to GND) chooses the execution cap. It is sampled MODE_SAMPLES times about 1 ms apart at boot,
+// and execution mode needs every sample low: a glitch, or a pull-up still rising on the first read, keeps worn.
+const int MODE_SAMPLES = 5;
+
+static bool execution_jumper() {
+  for (int i = 0; i < MODE_SAMPLES; i++) {
+    if (digitalRead(MODE_PIN) != LOW) return false;
+    delay(1);
+  }
+  return true;
 }
 
 static void watchdog_feed() {
@@ -121,8 +137,8 @@ void setup() {
   }
   sync_read.is_info_changed = sync_write.is_info_changed = true;
 
-  // The mode jumper is read once, here. Nothing the host sends can change the cap afterwards.
-  static glove1::Controller the_controller(bus, digitalRead(MODE_PIN) == LOW);
+  // The mode jumper is read here, at boot only. Nothing the host sends can change the cap afterwards.
+  static glove1::Controller the_controller(bus, execution_jumper());
   controller = &the_controller;
   controller->begin(millis());
   next_tick_ms = millis() + CONTROL_PERIOD_MS;
