@@ -9,6 +9,7 @@ joint limits and under its torque cap, and releases the joints if the runner sto
 from __future__ import annotations
 
 import importlib
+import math
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -52,7 +53,7 @@ class Runner:
                  allow_execution: bool = False) -> None:  # fmt: skip
         """allow_execution: accept a controller in execution mode, for a bench run with nothing in the glove.
         hz must be above 1000 / LINK_TIMEOUT_MS: a slower runner would have the controller release between steps."""
-        if not hz > 1000.0 / P.LINK_TIMEOUT_MS:  # also refuses 0 and nan
+        if not (math.isfinite(hz) and hz > 1000.0 / P.LINK_TIMEOUT_MS):  # also refuses 0, nan and inf (no period at all)
             raise ValueError(f"hz {hz} must be above {1000.0 / P.LINK_TIMEOUT_MS:g}: the controller releases after {P.LINK_TIMEOUT_MS} ms")
         self.glove, self.policy, self.camera, self.tracker = glove, policy, camera, tracker
         self.allow_execution = allow_execution

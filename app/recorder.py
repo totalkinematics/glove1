@@ -87,8 +87,10 @@ class RealSenseCamera:
         self._pipe.start(config)
 
     def read(self) -> np.ndarray:
-        # get_data() is a view into a frame librealsense frees once the frameset goes: copy it out
-        return np.array(self._pipe.wait_for_frames().get_color_frame().get_data(), copy=True)
+        # get_data() is a view into a frame librealsense frees once the frameset goes: hold both while copying it out
+        frames = self._pipe.wait_for_frames()
+        colour = frames.get_color_frame()
+        return np.array(colour.get_data(), copy=True)
 
 
 class ViveTracker:

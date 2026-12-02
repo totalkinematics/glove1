@@ -40,7 +40,7 @@ class Hand1:
         self.link = link
         self._settled = [False] * len(HAND1_NAMES)  # per joint: its estimate has reached its target since E
 
-    def _ok(self, line: str, prefixes: tuple[str, ...] = ("OK", "Q ")) -> str:
+    def _ok(self, line: str, prefixes: tuple[str, ...]) -> str:  # each command's own reply, so a stray line is no answer
         reply = self.link.request(line)
         if not reply.startswith(prefixes):
             raise RuntimeError(f"hand1 {line[:1]}: {reply}")
@@ -48,17 +48,18 @@ class Hand1:
 
     def enable(self) -> None:
         self._settled = [False] * len(HAND1_NAMES)  # E from off jumps the target: the estimate's travel is no load
-        self._ok("E")
+        self._ok("E", ("OK E",))
 
     def stop(self) -> None:
-        self._ok("X")
+        self._ok("X", ("OK X",))
 
     def command(self, goals: Mapping[str, float]) -> None:
-        self._ok("P " + " ".join(f"{goals[n]:.2f}" for n in HAND1_NAMES))
+        self._ok("P " + " ".join(f"{goals[n]:.2f}" for n in HAND1_NAMES), ("OK P",))
 
     def limits(self) -> dict[str, tuple[str, float, float]]:
-        """The joint table flashed on hand1, as app.mapping.HAND1 holds it: name -> (code, lo, hi). hand1's L answers
-        `L <code> <name> <lo> <hi> <home>; ...` (tkhand firmware/src/controller.cpp)."""
+        """The joint table flashed on hand1, as app.mapping.HAND1 holds it: name -> (code, lo, hi), in hand1's joint
+        order, which is the order P's angles go in. hand1's L answers `L <code> <name> <lo> <hi> <home>; ...` (tkhand
+        firmware/src/controller.cpp)."""
         reply = self._ok("L", ("L ",))
         out = {}
         for row in reply[1:].split(";"):
@@ -66,14 +67,16 @@ class Hand1:
             try:
                 if len(tokens) != 5:
                     raise ValueError(row)
-                code, name, lo, hi = tokens[0], tokens[1], float(tokens[2]), float(tokens[3])
+                code, name, lo, hi, home = tokens[0], tokens[1], *(float(v) for v in tokens[2:])
+                if name in out or not all(math.isfinite(v) for v in (lo, hi, home)):
+                    raise ValueError(row)
             except ValueError:
                 raise RuntimeError(f"hand1 L: malformed reply {reply[:60]!r}") from None
             out[name] = (code, lo, hi)
         return out
 
     def loads(self) -> dict[str, float]:
-        reply = self._ok("Q")
+        reply = self._ok("Q", ("Q ",))
         halves = reply.split("|")
         head = halves[0].split()
         if len(head) >= 3 and head[1] != "1":  # hand1 stopped itself (timeout, host, rail, board): stop, not drive a limp hand
@@ -198,8 +201,8 @@ class Bridge:
         self.glove.check()  # teleop is worn: an execution-mode controller (D2 jumper left on) is refused here
         self.currents = [0.0] * len(P.JOINTS)  # a reused bridge sends no feedback left over from its last run
         flashed = self.hand1.limits()  # before anything is enabled: a hand1 flashed from another table is refused
-        if flashed != HAND1:
-            wrong = sorted(n for n in set(flashed) | set(HAND1) if flashed.get(n) != HAND1.get(n))
+        if list(flashed.items()) != list(HAND1.items()):  # in order too: P's angles go in hand1's joint order
+            wrong = sorted(n for n in set(flashed) | set(HAND1) if flashed.get(n) != HAND1.get(n)) or ["the joint order"]
             raise RuntimeError(f"hand1's flashed limits differ from app/mapping.py HAND1 on {', '.join(wrong)}: "
                                "reflash hand1 or update the table")  # fmt: skip
         self.cap_ma = float(self.glove.query()["cap_ma"])

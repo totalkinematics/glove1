@@ -70,10 +70,16 @@ class SerialLink:
     def __init__(self, port: str, baud: int = P.USB_BAUD, timeout_s: float = 0.5) -> None:  # E configures 13 servos
         import serial  # pyserial
 
-        self._serial_error = serial.SerialException  # SerialTimeoutException (a blocked write) is one too
+        try:  # pyserial's POSIX backend lets termios.error, which is neither of the others, out of tcflush on an unplug
+            import termios
+
+            posix = (termios.error,)
+        except ImportError:
+            posix = ()
+        self._serial_error = (serial.SerialException, OSError, *posix)  # SerialTimeoutException (a blocked write) is one
         try:  # a write that cannot go out times out as a read does, rather than block the caller's release
             self._port = serial.Serial(port, baud, timeout=timeout_s, write_timeout=timeout_s)
-        except serial.SerialException as e:
+        except self._serial_error as e:
             raise LinkError(f"cannot open {port}: {e}") from e
 
     def poll(self) -> None:

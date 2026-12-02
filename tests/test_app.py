@@ -140,10 +140,15 @@ def test_serial_link_turns_port_faults_and_cut_lines_into_link_errors(monkeypatc
     class Port:
         def __init__(self, port, baud, timeout=None, write_timeout=None):
             opened.update(timeout=timeout, write_timeout=write_timeout)
-            self.replies, self.fail_write, self.fail_read = [], False, False
+            if port == "/dev/gone":
+                raise OSError(2, "No such file or directory")
+            self.replies, self.fail_write, self.fail_read, self.fail_reset = [], False, False, False
 
         def reset_input_buffer(self):
-            pass
+            if self.fail_reset:  # pyserial's POSIX tcflush on an unplugged port (Neon re-check, glove1-code-6 F2)
+                import termios
+
+                raise termios.error(9, "Bad file descriptor")
 
         def write(self, data):
             if self.fail_write:
@@ -173,6 +178,11 @@ def test_serial_link_turns_port_faults_and_cut_lines_into_link_errors(monkeypatc
     link._port.fail_write, link._port.fail_read = False, True
     with pytest.raises(LinkError):
         link.request("X")
+    link._port.fail_read, link._port.fail_reset = False, True
+    with pytest.raises(LinkError):
+        link.request("X")
+    with pytest.raises(LinkError, match="cannot open"):
+        SerialLink("/dev/gone")
 
 
 def test_present_counts_read_back_every_servo():
@@ -344,6 +354,9 @@ def test_hand1_replies_that_are_short_or_malformed_stop_the_bridge():  # Neon re
     for reply in bad:
         with pytest.raises(RuntimeError, match="hand1 Q"):
             Hand1(Canned(reply)).loads()
+    for line, call in (("E", Hand1.enable), ("X", Hand1.stop), ("Q", Hand1.loads)):  # another command's reply is no answer
+        with pytest.raises(RuntimeError, match=f"hand1 {line}"):
+            call(Hand1(Canned("OK P clamped=0")))  # Neon re-check 2026-12-02, glove1-code-5 R2
 
 
 def test_bridge_checks_hand1s_flashed_limits_before_it_enables_anything():  # Neon review 2026-12-02, cross-repo
@@ -366,6 +379,15 @@ def test_bridge_checks_hand1s_flashed_limits_before_it_enables_anything():  # Ne
     assert sent == ["L"] and rig.torque_on() == 0 and not hand1.enabled
     with pytest.raises(RuntimeError, match="hand1 L"):
         Hand1(type("Cut", (), {"request": lambda _, line: "L J01 index_mcp_abd -15.00"})()).limits()
+    # Neon re-check 2026-12-02, glove1-code-5 R1: P's angles go in hand1's joint order, so a table with the same rows in
+    # another order is refused, and so is a row named twice or a limit that is not a number
+    hand1.limits = dict(reversed(list(HAND1.items())))
+    with pytest.raises(RuntimeError, match="joint order"):
+        Bridge(rig.glove, Hand1(hand1)).start()
+    for reply in ("L J01 a -15.00 15.00 0.00; J02 a 0.00 90.00 0.00", "L J01 a -15.00 nan 0.00", "L J01 a -15.00 15.00 inf"):
+        with pytest.raises(RuntimeError, match="hand1 L"):
+            Hand1(type("Bad", (), {"request": lambda _, line, r=reply: r})()).limits()
+    assert rig.torque_on() == 0 and not hand1.enabled
 
 
 def test_teleop_closes_both_serial_links(monkeypatch):  # Neon review 2026-12-02, cross-repo
@@ -519,7 +541,7 @@ def test_replay_policy_and_runner_refuse_what_they_cannot_run(tmp_path):  # Neon
         with pytest.raises(ValueError, match="episode"):
             ReplayPolicy(tmp_path / f"{bad}.npz")
     rig = Rig(None, execution_mode=True)
-    for hz in (1000 / P.LINK_TIMEOUT_MS, 5.0, 0.0, float("nan")):
+    for hz in (1000 / P.LINK_TIMEOUT_MS, 5.0, 0.0, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="hz"):
             Runner(rig.glove, ReplayPolicy(tmp_path / "good.npz"), hz=hz, allow_execution=True)
     assert rig.torque_on() == 0
