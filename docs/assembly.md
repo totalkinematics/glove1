@@ -13,7 +13,7 @@ These dimensions in `cad/parameters.py` are nominal: the XL330 drawing could not
 | `XL330.horn_d`, `horn_t` | 16 mm, 3 mm | horn diameter; how far it stands above the case |
 | `XL330.horn_pcd` | 11 mm | pitch circle of the horn's four screw holes |
 | `BALL_LINK_D` | 7 mm | ball-link body diameter |
-| `OPENRB_HOLES`, `PHB_HOLES` | 60 x 19.5 mm, 42 x 30 mm | mounting-hole spacing of the controller and the hub |
+| `OPENRB_HOLES`, `PHB_HOLES` | 60 x 19.5 mm, 42 x 30 mm | mounting-hole spacing and diameter of the controller and the hub (the hub comes with plastic supporters and rivets, not screws; step 7.2 uses M2 screws) |
 
 ## 1. Print
 
@@ -23,7 +23,7 @@ Press M3 inserts into the four cover posts and M2 inserts into the two legs of `
 
 ## 2. Servos
 
-1. Give each servo its id (`docs/wiring.md`). Mark it on the case.
+1. Give each servo its id (`docs/wiring.md`, servo bus), with the OpenRB-150 as the USB bridge before the glove's sketch is flashed. Mark it on the case.
 2. With DYNAMIXEL Wizard, turn every servo to 2048 counts (mid travel), then switch torque off. From here a horn is turned by hand only to line up its holes with the part that goes on it, and never more than 45 deg either way: a horn's four holes repeat every 90 deg, so one position always lies within 45 deg, and the controller refuses a home further than 50 deg from mid travel (`docs/calibration.md` section 1).
 3. Seat the three abduction servos (ids 1, 4, 7) in their pockets over the knuckles, horn up, short end forward. Seat the swing servo (id 10) between its rails on the radial edge, horn outward. Screw `a_clamp` down over them with two M2 screws from below.
 4. Stand the six rack servos in their pockets, shaft end up, horns facing as the pockets allow (front row ids 2, 5, 8; back row 3, 6, 9).

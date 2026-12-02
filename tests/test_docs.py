@@ -92,6 +92,12 @@ def test_each_hub_socket_carries_less_than_its_contact_rating():
     assert f"{max(chains) * (P.EXEC_CURRENT_CAP_MA + P.SERVO_STANDBY_MA) / 1000:.2f} A at the execution cap" in DOCS["wiring"]
 
 
+def test_servo_ids_are_set_through_the_controller_before_its_sketch():
+    """The hub has no USB interface; Wizard reaches a factory servo only through the OpenRB-150's own bridge."""
+    assert "usb_to_dynamixel" in DOCS["wiring"] and "57 600 baud" in DOCS["wiring"]
+    assert "It has no USB interface: the OpenRB-150 is DYNAMIXEL Wizard's bridge" in (ROOT / "bom" / "bom.csv").read_text()
+
+
 def test_assembly_and_calibration_dimensions_match_the_kinematics():
     a = DOCS["assembly"]
     for f in P.FINGERS:
