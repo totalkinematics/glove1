@@ -48,7 +48,7 @@ A host that stops talking (an app that crashed or hung, or Ctrl-C) is this case.
 
 - Clash: no two glove parts on different links touch, except where they share a pin, a horn or a ball.
 - Pinch: no part that is not strapped to the hand comes within **2.0 mm** of a finger, the thumb or the palm. The deck is the exception against the palm: it rests on the back of the hand on its pad.
-- Parts strapped to a digit (the finger caps, the thumb saddle and the thumb's tip link) count as part of that digit. They are no wider than the finger, or lie on the sides of the thumb that face away from the fingers. Where one touches a neighbouring digit it touches as a ring would, with the wearer's own force or at most the force of S1. The thumb's IP servo, crank and coupler ride on the saddle but move against the thumb and the fingers, so the pinch check holds them 2.0 mm off the whole hand like an unstrapped part; a pose in which one would pass through another digit cannot be made.
+- Parts strapped to a digit (the finger caps, the thumb saddle and the thumb's tip link) count as part of that digit. They are no wider than the finger, or lie on the sides of the thumb that face away from the fingers. Where one touches a neighbouring digit it touches as a ring would, with the wearer's own force or at most the force of S1. The thumb's IP servo, crank and coupler ride on the saddle but move against the thumb and the fingers, so the pinch check holds them 2.0 mm off the whole hand like an unstrapped part, in every pose the hand can make.
 - The controller never drives a joint further past its range (decisions F4), so feedback cannot push a finger into a limit.
 
 **What is swept**, for the medium and the large hand: each of the 13 hand joints over its range; 16 grasps (fist, hook, spread, each finger alone, thumb out, thumb opposed, and others); 220 random poses; and each finger closed against its neighbour until they touch. A pose the hand model cannot make is skipped and counted, and each sweep must keep most of its poses.
@@ -67,7 +67,7 @@ A host that stops talking (an app that crashed or hung, or Ctrl-C) is this case.
 1. No jumper on D2. `uv run python -m app.main info --port PORT` prints `worn cap_ma=155` and `bus=ok`.
 2. The 3 A fuse is fitted.
 3. On the bench with nothing in the glove, run `uv run python -m app.main hold index_pip=5000 --seconds 30 --port PORT` and press Ctrl-C: the arm goes limp at once. Run it again and pull the USB cable instead: the arm goes limp at once.
-4. Hub on, joints released: `info` and recording never enable torque. Put the glove on. Open and close the hand fully. Nothing touches a finger except the caps.
+4. Hub on, joints released: `info` and recording never enable torque. Put the glove on. No step with torque on is done on a hand until C24 and link 2's bending are settled (README, open decisions). Open and close the hand fully. Nothing touches a finger except the caps.
 5. Keep the other hand near the hub's switch from here on.
 
 ## Not yet proven on hardware

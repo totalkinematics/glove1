@@ -107,7 +107,9 @@ def link_frames(size: str, q: Mapping[str, float] | None = None) -> dict[str, np
     crank = out["thumb_proximal"] @ K.trans(g["face"], g["y"], g["z"]) @ K.plane(g["crank0"] - q["thumb_ip"])
     out["thumb_ip_crank"] = crank
     out["thumb_ip_coupler"] = out["thumb_proximal"] @ K.plane(g["line"])
-    out["thumb_ip_coupler"][:3, 3] = K.point(crank, 0, 0, P.THUMB_IP_CRANK)
+    # the coupler is built at its own x (coupler_x) in the phalanx's frame; the crank's pin already sits at the crank's
+    # face, so take that x back out (Neon re-check 2026-12-02, glove1-hardware-3 F2: it was checked 18 mm outboard)
+    out["thumb_ip_coupler"][:3, 3] = K.point(crank, 0, 0, P.THUMB_IP_CRANK) - out["thumb_proximal"][:3, 0] * g["face"]
     return out
 
 

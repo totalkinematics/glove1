@@ -166,7 +166,10 @@ class Scene:
         self.ball = trimesh.creation.icosphere(subdivisions=2, radius=P.BALL_LINK_D / 2)
         self.rider_of = {}  # glove part -> the digit it rides on
         for i in self.instances:
-            if i.name in THUMB_RIDERS:
+            if i.name in THUMB_RIDERS and strapped(i.name):
+                # only what is strapped to the thumb counts as the thumb; the IP servo, crank and coupler are held
+                # off the hand by pinch(), so a pose where one meets a digit fails there instead of being skipped
+                # (Neon re-check 2026-12-02, glove1-hardware-3 F2)
                 self.rider_of[i.name] = "thumb"
             elif i.name.split("_", 1)[-1] in FINGER_RIDERS:
                 self.rider_of[i.name] = digit(i.name)
@@ -229,7 +232,9 @@ class Scene:
             m = K.trans(x_h, P.RACK_SHAFT_Y, P.ROW_Z[row]) @ K.plane(cranks[finger, row])
             axis = (K.point(m, s * P.CRANK_T / 2), K.point(m, s * P.CRANK_T / 2, 0, K.RODS[finger, row].radius), P.LINK_W / 2)
             near = [segment_gap(axis, caps[other]), *(point_gap(p, axis) - r for p in ends[other])]
-            if min(near) < 2.0:  # close enough to need the crank's real shape
+            # close enough to need the crank's real shape: the capsule is the arm alone, and the horn boss reaches
+            # (horn_d - LINK_W) / 2 further (Neon re-check 2026-12-02, glove1-hardware-3 F4)
+            if min(near) < 2.0 + (P.XL330.horn_d - P.LINK_W) / 2:
                 name = f"{finger}_crank_{row.lower()}"
                 crank = trimesh.collision.CollisionManager()
                 crank.add_object(name, self.meshes[name], m @ A._crank_local(s))

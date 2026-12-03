@@ -75,7 +75,7 @@ Needs hardware:
 - Measure the XL330's horn and output-axis dimensions and the ball link (assembly step 0): they are nominal.
 - Measure torque against current on one servo (`docs/calibration.md` section 4): the caps rest on a model until then. Measure the release time and the servo's refusal of an over-limit current (`docs/safety.md`).
 - Tune the position loop; measure how freely the arms back-drive.
-- Prove the servo retention (cover pads, clamp bar, cable ties) and the single-sided horn mounts under load. Push each saddle sideways at the worn cap too: across its 2.5 mm face, link 2 takes up to 4.4 N from the abduction servo alone and 10.9 N with all three servos (middle finger, in a fist), which a beam estimate puts at 36 to 38 and up to 92 MPa just past its elbow hub, against about 40 to 50 MPa for printed PETG.
+- Prove the servo retention (cover pads, clamp bar, cable ties) and the single-sided horn mounts under load. Push each saddle sideways at the worn cap too: across its 2.5 mm face, link 2 takes up to 4.4 N from the abduction servo alone and 10.9 N with all three servos (middle finger, in a fist), which a beam estimate puts at 36 to 38 and up to 92 MPa just past its elbow hub, against about 40 to 50 MPa for printed PETG. With that and the 0.4 mm stud-tip walls (C24) open, the glove is not worn with torque on: the proof pull of assembly step 3.3 checks a print, not a margin (Neon re-check 2026-12-02, glove1-hardware-3 F1).
 - Run the RealSense and VIVE adapters, which have never seen their devices.
 
 Needs a vendor:

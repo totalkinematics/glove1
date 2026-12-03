@@ -222,3 +222,22 @@ def test_fingers_close_together_until_they_touch(scene, mover, toward):
     q = {f"{mover}_abd": toward * lo}
     assert 0 <= check.hand_gap(scene.size, q) < 0.2
     assert scene.feasible(q) and clean(scene, q) == []
+
+
+@pytest.mark.parametrize("size", P.SIZES)
+def test_the_thumb_ip_coupler_rides_beside_its_crank(size):
+    """The coupler's plate lies 0.5 mm inboard of the IP crank, on the crank's pin, in every IP angle.
+
+    It was posed with the horn face's x counted twice and checked for clash and pinch 18 mm outboard of the
+    thumb (Neon re-check 2026-12-02, glove1-hardware-3 F2)."""
+    from cad.parts import T, thumb_ip
+
+    g = thumb_ip(size)
+    for ip in np.linspace(*P.THUMB_IP, 5):
+        fr = A.link_frames(size, {"thumb_ip": float(ip)})
+        local = np.linalg.inv(fr["thumb_proximal"]) @ fr["thumb_ip_coupler"]
+        assert np.allclose(local[:3, 0], (1, 0, 0)), "the coupler turns about the phalanx's x"
+        top = local[0, 3] + g["coupler_x"] + T  # the coupler plate's face towards the crank
+        assert top == pytest.approx(g["face"] - P.CRANK_T - 0.5, abs=1e-6)
+        pin = np.linalg.inv(fr["thumb_proximal"]) @ np.append(K.point(fr["thumb_ip_crank"], 0, 0, P.THUMB_IP_CRANK), 1)
+        assert np.allclose(local[1:3, 3], pin[1:3])

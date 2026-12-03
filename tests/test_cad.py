@@ -310,7 +310,7 @@ def test_every_horn_screw_has_a_full_seat_and_room_for_its_head(part):
     for u, v in centres:
         seat = cyl(HEAD_D / 2, a0, a1, u, v).cut(cyl(P.M2_CLEAR / 2, a0 - 1, a1 + 1, u, v))
         lo, hi = sorted((face, face + head * HEAD_H))
-        room = cyl(WASHER_OD / 2, lo + head * 0.01, hi, u, v)
+        room = cyl(WASHER_OD / 2, lo + (0.01 if head > 0 else 0.0), hi - (0.01 if head < 0 else 0.0), u, v)  # off the seat face
         assert solid.intersect(seat).val().Volume() == pytest.approx(seat.val().Volume(), rel=1e-3), (part, u, v)
         assert solid.intersect(room).val().Volume() < 1e-6, (part, u, v)
 
