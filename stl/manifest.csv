@@ -10,7 +10,7 @@ link2,link2.stl,3,PETG,both,5.50,11.51,79.55,1493,1.9
 crank_b,crank_b.stl,3,PETG,both,3.00,16.00,24.50,680,0.9
 crank_c,crank_c.stl,3,PETG,both,3.00,16.00,31.50,827,1.1
 crank_ip,crank_ip.stl,1,PETG,both,3.00,16.00,21.50,617,0.8
-thumb_carriage,thumb_carriage.stl,1,PETG,both,44.25,9.50,43.00,6443,8.2
+thumb_carriage,thumb_carriage.stl,1,PETG,both,44.25,9.50,43.00,6435,8.2
 thumb_link1,thumb_link1.stl,1,PETG,both,10.00,25.00,87.00,5059,6.4
 thumb_link2,thumb_link2.stl,1,PETG,both,2.50,18.00,70.00,1565,2.0
 cuff,cuff.stl,1,PETG,worn,86.00,7.00,70.00,18041,22.9

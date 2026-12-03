@@ -26,7 +26,7 @@ Press M3 inserts into the four cover posts and M2 inserts into the two legs of `
 1. Give each servo its id (`docs/wiring.md`, servo bus), with the OpenRB-150 as the USB bridge before the glove's sketch is flashed. Mark it on the case.
 2. With DYNAMIXEL Wizard, turn every servo to 2048 counts (mid travel), then switch torque off. From here a horn is turned by hand only to line up its holes with the part that goes on it, and never more than 45 deg either way: a horn's four holes repeat every 90 deg, so one position always lies within 45 deg, and the controller refuses a home further than 50 deg from mid travel (`docs/calibration.md` section 1).
 3. Seat the three abduction servos (ids 1, 4, 7) in their pockets over the knuckles, horn up, short end forward. Seat the swing servo (id 10) between its rails on the radial edge, horn outward. Screw `a_clamp` down over them with two M2 screws from below.
-4. Stand the six rack servos in their pockets, shaft end up, horns facing as the pockets allow (front row ids 2, 5, 8; back row 3, 6, 9).
+4. Leave the six rack servos (front row ids 2, 5, 8; back row 3, 6, 9) out of their pockets until their cranks are on (step 4): in each row the horns face each other, the cranks 13 mm or less apart, and no screwdriver reaches a crank's screws once its neighbour is in.
 
 ## 3. Finger arms (three)
 
@@ -45,7 +45,7 @@ Make six pushrods from M2 threaded rod with a ball link on each end. Lengths are
 | Middle | 69.7 mm | 93.9 mm |
 | Ring | 64.2 mm | 88.2 mm |
 
-Put a ball stud in the tip of each `crank_b` (front row) and `crank_c` (back row), pointing away from the servo body, and snap each rod between its crank and its arm. Then, one finger at a time, hold the arm's ball at its home position (the table in step 5), turn each of its two rack horns by hand to the nearest position where the horn's holes line up with its crank's, and screw the crank on. At home the cranks do not stand straight up: the front-row cranks lean 14.5 deg (middle 20.8 deg) back from upright and the back-row cranks 15.3 deg (middle 7.4 deg) forward.
+Fit each crank on the bench, one rack servo at a time, before the servo goes into its pocket. With the servo at mid travel (step 2.2) and torque off, put a ball stud in the tip of its crank (`crank_b` front row, `crank_c` back row), pointing away from the servo body, and screw the crank to the horn with the horn's M2x6 screws, one M2 flat washer (0.3 mm) under each head: the crank is 3 mm thick and the horn 3 mm, so a bare screw would end on the case. Turn the horn by hand only to the nearest position where its holes line up with the crank leaning as it does at home: upright is along the servo's long side towards its shaft end; the front-row cranks lean 14.5 deg (middle 20.8 deg) back from upright and the back-row cranks 15.3 deg (middle 7.4 deg) forward. Snap the rod's crank end onto the ball. Then stand the servo in its pocket, shaft end up, horn facing as the pocket allows, and snap the rod's other end onto its arm's ball. A crank put on a hole position out is 90 deg out, and the software home refuses it (`docs/calibration.md` section 1): take that servo out again to move it.
 
 Fit `rack_cover` over the rack with four M3 screws from below through the deck; its pads hold the six servos down.
 
@@ -67,7 +67,7 @@ Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/ca
 
 1. Screw `thumb_carriage` to the swing servo's horn. Lay the shoulder servo (id 11) on its bed, horn towards the arm, and tie it down with two cable ties through the slots.
 2. Screw `thumb_link1` to the shoulder horn, with two M2 flat washers under each screw head as in step 3.4 (it is 2.5 mm thick there too). Seat the elbow servo (id 12) in the frame at its far end, horn through the plate, and tie it. Screw `thumb_link2` to the elbow horn, washers as for `thumb_link1`, with a 12 mm M2 stud and a ball link at its tip.
-3. On the thumb saddle: tie the IP servo (id 13) to the bed, long end towards the thumb tip, horn on the back of the thumb. Screw `crank_ip` to its horn. Pin `thumb_ip_coupler` to the crank and to `thumb_ip_link` with 6 mm dowels. Screw a ball stud into the saddle's fin.
+3. On the thumb saddle: tie the IP servo (id 13) to the bed, long end towards the thumb tip, horn on the back of the thumb. Screw `crank_ip` to its horn, one washer as in step 4. Pin `thumb_ip_coupler` to the crank and to `thumb_ip_link` with 6 mm dowels. Screw a ball stud into the saddle's fin.
 
 ## 7. Wear
 

@@ -269,7 +269,7 @@ def thumb_carriage() -> cq.Workplane:
     rim_y = sy - S.w / 2 - 0.5
     out = out.union(box(x0 - 0.3, x1 + 2.5, t, rim_y, z1 + 0.3, z1 + 2.5)).union(box(x1 + 0.3, x1 + 2.5, t, rim_y + 6, z0, z1 + 2.5))
     out = out.union(box(x0, x1, t, rim_y, z0 + 4, z1 - 4))  # riser under the body
-    for z in (z0 + 8, z1 - 8):  # cable-tie slots either side of the body
+    for z in (z0 + 13, z1 - 8):  # cable-tie slots either side of the body, the front one clear of the horn screws
         out = out.cut(box(x0 - 3.2, x0 - 0.6, -1, t + 1, z - 2.5, z + 2.5))
     out = out.cut(cyl_y(P.M2_CLEAR / 2 + 0.6, -1, t + 1))
     for k in range(4):

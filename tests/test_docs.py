@@ -100,9 +100,13 @@ def test_servo_ids_are_set_through_the_controller_before_its_sketch():
 
 def test_horn_screws_stop_inside_the_horn():
     """The servo's M2x6 horn screws pass through the part into the horn; washers make up a part thinner than
-    6 mm less the horn, or the screw reaches the case."""
-    short = 6.0 - P.XL330.horn_t - min(P.CARRIAGE_T, P.PLATE_LINK_T)
-    assert short <= 2 * 0.3 and "two M2 flat washers (0.3 mm each) under each head" in DOCS["assembly"]
+    6 mm less the horn, or the screw reaches the case. A crank is as thick as 6 mm less the horn, so a bare screw
+    would end on the case (Neon review 2026-12-02, C25): it gets one washer."""
+    for thickness, washers in ((P.CARRIAGE_T, 2), (P.PLATE_LINK_T, 2), (P.CRANK_T, 1)):
+        into_horn = 6.0 - thickness - washers * 0.3
+        assert 2.5 <= into_horn <= P.XL330.horn_t - 0.1, thickness
+    assert "two M2 flat washers (0.3 mm each) under each head" in DOCS["assembly"]
+    assert DOCS["assembly"].count("one M2 flat washer (0.3 mm) under each head") >= 1 and "washer as in step 4" in DOCS["assembly"]
 
 
 def test_assembly_and_calibration_dimensions_match_the_kinematics():

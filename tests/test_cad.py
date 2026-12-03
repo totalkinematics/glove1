@@ -217,6 +217,40 @@ def test_stls_are_what_the_source_builds(tmp_path):
         assert fresh[row["part"]] == row, row["part"]
 
 
+HEAD_D, WASHER_OD, HEAD_H = 4.0, 5.0, 2.2  # ISO 7045 M2 pan head; DIN 125 M2 washer; the head (1.6 mm) on two 0.3 mm washers
+
+
+def horn_screws(part: str):
+    """(solid, axis, seat face, head direction, hole centres) of every part screwed to a servo horn, in its own frame."""
+    S = P.XL330
+    holes = [parts.polar(S.horn_pcd / 2, 45 + 90 * k) for k in range(4)]  # (y, z) or, on a Y-axis part, (z, x)
+    if part == "carriage":
+        y0 = P.HORN_TOP_Y
+        return parts.carriage(), "y", (y0, y0 + P.CARRIAGE_T), 1, [(x, z) for z, x in holes if abs(x) > P.PLATE_LINK_T / 2 + 1.5]
+    if part == "thumb_carriage":
+        return parts.thumb_carriage(), "y", (0.0, P.THUMB_BED_T), 1, [(x, z) for z, x in holes]
+    x0 = {"thumb_link1": P.THUMB_LINK1_X - P.PLATE_LINK_T / 2, "thumb_link2": -P.PLATE_LINK_T / 2, "crank": 0.0}[part]
+    t = P.CRANK_T if part == "crank" else P.PLATE_LINK_T
+    solid = parts.crank(P.CRANK_B) if part == "crank" else getattr(parts, part)()
+    head = 1 if part == "crank" else -1  # a crank's screws go in from its outer face; the thumb links' from -X
+    return solid, "x", (x0, x0 + t), head, holes
+
+
+@pytest.mark.parametrize("part", ["carriage", "thumb_carriage", "thumb_link1", "thumb_link2", "crank"])
+def test_every_horn_screw_has_a_full_seat_and_room_for_its_head(part):
+    """Neon review 2026-12-02, C25: under each horn screw's head the part is solid, and nothing of the part stands
+    in the way of its washers and head above it (a tie slot ran through one seat of thumb_carriage)."""
+    solid, axis, (a0, a1), head, centres = horn_screws(part)
+    cyl = parts.cyl_y if axis == "y" else parts.cyl_x
+    face = a1 if head > 0 else a0
+    for u, v in centres:
+        seat = cyl(HEAD_D / 2, a0, a1, u, v).cut(cyl(P.M2_CLEAR / 2, a0 - 1, a1 + 1, u, v))
+        lo, hi = sorted((face, face + head * HEAD_H))
+        room = cyl(WASHER_OD / 2, lo + head * 0.01, hi, u, v)
+        assert solid.intersect(seat).val().Volume() == pytest.approx(seat.val().Volume(), rel=1e-3), (part, u, v)
+        assert solid.intersect(room).val().Volume() < 1e-6, (part, u, v)
+
+
 def test_almost_no_mass_rides_on_the_fingers():
     """Decisions O2: the servos stay on the back of the hand; a finger carries its cap only."""
     mass = {r["part"]: float(r["mass_g"]) for r in MANIFEST}
