@@ -28,7 +28,7 @@ Choose `--size M` or `--size L`: the hand model that turns servo angles into the
 
 ## 4. Safety checks (before the first powered wear, and after any firmware change)
 
-These are bench checks, nothing in the glove. Passing them does not clear powered wear: until C24 (the stud tips' 0.4 mm walls) and link 2's bending past its elbow hub are settled (README, open decisions), nobody wears the glove with torque on.
+These are bench checks, nothing in the glove. Passing them does not clear powered wear: until C24 (the stud tips' 0.4 mm walls) and link 2's bending past its elbow hub are settled (README, What is left), nobody wears the glove with torque on.
 
 ### Torque against current: a gate, on one servo before it is fitted
 

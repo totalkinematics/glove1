@@ -37,8 +37,8 @@ THUMB_JOINED = {
     ("thumb_link2", "thumb_saddle"), ("thumb_ip_crank", "servo_thumb_ip"), ("thumb_ip_crank", "thumb_ip_coupler"),
     ("thumb_ip_coupler", "thumb_ip_link"),
 }  # fmt: skip
-# Glove parts that ride on a digit (docs/safety.md S3): they count as part of that digit. A pose in which one
-# of them would pass through another digit cannot be made; where they merely touch one, they touch as a ring
+# Glove parts that ride on a digit (docs/safety.md S3). Those strapped to it (STRAPPED below) count as part of
+# that digit: a pose in which one would pass through another digit cannot be made; where they merely touch one, they touch as a ring
 # would, with the operator's own force or at most the capped saddle force.
 FINGER_RIDERS = ("saddle",)
 THUMB_RIDERS = ("thumb_saddle", "servo_thumb_ip", "thumb_ip_crank", "thumb_ip_coupler", "thumb_ip_link")
@@ -80,9 +80,10 @@ def point_gap(p: np.ndarray, capsule: tuple) -> float:
 
 
 def rod_capsule(p0: np.ndarray, p1: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
-    """A pushrod between its two ball links: the ball-centre segment less a ball-link body at each end."""
+    """A pushrod between its two ball links: the ball-centre segment less the ball's radius at each end, so the
+    ball link's shank is in it (Neon re-check 2026-12-02, glove1-hardware-4 F2: a whole ball-link body was left out)."""
     d = (p1 - p0) / np.linalg.norm(p1 - p0)
-    return p0 + d * P.BALL_LINK_D, p1 - d * P.BALL_LINK_D, P.ROD_D / 2
+    return p0 + d * P.BALL_LINK_D / 2, p1 - d * P.BALL_LINK_D / 2, P.ROD_D / 2
 
 
 def digit(name: str) -> str:

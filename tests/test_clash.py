@@ -226,7 +226,7 @@ def test_fingers_close_together_until_they_touch(scene, mover, toward):
 
 @pytest.mark.parametrize("size", P.SIZES)
 def test_the_thumb_ip_coupler_rides_beside_its_crank(size):
-    """The coupler's plate lies 0.5 mm inboard of the IP crank, on the crank's pin, in every IP angle.
+    """The coupler's plate lies 0.5 mm outboard of the IP crank (further from the thumb), on the crank's pin, in every IP angle.
 
     It was posed with the horn face's x counted twice and checked for clash and pinch 18 mm outboard of the
     thumb (Neon re-check 2026-12-02, glove1-hardware-3 F2)."""

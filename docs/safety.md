@@ -67,7 +67,7 @@ A host that stops talking (an app that crashed or hung, or Ctrl-C) is this case.
 1. No jumper on D2. `uv run python -m app.main info --port PORT` prints `worn cap_ma=155` and `bus=ok`.
 2. The 3 A fuse is fitted.
 3. On the bench with nothing in the glove, run `uv run python -m app.main hold index_pip=5000 --seconds 30 --port PORT` and press Ctrl-C: the arm goes limp at once. Run it again and pull the USB cable instead: the arm goes limp at once.
-4. Hub on, joints released: `info` and recording never enable torque. Put the glove on. No step with torque on is done on a hand until C24 and link 2's bending are settled (README, open decisions). Open and close the hand fully. Nothing touches a finger except the caps.
+4. Hub on, joints released: `info` and recording never enable torque. Put the glove on. No step with torque on is done on a hand until C24 and link 2's bending are settled (README, What is left). Open and close the hand fully. Nothing touches a finger except the caps.
 5. Keep the other hand near the hub's switch from here on.
 
 ## Not yet proven on hardware
