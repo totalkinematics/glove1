@@ -98,15 +98,25 @@ def test_hand_angles_inside_the_firmware_limits_answer_or_raise_unreachable(size
     """Neon review 2026-12-02, M23: a servo vector the firmware allows but no hand can make (a corner of the limit
     box) raised a bare math domain error. It now raises K.Unreachable, which the teleop bridge and the policy
     runner end on and release; a vector it answers gives finite angles."""
-    raised = 0
+    raised, why = 0, set()
     for s in firmware_box_samples(500, 3):
         try:
             q = K.hand_angles(P.HANDS[size], s)
-        except K.Unreachable:
+        except K.Unreachable as e:
             raised += 1
+            why.add("thumb" if str(e).startswith("thumb") else "behind" if "behind the MCP" in str(e)
+                    else "saddle" if "saddle ball is" in str(e) else "pushrod")
             continue
         assert all(math.isfinite(v) for v in q.values()), s
+        # Neon re-check 2026-12-02, glove1-code-7 F2: no finger answered as turned backwards
+        assert all(abs(q[f"{f}_abd"]) < 90.0 for f in P.FINGERS), (s, q)
     assert raised > 0  # the box does reach poses the linkage cannot turn into a hand
+    # glove1-code-7 F1: each guard is reached, so reverting one to a silent clamp fails here
+    assert {"thumb", "saddle"} <= why, why
+    home = {j.name: 0.0 for j in P.JOINTS}
+    for name in home:  # F3: a NaN anywhere is unreachable, never a NaN angle
+        with pytest.raises(K.Unreachable):
+            K.hand_angles(P.HANDS[size], {**home, name: float("nan")})
 
 
 def test_home_pose_is_every_servo_at_zero_on_the_medium_hand():
