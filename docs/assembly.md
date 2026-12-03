@@ -17,9 +17,9 @@ These dimensions in `cad/parameters.py` are nominal: the XL330 drawing could not
 
 ## 1. Print
 
-PETG, 0.4 mm nozzle, 0.2 mm layers, four perimeters. Flat plates (links, idlers, couplers, cranks) lie on the bed. Print `rack_cover` upside down, posts up. Print the finger caps and thumb saddles with the finger axis vertical. `standin_hand_M` is TPU 95A, back of the hand on the bed, and is needed only for execution mode. A medium hand needs the `_M` parts, a large hand the `_L` parts; everything else is common.
+PETG, 0.4 mm nozzle, 0.2 mm layers, four perimeters. Flat plates (links, idlers, couplers, cranks) lie on the bed. Print `rack_cover` upside down, posts up, on supports from the bed: its camera tab stands 16 mm and its tracker boss 3.5 mm above the roof, so the roof's top face is printed over them. Print the finger caps and thumb saddles with the finger axis vertical. `standin_hand_M` is TPU 95A, back of the hand on the bed, and is needed only for execution mode. A medium hand needs the `_M` parts, a large hand the `_L` parts; everything else is common.
 
-Press M3 inserts into the four cover posts and M2 inserts into the two legs of `a_clamp`. Line the deck's underside with 3 mm foam and the caps and saddles with foam split to 1 mm.
+Press M3 inserts into the four cover posts and M2 inserts into the two legs of `a_clamp`. A cover post leaves 0.7 mm of plastic round its insert (an open decision, see the README): press each one slowly and square, and a post that splits means a new cover. Line the deck's underside with 3 mm foam and the caps and saddles with foam split to 1 mm.
 
 ## 2. Servos
 
@@ -32,7 +32,7 @@ Press M3 inserts into the four cover posts and M2 inserts into the two legs of `
 
 1. Press a 3 mm dowel, cut to 10 mm, into the carriage's shoulder boss. Slide the idler on one side and link 1 on the other. They must turn freely.
 2. Pin link 2 to link 1 at the elbow with a 9 mm dowel. Pin the coupler to the idler's arm and to link 2's arm with 6 mm dowels. Retain each dowel with a drop of cyanoacrylate on one plate only.
-3. Screw a ball stud into the tip of link 1's drive arm and into the tip of the idler's arm, pointing away from the mast. Thread a 12 mm M2 stud into the tip of link 2 and a ball link onto it.
+3. Screw a ball stud into the tip of link 1's drive arm and into the tip of the idler's arm, pointing away from the mast. Thread a 12 mm M2 stud into the tip of link 2 and a ball link onto it. The stud's hole runs along the 2.5 mm plate and leaves 0.4 mm of plastic either side (an open decision, see the README): hold the tip flat between the vise's jaws while the stud goes in, then pull the ball link along the link and then across it with 35 N on a luggage scale, more than the 34 N a stalled servo can put on a finger (`docs/safety.md`), and reprint a link whose tip whitens or splits.
 4. Screw the carriage to the abduction servo's horn with the horn's M2x6 screws, two M2 flat washers (0.3 mm each) under each head: the carriage is 2.5 mm thick and the horn 3 mm, so a bare 6 mm screw would reach 0.5 mm past the horn into the case and drag the output. The carriage points straight along its finger's lane, with the horn turned to the nearest position where the holes line up (step 2.2).
 
 ## 4. Rack and pushrods
@@ -66,7 +66,7 @@ The elbows then stand 32 to 40 mm above the plate and 82 to 86 mm ahead of its e
 Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/calibration.md` section 1), at the nearest hole position (step 2.2).
 
 1. Screw `thumb_carriage` to the swing servo's horn. Lay the shoulder servo (id 11) on its bed, horn towards the arm, and tie it down with two cable ties through the slots.
-2. Screw `thumb_link1` to the shoulder horn, with two M2 flat washers under each screw head as in step 3.4 (it is 2.5 mm thick there too). Seat the elbow servo (id 12) in the frame at its far end, horn through the plate, and tie it. Screw `thumb_link2` to the elbow horn, washers as for `thumb_link1`, with a 12 mm M2 stud and a ball link at its tip.
+2. Screw `thumb_link1` to the shoulder horn, with two M2 flat washers under each screw head as in step 3.4 (it is 2.5 mm thick there too). Seat the elbow servo (id 12) in the frame at its far end, horn through the plate, and tie it. Screw `thumb_link2` to the elbow horn, washers as for `thumb_link1`, with a 12 mm M2 stud and a ball link at its tip, held and pulled as in step 3.3.
 3. On the thumb saddle: tie the IP servo (id 13) to the bed, long end towards the thumb tip, horn on the back of the thumb. Screw `crank_ip` to its horn, one washer as in step 4. Pin `thumb_ip_coupler` to the crank and to `thumb_ip_link` with 6 mm dowels. Screw a ball stud into the saddle's fin.
 
 ## 7. Wear
@@ -75,7 +75,7 @@ Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/ca
 2. Mount the controller and the hub on the cuff's bosses with M2 screws. Wire as `docs/wiring.md`.
 3. Put the deck on the back of the hand with the abduction servos over the knuckles. Strap the wrist, then the palm (the strap comes up through the thumb web). Strap the cuff on the forearm.
 4. Strap each cap on the middle phalanx, 5 mm past the PIP crease, fin towards the knuckle. Snap each arm's ball link onto its cap. Do the same for the thumb saddle on the proximal phalanx and the tip link over the thumb tip.
-5. Bolt the tracker to the rack cover with a 1/4-20 screw from below and the camera to the tab with two M3 screws.
+5. Bolt the tracker to the rack cover with a 1/4-20 screw from below and check that it sits flat on its boss. Do not bolt the camera to the tab: there it hangs 8.5 mm below the cover, in the path of the index and middle fingers' back-row pushrods (an open decision, see the README).
 
 ## Execution mode
 

@@ -23,6 +23,9 @@ PIN_BORE = PIN_D + 0.15  # running fit
 PIN_PRESS = PIN_D - 0.05  # press fit
 M2_CLEAR, M2_TAP, M2_INSERT_D, M2_INSERT_DEPTH = 2.4, 1.7, 3.2, 4.0
 M3_CLEAR, M3_INSERT_D, M3_INSERT_DEPTH = 3.4, 4.2, 5.0
+M2_INSERT_OD, M3_INSERT_OD = 3.6, 4.6  # the bought heat-set inserts' outside diameter (bom/bom.csv)
+MIN_WALL = 1.2  # three 0.4 mm perimeters: the least print around an insert or a tapped hole (Neon review 2026-12-02)
+STRAP_BAR = 3.0  # the least plate between a strap slot and the deck's edge, which takes the strap's pull
 STL_TOLERANCE, STL_ANGULAR_TOLERANCE = 0.02, 0.1
 PETG_DENSITY, TPU_DENSITY = 1.27e-3, 1.21e-3  # g/mm^3
 
@@ -149,7 +152,7 @@ THUMB_PLANE0_DEG = -20.0  # heading of the thumb plane at opp = 0, from +X towar
 
 # --- Deck: the plate on the back of the hand (decisions M4, M6) ----------------------------
 PLATE_Y, PLATE_T = 15.0, 3.0  # underside height above the MCP axis (3 mm of padding on a medium hand); thickness
-PLATE_X, PLATE_Z = (-66.0, 70.0), (-89.0, 3.0)
+PLATE_X, PLATE_Z = (-68.5, 70.0), (-89.0, 3.0)  # ulnar edge 5 mm past the ulnar strap slots (STRAP_BAR)
 PLATE_CORNER_R = 5.0
 PAD_T = 3.0  # self-adhesive foam under the plate
 LANE_X = {"index": 22.0, "middle": 0.0, "ring": -22.0}  # abduction axes on the deck
@@ -196,8 +199,9 @@ RACK = {"index": (29.0, -1), "middle_B": (10.0, 1), "middle_C": (-10.0, -1), "ri
 COVER_Y, COVER_T = 68.0, 2.5  # rack cover underside and thickness
 COVER_POSTS = ((-63.5, -86.0), (63.5, -86.0), (-63.5, -46.0), (63.5, -46.0))
 COVER_POST = 6.0  # square post
-COVER_Z = (-89.0, -39.0)
-CLAMP_Z, CLAMP_LEG_X = (-32.5, -23.0), (35.0, 40.0)  # the bar that holds the three abduction servos down  # (x, z), M3
+COVER_X, COVER_Z = (-67.0, 68.0), (-89.0, -39.0)
+ADAPTER_X = (-66.0, 66.0)  # execution-mode arm adapter under the deck
+CLAMP_Z, CLAMP_LEG_X = (-32.5, -23.0), (34.5, 40.5)  # legs 0.25 mm inside the deck's rims either side  # the bar that holds the three abduction servos down  # (x, z), M3
 TRACKER_SCREW_D, TRACKER_PIN_D, TRACKER_PIN_OFFSET = 6.6, 4.2, 14.0  # 1/4-20 clearance, locating pin
 
 # --- Saddles (decisions M7) ----------------------------------------------------------------

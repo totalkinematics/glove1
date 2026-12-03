@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import trimesh
 
 from cad import assembly as A
 from cad import check
@@ -62,6 +63,14 @@ def test_every_print_is_placed_at_its_manifest_quantity():
             assert used[part] == int(rows[part]["qty"]), part
         assert sum(i.shape == "servo" for i in A.instances(size)) == len(P.JOINTS)
     assert {p for p, r in rows.items() if r["use"] == "execution"} == {"arm_adapter", "standin_hand_M"}
+
+
+def test_only_the_parts_strapped_to_the_skin_are_left_out_of_the_pinch_check(scene):
+    """Neon review 2026-12-02, M23: pinch() left out every part riding on a digit, the thumb's IP servo, crank and
+    coupler too, which move against the thumb and the fingers and are strapped to no skin."""
+    strapped = {i.name for i in scene.instances if i.name.endswith("_saddle") or i.name == "thumb_ip_link"}
+    assert set(scene.fixed._objs) == {i.name for i in scene.instances} - strapped
+    assert {"servo_thumb_ip", "thumb_ip_crank", "thumb_ip_coupler"} <= set(scene.fixed_no_deck._objs)
 
 
 def test_home_pose_is_clear(scene):
@@ -165,6 +174,33 @@ def test_pushrods_ball_links_and_cranks_keep_their_clearance_over_the_whole_rang
                     if gap < worst.get(name, (math.inf,))[0] and (gap >= P.ROD_CLEARANCE or scene.feasible(q)):
                         worst[name] = (round(gap, 2), (round(float(abd), 1), float(mcp), float(pip)))
     assert len(worst) == 4 and all(gap >= P.ROD_CLEARANCE for gap, _ in worst.values()), worst
+
+
+D405, TRACKER = (42.0, 42.0, 23.0), (70.9, 79.0, 44.1)  # bom/excluded.csv, x y z as mounted
+
+
+def accessories() -> dict:
+    """The camera on the cover's front tab (its bolts at the tab's holes, looking forward) and the tracker on the
+    tracker boss, as boxes in the deck frame (cad/parts.py rack_cover)."""
+    y1, cz = P.COVER_Y + P.COVER_T, sum(P.COVER_Z) / 2
+    w, h, d = D405
+    tw, tl, th = TRACKER
+    return {"camera": check._box(((-w / 2, w / 2), (y1 + 10 - h / 2, y1 + 10 + h / 2), (P.COVER_Z[1], P.COVER_Z[1] + d))),
+            "tracker": check._box(((-tw / 2, tw / 2), (y1 + 3.5, y1 + 3.5 + th), (cz - tl / 2, cz + tl / 2)))}  # fmt: skip
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="owner's decision (Neon review 2026-12-02, M23): on the cover's tab the D405 "
+                   "hangs 8.5 mm below the cover, through the index and middle back-row pushrods, and the tracker's "
+                   "footprint reaches over the tab; a taller tab, a bracket or another place changes the cover")
+def test_the_camera_and_tracker_clear_the_pushrods_and_each_other(scene):
+    boxes = accessories()
+    manager = trimesh.collision.CollisionManager()
+    for name, box in boxes.items():
+        manager.add_object(name, box)
+    assert not manager.in_collision_internal()
+    for q in (None, *GRASPS.values()):
+        for name, (p0, p1) in A.rods(scene.size, q).items():
+            assert not manager.in_collision_single(check._capsule(*check.rod_capsule(p0, p1))), (name, q)
 
 
 @pytest.mark.parametrize("mover,toward", [("index", -1), ("middle", 1), ("middle", -1), ("ring", 1)])

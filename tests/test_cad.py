@@ -140,6 +140,9 @@ def test_linkages_stay_clear_of_their_dead_points(size):
                 assert 30.0 <= lead <= 150.0, (name, q, lead)
         for (f, row), crank in cranks.items():
             assert abs(crank - 90.0) <= 65.0, (f, row, q, crank)  # rack cranks stay near upright
+        g = parts.thumb_ip(size)  # the thumb's IP parallelogram: crank against coupler (Neon review 2026-12-02, M23)
+        fold = (g["crank0"] - K.full(q)["thumb_ip"] - g["line"]) % 360.0
+        assert 30.0 <= fold <= 150.0, ("thumb_ip", q, fold)
 
 
 # --- Safety numbers that come from the geometry ---------------------------------------------------
@@ -279,6 +282,47 @@ def test_every_horn_screw_has_a_full_seat_and_room_for_its_head(part):
         room = cyl(WASHER_OD / 2, lo + head * 0.01, hi, u, v)
         assert solid.intersect(seat).val().Volume() == pytest.approx(seat.val().Volume(), rel=1e-3), (part, u, v)
         assert solid.intersect(room).val().Volume() < 1e-6, (part, u, v)
+
+
+def test_strap_slots_and_clamp_inserts_leave_printable_walls():
+    """Neon review 2026-12-02, M23: the ulnar strap slots left a 1.0 mm bar to the deck's edge, and the clamp's M2
+    inserts 0.7 mm of PETG in its 5 mm legs."""
+    half = P.STRAP_SLOT[1] / 2
+    for x, _ in (*P.WRIST_SLOTS, *P.PALM_SLOTS):
+        assert min(x - half - P.PLATE_X[0], P.PLATE_X[1] - (x + half)) >= P.STRAP_BAR, x
+    xi, xo = P.CLAMP_LEG_X
+    assert min(xo - xi, P.CLAMP_Z[1] - P.CLAMP_Z[0]) - P.M2_INSERT_OD >= 2 * P.MIN_WALL
+    c = P.SERVO_POCKET_CLEAR + P.RIM_T  # the clamp's legs stand between the deck's rims, clear of them
+    assert parts.a_body("index")[1] + c < xi and xo < parts.t1_body()[0] - c
+    assert -xi < parts.a_body("ring")[0] - c
+
+
+def test_the_build_guide_covers_what_waits_on_the_owner():
+    """Neon review 2026-12-02 (C24, M23): printed upside down, the cover's roof stands on its camera tab; the thin
+    walls the owner has yet to decide on get a careful press and a proof pull; the camera stays off its tab."""
+    a = (ROOT / "docs" / "assembly.md").read_text()
+    tab = trimesh.load(ROOT / "stl" / "rack_cover.stl", force="mesh").bounds[1][1] - (P.COVER_Y + P.COVER_T)
+    assert f"Print `rack_cover` upside down, posts up, on supports from the bed: its camera tab stands {tab:.0f} mm" in a
+    assert f"A cover post leaves {(P.COVER_POST - P.M3_INSERT_OD) / 2:.1f} mm of plastic round its insert" in a
+    assert f"along the {P.PLATE_LINK_T:g} mm plate and leaves {(P.PLATE_LINK_T - P.M2_TAP) / 2:.1f} mm" in a
+    assert "Do not bolt the camera to the tab" in a
+    decisions = (ROOT / "docs" / "decisions.md").read_text()  # the deck widened for its ulnar strap bar
+    assert f"A {P.PLATE_X[1] - P.PLATE_X[0]:g} x {P.PLATE_Z[1] - P.PLATE_Z[0]:g} x 3 mm plate" in decisions
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="owner's decision (Neon review 2026-12-02, M23): the cover posts sit 0.25 mm "
+                   "from the rack pockets' rims, so a wider post means moving its screw, which the deck and the arm "
+                   "adapter share")
+def test_cover_post_inserts_leave_printable_walls():
+    assert P.COVER_POST - P.M3_INSERT_OD >= 2 * P.MIN_WALL
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="owner's decision (Neon review 2026-12-02, C24): link2 and thumb_link2 are "
+                   "2.5 mm plates and their M2 stud is tapped along the plate, leaving 0.4 mm each side; a boss or a "
+                   "stud across the plate changes the part")
+def test_stud_holes_leave_printable_walls():
+    for part, width in (("link2", P.LINK_W), ("thumb_link2", 8.0)):
+        assert min(P.PLATE_LINK_T, width) - P.M2_TAP >= 2 * P.MIN_WALL, part
 
 
 def test_almost_no_mass_rides_on_the_fingers():

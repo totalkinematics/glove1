@@ -168,7 +168,7 @@ def rack_cover() -> cq.Workplane:
     """Bridge over the rack: holds the six standing servos down, guards the cranks, carries tracker and camera."""
     y0, y1 = P.COVER_Y, P.COVER_Y + P.COVER_T
     z0, z1 = P.COVER_Z
-    out = box(P.PLATE_X[0] - 1, P.PLATE_X[0] + 134, y0, y1, z0, z1)
+    out = box(*P.COVER_X, y0, y1, z0, z1)
     half = P.COVER_POST / 2
     for x, z in P.COVER_POSTS:
         out = out.union(box(x - half, x + half, P.SERVO_Y, y0, z - half, z + half))
@@ -382,7 +382,7 @@ def arm_adapter() -> cq.Workplane:
     """Execution mode: bolts under the deck with the cover-post screws, carries an ISO 9409-1-50-4-M6 flange."""
     y0, y1 = P.PLATE_Y - 3.5, P.PLATE_Y
     zf = P.PLATE_Z[0] - 25.0  # flange face, behind everything
-    out = box(P.PLATE_X[0], P.PLATE_X[0] + 132, y0, y1, zf - 6, P.COVER_POSTS[2][1] + 6)
+    out = box(*P.ADAPTER_X, y0, y1, zf - 6, P.COVER_POSTS[2][1] + 6)
     for x, z in P.COVER_POSTS:
         out = out.cut(cyl_y(P.M3_CLEAR / 2, y0 - 1, y1 + 1, x, z))
     cy = y1 + 2.0

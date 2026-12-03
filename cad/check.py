@@ -42,6 +42,15 @@ THUMB_JOINED = {
 # would, with the operator's own force or at most the capped saddle force.
 FINGER_RIDERS = ("saddle",)
 THUMB_RIDERS = ("thumb_saddle", "servo_thumb_ip", "thumb_ip_crank", "thumb_ip_coupler", "thumb_ip_link")
+# Of the riders only the caps, the thumb saddle and the tip link are strapped to skin. The IP servo, its crank and
+# its coupler ride the thumb but move against it and against the fingers, so pinch() holds them off the hand as it
+# does the deck's parts (Neon review 2026-12-02, M23).
+STRAPPED = ("saddle", "thumb_saddle", "thumb_ip_link")
+
+
+def strapped(name: str) -> bool:
+    """True for a glove part strapped to the skin of a digit."""
+    return name in STRAPPED or name.split("_", 1)[-1] in STRAPPED
 
 
 def segment_gap(a: tuple, b: tuple) -> float:
@@ -163,11 +172,11 @@ class Scene:
                 self.rider_of[i.name] = digit(i.name)
         self.fixed = trimesh.collision.CollisionManager()  # everything that is not strapped to a digit
         for i in self.instances:
-            if i.name not in self.rider_of:
+            if not strapped(i.name):
                 self.fixed.add_object(i.name, self.meshes[i.name])
         self.fixed_no_deck = trimesh.collision.CollisionManager()  # the deck rests on the back of the hand
         for i in self.instances:
-            if i.name not in self.rider_of and i.name != "deck":
+            if not strapped(i.name) and i.name != "deck":
                 self.fixed_no_deck.add_object(i.name, self.meshes[i.name])
         self.riders = {}
         for name in self.rider_of:
