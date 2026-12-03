@@ -58,14 +58,14 @@ A host that stops talking (an app that crashed or hung, or Ctrl-C) is this case.
 ## S4. Electrical
 
 - 5 V only, from a 5 V 10 A desktop supply. No mains near the wearer.
-- A 7.5 A blade fuse in the positive lead (10 A in execution mode). Thirteen servos at the worn cap draw 2.0 A (4.1 A at the execution cap).
+- A 3 A blade fuse in the positive lead, in both modes: the largest that protects the hub's 3 A sockets and the servo cables (`docs/wiring.md`, the fuse). Thirteen servos at the worn cap draw 2.24 A with their standby, 75 % of it (4.36 A at the execution cap opens it within minutes: a release).
 - The power switch on the hub, on the forearm cuff, cuts servo power. The wearer reaches it with the other hand.
 - Servo power does not pass through the controller board (`docs/wiring.md` W3).
 
 ## S5. Before wearing: every time
 
 1. No jumper on D2. `uv run python -m app.main info --port PORT` prints `worn cap_ma=155` and `bus=ok`.
-2. The 7.5 A fuse is fitted.
+2. The 3 A fuse is fitted.
 3. On the bench with nothing in the glove, run `uv run python -m app.main hold index_pip=5000 --seconds 30 --port PORT` and press Ctrl-C: the arm goes limp at once. Run it again and pull the USB cable instead: the arm goes limp at once.
 4. Hub on, joints released: `info` and recording never enable torque. Put the glove on. Open and close the hand fully. Nothing touches a finger except the caps.
 5. Keep the other hand near the hub's switch from here on.

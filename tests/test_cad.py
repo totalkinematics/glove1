@@ -187,7 +187,11 @@ def test_current_caps_follow_from_the_torque_caps():
     assert all(P.servo_torque_nm(ma) >= ma * line for ma in range(1, 1470))  # the model never reads lower
     assert P.servo_torque_nm(478) > 1.7 * P.WORN_TORQUE_CAP_NM  # the first design's cap, from the line
     assert P.WORN_TORQUE_CAP_NM < P.EXEC_TORQUE_CAP_NM < P.SERVO_STALL_TORQUE_NM
-    assert len(P.JOINTS) * P.WORN_CURRENT_CAP_MA / 1000 < P.FUSE_A <= P.SUPPLY_A
+    # Decisions E3 (Neon review 2026-12-02, M21): the one fuse protects the thinnest conductor it feeds, a hub
+    # socket's JST EH contact (3 A) and the servo cables, and the worn glove at its cap with every servo's standby
+    # runs it at no more than 75 % of its rating
+    worn = len(P.JOINTS) * (P.WORN_CURRENT_CAP_MA + P.SERVO_STANDBY_MA) / 1000
+    assert P.FUSE_A <= P.JST_EH_A and worn <= 0.75 * P.FUSE_A and P.FUSE_A <= P.SUPPLY_A
     assert len(P.JOINTS) * P.EXEC_CURRENT_CAP_MA / 1000 < P.SUPPLY_A
     assert P.RELEASE_TIME_MS == P.LINK_TIMEOUT_MS + 2 * P.CONTROL_PERIOD_MS <= 150
 

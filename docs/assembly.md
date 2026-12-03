@@ -79,4 +79,4 @@ Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/ca
 
 ## Execution mode
 
-Take the glove off. Strap `standin_hand_M` in its place, with the caps on its fingers. Put `arm_adapter` under the deck and fasten it with the four cover-post screws; bolt its flange to the arm with four M6 screws on the 50 mm circle. Fit the 10 A fuse and the D2 jumper. Remove both before anyone wears the glove again.
+Take the glove off. Strap `standin_hand_M` in its place, with the caps on its fingers. Put `arm_adapter` under the deck and fasten it with the four cover-post screws; bolt its flange to the arm with four M6 screws on the 50 mm circle. Fit the D2 jumper; the 3 A fuse stays. Remove the jumper before anyone wears the glove again.

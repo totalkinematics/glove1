@@ -85,7 +85,10 @@ SLEW_DEG_PER_S = 360.0  # position goals move at most this fast
 
 # --- Electrical (decisions E1-E4) ----------------------------------------------------------
 SUPPLY_V, SUPPLY_A = 5.0, 10.0
-FUSE_A = 7.5  # ATC blade fuse, worn mode; 10 A in execution mode
+# ATC blade fuse in the supply lead, both modes: the largest that protects the thinnest conductor it feeds, a hub
+# socket's 3 A JST EH contact and the servo cables (decisions E3; Neon review 2026-12-02, M21). 7.5 and 10 A fuses
+# let a shorted servo cable carry the supply's whole current.
+FUSE_A = 3.0
 DXL_BAUD = 1_000_000
 USB_BAUD = 115200  # USB CDC ignores it; kept for serial adapters
 MODE_PIN = 2  # OpenRB-150 D2: open (pulled up) = worn, jumper to GND = execution
