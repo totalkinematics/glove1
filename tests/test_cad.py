@@ -298,13 +298,18 @@ def test_strap_slots_and_clamp_inserts_leave_printable_walls():
 
 
 def test_the_build_guide_covers_what_waits_on_the_owner():
-    """Neon review 2026-12-02 (C24, M23): printed upside down, the cover's roof stands on its camera tab; the thin
-    walls the owner has yet to decide on get a careful press and a proof pull; the camera stays off its tab."""
+    """Neon review 2026-12-02 (C24, M23, glove1 minor ring saddle): printed upside down, the cover's roof stands on
+    its camera tab; the thin walls the owner has yet to decide on get a careful press and a proof pull; the caps are
+    made for the index and middle fingers; the camera stays off its tab."""
     a = (ROOT / "docs" / "assembly.md").read_text()
     tab = trimesh.load(ROOT / "stl" / "rack_cover.stl", force="mesh").bounds[1][1] - (P.COVER_Y + P.COVER_T)
     assert f"Print `rack_cover` upside down, posts up, on supports from the bed: its camera tab stands {tab:.0f} mm" in a
     assert f"A cover post leaves {(P.COVER_POST - P.M3_INSERT_OD) / 2:.1f} mm of plastic round its insert" in a
     assert f"along the {P.PLATE_LINK_T:g} mm plate and leaves {(P.PLATE_LINK_T - P.M2_TAP) / 2:.1f} mm" in a
+    for hand in P.HANDS.values():
+        r = hand.radii
+        assert r["index"][1] == r["middle"][1] and math.isclose(r["index"][1] - r["ring"][1], 0.5), hand.name
+    assert f"the ring finger's cap with foam split to {P.SADDLE_PAD + 0.5:g} mm" in a
     assert "Do not bolt the camera to the tab" in a
     decisions = (ROOT / "docs" / "decisions.md").read_text()  # the deck widened for its ulnar strap bar
     assert f"A {P.PLATE_X[1] - P.PLATE_X[0]:g} x {P.PLATE_Z[1] - P.PLATE_Z[0]:g} x 3 mm plate" in decisions

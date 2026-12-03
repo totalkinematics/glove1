@@ -71,5 +71,9 @@ def test_bom_covers_what_the_design_needs():
     supply = one(r"5 V 10 A")
     assert f"{P.SUPPLY_V:.0f} V {P.SUPPLY_A:.0f} A" in supply.part
     assert f"{P.FUSE_A:g} A fuse" in one(r"fuse holder").note
-    for needed in (r"OpenRB-150", r"Power Hub", r"USB A to USB C", r"PETG", r"TPU", r"foam", r"cinch strap"):
+    for needed in (r"OpenRB-150", r"Power Hub", r"USB A to USB C", r"PETG", r"TPU", r"foam", r"cinch strap",
+                   r"cyanoacrylate", r"M6 x 12"):  # glue on the dowels, the arm adapter's bolts (Neon review 2026-12-02)
         one(needed)
+    # four horn screws each: two washers on the carriages and thumb links, one on the cranks and the thumb carriage
+    washers = 4 * (2 * (len(P.FINGERS) + 2) + len(K.RODS) + 1 + 1)
+    assert pieces(one(r"M2 flat washer")) >= washers and f"{washers} needed" in one(r"M2 flat washer").note
