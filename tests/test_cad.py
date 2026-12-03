@@ -83,6 +83,32 @@ def test_servo_angles_and_hand_angles_are_inverses(size):
         assert max(abs(back[k] - q[k]) for k in q) < 1e-6
 
 
+def firmware_box_samples(n: int, seed: int):
+    """Servo vectors drawn uniformly inside the firmware's limits (parameters.JOINTS), corners included."""
+    rng = random.Random(seed)
+    for i in range(n):
+        if i < 2 ** 6:  # the corners of the box the reviewer's sweep reached, a few joints at a time
+            yield {j.name: (j.hi if (i >> (k % 6)) & 1 else j.lo) for k, j in enumerate(P.JOINTS)}
+        else:
+            yield {j.name: rng.uniform(j.lo, j.hi) for j in P.JOINTS}
+
+
+@pytest.mark.parametrize("size", P.SIZES)
+def test_hand_angles_inside_the_firmware_limits_answer_or_raise_unreachable(size):
+    """Neon review 2026-12-02, M23: a servo vector the firmware allows but no hand can make (a corner of the limit
+    box) raised a bare math domain error. It now raises K.Unreachable, which the teleop bridge and the policy
+    runner end on and release; a vector it answers gives finite angles."""
+    raised = 0
+    for s in firmware_box_samples(500, 3):
+        try:
+            q = K.hand_angles(P.HANDS[size], s)
+        except K.Unreachable:
+            raised += 1
+            continue
+        assert all(math.isfinite(v) for v in q.values()), s
+    assert raised > 0  # the box does reach poses the linkage cannot turn into a hand
+
+
 def test_home_pose_is_every_servo_at_zero_on_the_medium_hand():
     assert max(abs(v) for v in K.servo_angles(P.HANDS["M"]).values()) < 1e-9
 

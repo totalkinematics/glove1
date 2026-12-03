@@ -319,13 +319,19 @@ def _inverse_two_link(y: float, z: float, l1: float, rho: float, eta_deg: float)
     joint, eta above the second bone. Needs eta - t2 > 0 over the range, which the saddles are built for."""
     eta = math.radians(eta_deg)
     c = (y * y + z * z - l1 * l1 - rho * rho) / (2 * l1 * rho)
-    lead = math.acos(max(-1.0, min(1.0, c)))  # eta - t2
+    if abs(c) > 1.0:  # no bend of the two bones puts the ball there: a reading no hand can make
+        raise Unreachable(f"the saddle ball is {math.hypot(y, z):.1f} mm from the joint, outside {abs(l1 - rho):.1f} to {l1 + rho:.1f}")
+    lead = math.acos(c)  # eta - t2
     t1 = math.atan2(rho * math.sin(lead), l1 + rho * math.cos(lead)) - math.atan2(y, z)
     return math.degrees(t1), math.degrees(eta - lead)
 
 
 def hand_angles(hand: P.Hand, s: Mapping[str, float]) -> dict[str, float]:
-    """The 13 servo angles (degrees from home) -> the operator's 13 joint angles."""
+    """The 13 servo angles (degrees from home) -> the operator's 13 joint angles.
+
+    Raises Unreachable, and nothing else, for servo angles the linkage cannot turn into a hand pose: the firmware's
+    limit box reaches such corners. Teleop and the policy runner end on it and release the glove (Neon review
+    2026-12-02, M23)."""
     out = {}
     for f in P.FINGERS:
         ball = arm_frames(ARMS[f], *_arm_from_servos(f, s))["ball"]
@@ -341,6 +347,8 @@ def hand_angles(hand: P.Hand, s: Mapping[str, float]) -> dict[str, float]:
     # The ball is off the thumb plane by a fixed amount along -m (m = Z x radial), so the plane's heading
     # is the ball's heading less the angle that offset subtends.
     bx = thumb_ball_x(hand)
+    if p[0] ** 2 + p[1] ** 2 <= bx * bx:
+        raise Unreachable(f"thumb: the ball is nearer the CMC's axis than the {abs(bx):.1f} mm it stands off the thumb")
     radial = math.sqrt(p[0] ** 2 + p[1] ** 2 - bx * bx)
     heading = math.atan2(p[1], p[0]) - math.atan2(-bx, radial)
     out["thumb_opp"] = P.THUMB_PLANE0_DEG - math.degrees(heading)

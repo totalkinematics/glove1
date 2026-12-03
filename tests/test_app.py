@@ -3,6 +3,7 @@ bridge, with force feedback from a simulated hand1's obstacle; the policy runner
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import subprocess
@@ -330,6 +331,33 @@ def test_bridge_stop_lets_go_of_the_worn_glove_before_it_waits_on_hand1():  # Ne
     with pytest.raises(LinkError):
         bridge.stop()
     assert glove_on_at_hand1_stop == [0] and rig.torque_on() == 0
+
+
+def test_a_glove_reading_no_hand_can_make_stops_the_bridge_and_releases():  # Neon review 2026-12-02, M23
+    """A servo vector inside the firmware's limits that the linkage cannot turn into a hand pose raises K.Unreachable
+    in the bridge's step; teleop's finally then stops the bridge, which lets go of the glove first."""
+    from tests.test_cad import firmware_box_samples
+
+    def unreachable(s) -> bool:  # by the thumb, whose reading raised a bare math domain error before
+        try:
+            K.hand_angles(P.HANDS["M"], s)
+        except K.Unreachable as e:
+            return "thumb" in str(e)
+        return False
+
+    bad = next(s for s in firmware_box_samples(500, 3) if unreachable(s))
+    rig = Rig(closing_hand)
+    hand1 = SimHand1(rig.ms)
+    bridge = Bridge(rig.glove, Hand1(type("L", (), {"request": lambda _, line: hand1.request(line)})()))
+    bridge.start()
+    bridge.step()
+    assert rig.torque_on() == N
+    real = rig.glove.torque
+    rig.glove.torque = lambda currents: dataclasses.replace(real(currents), angles=tuple(bad[n] for n in P.JOINT_NAMES))
+    with pytest.raises(K.Unreachable):
+        bridge.step()
+    bridge.stop()
+    assert rig.torque_on() == 0 and not hand1.enabled
 
 
 def test_hand1_replies_that_are_short_or_malformed_stop_the_bridge():  # Neon review 2026-12-02, cross-repo
