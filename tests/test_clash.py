@@ -189,18 +189,27 @@ def accessories() -> dict:
             "tracker": check._box(((-tw / 2, tw / 2), (y1 + 3.5, y1 + 3.5 + th), (cz - tl / 2, cz + tl / 2)))}  # fmt: skip
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="owner's decision (Neon review 2026-12-02, M23): on the cover's tab the D405 "
-                   "hangs 8.5 mm below the cover, through the index and middle back-row pushrods, and the tracker's "
-                   "footprint reaches over the tab; a taller tab, a bracket or another place changes the cover")
-def test_the_camera_and_tracker_clear_the_pushrods_and_each_other(scene):
-    boxes = accessories()
-    manager = trimesh.collision.CollisionManager()
-    for name, box in boxes.items():
-        manager.add_object(name, box)
-    assert not manager.in_collision_internal()
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="owner's decision (Neon review 2026-12-02, M23): on the cover's "
+                   "tab, with its threads at mid-height (assumed), the D405 hangs 8.5 mm below the cover, through the "
+                   "index and middle back-row pushrods; a taller tab, a bracket or another place changes the cover")
+def test_the_camera_on_its_tab_clears_the_pushrods(scene):
+    camera = trimesh.collision.CollisionManager()
+    camera.add_object("camera", accessories()["camera"])
     for q in (None, *GRASPS.values()):
         for name, (p0, p1) in A.rods(scene.size, q).items():
-            assert not manager.in_collision_single(check._capsule(*check.rod_capsule(p0, p1))), (name, q)
+            assert not camera.in_collision_single(check._capsule(*check.rod_capsule(p0, p1))), (name, q)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="owner's decision (Neon review 2026-12-02, M23): as a box "
+                   "on its boss, the tracker reaches 10 to 14 mm past the cover's front edge, over the camera tab and "
+                   "the camera; its real underside may clear the tab, which assembly step 7.5 checks")
+def test_the_tracker_on_its_boss_clears_the_camera_tab_and_the_camera():
+    boxes = accessories()
+    y1 = P.COVER_Y + P.COVER_T
+    tab = check._box(((-16.0, 16.0), (y1, y1 + 16.0), (P.COVER_Z[1] - 3.0, P.COVER_Z[1])))  # cad/parts.py rack_cover
+    tracker = trimesh.collision.CollisionManager()
+    tracker.add_object("tracker", boxes["tracker"])
+    assert not tracker.in_collision_single(tab) and not tracker.in_collision_single(boxes["camera"])
 
 
 @pytest.mark.parametrize("mover,toward", [("index", -1), ("middle", 1), ("middle", -1), ("ring", 1)])

@@ -146,8 +146,8 @@ def test_linkages_stay_clear_of_their_dead_points(size):
 
 
 # --- Safety numbers that come from the geometry ---------------------------------------------------
-def saddle_force_per_torque(hand: P.Hand, q: dict, arm: str) -> float:
-    """Largest force (N) on a saddle ball when each of the arm's three servos gives 1 N.m, any signs."""
+def force_matrix(hand: P.Hand, q: dict, arm: str) -> np.ndarray:
+    """Force (N, deck frame) on the arm's saddle ball per N.m from each of its three servos (the columns)."""
     hand_joints = [f"{arm}_{j}" for j in ("abd", "mcp", "pip")] if arm != "thumb" else ["thumb_opp", "thumb_abd", "thumb_mcp"]
     servos = [f"{arm}_{j}" for j in ("abd", "mcp", "pip")] if arm != "thumb" else ["thumb_yaw", "thumb_shoulder", "thumb_elbow"]
     q, h = K.full(q), 0.05
@@ -157,8 +157,29 @@ def saddle_force_per_torque(hand: P.Hand, q: dict, arm: str) -> float:
         jb.append((K.hand_balls(hand, up)[arm] - K.hand_balls(hand, down)[arm]) / (2 * math.radians(h)) / 1000.0)
         su, sd = K.servo_angles(hand, up), K.servo_angles(hand, down)
         js.append([(su[s] - sd[s]) / (2 * h) for s in servos])
-    force_from_torque = np.linalg.solve(np.array(jb), np.array(js))  # virtual work: Jb^T F = Js^T tau
-    return max(float(np.linalg.norm(force_from_torque @ np.array(c))) for c in itertools.product((-1, 1), repeat=3))
+    return np.linalg.solve(np.array(jb), np.array(js))  # virtual work: Jb^T F = Js^T tau
+
+
+def saddle_force_per_torque(hand: P.Hand, q: dict, arm: str) -> float:
+    """Largest force (N) on a saddle ball when each of the arm's three servos gives 1 N.m, any signs."""
+    m = force_matrix(hand, q, arm)
+    return max(float(np.linalg.norm(m @ np.array(c))) for c in itertools.product((-1, 1), repeat=3))
+
+
+def test_the_stud_proof_pull_covers_what_reaches_a_link_tip():
+    """Neon review 2026-12-02, C24: assembly step 3.3 proof-pulls each link 2 tip at twice what a stalled arm can
+    put along the link, and at the most the worn cap can put across its face, where the stud's thin walls are."""
+    along = face = 0.0
+    for hand in P.HANDS.values():
+        for arm, poses in [*((f, finger_poses(f, 7)) for f in P.FINGERS), ("thumb", thumb_poses(4))]:
+            for q in poses:
+                m = force_matrix(hand, q, arm)
+                link2 = K.arm_frames(K.ARMS[arm], *K.arm_angles(hand, K.full(q))[arm])["link2"]
+                for c in itertools.product((-1, 1), repeat=3):
+                    force = m @ np.array(c)
+                    along, face = max(along, abs(force @ link2[:3, 2])), max(face, abs(force @ link2[:3, 0]))
+    pull, push = math.ceil(2 * along * P.SERVO_STALL_TORQUE_NM / 5) * 5, math.ceil(face * P.WORN_TORQUE_CAP_NM)
+    assert f"pull {pull} N along the link and push {push} N across its face" in (ROOT / "docs" / "assembly.md").read_text()
 
 
 @pytest.fixture(scope="module")

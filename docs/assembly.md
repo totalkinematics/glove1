@@ -32,7 +32,7 @@ Press M3 inserts into the four cover posts and M2 inserts into the two legs of `
 
 1. Press a 3 mm dowel, cut to 10 mm, into the carriage's shoulder boss. Slide the idler on one side and link 1 on the other. They must turn freely.
 2. Pin link 2 to link 1 at the elbow with a 9 mm dowel. Pin the coupler to the idler's arm and to link 2's arm with 6 mm dowels. Retain each dowel with a drop of cyanoacrylate on one plate only.
-3. Screw a ball stud into the tip of link 1's drive arm and into the tip of the idler's arm, pointing away from the mast. Thread a 12 mm M2 stud into the tip of link 2 and a ball link onto it. The stud's hole runs along the 2.5 mm plate and leaves 0.4 mm of plastic either side (an open decision, see the README): hold the tip flat between the vise's jaws while the stud goes in, then pull the ball link along the link and then across it with 35 N on a luggage scale, more than the 34 N a stalled servo can put on a finger (`docs/safety.md`), and reprint a link whose tip whitens or splits.
+3. Screw a ball stud into the tip of link 1's drive arm and into the tip of the idler's arm, pointing away from the mast. Thread a 12 mm M2 stud into the tip of link 2 and a ball link onto it. The stud's hole runs along the 2.5 mm plate and leaves 0.4 mm of plastic either side (an open decision, see the README): hold the tip flat between the vise's jaws while the stud goes in, then clamp the link flat in the vise with 15 mm of its tip standing out and, with a luggage scale on the ball link, pull 30 N along the link and push 11 N across its face: twice what a stalled arm can put along a link 2, and the most the worn cap can put across one, which is where the thin walls are. Reprint a link whose tip whitens, splits or loosens.
 4. Screw the carriage to the abduction servo's horn with the horn's M2x6 screws, two M2 flat washers (0.3 mm each) under each head: the carriage is 2.5 mm thick and the horn 3 mm, so a bare 6 mm screw would reach 0.5 mm past the horn into the case and drag the output. The carriage points straight along its finger's lane, with the horn turned to the nearest position where the holes line up (step 2.2).
 
 ## 4. Rack and pushrods
@@ -75,7 +75,7 @@ Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/ca
 2. Mount the controller and the hub on the cuff's bosses with M2 screws. Wire as `docs/wiring.md`.
 3. Put the deck on the back of the hand with the abduction servos over the knuckles. Strap the wrist, then the palm (the strap comes up through the thumb web). Strap the cuff on the forearm.
 4. Strap each cap on the middle phalanx, 5 mm past the PIP crease, fin towards the knuckle. Snap each arm's ball link onto its cap. Do the same for the thumb saddle on the proximal phalanx and the tip link over the thumb tip.
-5. Bolt the tracker to the rack cover with a 1/4-20 screw from below and check that it sits flat on its boss. Do not bolt the camera to the tab: there it hangs 8.5 mm below the cover, in the path of the index and middle fingers' back-row pushrods (an open decision, see the README).
+5. Bolt the tracker to the rack cover with a 1/4-20 screw from below and check that it sits flat on its boss. Do not bolt the camera to the tab: with its two threads at mid-height (assumed: its drawing was not read) it hangs 8.5 mm below the cover there, in the path of the index and middle fingers' back-row pushrods (an open decision, see the README).
 
 ## Execution mode
 

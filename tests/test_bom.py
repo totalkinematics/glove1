@@ -60,6 +60,11 @@ def test_script_prints_the_total_and_fails_over_the_ceiling():
     assert over.returncode == 1 and "OVER THE CEILING" in over.stdout
 
 
+def test_the_readme_counts_the_unread_amazon_lines():
+    unread = sum(line.note.startswith("Estimate") and "Amazon" in line.supplier for line in LINES)
+    assert f"{unread} BOM lines are estimates until read in a browser" in (ROOT / "README.md").read_text()
+
+
 def test_bom_covers_what_the_design_needs():
     servo = one(P.SERVO_MODEL)
     assert servo.qty >= len(P.JOINTS)
