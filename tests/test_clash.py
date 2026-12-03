@@ -8,6 +8,7 @@ to a digit, passing through each other) is skipped, never passed: each sweep say
 from __future__ import annotations
 
 import csv
+import math
 import random
 from collections import Counter
 from pathlib import Path
@@ -111,6 +112,59 @@ def test_random_poses_are_clear(scene):
         if hits := clean(scene, q):
             bad[i] = hits
     assert kept >= 50 and not bad, (kept, bad)
+
+
+def in_firmware_limits(size: str, q) -> bool:
+    """True if every servo angle of the pose lies inside the limits the firmware allows (parameters.JOINTS)."""
+    try:
+        s = K.servo_angles(P.HANDS[size], q)
+    except K.Unreachable:
+        return False
+    return all(j.lo <= s[j.name] <= j.hi for j in P.JOINTS)
+
+
+def corner_poses(finger: str):
+    """One finger at the corners of its range, hyperextension with full spread included; its neighbours fan
+    with it as in sweep_pose. 1D sweeps hold the other joints at home, so they never combine these."""
+    for mcp in (P.FINGER_MCP[0], -5.0, 0.0, P.ABD_FREE_MCP, P.FINGER_MCP[1]):
+        lo, hi = K.abd_range(finger, mcp)
+        for abd in sorted({lo, 0.0, hi}):
+            for pip in (P.FINGER_PIP[0], 20.0, 50.0, P.FINGER_PIP[1]):
+                q = sweep_pose(f"{finger}_abd", abd) if abd else {}
+                q.update({f"{finger}_mcp": mcp, f"{finger}_pip": pip})
+                yield q
+
+
+@pytest.mark.parametrize("finger", P.FINGERS)
+def test_finger_range_corners_inside_the_firmware_limits_are_clear(scene, finger):
+    """Neon review 2026-12-02, C23: every corner the hand can make and the firmware allows is clear."""
+    kept, bad = 0, {}
+    for q in corner_poses(finger):
+        if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+            continue
+        kept += 1
+        if hits := clean(scene, q):
+            bad[tuple(round(q[f"{finger}_{j}"], 1) for j in ("abd", "mcp", "pip"))] = hits
+    assert kept >= 30 and not bad, (kept, bad)
+
+
+@pytest.mark.parametrize("finger", P.FINGERS)
+def test_pushrods_ball_links_and_cranks_keep_their_clearance_over_the_whole_range(scene, finger):
+    """Neon review 2026-12-02, C23: the back row's rod flies over the front row's crank and its ball link. Over a
+    dense grid of the finger's range (MCP every 5 deg, PIP every 10, five abductions; its rods depend on nothing
+    else) the two rods, their four ball links and the other row's crank stay ROD_CLEARANCE apart. A pose the hand
+    cannot make is skipped."""
+    worst = {}
+    for mcp in np.arange(P.FINGER_MCP[0], P.FINGER_MCP[1] + 0.01, 5.0):
+        lo, hi = K.abd_range(finger, mcp)
+        for abd in np.linspace(lo, hi, 5):
+            for pip in np.arange(P.FINGER_PIP[0], P.FINGER_PIP[1] + 0.01, 10.0):
+                q = sweep_pose(f"{finger}_abd", float(abd)) if abd else {}
+                q.update({f"{finger}_mcp": float(mcp), f"{finger}_pip": float(pip)})
+                for name, gap in scene.rod_gaps(finger, q).items():
+                    if gap < worst.get(name, (math.inf,))[0] and (gap >= P.ROD_CLEARANCE or scene.feasible(q)):
+                        worst[name] = (round(gap, 2), (round(float(abd), 1), float(mcp), float(pip)))
+    assert len(worst) == 4 and all(gap >= P.ROD_CLEARANCE for gap, _ in worst.values()), worst
 
 
 @pytest.mark.parametrize("mover,toward", [("index", -1), ("middle", 1), ("middle", -1), ("ring", 1)])

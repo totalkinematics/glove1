@@ -173,14 +173,18 @@ HUB_R = 4.5
 PLATE_LINK_T = 2.5  # every arm part is a flat plate this thick
 LINK1_X, IDLER_X, COUPLER_X, LINK2_X = 3.0, -3.0, 0.0, 0.0  # lateral plane of each plate; the mast is at 0
 ARM_X = 7.0  # ball centres: link 1's drive arm at +ARM_X, the idler's at -ARM_X
-CRANK_B, CRANK_C = 13.0, 19.0  # rack crank radius (MCP row, PIP row)
+CRANK_B, CRANK_C = 13.0, 20.0  # rack crank radius (MCP row, PIP row)
 ARM_B, ARM_C = 10.0, 15.5  # driven arm radius on the shoulder axle: shorter, so yaw never runs a rod out of reach
 CRANK_T, BALL_STANDOFF = 3.0, 3.0  # crank thickness; ball centre beyond the crank face
 ARM_PHASE_B_DEG = 103.0  # link 1's drive arm leads link 1 by this, so it stays near upright
-ARM_PHASE_C_DEG = 208.0  # the idler's drive arm leads link 2 by this
+# The idler's drive arm leads link 2 by this. The back row's rod flies over the front row's crank and its ball
+# link in the same plane; this phase and the 20 mm crank keep it ROD_CLEARANCE above them over the whole range
+# (Neon review 2026-12-02, C23: at 208 deg and 19 mm it passed through the front ball link at home).
+ARM_PHASE_C_DEG = 228.0
 COUPLER_ARM = 14.0  # coupler pin radius on the idler arm = link 2's arm (parallelogram along link 1)
 COUPLER_PHASE_DEG = 194.5  # the coupler arms stay 33 to 145 deg off link 1 over the whole range: clear of the dead points
 ROD_D, BALL_LINK_D = 2.0, 7.0  # M2 pushrod; ball-link body diameter (nominal)
+ROD_CLEARANCE = 1.0  # a finger's pushrods, their ball links and the other row's crank keep this apart (tests/test_clash.py)
 
 # --- Rack: the six flexion servos, standing in two rows (decisions M6) -----------------------
 ROW_Z = {"B": -50.0, "C": -76.0}  # shaft z of the MCP row and the PIP row
@@ -254,9 +258,9 @@ def _finger(n0: int, f: str, abd: tuple, mcp: tuple, pip: tuple) -> list[Joint]:
 # outwards; tests/test_cad.py recomputes the image from cad/kinematics.py and checks them.
 LIMIT_MARGIN_DEG = 3.0
 JOINTS: list[Joint] = [
-    *_finger(1, "index", (-16.0, 19.0), (-50.0, 40.0), (-14.0, 49.0)),
-    *_finger(4, "middle", (-13.0, 13.0), (-58.0, 37.0), (-14.0, 48.0)),
-    *_finger(7, "ring", (-19.0, 16.0), (-54.0, 37.0), (-13.0, 52.0)),
+    *_finger(1, "index", (-16.0, 19.0), (-50.0, 40.0), (-13.0, 46.0)),
+    *_finger(4, "middle", (-13.0, 13.0), (-58.0, 37.0), (-13.0, 45.0)),
+    *_finger(7, "ring", (-19.0, 16.0), (-54.0, 37.0), (-12.0, 49.0)),
     Joint("G10", "thumb_yaw", 10, -29.0, 17.0, 1),
     Joint("G11", "thumb_shoulder", 11, -31.0, 30.0, 1),
     Joint("G12", "thumb_elbow", 12, -20.0, 67.0, 1),

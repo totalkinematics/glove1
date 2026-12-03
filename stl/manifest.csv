@@ -4,11 +4,11 @@ a_clamp,a_clamp.stl,1,PETG,both,101.00,29.00,9.50,5937,7.5
 rack_cover,rack_cover.stl,1,PETG,both,135.00,68.50,50.00,43523,55.3
 carriage,carriage.stl,3,PETG,both,19.00,15.00,36.50,1163,1.5
 link1,link1.stl,3,PETG,both,2.50,17.74,82.25,1547,2.0
-idler,idler.stl,3,PETG,both,2.50,15.28,21.69,443,0.6
+idler,idler.stl,3,PETG,both,2.50,19.52,21.55,540,0.7
 coupler,coupler.stl,3,PETG,both,2.50,7.00,79.00,891,1.1
 link2,link2.stl,3,PETG,both,5.50,11.51,79.55,1493,1.9
 crank_b,crank_b.stl,3,PETG,both,3.00,16.00,24.50,680,0.9
-crank_c,crank_c.stl,3,PETG,both,3.00,16.00,30.50,806,1.0
+crank_c,crank_c.stl,3,PETG,both,3.00,16.00,31.50,827,1.1
 crank_ip,crank_ip.stl,1,PETG,both,3.00,16.00,21.50,617,0.8
 thumb_carriage,thumb_carriage.stl,1,PETG,both,44.25,9.50,43.00,6443,8.2
 thumb_link1,thumb_link1.stl,1,PETG,both,10.00,25.00,87.00,5059,6.4

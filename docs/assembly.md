@@ -41,11 +41,11 @@ Make six pushrods from M2 threaded rod with a ball link on each end. Lengths are
 
 | Finger | MCP rod (front row to link 1) | PIP rod (back row to idler) |
 |---|---|---|
-| Index | 66.2 mm | 89.3 mm |
-| Middle | 69.7 mm | 92.9 mm |
-| Ring | 64.2 mm | 87.4 mm |
+| Index | 66.2 mm | 90.1 mm |
+| Middle | 69.7 mm | 93.9 mm |
+| Ring | 64.2 mm | 88.2 mm |
 
-Put a ball stud in the tip of each `crank_b` (front row) and `crank_c` (back row), pointing away from the servo body, and snap each rod between its crank and its arm. Then, one finger at a time, hold the arm's ball at its home position (the table in step 5), turn each of its two rack horns by hand to the nearest position where the horn's holes line up with its crank's, and screw the crank on. At home the cranks do not stand straight up: the front-row cranks lean 14.5 deg (middle 20.8 deg) back from upright and the back-row cranks 35.3 deg (middle 27.4 deg) forward.
+Put a ball stud in the tip of each `crank_b` (front row) and `crank_c` (back row), pointing away from the servo body, and snap each rod between its crank and its arm. Then, one finger at a time, hold the arm's ball at its home position (the table in step 5), turn each of its two rack horns by hand to the nearest position where the horn's holes line up with its crank's, and screw the crank on. At home the cranks do not stand straight up: the front-row cranks lean 14.5 deg (middle 20.8 deg) back from upright and the back-row cranks 15.3 deg (middle 7.4 deg) forward.
 
 Fit `rack_cover` over the rack with four M3 screws from below through the deck; its pads hold the six servos down.
 

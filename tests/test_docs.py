@@ -56,7 +56,7 @@ def test_safety_numbers_match_the_parameters(worst_force_per_torque):  # noqa: F
     for text in (README, DOCS["decisions"]):
         assert f"{worst_force_per_torque * P.WORN_TORQUE_CAP_NM:.1f} N" in text
     assert f"{P.FUSE_A:g} A" in s and f"{P.FUSE_A:g} A fuse" in DOCS["wiring"]
-    # the bench gate of calibration section 4: a 19 mm crank on a kitchen scale at each cap current
+    # the bench gate of calibration section 4: a PIP-row crank on a kitchen scale at each cap current
     for ma, nm in ((P.WORN_CURRENT_CAP_MA, P.WORN_TORQUE_CAP_NM), (P.EXEC_CURRENT_CAP_MA, P.EXEC_TORQUE_CAP_NM)):
         grams = int(nm / (P.CRANK_C / 1000) / 9.81 * 1000)
         assert f"at most **{grams} g at {ma} mA**" in DOCS["calibration"]

@@ -10,6 +10,7 @@ tests/test_clash.py sweeps both over every joint range for both hand sizes.
 
 from __future__ import annotations
 
+import math
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -56,6 +57,20 @@ def segment_gap(a: tuple, b: tuple) -> float:
     return float(np.linalg.norm(p1 + d1 * s - (p2 + d2 * t))) - r1 - r2
 
 
+def point_gap(p: np.ndarray, capsule: tuple) -> float:
+    """Gap between a point and a capsule (end, end, radius); negative inside it."""
+    a, b, r = capsule
+    d = b - a
+    t = min(max(float((p - a) @ d) / float(d @ d), 0.0), 1.0)
+    return float(np.linalg.norm(p - (a + t * d))) - r
+
+
+def rod_capsule(p0: np.ndarray, p1: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """A pushrod between its two ball links: the ball-centre segment less a ball-link body at each end."""
+    d = (p1 - p0) / np.linalg.norm(p1 - p0)
+    return p0 + d * P.BALL_LINK_D, p1 - d * P.BALL_LINK_D, P.ROD_D / 2
+
+
 def digit(name: str) -> str:
     return name.split("_")[0]
 
@@ -100,6 +115,18 @@ def _capsule(p0: np.ndarray, p1: np.ndarray, r: float) -> trimesh.Trimesh:
     return m
 
 
+def rod_of(body: str) -> str:
+    """The pushrod a rod or ball-link body belongs to: index_rod_B_crank -> index_rod_B."""
+    return body[: body.index("_rod_") + 6]
+
+
+def rod_joined(part: str, body: str) -> bool:
+    """True if a pushrod body (rod or ball link) is meant to touch this part: a ball link and its crank or arm."""
+    f, _, rest = body.partition("_rod_")
+    row, _, end = rest.partition("_")
+    return (end == "crank" and part == f"{f}_crank_{row.lower()}") or (end == "arm" and part == f"{f}_{'link1' if row == 'B' else 'idler'}")
+
+
 def joined(a: str, b: str) -> bool:
     """True if the two instances share a pin, horn or ball (same finger), so touching is intended."""
     fa, _, pa = a.partition("_")
@@ -127,6 +154,7 @@ class Scene:
         for i in self.instances:
             self.manager.add_object(i.name, self.meshes[i.name])
         self.palm = _box(A.palm_box(size))
+        self.ball = trimesh.creation.icosphere(subdivisions=2, radius=P.BALL_LINK_D / 2)
         self.rider_of = {}  # glove part -> the digit it rides on
         for i in self.instances:
             if i.name in THUMB_RIDERS:
@@ -159,13 +187,48 @@ class Scene:
         hits = {tuple(sorted(p)) for p in names if self.link[p[0]] != self.link[p[1]] and not joined(*p)}
         rods = trimesh.collision.CollisionManager()
         for name, (p0, p1) in A.rods(self.size, q).items():
-            # the rod between its two ball links; the links themselves sit on the crank and the arm
-            d = (p1 - p0) / np.linalg.norm(p1 - p0)
-            rods.add_object(name, _capsule(p0 + d * P.BALL_LINK_D, p1 - d * P.BALL_LINK_D, P.ROD_D / 2))
+            # the rod between its two ball links, and each ball link's body (a sphere of BALL_LINK_D on its ball),
+            # which sits on the crank or the arm it is snapped to
+            rods.add_object(name, _capsule(*rod_capsule(p0, p1)))
+            for end, p in (("crank", p0), ("arm", p1)):
+                rods.add_object(f"{name}_{end}", self.ball, K.trans(*p))
         _, names = self.manager.in_collision_other(rods, return_names=True)
-        hits |= {tuple(sorted(p)) for p in names}
+        hits |= {tuple(sorted(p)) for p in names if not rod_joined(*p)}
         _, names = rods.in_collision_internal(return_names=True)
-        return sorted(hits | {tuple(sorted(p)) for p in names})
+        return sorted(hits | {tuple(sorted(p)) for p in names if rod_of(p[0]) != rod_of(p[1])})
+
+    def rod_gaps(self, finger: str, q: Mapping[str, float] | None = None) -> dict[str, float]:
+        """Clearances (mm) between one finger's two pushrods, their four ball links and the crank of the other row.
+        clashes() holds these bodies to no contact over the sweeps; this gives the margin, cheaply enough for a
+        dense sweep of the finger's whole range (tests/test_clash.py)."""
+        q = K.full(q)
+        angles = K.arm_angles(P.HANDS[self.size], q)
+        cranks = K.crank_angles(angles)
+        yaw, alpha, beta = angles[finger]
+        ends, caps = {}, {}
+        for row in "BC":
+            rod = K.RODS[finger, row]
+            ends[row] = (K.crank_ball(rod, cranks[finger, row]), K.driven_ball(K.ARMS[finger], rod, yaw, alpha, beta))
+            caps[row] = rod_capsule(*ends[row])
+        r = P.BALL_LINK_D / 2
+        out = {"rod-rod": segment_gap(caps["B"], caps["C"]),
+               "rod-link": min(point_gap(p, caps[a]) - r for a, b in (("B", "C"), ("C", "B")) for p in ends[b]),
+               "link-link": min(float(np.linalg.norm(p - s)) for p in ends["B"] for s in ends["C"]) - 2 * r}
+        crank_gap = math.inf
+        for row, other in (("B", "C"), ("C", "B")):
+            x_h, s = K.rack_slot(finger, row)
+            m = K.trans(x_h, P.RACK_SHAFT_Y, P.ROW_Z[row]) @ K.plane(cranks[finger, row])
+            axis = (K.point(m, s * P.CRANK_T / 2), K.point(m, s * P.CRANK_T / 2, 0, K.RODS[finger, row].radius), P.LINK_W / 2)
+            near = [segment_gap(axis, caps[other]), *(point_gap(p, axis) - r for p in ends[other])]
+            if min(near) < 2.0:  # close enough to need the crank's real shape
+                name = f"{finger}_crank_{row.lower()}"
+                crank = trimesh.collision.CollisionManager()
+                crank.add_object(name, self.meshes[name], m @ A._crank_local(s))
+                near = [crank.min_distance_single(_capsule(*caps[other])),
+                        *(crank.min_distance_single(self.ball, K.trans(*p)) for p in ends[other])]
+            crank_gap = min(crank_gap, *near)
+        out["crank-rod or link"] = crank_gap
+        return out
 
     def feasible(self, q: Mapping[str, float] | None = None) -> bool:
         """True if the hand can make the pose with the glove on: no digit, and nothing strapped to a digit,
