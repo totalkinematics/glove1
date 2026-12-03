@@ -201,7 +201,7 @@ COVER_POSTS = ((-63.5, -86.0), (63.5, -86.0), (-63.5, -46.0), (63.5, -46.0))
 COVER_POST = 6.0  # square post
 COVER_X, COVER_Z = (-67.0, 68.0), (-89.0, -39.0)
 ADAPTER_X = (-66.0, 66.0)  # execution-mode arm adapter under the deck
-CLAMP_Z, CLAMP_LEG_X = (-32.5, -23.0), (34.5, 40.5)  # legs 0.25 mm inside the deck's rims either side  # the bar that holds the three abduction servos down  # (x, z), M3
+CLAMP_Z, CLAMP_LEG_X = (-32.5, -23.0), (34.5, 40.5)  # the bar that holds the three abduction servos down, its legs 0.25 mm inside the deck's rims  # (x, z), M3
 TRACKER_SCREW_D, TRACKER_PIN_D, TRACKER_PIN_OFFSET = 6.6, 4.2, 14.0  # 1/4-20 clearance, locating pin
 
 # --- Saddles (decisions M7) ----------------------------------------------------------------
