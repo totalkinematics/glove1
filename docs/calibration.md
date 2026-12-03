@@ -28,6 +28,8 @@ Choose `--size M` or `--size L`: the hand model that turns servo angles into the
 
 ## 4. Safety checks (before the first powered wear, and after any firmware change)
 
+These are bench checks, nothing in the glove. Passing them does not clear powered wear: until C24 (the stud tips' 0.4 mm walls) and link 2's bending past its elbow hub are settled (README, open decisions), nobody wears the glove with torque on.
+
 ### Torque against current: a gate, on one servo before it is fitted
 
 The caps rest on a model of how the XL330 turns its supply current into torque (safety S1). Measure it while the OpenRB-150 still runs its factory `usb_to_dynamixel` sketch, the USB bridge that DYNAMIXEL Wizard needs, with one servo on the hub:

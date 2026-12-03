@@ -48,6 +48,11 @@ THUMB_RIDERS = ("thumb_saddle", "servo_thumb_ip", "thumb_ip_crank", "thumb_ip_co
 STRAPPED = ("saddle", "thumb_saddle", "thumb_ip_link")
 
 
+# How far a crank reaches past the capsule round its arm: the horn boss's rim edges, horn_d across and CRANK_T
+# thick, against the arm's LINK_W (Neon re-check 2026-12-02, glove1-hardware-3 F4: the near test used the arm alone).
+CRANK_BOSS_MM = math.hypot(P.XL330.horn_d / 2, P.CRANK_T / 2) - P.LINK_W / 2
+
+
 def strapped(name: str) -> bool:
     """True for a glove part strapped to the skin of a digit."""
     return name in STRAPPED or name.split("_", 1)[-1] in STRAPPED
@@ -232,9 +237,7 @@ class Scene:
             m = K.trans(x_h, P.RACK_SHAFT_Y, P.ROW_Z[row]) @ K.plane(cranks[finger, row])
             axis = (K.point(m, s * P.CRANK_T / 2), K.point(m, s * P.CRANK_T / 2, 0, K.RODS[finger, row].radius), P.LINK_W / 2)
             near = [segment_gap(axis, caps[other]), *(point_gap(p, axis) - r for p in ends[other])]
-            # close enough to need the crank's real shape: the capsule is the arm alone, and the horn boss reaches
-            # (horn_d - LINK_W) / 2 further (Neon re-check 2026-12-02, glove1-hardware-3 F4)
-            if min(near) < 2.0 + (P.XL330.horn_d - P.LINK_W) / 2:
+            if min(near) < 2.0 + CRANK_BOSS_MM:  # close enough to need the crank's real shape
                 name = f"{finger}_crank_{row.lower()}"
                 crank = trimesh.collision.CollisionManager()
                 crank.add_object(name, self.meshes[name], m @ A._crank_local(s))
