@@ -189,7 +189,15 @@ def test_the_stud_proof_pull_covers_what_reaches_a_link_tip():
                     force = m @ np.array(c)
                     along, face = max(along, abs(force @ link2[:3, 2])), max(face, abs(force @ link2[:3, 0]))
     pull, push = math.ceil(2 * along * P.SERVO_STALL_TORQUE_NM / 5) * 5, math.ceil(face * P.WORN_TORQUE_CAP_NM)
-    assert f"pull {pull} N along the link and push {push} N across its face" in (ROOT / "docs" / "assembly.md").read_text()
+    assembly = (ROOT / "docs" / "assembly.md").read_text()
+    assert f"pull {pull} N along the link and push {push} N across its face" in assembly
+    # OPUS-R3-3: pin worn-cap, execution-cap, and stall face forces in step 3.3 and README to the same `face` value
+    assert (
+        f"the worn cap puts up to {face * P.WORN_TORQUE_CAP_NM:.1f} N across a link 2, "
+        f"an execution cap {face * P.EXEC_TORQUE_CAP_NM:.1f} N and a stall {face * P.SERVO_STALL_TORQUE_NM:.0f} N"
+        in assembly
+    )
+    assert f"and {face * P.WORN_TORQUE_CAP_NM:.1f} N with all three servos" in (ROOT / "README.md").read_text()
 
 
 @pytest.fixture(scope="module")

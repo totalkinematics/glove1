@@ -143,8 +143,11 @@ def test_scene_bore_and_own_digit_adjacent_phalanx_clear(size):
             assert scene.self_digit_clashes({f"{f}_pip": pip}) == [], (size, f, pip)
     j_ip = next(j for j in P.JOINTS if j.name == "thumb_ip")
     ip_min = K.HAND_HOME["thumb_ip"] + j_ip.lo
+    ip_max = K.HAND_HOME["thumb_ip"] + j_ip.hi
+    assert ip_min == pytest.approx(-3.0, abs=1e-6)
+    assert ip_max == pytest.approx(83.0, abs=1e-6)
     for mcp in (0.0, 30.0, 60.0):
-        for ip in (ip_min, 0.0, 40.0, 80.0):
+        for ip in (ip_min, 0.0, 40.0, 80.0, ip_max):
             assert scene.self_digit_clashes({"thumb_mcp": mcp, "thumb_ip": ip}) == [], (size, mcp, ip)
             assert scene.clashes({"thumb_mcp": mcp, "thumb_ip": ip}) == [], (size, mcp, ip)
 
@@ -540,9 +543,10 @@ def test_thumb_carriage_bottom_runs_and_locking_heads_clear_posed_scene(size):
 
 @pytest.mark.parametrize("size", P.SIZES)
 def test_thumb_saddle_and_ip_link_slots_walls_and_3d_ties_clear_all_parts(size):
-    """GLOVE1-CAD-8 / NEON-R2-2 / OPUS-3: thumb_saddle keeps >= MIN_WALL everywhere (including underside post-to-channel
-    steps), opens a 2 mm dorsal crown strap tunnel, routes ties strictly outside servo_thumb_ip's footprint with a clear
-    +Y top locking head, and clears thumb_ip_link AND its 1.5 mm strap across the full firmware limit box down to ip=-3 deg."""
+    """GLOVE1-CAD-8 / NEON-R2-2 / OPUS-3 / OPUS-R3-2: thumb_saddle keeps >= MIN_WALL everywhere (including underside
+    post-to-channel steps), opens a 4 mm dorsal crown strap tunnel, routes ties strictly outside servo_thumb_ip's
+    footprint with a clear +Y top locking head, and clears thumb_ip_link AND a 3.0 mm two-layer Velcro strap overlap
+    with >= 0.50 mm B-rep margin across the full firmware IP range [-3 deg, +83 deg]."""
     S = P.XL330
     hand = P.HANDS[size]
     r = hand.radii["thumb"][1]
@@ -561,23 +565,47 @@ def test_thumb_saddle_and_ip_link_slots_walls_and_3d_ties_clear_all_parts(size):
     horn_ip = parts.cyl_x(S.horn_d / 2, g["face"], bx0, g["y"], g["z"])
     bore = parts.cyl_z(r + P.SADDLE_PAD, -20.0, 60.0)
 
-    # Firmware lower limit on thumb_ip (lo = -13.0 -> hand ip = 10.0 - 13.0 = -3.0 deg)
+    # Full firmware IP range: lo = -13.0 -> -3.0 deg, hi = +73.0 -> +83.0 deg
     j_ip = next(j for j in P.JOINTS if j.name == "thumb_ip")
     ip_min = K.HAND_HOME["thumb_ip"] + j_ip.lo
+    ip_max = K.HAND_HOME["thumb_ip"] + j_ip.hi
     assert ip_min == pytest.approx(-3.0, abs=1e-6)
+    assert ip_max == pytest.approx(83.0, abs=1e-6)
     rd = hand.radii["thumb"][2]
     tz0, tz1 = P.THUMB_TIP_TAB_Z
     top = rd + P.SADDLE_PAD
-    tip_strap = parts.box(g["crank_x"], rd, top + 2.5, top + 4.0, tz0 + 1.0, tz1 - 1.0)
+    tip_strap_15 = parts.box(g["crank_x"], rd, top + 2.5, top + 4.0, tz0 + 1.0, tz1 - 1.0)
+    tip_strap_30 = parts.box(g["crank_x"], rd, top + 2.5, top + 5.5, tz0 + 1.0, tz1 - 1.0)
 
-    # NEON-R2-2: thumb_saddle itself must clear thumb_ip_link AND its 1.5 mm Velcro strap across [ip_min, 80 deg]
-    for ip in (ip_min, -2.0, 0.0, 2.0, 40.0, 80.0):
+    # OPUS-R3-2: thumb_saddle must clear thumb_ip_link (>= 1.5 mm), 1.5 mm single-layer strap (>= 2.0 mm),
+    # and 3.0 mm two-layer Velcro overlap (>= 0.5 mm) across the full firmware IP range [-3 deg, +83 deg]
+    ip_sweep = (ip_min, -2.0, 0.0, 2.0, 10.0, 40.0, 80.0, ip_max)
+    for ip in ip_sweep:
         moved_tip = tip.rotate((0, 0, 0), (1, 0, 0), ip).translate((0, 0, lp))
-        moved_strap = tip_strap.rotate((0, 0, 0), (1, 0, 0), ip).translate((0, 0, lp))
+        moved_s15 = tip_strap_15.rotate((0, 0, 0), (1, 0, 0), ip).translate((0, 0, lp))
+        moved_s30 = tip_strap_30.rotate((0, 0, 0), (1, 0, 0), ip).translate((0, 0, lp))
         vol_tip = ts.intersect(moved_tip).val().Volume()
-        vol_strap = ts.intersect(moved_strap).val().Volume()
-        assert vol_tip < 1e-6, f"thumb_saddle_{size} clashes with thumb_ip_link at ip={ip} deg ({vol_tip:.3f} mm^3)"
-        assert vol_strap < 1e-6, f"thumb_saddle_{size} crushes thumb_ip_link 1.5 mm strap at ip={ip} deg ({vol_strap:.3f} mm^3)"
+        vol_s15 = ts.intersect(moved_s15).val().Volume()
+        vol_s30 = ts.intersect(moved_s30).val().Volume()
+        d_tip = ts.val().distance(moved_tip.val())
+        d_s15 = ts.val().distance(moved_s15.val())
+        d_s30 = ts.val().distance(moved_s30.val())
+        assert vol_tip < 1e-6 and d_tip >= 1.5, (
+            f"thumb_saddle_{size} too close to thumb_ip_link at ip={ip} deg (gap={d_tip:.3f} mm, vol={vol_tip:.3f} mm^3)"
+        )
+        assert vol_s15 < 1e-6 and d_s15 >= 2.0, (
+            f"thumb_saddle_{size} too close to 1.5 mm tip strap at ip={ip} deg (gap={d_s15:.3f} mm, vol={vol_s15:.3f} mm^3)"
+        )
+        assert vol_s30 < 1e-6 and d_s30 >= 0.5, (
+            f"thumb_saddle_{size} too close to 3.0 mm two-layer tip strap at ip={ip} deg (gap={d_s30:.3f} mm, vol={vol_s30:.3f} mm^3)"
+        )
+
+    # OPUS-R3-2: comment in cad/parts.py and dorsal tunnel/closure instructions in docs/assembly.md stay honest
+    parts_src = (ROOT / "cad" / "parts.py").read_text()
+    assert ">= 2.5 mm over tip tab" not in parts_src, "stale '>= 2.5 mm over tip tab' comment still in cad/parts.py"
+    assembly_src = (ROOT / "docs" / "assembly.md").read_text()
+    assert f"{P.THUMB_CROWN_GAP:g} mm dorsal crown tunnel" in assembly_src
+    assert "palmar" in assembly_src.lower()
 
     # NEON-R2-2: underside step between cap/fin posts and both recessed tie channels >= MIN_WALL (no 0.80 mm thin step)
     step_pos = parts.box(bx1 - 5.2 - P.MIN_WALL, bx1 - 5.2, bed_bot - 1.0, bed_bot - 0.1, z0_t + 0.1, z1_t - 0.1)
@@ -613,11 +641,13 @@ def test_thumb_saddle_and_ip_link_slots_walls_and_3d_ties_clear_all_parts(size):
         assert tie.intersect(servo_ip).val().Volume() < 1e-6, (size, xc, "servo_thumb_ip")
         assert tie.intersect(horn_ip).val().Volume() < 1e-6, (size, xc, "horn_ip")
         assert tie.intersect(bore).val().Volume() < 1e-6, (size, xc, "bore")
-        for ip in (ip_min, 0.0, 40.0, 80.0):
+        for ip in (ip_min, 0.0, 40.0, 80.0, ip_max):
             moved_tip = tip.rotate((0, 0, 0), (1, 0, 0), ip).translate((0, 0, lp))
-            moved_strap = tip_strap.rotate((0, 0, 0), (1, 0, 0), ip).translate((0, 0, lp))
+            moved_s30 = tip_strap_30.rotate((0, 0, 0), (1, 0, 0), ip).translate((0, 0, lp))
             assert tie.intersect(moved_tip).val().Volume() < 1e-6, (size, xc, "tip_link", ip)
-            assert tie.intersect(moved_strap).val().Volume() < 1e-6, (size, xc, "tip_strap", ip)
+            assert tie.intersect(moved_s30).val().Volume() < 1e-6 and tie.val().distance(moved_s30.val()) >= 0.5, (
+                size, xc, "tip_strap_30", ip, tie.val().distance(moved_s30.val())
+            )
             moved_crank = crank.rotate((0, 0, 0), (0, 0, 1), 180.0).rotate((0, 0, 0), (1, 0, 0), -(g["crank0"] - ip)).translate((g["face"], g["y"], g["z"]))
             assert tie.intersect(moved_crank).val().Volume() < 1e-6, (size, xc, "crank_ip", ip)
 
@@ -1312,8 +1342,8 @@ def test_all_25_stl_print_orientations_and_zero_unbridged_overhangs_match_assemb
             assert bed_area >= 30.0, f"{pname} ({orient}): insufficient flat bed contact ({bed_area:.1f} mm^2 < 30)"
 
             if supports.lower() == "none":
-                # Check all flat downward-facing overhang triangles above bed
-                ov_idx = np.where((th.min(axis=1) > 0.12) & (dd > 0.95))[0]
+                # Check all downward-facing (>45 deg) overhang triangles above bed (OPUS-R3-1)
+                ov_idx = np.where((th.min(axis=1) > 0.2) & (dd > 0.707))[0]
                 if len(ov_idx) == 0:
                     continue
                 if pname not in solid_cache:
@@ -1368,14 +1398,25 @@ def test_all_25_stl_print_orientations_and_zero_unbridged_overhangs_match_assemb
                             unbridged_hits += 1
                     unbridged_area += comp_area * (unbridged_hits / len(sample))
                 assert unbridged_area < 2.0, (
-                    f"{pname} claims Supports: None ({orient}) but has {unbridged_area:.1f} mm^2 unbridged 90-deg overhang"
+                    f"{pname} claims Supports: None ({orient}) but has {unbridged_area:.1f} mm^2 unbridged >45-deg overhang"
                 )
 
-    # Specifically lock previously broken rows
+    # Specifically lock previously broken rows (NEON-R3-2 / CARBON-R3-1,2 / OPUS-R3-1)
     assert table_rows["link2"][1].lower() != "none", "link2 is stepped 3 mm and requires bed supports"
     assert "mast" in table_rows["carriage"][1].lower(), "carriage must document mast overhang supports"
     assert table_rows["thumb_saddle_M"][1].lower() != "none" and "minimal" not in table_rows["thumb_saddle_M"][1].lower()
     assert table_rows["saddle_M"][1].lower() != "none"
+    # Verify thumb_saddle documented flat bed adhesion matches real STL areas
+    m_mesh = trimesh.load(ROOT / "stl" / "thumb_saddle_M.stl", force="mesh")
+    l_mesh = trimesh.load(ROOT / "stl" / "thumb_saddle_L.stl", force="mesh")
+    ts_bed = {}
+    for key, m in (("M", m_mesh), ("L", l_mesh)):
+        up = np.array([0.0, -1.0, 0.0])
+        vh = m.vertices @ up
+        th = vh[m.faces] - float(vh.min())
+        dd = -(m.face_normals @ up)
+        ts_bed[key] = round(float(m.area_faces[(th.max(axis=1) < 0.08) & (dd > 0.95)].sum()))
+    assert f"{ts_bed['M']}-{ts_bed['L']} mm²" in assembly, (ts_bed, "thumb_saddle bed contact area out of sync in assembly.md")
 
 
 
