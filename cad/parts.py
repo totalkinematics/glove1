@@ -239,10 +239,10 @@ def link2() -> cq.Workplane:
     return out.cut(cyl_z(P.M2_TAP / 2, P.LINK2 - P.BALL_LINK_D - 9, P.LINK2, P.LINK2_X, 0))  # the ball link's M2 stud
 
 
-def crank(radius: float) -> cq.Workplane:
+def crank(radius: float, tip_d: float = P.M2_TAP) -> cq.Workplane:
     """Rack crank on a horn. Frame: horn face centre, the plate grows along +X, the arm along +Z."""
     out = bar((0, 0), (0, radius), P.LINK_W, 0.0, t=P.CRANK_T, r0=S.horn_d / 2, r1=3.5)
-    return pin(horn_holes_x(out), 0, radius, d=P.M2_TAP)
+    return pin(horn_holes_x(out), 0, radius, d=tip_d)
 
 
 def saddle(size: str) -> cq.Workplane:
@@ -255,7 +255,7 @@ def saddle(size: str) -> cq.Workplane:
     top = r + P.SADDLE_PAD + P.CAP_WALL
     foot_y = math.sqrt(top**2 - (fx + T) ** 2) - 0.8
     fin = bar((foot_y, z0 + 3), (by, bz), 6.0, fx, r0=3.0, r1=3.5).union(bar((foot_y, z1 - 3), (by, bz), 6.0, fx, r0=3.0, r1=3.5))
-    return out.union(fin).cut(cyl_x(P.M2_TAP / 2, fx - 1, fx + T + 1, by, bz))
+    return out.union(fin).cut(cyl_z(r + P.SADDLE_PAD, -20.0, z1 + 5.0)).cut(cyl_x(P.M2_TAP / 2, fx - 1, fx + T + 1, by, bz))
 
 
 # --- Thumb arm ----------------------------------------------------------------------------
@@ -309,7 +309,7 @@ def thumb_ip(size: str) -> dict[str, float]:
     z = P.THUMB_IP_SERVO_Z
     line = math.degrees(math.atan2(0.0 - y, lp - z))  # heading of servo axis -> IP axis
     face = r - S.d - S.horn_t
-    return {"y": y, "z": z, "face": face, "crank_x": face - T, "coupler_x": face - P.CRANK_T - T - 0.5,
+    return {"y": y, "z": z, "face": face, "crank_x": face - P.CRANK_T, "coupler_x": face - P.CRANK_T - T - 0.5,
             "crank0": line + P.THUMB_IP_LEAD_DEG, "line": line, "length": math.hypot(y, lp - z)}  # fmt: skip
 
 
@@ -339,7 +339,7 @@ def thumb_saddle(size: str) -> cq.Workplane:
     for z in (body[0] + 5, body[1] - 6):  # cable-tie slots
         out = out.cut(box(bx0 + 0.4, bx0 + 3.0, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, z - 2.5, z + 2.5))
         out = out.cut(box(bx1 - 3.0, bx1 - 0.4, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, z - 2.5, z + 2.5))
-    return out
+    return out.cut(cyl_z(r + P.SADDLE_PAD, -20.0, body[1] + 5.0))
 
 
 def thumb_ip_coupler(size: str) -> cq.Workplane:
@@ -387,13 +387,14 @@ def arm_adapter() -> cq.Workplane:
         out = out.cut(cyl_y(P.M3_CLEAR / 2, y0 - 1, y1 + 1, x, z))
     cy = y1 + 2.0
     flange = cyl_z(P.ARM_FLANGE_D / 2, zf - 6, zf, 0, cy)
-    for k in range(4):
-        fy, fx = polar(P.ARM_FLANGE_PCD / 2, 45 + 90 * k)
-        flange = flange.cut(cyl_z(P.ARM_FLANGE_BOLT_D / 2, zf - 7, zf + 1, fx, cy + fy))
     out = out.union(flange)
-    for x in (-20, 20):  # gussets from the tongue to the flange
+    # Gussets sit inboard of the four ISO 9409-1-50-4-M6 bolts (x = +-17.68 mm) so every bore and M6 socket head clears.
+    for x in (-9, 9):
         g = cq.Workplane("YZ").polyline([(y1 - 1, zf - 1), (y1 + 20, zf - 1), (y1 - 1, zf + 21)]).close().extrude(4).translate((x - 2, 0, 0))
         out = out.union(g)
+    for k in range(4):
+        fy, fx = polar(P.ARM_FLANGE_PCD / 2, 45 + 90 * k)
+        out = out.cut(cyl_z(P.ARM_FLANGE_BOLT_D / 2, zf - 7, zf + 1, fx, cy + fy))
     return out
 
 
@@ -436,7 +437,7 @@ def all_parts() -> dict[str, tuple[cq.Workplane, int, str, str]]:
         "link1": (link1(), n, "PETG", "both"), "idler": (idler(), n, "PETG", "both"),
         "coupler": (coupler(), n, "PETG", "both"), "link2": (link2(), n, "PETG", "both"),
         "crank_b": (crank(P.CRANK_B), n, "PETG", "both"), "crank_c": (crank(P.CRANK_C), n, "PETG", "both"),
-        "crank_ip": (crank(P.THUMB_IP_CRANK), 1, "PETG", "both"),
+        "crank_ip": (crank(P.THUMB_IP_CRANK, tip_d=P.PIN_BORE), 1, "PETG", "both"),
         "thumb_carriage": (thumb_carriage(), 1, "PETG", "both"), "thumb_link1": (thumb_link1(), 1, "PETG", "both"),
         "thumb_link2": (thumb_link2(), 1, "PETG", "both"), "cuff": (cuff(), 1, "PETG", "worn"),
         "arm_adapter": (arm_adapter(), 1, "PETG", "execution"), "standin_hand_M": (standin_hand("M"), 1, "TPU", "execution"),

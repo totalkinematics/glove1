@@ -75,6 +75,20 @@ def test_only_the_parts_strapped_to_the_skin_are_left_out_of_the_pinch_check(sce
 
 def test_home_pose_is_clear(scene):
     assert scene.feasible() and clean(scene, None) == []
+    assert scene.bore_intrusions() == []
+    assert scene.self_digit_clashes() == []
+
+
+def test_strapped_parts_clear_their_own_bore_and_adjacent_phalanges(scene):
+    """Audit 2026-12-07 (GLOVE1-CAD-2): strapped parts must not intrude inside their phalanx's foam bore
+    or hit an adjacent phalanx of the same digit across flexion sweeps."""
+    assert scene.bore_intrusions() == []
+    for f in P.FINGERS:
+        for pip in np.linspace(*P.FINGER_PIP, SAMPLES):
+            assert scene.self_digit_clashes({f"{f}_pip": float(pip)}) == [], (scene.size, f, pip)
+    for mcp in np.linspace(*P.THUMB_MCP, 5):
+        for ip in np.linspace(*P.THUMB_IP, 5):
+            assert scene.self_digit_clashes({"thumb_mcp": float(mcp), "thumb_ip": float(ip)}) == [], (scene.size, mcp, ip)
 
 
 def sweep_pose(joint: str, value: float) -> dict[str, float]:

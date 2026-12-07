@@ -19,7 +19,7 @@ These dimensions in `cad/parameters.py` are nominal: the XL330 drawing could not
 
 PETG, 0.4 mm nozzle, 0.2 mm layers, four perimeters. Flat plates (links, idlers, couplers, cranks) lie on the bed. Print `rack_cover` upside down, posts up, on supports from the bed: its camera tab stands 16 mm and its tracker boss 3.5 mm above the roof, so the roof's top face is printed over them. Print the finger caps and thumb saddles with the finger axis vertical. `standin_hand_M` is TPU 95A, back of the hand on the bed, and is needed only for execution mode. A medium hand needs the `_M` parts, a large hand the `_L` parts; everything else is common.
 
-Press M3 inserts into the four cover posts and M2 inserts into the two legs of `a_clamp`. A cover post leaves 0.7 mm of plastic round its insert (an open decision, see the README): press each one slowly and square, and a post that splits means a new cover. Line the deck's underside with 3 mm foam and the caps and saddles with foam split to 1 mm, the ring finger's cap with foam split to 1.5 mm: the caps are made for the index and middle fingers, whose middle phalanx is 0.5 mm larger in radius than the ring finger's in both hand models.
+Press M3 inserts into the four cover posts and M2 inserts into the two legs of `a_clamp`. A cover post leaves 0.7 mm of plastic round its insert (an open decision, see the README): press each one slowly and square, and a post that splits means a new cover. Attach the deck's 3 mm foam pad to its underside with removable hook-and-loop strips rather than permanent glue so it comes off cleanly when `arm_adapter` bolts flush under the deck for execution mode. Line the caps and saddles with foam split to 1 mm, the ring finger's cap with foam split to 1.5 mm: the caps are made for the index and middle fingers, whose middle phalanx is 0.5 mm larger in radius than the ring finger's in both hand models.
 
 ## 2. Servos
 
@@ -67,7 +67,7 @@ Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/ca
 
 1. Screw `thumb_carriage` to the swing servo's horn, one washer under each head as in step 4: its bed is 3 mm thick. Lay the shoulder servo (id 11) on its bed, horn towards the arm, and tie it down with two cable ties through the slots.
 2. Screw `thumb_link1` to the shoulder horn, with two M2 flat washers under each screw head as in step 3.4 (it is 2.5 mm thick there too). Seat the elbow servo (id 12) in the frame at its far end, horn through the plate, and tie it. Screw `thumb_link2` to the elbow horn, washers as for `thumb_link1`, with a 12 mm M2 stud and a ball link at its tip, held and pulled as in step 3.3.
-3. On the thumb saddle: tie the IP servo (id 13) to the bed, long end towards the thumb tip, horn on the back of the thumb. Screw `crank_ip` to its horn, one washer as in step 4. Pin `thumb_ip_coupler` to the crank and to `thumb_ip_link` with 6 mm dowels. Screw a ball stud into the saddle's fin.
+3. On the thumb saddle: tie the IP servo (id 13) to the bed, long end towards the thumb tip, horn on the back of the thumb. Screw `crank_ip` to its horn, one washer as in step 4. Pin `thumb_ip_coupler` to the crank and to `thumb_ip_link` with 6 mm dowels, retaining each dowel with a drop of cyanoacrylate on one plate only (as in step 3.2). Screw a ball stud into the saddle's fin.
 
 ## 7. Wear
 
@@ -79,4 +79,4 @@ Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/ca
 
 ## Execution mode
 
-Take the glove off. Strap `standin_hand_M` in its place, with the caps on its fingers. Put `arm_adapter` under the deck and fasten it with the four cover-post screws; bolt its flange to the arm with four M6 screws on the 50 mm circle. Fit the D2 jumper; the 3 A fuse stays. Remove the jumper before anyone wears the glove again.
+Take the glove off. Remove the deck's 3 mm foam pad so `arm_adapter` sits flush against the deck's underside. Put `arm_adapter` under the deck and fasten it with four **M3x10** screws through `arm_adapter` (3.5 mm) and `deck` (3.0 mm) into the cover-post M3 inserts — do not reuse the shorter worn-mode M3x6 cover-post screws, which cannot reach the inserts through the 6.5 mm stack. Bolt `arm_adapter`'s flange to the robot arm with four M6x12 screws on the 50 mm circle. Strap `standin_hand_M` in place of the wearer's hand only once its thumb/cap geometry blocker is resolved (see `README.md`, Known limits). Fit the D2 jumper; the 3 A fuse stays. Remove the jumper and refit the deck foam and worn-mode M3x6 screws before anyone wears the glove again.

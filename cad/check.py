@@ -279,16 +279,56 @@ class Scene:
                 out.append((name, hand_part, round(float(gap), 2)))
         return out
 
+    def bore_intrusions(self, tol: float = 0.05) -> list[tuple[str, float]]:
+        """(part, intrusion in mm) wherever a strapped part protrudes inside its phalanx's foam-lined bore."""
+        hand = P.HANDS[self.size]
+        bores = {
+            **{f"{f}_saddle": (hand.radii["index"][1] + P.SADDLE_PAD, hand.lengths[f][1]) for f in P.FINGERS},
+            "thumb_saddle": (hand.radii["thumb"][0] + P.SADDLE_PAD, hand.lengths["thumb"][1]),
+            "thumb_ip_link": (hand.radii["thumb"][2] + P.SADDLE_PAD, hand.lengths["thumb"][2]),
+        }
+        out = []
+        for name, (r_in, length) in bores.items():
+            mesh = self.meshes[name]
+            cyl = trimesh.creation.cylinder(radius=r_in - tol, height=length + 20.0, sections=48)
+            cyl.apply_translation((0.0, 0.0, (length - 20.0) / 2.0))
+            mgr = trimesh.collision.CollisionManager()
+            mgr.add_object(name, mesh)
+            if mgr.in_collision_single(cyl):
+                verts = mesh.vertices
+                in_z = verts[(verts[:, 2] >= -10.0) & (verts[:, 2] <= length + 10.0)]
+                min_r = float(np.hypot(in_z[:, 0], in_z[:, 1]).min()) if len(in_z) else 0.0
+                out.append((name, round(r_in - min_r, 2)))
+        return out
+
+    def self_digit_clashes(self, q: Mapping[str, float] | None = None) -> list[tuple[str, str, float]]:
+        """(rider, own-digit phalanx, gap in mm) wherever a strapped part hits an adjacent phalanx of its own digit."""
+        poses = self.pose(q)
+        caps = A.hand_capsules(self.size, q)
+        out = []
+        for rider, on in self.rider_of.items():
+            self.riders[rider].set_transform(rider, poses[rider])
+            own = self.link[rider]
+            for seg, cap_data in caps.items():
+                if digit(seg) == on and seg != own:
+                    gap = float(self.riders[rider].min_distance_single(_capsule(*cap_data)))
+                    if gap <= 0.0:
+                        out.append((rider, seg, round(gap, 2)))
+        return out
+
 
 def main() -> int:
     bad = 0
     for size in P.SIZES:
         scene = Scene(size)
-        hits, pinches = scene.clashes(), scene.pinch()
-        print(f"size {size} home: {len(hits)} clashes, {len(pinches)} pinch gaps under {P.PINCH_CLEARANCE} mm")
-        for h in (*hits, *pinches):
+        hits, pinches, bores, self_hits = scene.clashes(), scene.pinch(), scene.bore_intrusions(), scene.self_digit_clashes()
+        print(
+            f"size {size} home: {len(hits)} clashes, {len(pinches)} pinch gaps under {P.PINCH_CLEARANCE} mm, "
+            f"{len(bores)} bore intrusions, {len(self_hits)} own-digit clashes"
+        )
+        for h in (*hits, *pinches, *bores, *self_hits):
             print("  ", h)
-        bad += len(hits) + len(pinches)
+        bad += len(hits) + len(pinches) + len(bores) + len(self_hits)
     return 1 if bad else 0
 
 
