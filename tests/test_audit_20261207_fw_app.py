@@ -382,17 +382,22 @@ def test_fwa9_blocking_camera_decoupled_onto_background_thread():
     cam_tids: list[int] = []
     cam_in_read = threading.Event()
     cam_release = threading.Event()
-    cam_returned = threading.Event()
+    cam_two_frames = threading.Event()
     joints_while_cam_blocked = 0
+    valid_frames_returned = 0
 
     class BlockingCamera:
         def read(self):
+            nonlocal valid_frames_returned
             cam_tids.append(threading.get_ident())
             if not cam_release.is_set():
                 cam_in_read.set()
                 cam_release.wait(timeout=2.0)
-            cam_returned.set()
-            return np.zeros((4, 4, 3), np.uint8)
+                return None  # empty frame must NOT terminate the background reader loop
+            valid_frames_returned += 1
+            if valid_frames_returned >= 2:
+                cam_two_frames.set()
+            return np.full((4, 4, 3), valid_frames_returned, np.uint8)
 
     sim = SimGlove(lambda _t: {})
     glove = GloveClient(SimLink(sim))
@@ -415,18 +420,19 @@ def test_fwa9_blocking_camera_decoupled_onto_background_thread():
             joints_while_cam_blocked += 1
             if joints_while_cam_blocked >= 3:
                 cam_release.set()
-                assert cam_returned.wait(timeout=2.0), "blocking camera thread never returned frame after release"
 
     rec.sample_joints = tracked_sample
     try:
-        rec.record(0.25)
+        rec.record(0.45)
     finally:
         cam_release.set()
     assert cam_tids and all(tid != main_tid for tid in cam_tids), "blocking camera must run off the joint loop thread"
     assert joints_while_cam_blocked >= 3, (
         f"joint sampling stalled while camera.read() was blocked (only {joints_while_cam_blocked} concurrent samples)"
     )
-    assert len(rec.frames) >= 1
+    assert cam_two_frames.is_set(), "camera reader loop did not continue reading past an empty frame for >=2 valid frames"
+    assert len(rec.frames) >= 2, f"expected >=2 recorded frames from background loop, got {len(rec.frames)}"
+    assert int(rec.frames[0][1][0, 0, 0]) == 1 and int(rec.frames[1][1][0, 0, 0]) == 2
 
 
 def test_fwa13_runner_observe_handles_unreachable_and_replay_validates_inputs(tmp_path):
