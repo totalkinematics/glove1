@@ -34,7 +34,7 @@ PETG, 0.4 mm nozzle, 0.2 mm layers, four perimeters. Flat plates (`link1`, `idle
 | `thumb_carriage` | PETG | Base underside (`-Y`) flat on bed, lips up | None | Flat horn seat; clean stop lips and tie slots |
 | `thumb_link1` | PETG | Flat (`-X` face) on bed, servo frame walls and side tie slots up | None | Continuous XY perimeters along arm; zero wall overhangs; 3.6 mm Z-span recessed channel bridges need no support |
 | `saddle_M`, `saddle_L` | PETG | Distal `+Z` cap end ring (`Z = +19.0`) flat on bed (`-Z` up) | Bed supports under fin tip and 10 mm vertical strap-slot roofs | Seats 48-53 mm² end ring flat on bed with circular bore vertical |
-| `thumb_saddle_M`, `thumb_saddle_L` | PETG | Flat IP-servo bed top face (`+Y`) on bed (`-Y` up) | Bed/tree supports under raised thumb cap and ball fin | 1117-1160 mm² flat bed adhesion; recessed underside cable-tie channels face upward and print cleanly without support |
+| `thumb_saddle_M`, `thumb_saddle_L` | PETG | Flat IP-servo bed top face (`+Y`) on bed (`-Y` up) | Bed/tree supports under raised thumb cap and ball fin | 1117-1203 mm² flat bed adhesion; recessed underside cable-tie channels face upward and print cleanly without support |
 | `thumb_ip_link_M`, `thumb_ip_link_L` | PETG | Flat (`-X` face) on bed | None | Continuous XY perimeters through pin boss and strap tab; 10 mm Z-span strap slot bridges cleanly between end walls |
 | `thumb_ip_coupler_M`, `thumb_ip_coupler_L` | PETG | Flat (`-X` or `+X` face) on bed | None | Continuous XY perimeters along link span |
 | `cuff` | PETG | Underside (`-Y`) flat on bed, board bosses up | None | Smooth closed face against forearm |
@@ -108,10 +108,10 @@ Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/ca
 
 ## 7. Wear
 
-1. Thread a 20 mm strap through each pair of deck slots (wrist, palm) and two through the cuff. Thread 10 mm one-wrap through each finger cap's slots and over its dorsal crown, through the thumb saddle's cap slots and across its 2 mm dorsal crown tunnel under the IP servo bed, and through the tip link's slot.
+1. Thread a 20 mm strap through each pair of deck slots (wrist, palm) and two through the cuff. Thread 10 mm one-wrap through each finger cap's slots and over its dorsal crown, through the thumb saddle's cap slots and across its 4 mm dorsal crown tunnel under the IP servo bed, and through the tip link's slot.
 2. Mount the OpenRB-150 controller on `cuff`'s four M2 bosses with M2x6 screws and the U2D2 Power Hub on `cuff`'s four M3 insert bosses with M3x6 screws. Wire as `docs/wiring.md`.
 3. Put the deck on the back of the hand with the abduction servos over the knuckles. Strap the wrist, then the palm (the strap comes up through the thumb web). Strap the cuff on the forearm.
-4. Strap each cap on the middle phalanx, 5 mm past the PIP crease, fin towards the knuckle. Snap each arm's ball link onto its cap. Do the same for the thumb saddle on the proximal phalanx and the tip link over the thumb tip.
+4. Strap each cap on the middle phalanx, 5 mm past the PIP crease, fin towards the knuckle. Snap each arm's ball link onto its cap. Do the same for the thumb saddle on the proximal phalanx and the tip link over the thumb tip; close the thumb tip link's 10 mm one-wrap on the palmar side of the thumb so extra overlap bulk stays off the dorsal tab (the raised IP-servo bed still clears a 3 mm two-layer overlap by >= 0.58 mm down to `thumb_ip = -3 deg`).
 5. Bolt the tracker to the rack cover with a 1/4-20 x 3/8 in button-head screw from below, engaging the integral Ø3.8 x 3.5 mm locating pin in the tracker's socket, and check that it sits flat on its boss. Do not bolt the camera to the tab: with its two threads at mid-height (assumed: its drawing was not read) it hangs 8.5 mm below the cover there, in the path of the index and middle fingers' back-row pushrods (an open decision, see the README).
 
 ## Execution mode
