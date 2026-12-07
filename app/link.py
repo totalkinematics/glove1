@@ -327,9 +327,10 @@ class GloveClient:
         return self._state("T " + " ".join(f"{min(max(v, -9999.0), 9999.0):.1f}" for v in vec))
 
     def position(self, deg) -> State:
-        """Ask for servo-angle goals (degrees from home). The controller clamps them to the joint limits."""
+        """Ask for servo-angle goals (degrees from home). The controller clamps them to the joint limits; the clip
+        here only keeps a wild request inside what the protocol can carry."""
         vec = self._finite_vector(deg, "position")
-        return self._state("P " + " ".join(f"{v:.2f}" for v in vec))
+        return self._state("P " + " ".join(f"{min(max(v, -9999.0), 9999.0):.2f}" for v in vec))
 
     def _parse_counts(self, body: str) -> list[int]:
         try:

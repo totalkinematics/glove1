@@ -1553,3 +1553,127 @@ def test_carbon_r5_2_failed_enable_or_unconfirmed_release_clears_fresh_immediate
         glove5.set_home()
     assert glove5.query()["bus"] == "down"
 
+
+# --- Council R5 fixes: CARBON-R5-3 (GloveClient.position wire-range clip & SimController 512B parity) ---
+def test_carbon_r5_3_position_clips_large_finite_values_and_runner_survives_unclipped_policy():
+    """Large finite position goals (|v| >= 1e6, e.g. unclipped policy output 1e9/-1e9) must clip on the wire like
+    torque() and clamp cleanly to joint limits instead of failing with 'ERR need 13 numbers'."""
+    from app.policy import Runner
+
+    clock, sim, link, glove = _rig(None, execution_mode=True)
+    glove.enable()
+    for extreme, expected_bound in ((1e6, "hi"), (1e9, "hi"), (-1e9, "lo")):
+        state = glove.position([extreme] * N)
+        assert state.enabled
+        for j, joint in enumerate(P.JOINTS):
+            assert sim.controller.goal[j] == pytest.approx(getattr(joint, expected_bound))
+    # Non-finite values must still be rejected.
+    for bad in ([float("inf")] * N, [float("-inf")] * N, [float("nan")] * N):
+        with pytest.raises(GloveError):
+            glove.position(bad)
+    glove.stop()
+
+    # Policy Runner with unclipped finite 1e9 / -1e9 actions completes cleanly under cap and releases.
+    step_idx = [0]
+
+    class WildPolicy:
+        def act(self, observation):
+            step_idx[0] += 1
+            return [1e9 if step_idx[0] % 2 else -1e9] * N
+
+    runner = Runner(
+        glove,
+        WildPolicy(),
+        clock=clock,
+        sleep=lambda s: (clock.advance_ms(max(s, 0.001) * 1000), link.poll()),
+        allow_execution=True,
+    )
+    states = runner.run(0.1)
+    assert len(states) >= 3
+    assert sim.bus.max_goal <= P.EXEC_CURRENT_CAP_MA
+    assert not sim.controller.enabled and sum(1 for s in sim.bus.servo if s.torque) == 0
+
+
+def test_carbon_r5_3_sim_controller_matches_cpp_feed_on_512_byte_line_limit(tmp_path):
+    """SimController.handle() must match C++ Controller::feed() on 511 vs 512 byte lines, overlong-over-NUL
+    precedence, and not refreshing last_cmd_ms on overlong rejection."""
+    import subprocess
+    from pathlib import Path
+
+    from app.sim import SimBus, SimController
+    from tests.test_firmware import CXX, FW
+
+    cases = [
+        ("511_spaces_H", " " * 510 + "H"),
+        ("512_spaces_H", " " * 511 + "H"),
+        ("520_spaces_H", " " * 520 + "H"),
+        ("511_x_plus_nul", "x" * 511 + "\x00"),
+        ("512_x_plus_nul", "x" * 512 + "\x00"),
+        ("520_x_plus_nul", "x" * 520 + "\x00"),
+    ]
+
+    # Run Python SimController and verify link-timeout non-refresh on overlong line.
+    py_results: dict[str, str] = {}
+    for name, line in cases:
+        bus = SimBus()
+        ctrl = SimController(bus)
+        assert ctrl.begin(1000) and ctrl.handle("E", 1000)[0]
+        ok, reply = ctrl.handle(line, 1090)
+        py_results[name] = reply
+        if name == "511_spaces_H":
+            assert ok and reply.startswith("S 1090 1 ")
+            assert ctrl.last_cmd_ms == 1090
+        elif name == "511_x_plus_nul":
+            assert not ok and reply == "ERR bad byte in line"
+            assert ctrl.last_cmd_ms == 1000
+        else:
+            assert not ok and reply == "ERR line too long"
+            assert ctrl.last_cmd_ms == 1000
+            ctrl.tick(1110)  # 110 ms since E -> rejected overlong line must NOT keep link alive
+            assert not ctrl.enabled and ctrl.reason == "link"
+
+    if not CXX:
+        pytest.skip("no host C++ compiler")
+
+    # Compile a tiny C++ Controller::feed() probe and verify exact byte-for-byte parity on every case.
+    probe = tmp_path / "feed_parity_probe.cpp"
+    probe.write_text(
+        '#include <stdio.h>\n'
+        '#include "fake_bus.hpp"\n'
+        'static void run_case(const char *name, const char *buf, size_t n) {\n'
+        '  FakeBus bus;\n'
+        '  glove1::Controller c(bus, false);\n'
+        '  char reply[512];\n'
+        '  c.begin(1000);\n'
+        '  c.handle("E", 1000, reply, sizeof reply);\n'
+        '  for (size_t i = 0; i < n; i++) c.feed(buf[i], 1090, reply, sizeof reply);\n'
+        '  c.feed(\'\\n\', 1090, reply, sizeof reply);\n'
+        '  printf("%s|%s\\n", name, reply);\n'
+        '}\n'
+        'int main() {\n'
+        '  char b1[511]; for (int i = 0; i < 510; i++) b1[i] = \' \'; b1[510] = \'H\'; run_case("511_spaces_H", b1, 511);\n'
+        '  char b2[512]; for (int i = 0; i < 511; i++) b2[i] = \' \'; b2[511] = \'H\'; run_case("512_spaces_H", b2, 512);\n'
+        '  char b3[521]; for (int i = 0; i < 520; i++) b3[i] = \' \'; b3[520] = \'H\'; run_case("520_spaces_H", b3, 521);\n'
+        '  char b4[512]; for (int i = 0; i < 511; i++) b4[i] = \'x\'; b4[511] = \'\\0\'; run_case("511_x_plus_nul", b4, 512);\n'
+        '  char b5[513]; for (int i = 0; i < 512; i++) b5[i] = \'x\'; b5[512] = \'\\0\'; run_case("512_x_plus_nul", b5, 513);\n'
+        '  char b6[521]; for (int i = 0; i < 520; i++) b6[i] = \'x\'; b6[520] = \'\\0\'; run_case("520_x_plus_nul", b6, 521);\n'
+        '  return 0;\n'
+        '}\n'
+    )
+    exe = tmp_path / "feed_parity_probe"
+    root = Path(__file__).resolve().parents[1]
+    comp = subprocess.run(
+        [CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(FW), "-I", str(root / "tests"),
+         str(FW / "src" / "controller.cpp"), str(probe), "-o", str(exe)],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert comp.returncode == 0, comp.stderr
+    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr
+    cpp_results = dict(row.split("|", 1) for row in run.stdout.splitlines())
+    assert py_results == cpp_results
+
+
+
+
+

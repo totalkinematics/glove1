@@ -214,14 +214,30 @@ static void test_garbage_does_not_keep_the_link_alive() {
   CHECK(alive.c.enabled() && alive.torque_on() == NUM_JOINTS);
 }
 
-static void test_an_overlong_line_is_dropped_whole() {  // review 2026-12-01, G1-14
+static void test_an_overlong_line_is_dropped_whole() {  // review 2026-12-01, G1-14; Council R5 CARBON-R5-3
   Rig r;
   CHECK(r.c.begin(r.now) && r.cmd("E"));
-  r.run(90);
+  // Exact boundary: 511 non-NUL bytes (" " * 510 + "H") fits in line_[512] and succeeds; 512 bytes is overlong.
   bool answered = false;
+  for (int i = 0; i < 510; i++) answered |= r.c.feed(' ', r.now, reply, sizeof reply);
+  answered |= r.c.feed('H', r.now, reply, sizeof reply);
+  CHECK(!answered);
+  answered = r.c.feed('\n', r.now, reply, sizeof reply);
+  CHECK(answered && !strncmp(reply, "S ", 2));
+  // 512 non-NUL bytes + embedded NUL: overlong takes precedence over bad_byte ("ERR line too long").
+  for (int i = 0; i < 512; i++) r.c.feed('x', r.now, reply, sizeof reply);
+  r.c.feed('\0', r.now, reply, sizeof reply);
+  CHECK(r.c.feed('\n', r.now, reply, sizeof reply) && !strcmp(reply, "ERR line too long"));
+  // 511 non-NUL bytes + embedded NUL: not overlong -> "ERR bad byte in line".
+  for (int i = 0; i < 511; i++) r.c.feed('x', r.now, reply, sizeof reply);
+  r.c.feed('\0', r.now, reply, sizeof reply);
+  CHECK(r.c.feed('\n', r.now, reply, sizeof reply) && !strcmp(reply, "ERR bad byte in line"));
+
+  r.run(90);
+  answered = false;
   for (int i = 0; i < 600; i++) answered |= r.c.feed('x', r.now, reply, sizeof reply);
   for (const char *p = "H\n"; *p; p++) answered = r.c.feed(*p, r.now, reply, sizeof reply);
-  CHECK(answered && !strncmp(reply, "ERR", 3));
+  CHECK(answered && !strcmp(reply, "ERR line too long"));
   r.run(20);  // the H at its end was not a heartbeat: 110 ms without a command lets go
   CHECK(!r.c.enabled() && r.torque_on() == 0);
   for (const char *p = "E\n"; *p; p++) answered = r.c.feed(*p, r.now, reply, sizeof reply);

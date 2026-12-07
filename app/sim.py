@@ -21,6 +21,7 @@ HOME_COUNTS = P.SERVO_COUNTS_PER_REV // 2
 DEG_PER_COUNT = 360.0 / P.SERVO_COUNTS_PER_REV
 ZERO_TRIM_LIMIT_COUNTS = round(P.ZERO_TRIM_LIMIT_DEG * P.SERVO_COUNTS_PER_REV / 360)
 BUS_ERROR_LIMIT = 3
+LINE_MAX_BYTES = 512  # sizeof Controller::line_ (firmware/src/controller.h): >= 512 non-NUL bytes -> overlong
 RETURN_DELAY_2US = 5  # firmware/src/controller.h; tests/test_firmware.py holds the two equal
 ADDR = {"hw_error": 70, "return_delay": 9, "drive": 10, "mode": 11, "current_limit": 38, "torque": 64, "watchdog": 98, "goal": 102, "position": 132}
 CURRENT_MODE = 0
@@ -331,6 +332,8 @@ class SimController:
 
     def handle(self, line: str, now_ms: int) -> tuple[bool, str]:
         now_ms &= 0xFFFFFFFF
+        if len(line.replace("\x00", "").encode()) >= LINE_MAX_BYTES:
+            return False, "ERR line too long"
         if "\x00" in line:
             return False, "ERR bad byte in line"
         s = line.lstrip(BLANK)
