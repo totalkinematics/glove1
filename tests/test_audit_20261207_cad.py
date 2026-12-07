@@ -251,33 +251,80 @@ def test_assembly_doc_resolves_execution_foam_and_m3x10_screw_stack():
 
 
 # --- GLOVE1-CAD-8 + Council R1 NEON-2 / CARBON-1 / WN-3,4: Thumb cable-tie 3D non-interference & walls ---
+def _hull_perimeter_2d(pts: np.ndarray) -> float:
+    from scipy.spatial import ConvexHull
+
+    hull = ConvexHull(pts)
+    v = pts[hull.vertices]
+    return float(np.sum(np.linalg.norm(np.roll(v, -1, axis=0) - v, axis=1)))
+
+
+def _slice_pts_2d(solid, plane_box, axes: tuple[int, int]) -> np.ndarray:
+    verts, _ = solid.intersect(plane_box).val().tessellate(0.05)
+    return np.array([[v.x, v.y, v.z] for v in verts])[:, list(axes)]
+
+
+def _box_corners_2d(a0: float, a1: float, b0: float, b1: float) -> np.ndarray:
+    return np.array([[a0, b0], [a1, b0], [a1, b1], [a0, b1]], dtype=float)
+
+
 def test_bom_cable_ties_cover_thumb_servo_wrap_perimeters():
-    """GLOVE1-CAD-8 / NEON-4: BOM cable ties must exceed every thumb-servo wrap perimeter (derived from P) by >= 25 mm."""
+    """GLOVE1-CAD-8 / OPUS-1: BOM cable ties must declare their rated max bundle diameter D_rated and satisfy
+    pi * D_rated >= 1.05 * exact 2D convex-hull wrap perimeter measured from the real CAD solids + servo boxes."""
     import re
     from bom import total as T
 
     S = P.XL330
     tie_line = next(line for line in T.load() if re.search(r"cable ties", line.part, re.I))
-    m = re.search(r"(\d+)\s*mm", tie_line.part.split("x")[-1])
-    assert m, tie_line.part
-    tie_len_mm = int(m.group(1))
-    # Derive actual wrap perimeters from parameters (no hardcoded constant):
-    # 1. thumb_carriage longitudinal YZ wrap around servo_thumb_shoulder + 1.8 mm stop lips + 0.3 mm clearance
-    sy = P.THUMB_SHOULDER[1]
-    tc_z_span = S.h + 2 * (0.3 + 1.8)
-    p_thumb_carriage = 2.0 * (tc_z_span + (sy + S.w / 2))
-    # 2. thumb_link1 tilted planar wrap through Y-tunnels (X=6.0..8.5, Z=z0-4.0 / z1+4.0) over servo rear face
+    m_len = re.search(r"(\d+)\s*mm", tie_line.part.split("x")[-1])
+    assert m_len, tie_line.part
+    tie_len_mm = int(m_len.group(1))
+    m_dia = re.search(r"max bundle diameter\s*(\d+(?:\.\d+)?)\s*mm", tie_line.note, re.I)
+    assert m_dia, f"BOM cable-tie line must record rated max bundle diameter: {tie_line.note}"
+    d_rated_mm = float(m_dia.group(1))
+    rated_loop_mm = math.pi * d_rated_mm
+
+    # 1. thumb_carriage exact YZ convex hull at both tie X planes (between stop lips)
+    tc = parts.thumb_carriage()
+    sy, sz = P.THUMB_SHOULDER[1], P.THUMB_SHOULDER[0]
+    z0_c, z1_c = sz - (S.h - S.shaft_from_end), sz + S.shaft_from_end
+    z_neg_lip, z_pos_lip = z0_c - 0.3 - 1.8, z1_c + 0.3 + 1.8
+    hulls: dict[str, float] = {}
+    for xc in (14.5, 26.5):
+        p_part = _slice_pts_2d(tc, parts.box(xc - 0.05, xc + 0.05, -5.0, 50.0, z_neg_lip, z_pos_lip), (1, 2))
+        p_servo = _box_corners_2d(sy - S.w / 2, sy + S.w / 2, z0_c, z1_c)
+        hulls[f"thumb_carriage_x{xc}"] = _hull_perimeter_2d(np.vstack([p_part, p_servo]))
+
+    # 2. thumb_link1 exact XY convex hull at both planar tie Z planes (inside +-Y rails)
+    tl1 = parts.thumb_link1()
     bx0_el = P.THUMB_T3_FACE_X + S.horn_t
-    p_thumb_link1 = (S.w + 5.0) + S.w + 2.0 * math.hypot((bx0_el + S.d) - (bx0_el + 1.75), 8.0)
-    # 3. thumb_saddle longitudinal YZ wrap (recessed flush in 1.3 mm underside bed channel)
-    p_thumb_saddle = 2.0 * ((S.h + 1.2) + (S.w + P.THUMB_BED_GAP - 1.3 + 1.2))
-    max_perimeter_mm = max(p_thumb_carriage, p_thumb_link1, p_thumb_saddle)
-    assert tie_len_mm >= max_perimeter_mm + 25.0, (
-        tie_len_mm,
-        round(p_thumb_carriage, 1),
-        round(p_thumb_link1, 1),
-        round(p_thumb_saddle, 1),
+    for zc in (44.5, 53.5):
+        p_part = _slice_pts_2d(tl1, parts.box(0.0, 40.0, -S.w / 2 - 0.3, S.w / 2 + 0.3, zc - 0.05, zc + 0.05), (0, 1))
+        p_servo = _box_corners_2d(bx0_el, bx0_el + S.d, -S.w / 2, S.w / 2)
+        hulls[f"thumb_link1_z{zc}"] = _hull_perimeter_2d(np.vstack([p_part, p_servo]))
+
+    # 3. thumb_saddle_{M,L} exact YZ convex hull at both longitudinal tie X channels
+    for size in P.SIZES:
+        r = P.HANDS[size].radii["thumb"][1]
+        g = parts.thumb_ip(size)
+        bed_y = g["y"] - S.w / 2
+        bed_bot = bed_y - P.THUMB_BED_GAP
+        bx0, bx1 = r - S.d, r
+        body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)
+        ts = parts.thumb_saddle(size)
+        for x_lo, x_hi in ((bx0 + 4.0, bx0 + 8.5), (bx1 - 5.2, bx1 - 1.2)):
+            xc = (x_lo + x_hi) / 2
+            p_part = _slice_pts_2d(ts, parts.box(xc - 0.05, xc + 0.05, bed_bot, bed_y + 1.0, body[0] - 0.3, body[1] + 0.3), (1, 2))
+            p_servo = _box_corners_2d(bed_y, bed_y + S.w, body[0], body[1])
+            hulls[f"thumb_saddle_{size}_x{xc:.2f}"] = _hull_perimeter_2d(np.vstack([p_part, p_servo]))
+
+    max_hull_mm = max(hulls.values())
+    assert rated_loop_mm >= 1.05 * max_hull_mm, (
+        f"rated bundle circumference {rated_loop_mm:.2f} mm (D={d_rated_mm} mm) < 1.05 * max wrap {max_hull_mm:.2f} mm: {hulls}"
     )
+    assembly = (ROOT / "docs" / "assembly.md").read_text()
+    assert f"{tie_len_mm} mm cable ties" in assembly
+    assert "150 mm cable ties" not in assembly
 
 
 def test_thumb_link1_clears_thumb_link2_and_planar_cable_ties_clear_all_parts():
@@ -396,6 +443,99 @@ def test_thumb_carriage_riser_stop_lip_and_3d_cable_ties_clear_horn_and_link1():
         for deg in (-45.0, 0.0, 30.0, 60.0, 90.0):
             moved = tl1.rotate((0, 0, 0), (1, 0, 0), -deg).translate((0, sy, sz))
             assert tie.intersect(moved).val().Volume() < 1e-6, (xc, deg)
+
+
+@pytest.mark.parametrize("size", P.SIZES)
+def test_thumb_carriage_bottom_runs_and_locking_heads_clear_posed_scene(size):
+    """NEON-R2-3 / OPUS-2: thumb_carriage bottom tie runs clear servo_thumb_yaw (>= 1.5 mm) and deck (>= 0.5 mm)
+    across the full thumb_yaw firmware sweep and feasible (opp, abd) grid; locking heads on documented top/outer faces
+    clear every neighbouring part by >= 0.5 mm, while an underside head at x=14.5 would hit servo_thumb_yaw (documented)."""
+    import trimesh
+
+    S = P.XL330
+    scene = check.Scene(size)
+    sy, sz = P.THUMB_SHOULDER[1], P.THUMB_SHOULDER[0]
+    z0_c, z1_c = sz - (S.h - S.shaft_from_end), sz + S.shaft_from_end
+    z_neg_lip, z_pos_lip = z0_c - 0.3 - 1.8, z1_c + 0.3 + 1.8
+
+    yaw_mgr = trimesh.collision.CollisionManager()
+    yaw_mgr.add_object("servo_thumb_yaw", scene.meshes["servo_thumb_yaw"])
+    deck_mgr = trimesh.collision.CollisionManager()
+    deck_mgr.add_object("deck", scene.meshes["deck"])
+    others = trimesh.collision.CollisionManager()
+    for inst in scene.instances:
+        if inst.name not in ("thumb_carriage", "servo_thumb_shoulder"):
+            others.add_object(inst.name, scene.meshes[inst.name])
+
+    # 1. Full firmware thumb_yaw sweep [-29, +17 deg] directly rotating thumb_carriage around swing axis
+    j_yaw = next(j for j in P.JOINTS if j.name == "thumb_yaw")
+    yaw_home = K.HOME_ARM["thumb"][0]
+    min_bot_yaw, min_bot_deck, min_top_head = math.inf, math.inf, math.inf
+    poses_home = scene.pose(None)
+    yaw_mgr.set_transform("servo_thumb_yaw", poses_home["servo_thumb_yaw"])
+    deck_mgr.set_transform("deck", poses_home["deck"])
+    for dyaw in np.linspace(j_yaw.lo, j_yaw.hi, 19):
+        tc_m = K.arm_frames(K.ARMS["thumb"], yaw_home + float(dyaw), K.HOME_ARM["thumb"][1], K.HOME_ARM["thumb"][2])["carriage"]
+        for xc in (14.5, 26.5):
+            bot = check._box(((xc - 1.25, xc + 1.25), (-1.2, 0.0), (z_neg_lip - 1.2, z_pos_lip + 1.2)))
+            min_bot_yaw = min(min_bot_yaw, float(yaw_mgr.min_distance_single(bot, tc_m)))
+            min_bot_deck = min(min_bot_deck, float(deck_mgr.min_distance_single(bot, tc_m)))
+
+    # 2. Feasible (thumb_opp, thumb_abd) grid checking bottom runs AND 5 x 6 x 4.5 mm locking heads on all 3 thumb servos
+    bx0_el = P.THUMB_T3_FACE_X + S.horn_t
+    r_t = P.HANDS[size].radii["thumb"][1]
+    g_ip = parts.thumb_ip(size)
+    bed_y_ip = g_ip["y"] - S.w / 2
+    bx0_ip, bx1_ip = r_t - S.d, r_t
+    body_ip = (g_ip["z"] - S.shaft_from_end, g_ip["z"] + S.h - S.shaft_from_end)
+    z_mid_ip = (body_ip[0] + body_ip[1]) / 2
+    others_el = trimesh.collision.CollisionManager()
+    others_ip = trimesh.collision.CollisionManager()
+    for inst in scene.instances:
+        if inst.name not in ("thumb_link1", "servo_thumb_elbow"):
+            others_el.add_object(inst.name, scene.meshes[inst.name])
+        if inst.name not in ("thumb_saddle", "servo_thumb_ip"):
+            others_ip.add_object(inst.name, scene.meshes[inst.name])
+    min_el_head, min_ip_head = math.inf, math.inf
+    bad_head_hits = 0
+    for opp in np.linspace(*P.THUMB_OPP, 7):
+        for abd in np.linspace(*P.THUMB_ABD, 6):
+            q = {"thumb_opp": float(opp), "thumb_abd": float(abd)}
+            poses = scene.pose(q)
+            tc_m = poses["thumb_carriage"]
+            for mgr in (others, others_el, others_ip):
+                for name in mgr._objs:
+                    mgr.set_transform(name, poses[name])
+            for xc in (14.5, 26.5):
+                bot = check._box(((xc - 1.25, xc + 1.25), (-1.2, 0.0), (z_neg_lip - 1.2, z_pos_lip + 1.2)))
+                min_bot_yaw = min(min_bot_yaw, float(yaw_mgr.min_distance_single(bot, tc_m)))
+                min_bot_deck = min(min_bot_deck, float(deck_mgr.min_distance_single(bot, tc_m)))
+                head_top = check._box(((xc - 2.5, xc + 2.5), (sy + S.w / 2, sy + S.w / 2 + 4.5), (sz - 3.0, sz + 3.0)))
+                min_top_head = min(min_top_head, float(others.min_distance_single(head_top, tc_m)))
+            for zc in (44.5, 53.5):
+                head_el = check._box(((bx0_el + S.d, bx0_el + S.d + 4.5), (-2.5, 2.5), (zc - 3.0, zc + 3.0)))
+                min_el_head = min(min_el_head, float(others_el.min_distance_single(head_el, poses["thumb_link1"])))
+            for x_lo, x_hi in ((bx0_ip + 4.0, bx0_ip + 8.5), (bx1_ip - 5.2, bx1_ip - 1.2)):
+                xc_ip = (x_lo + x_hi) / 2
+                head_ip = check._box(((xc_ip - 2.5, xc_ip + 2.5), (bed_y_ip + S.w, bed_y_ip + S.w + 4.5), (z_mid_ip - 3.0, z_mid_ip + 3.0)))
+                min_ip_head = min(min_ip_head, float(others_ip.min_distance_single(head_ip, poses["thumb_saddle"])))
+            # Confirm an underside locking head at x=14.5 really WOULD collide with servo_thumb_yaw (motivating doc rule)
+            bad_head = check._box(((14.5 - 2.5, 14.5 + 2.5), (-4.5, 0.0), (sz - 3.0, sz + 3.0)))
+            if yaw_mgr.in_collision_single(bad_head, tc_m):
+                bad_head_hits += 1
+
+    assert min_bot_yaw >= 1.5, f"thumb_carriage bottom tie run too close to servo_thumb_yaw ({min_bot_yaw:.3f} mm)"
+    assert min_bot_deck >= 0.5, f"thumb_carriage bottom tie run too close to deck ({min_bot_deck:.3f} mm)"
+    assert min_top_head >= 0.5, f"thumb_carriage +Y top locking head too close to neighbour ({min_top_head:.3f} mm)"
+    assert min_el_head >= 0.5, f"thumb_link1 +X rear locking head too close to neighbour ({min_el_head:.3f} mm)"
+    assert min_ip_head >= 0.5, f"thumb_saddle +Y top locking head too close to neighbour ({min_ip_head:.3f} mm)"
+    assert bad_head_hits > 0, "expected underside head at x=14.5 to collide with servo_thumb_yaw"
+
+    # 3. docs/assembly.md must explicitly specify top/outer locking-head placement on all 3 thumb servos
+    assembly = (ROOT / "docs" / "assembly.md").read_text()
+    assert "locking head" in assembly.lower()
+    assert "0.80 mm" in assembly or "0.8 mm" in assembly
+    assert "+Y" in assembly and "+X" in assembly
 
 
 @pytest.mark.parametrize("size", P.SIZES)
