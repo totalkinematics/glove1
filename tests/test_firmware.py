@@ -220,6 +220,15 @@ def test_docs_match_custom_dxl2_transport():  # Council R5, NEON-R5-1, OPUS-R5-2
         assert needle in e1, f"missing {needle!r} from docs/decisions.md E1"
 
 
+def _openrb_compile_cmd(cli: str, sketch_dir: Path, build_dir: Path, out_dir: Path) -> list[str]:
+    """Hermetic OpenRB-150 compile command: --clean + private --build-path prevent cached .o reuse from hiding warnings."""
+    return [
+        cli, "compile", "-b", FQBN, "--warnings", "all",
+        "--clean", "--build-path", str(build_dir), "--output-dir", str(out_dir),
+        str(sketch_dir),
+    ]
+
+
 def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):
     cli = shutil.which("arduino-cli")
     if not cli:
@@ -227,8 +236,10 @@ def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):
     cores = subprocess.run([cli, "core", "list"], capture_output=True, text=True, timeout=120).stdout
     if "OpenRB-150" not in cores:
         pytest.skip("arduino-cli OpenRB-150 board package not installed (README: Firmware)")
-    r = subprocess.run([cli, "compile", "-b", FQBN, "--warnings", "all", "--output-dir", str(tmp_path / "out"), str(FW)],
-                       capture_output=True, text=True, timeout=900)  # fmt: skip
+    r = subprocess.run(
+        _openrb_compile_cmd(cli, FW, tmp_path / "build", tmp_path / "out"),
+        capture_output=True, text=True, timeout=900,
+    )
     combined = r.stdout + r.stderr
     assert r.returncode == 0, combined[-4000:]
     assert "warning:" not in combined.lower(), f"OpenRB-150 build emitted warnings (OPUS-R6-2):\n{combined[-4000:]}"

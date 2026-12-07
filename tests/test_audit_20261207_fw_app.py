@@ -2217,6 +2217,54 @@ def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_
             cli.main(argv)
 
 
+# --- Council R7 fixes: OPUS-R7-1 (hermetic --clean --build-path OpenRB-150 warning gate) ---------------
+def test_opus_r7_1_openrb_warning_gate_is_hermetic_against_build_cache(tmp_path):
+    """The OpenRB-150 zero-warnings gate must pass --clean and a private --build-path so cached .o files
+    (from a prior test run or a default-warning-level README compile) can never hide a warning."""
+    import shutil
+    import subprocess
+
+    import tests.test_firmware as tfw
+
+    cli_bin = shutil.which("arduino-cli")
+    if not cli_bin:
+        pytest.skip("arduino-cli not installed")
+    cores = subprocess.run([cli_bin, "core", "list"], capture_output=True, text=True, timeout=120).stdout
+    if "OpenRB-150" not in cores:
+        pytest.skip("OpenRB-150 board package not installed")
+
+    fw_copy = tmp_path / "firmware"
+    shutil.copytree(tfw.FW, fw_copy)
+    ctrl_cpp = fw_copy / "src" / "controller.cpp"
+    src = ctrl_cpp.read_text()
+    marker = "bool Controller::begin(uint32_t now_ms) {"
+    assert marker in src
+    ctrl_cpp.write_text(src.replace(marker, marker + "\n  int unused_probe_variable = 3;", 1))
+
+    build_dir = tmp_path / "build"
+    out_dir = tmp_path / "out"
+    cmd = tfw._openrb_compile_cmd(cli_bin, fw_copy, build_dir, out_dir)
+    assert "--clean" in cmd and "--build-path" in cmd
+
+    # Run 1 and back-to-back Run 2 against the same build/out paths must BOTH report the warning.
+    for run_idx in (1, 2):
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        combined = r.stdout + r.stderr
+        assert r.returncode == 0, combined[-2000:]
+        assert "unused_probe_variable" in combined and "warning:" in combined.lower(), f"run {run_idx} missed warning:\n{combined[-2000:]}"
+
+    # Warming arduino-cli's default cache via README's default-warning build must NOT defeat Run 3.
+    readme_build = subprocess.run(
+        [cli_bin, "compile", "-b", tfw.FQBN, "--output-dir", str(tmp_path / "readme_out"), str(fw_copy)],
+        capture_output=True, text=True, timeout=900,
+    )
+    assert readme_build.returncode == 0, (readme_build.stdout + readme_build.stderr)[-2000:]
+    r3 = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    combined3 = r3.stdout + r3.stderr
+    assert r3.returncode == 0, combined3[-2000:]
+    assert "unused_probe_variable" in combined3 and "warning:" in combined3.lower(), f"run 3 missed warning:\n{combined3[-2000:]}"
+
+
 
 
 
