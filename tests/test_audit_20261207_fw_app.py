@@ -1561,6 +1561,100 @@ def test_carbon_r5_1_serial_link_skips_replytx_blank_crlf_and_handles_timeout_an
         link.request("E", timeout_s=2.0)
 
 
+def test_r6_serial_link_never_swallows_genuine_err_line_too_long_as_owed_poison(monkeypatch):
+    """After a timed-out dirty-TX flush attempt leaves _owed_poison_errs > 0 and attempt 2's
+    reset_input_buffer() discards attempt 1's late ERR, a genuine 'ERR line too long' reply to the
+    recovery request must NEVER be swallowed into LinkError (late owed poison replies from empty-buffer
+    b'\\x00\\n' retries can only ever be 'ERR bad byte in line')."""
+    import serial
+
+    from app.link import LinkError, SerialLink
+
+    class FlushPort:
+        def __init__(self, port, baud, timeout=None, write_timeout=None) -> None:
+            self.timeout = timeout
+            self.write_timeout = write_timeout
+            self.rx_queue: list[bytes] = []
+            self.writes: list[bytes] = []
+            self.fail_next_write = False
+            self.on_write_replies: list[list[bytes]] = []
+
+        def reset_input_buffer(self) -> None:
+            self.rx_queue.clear()
+
+        def reset_output_buffer(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(bytes(data))
+            if self.fail_next_write:
+                self.fail_next_write = False
+                raise serial.SerialTimeoutException("partial write")
+            if self.on_write_replies:
+                self.rx_queue.extend(self.on_write_replies.pop(0))
+            return len(data)
+
+        def readline(self) -> bytes:
+            return self.rx_queue.pop(0) if self.rx_queue else b""
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(serial, "Serial", FlushPort)
+    link = SerialLink("/dev/glove", timeout_s=0.2)
+    port = link._port
+
+    # Case 1: Dirty TX -> flush attempt 1 times out (_owed_poison_errs == 1) -> attempt 1's late ERR arrives
+    # and is cleared by attempt 2's reset_input_buffer() -> attempt 2's flush consumes attempt 2's ERR
+    # (leaving _owed_poison_errs == 1) -> recovery request sends an overlong line and gets genuine
+    # "ERR line too long": MUST return "ERR line too long", NOT swallow it into LinkError!
+    port.fail_next_write = True
+    with pytest.raises(LinkError, match="partial write"):
+        link.request("T 0")
+    port.on_write_replies = [[]]  # flush attempt 1 gets no reply before timeout
+    with pytest.raises(LinkError, match="dirty-TX flush"):
+        link.request("X")
+    # Attempt 1's late ERR arrives in OS buffer before attempt 2, so attempt 2's reset_input_buffer() drops it.
+    port.rx_queue.append(b"ERR bad byte in line\r\n")
+    port.on_write_replies = [
+        [b"ERR bad byte in line\r\n"],  # reply to attempt 2's b"\x00\n"
+        [b"ERR line too long\r\n"],  # genuine reply to the overlong command
+    ]
+    assert link.request("A" * 600) == "ERR line too long"
+    assert link._owed_poison_errs == 0
+
+    # Case 2: Dirty >510B partial -> flush attempt 1 times out -> attempt 2's flush receives attempt 1's
+    # "ERR line too long", then attempt 2's late "ERR bad byte in line" arrives ahead of genuine "ERR line too long":
+    # skips the late "ERR bad byte in line" and returns the genuine "ERR line too long"!
+    port.fail_next_write = True
+    with pytest.raises(LinkError, match="partial write"):
+        link.request("A" * 600)
+    port.on_write_replies = [[]]
+    with pytest.raises(LinkError, match="dirty-TX flush"):
+        link.request("X")
+    port.on_write_replies = [
+        [b"ERR line too long\r\n"],  # R1 (from >510B dirty partial + P1) consumed by _flush_dirty_tx()
+        [b"ERR bad byte in line\r\n", b"ERR line too long\r\n"],  # late R2 skipped, then genuine ERR line too long
+    ]
+    assert link.request("B" * 600) == "ERR line too long"
+    assert link._owed_poison_errs == 0
+
+    # Case 3: With _owed_poison_errs == 1 after attempt 1's late ERR was flushed, a request whose own payload
+    # contains NUL ("\x00") must return its genuine "ERR bad byte in line" instead of swallowing it into LinkError.
+    port.fail_next_write = True
+    with pytest.raises(LinkError, match="partial write"):
+        link.request("T 0")
+    port.on_write_replies = [[]]
+    with pytest.raises(LinkError, match="dirty-TX flush"):
+        link.request("X")
+    port.rx_queue.append(b"ERR bad byte in line\r\n")
+    port.on_write_replies = [
+        [b"ERR bad byte in line\r\n"],
+        [b"ERR bad byte in line\r\n"],
+    ]
+    assert link.request("H\x00bad") == "ERR bad byte in line"
+
+
 # --- Council R5 fixes: CARBON-R5-2 (fresh_ cleared on failed E pose read, dead-bus release/Z, unconfirmed X) ---
 def test_carbon_r5_2_failed_enable_or_unconfirmed_release_clears_fresh_immediately():
     """With zero elapsed ticks after a failed E pose read, dead-hub E/Z, or unconfirmed torque-off X,

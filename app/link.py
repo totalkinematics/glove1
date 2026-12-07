@@ -19,11 +19,19 @@ from cad import parameters as P
 N = len(P.JOINTS)
 # E configures all 13 servos and may commit XL330 EEPROM writes on first bring-up or mode switch (GLOVE1-FWA-3).
 ENABLE_TIMEOUT_S = 2.0
-_POISON_ERR_PREFIXES = (b"ERR bad byte in line", b"ERR line too long")
+_FLUSH_POISON_ERR_PREFIXES = (b"ERR bad byte in line", b"ERR line too long")
+_LATE_POISON_ERR_PREFIX = b"ERR bad byte in line"
 
 
-def _is_poison_err(raw: bytes) -> bool:
-    return raw.startswith(_POISON_ERR_PREFIXES)
+def _is_flush_poison_err(raw: bytes) -> bool:
+    """Any ERR reply the first dirty-TX poison b'\\x00\\n' can elicit (overlong takes precedence over NUL)."""
+    return raw.startswith(_FLUSH_POISON_ERR_PREFIXES)
+
+
+def _is_late_poison_err(raw: bytes) -> bool:
+    """Any late owed poison reply arriving after _flush_dirty_tx() has already consumed one poison ERR:
+    subsequent b'\\x00\\n' retries start on an empty firmware buffer and can ONLY elicit 'ERR bad byte in line'."""
+    return raw.startswith(_LATE_POISON_ERR_PREFIX)
 
 
 class LinkError(RuntimeError):
@@ -112,10 +120,10 @@ class SerialLink:
         if written is not None and written < len(data):
             raise OSError(f"short serial write ({written}/{len(data)})")
 
-    def _readline_nonempty(self, timeout_s: float | None = None, *, skip_poison_err: bool = False) -> bytes:
+    def _readline_nonempty(self, timeout_s: float | None = None, *, skip_late_poison: bool = False) -> bytes:
         """Read one newline-terminated non-empty reply line within the deadline, skipping any
         blank CR/LF framing lines (e.g. hand1 ReplyTx recovery separator) and, when requested,
-        any late owed poison ERR replies. Only mutates port.timeout when needed."""
+        any late owed 'ERR bad byte in line' poison replies. Only mutates port.timeout when needed."""
         budget = self._timeout_s if timeout_s is None else timeout_s
         deadline = time.monotonic() + budget
         prev = getattr(self._port, "timeout", self._timeout_s)
@@ -129,7 +137,7 @@ class SerialLink:
                 if not raw.endswith(b"\n"):
                     return raw
                 if raw.strip(b"\r\n"):
-                    if skip_poison_err and self._owed_poison_errs > 0 and _is_poison_err(raw):
+                    if skip_late_poison and self._owed_poison_errs > 0 and _is_late_poison_err(raw):
                         self._owed_poison_errs -= 1
                     else:
                         return raw
@@ -159,7 +167,7 @@ class SerialLink:
             raw = self._readline_nonempty(wait)
             if not raw.endswith(b"\n") or not raw.strip(b"\r\n"):
                 break
-            if _is_poison_err(raw):
+            if _is_flush_poison_err(raw):
                 self._owed_poison_errs = max(0, self._owed_poison_errs - 1)
                 self._port.reset_input_buffer()
                 self._dirty_tx = False
@@ -178,7 +186,7 @@ class SerialLink:
             self._dirty_tx = True
             self._write_all((line + "\n").encode())
             self._dirty_tx = False
-            raw = self._readline_nonempty(timeout_s, skip_poison_err=self._owed_poison_errs > 0)
+            raw = self._readline_nonempty(timeout_s, skip_late_poison=self._owed_poison_errs > 0 and "\x00" not in line)
         except self._serial_error as e:  # unplugged, short write, or a write that timed out
             self._dirty_tx = True
             self._reset_output_buffer()
@@ -194,7 +202,8 @@ class SerialLink:
         reply = raw.decode(errors="replace").strip()
         if not reply:
             raise LinkError(f"no reply to {line[:1]!r}")
-        self._owed_poison_errs = 0  # FIFO wire: a real reply to `line` means all earlier poison ERRs are gone
+        if "\x00" not in line or not _is_late_poison_err(raw):
+            self._owed_poison_errs = 0  # FIFO wire: a genuine reply to `line` means all earlier poison ERRs are gone
         return reply
 
     def close(self) -> None:
