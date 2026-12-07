@@ -750,32 +750,65 @@ def test_carbon1_runner_run_stops_glove_on_interrupt_during_enable_and_preserves
 
 # --- Council R2 fixes: NEON-2, CARBON-2, NEON-4 (Recorder camera race, close, pose shape, bus tail) ---
 def test_neon2_carbon2_realsense_uses_bounded_timeout_and_guards_closed_pipe(monkeypatch):
-    """RealSenseCamera.read() passes bounded timeout (<= 200 ms) to wait_for_frames and returns None after close()."""
+    """RealSenseCamera warms up in __init__ (5 s, stopping pipe on failure), uses 200 ms in read(), and guards close()."""
     import sys
     import types
     import numpy as np
 
-    from app.recorder import RealSenseCamera
+    from app.recorder import CAMERA_START_TIMEOUT_MS, CAMERA_TIMEOUT_MS, RealSenseCamera, Recorder
 
     seen_timeouts: list[int] = []
+    stops: list[int] = []
     buf = np.zeros((2, 2, 3), np.uint8)
+    first_frame_ms = 350
 
     def fake_wait(timeout_ms: int = 5000):
+        idx = len(seen_timeouts)
         seen_timeouts.append(timeout_ms)
+        needed = first_frame_ms if idx == 0 else 33
+        if timeout_ms < needed:
+            raise RuntimeError(f"Frame didn't arrive within {timeout_ms}")
         return types.SimpleNamespace(get_color_frame=lambda: types.SimpleNamespace(get_data=lambda: buf))
 
     rs = types.SimpleNamespace(
         stream=types.SimpleNamespace(color=0),
         format=types.SimpleNamespace(rgb8=0),
         config=lambda: types.SimpleNamespace(enable_stream=lambda *a: None),
-        pipeline=lambda: types.SimpleNamespace(start=lambda cfg: None, stop=lambda: None, wait_for_frames=fake_wait),
+        pipeline=lambda: types.SimpleNamespace(
+            start=lambda cfg: None, stop=lambda: stops.append(1), wait_for_frames=fake_wait
+        ),
     )
     monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
     cam = RealSenseCamera()
     frame = cam.read()
-    assert frame is not None and seen_timeouts == [200]
+    assert frame is not None and seen_timeouts == [CAMERA_START_TIMEOUT_MS, CAMERA_TIMEOUT_MS]
+
+    # Cold-start camera (350 ms first frame, 33 ms steady-state) records cleanly after __init__ warmup.
+    sim = SimGlove(lambda _t: {})
+    rec = Recorder(GloveClient(SimLink(sim)), camera=cam)
+    rec.record(0.05)
+    assert len(rec.frames) >= 1
     cam.close()
-    assert cam.read() is None
+    assert cam.read() is None and len(stops) == 1
+
+    # If startup warmup fails in __init__, pipe.stop() must still be called and the error propagated.
+    fail_stops: list[int] = []
+
+    def fail_wait(timeout_ms: int = 5000):
+        raise RuntimeError(f"Frame didn't arrive within {timeout_ms}")
+
+    rs_fail = types.SimpleNamespace(
+        stream=types.SimpleNamespace(color=0),
+        format=types.SimpleNamespace(rgb8=0),
+        config=lambda: types.SimpleNamespace(enable_stream=lambda *a: None),
+        pipeline=lambda: types.SimpleNamespace(
+            start=lambda cfg: None, stop=lambda: fail_stops.append(1), wait_for_frames=fail_wait
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs_fail)
+    with pytest.raises(RuntimeError, match="Frame didn't arrive within 5000"):
+        RealSenseCamera()
+    assert fail_stops == [1]
 
 
 def test_neon2_carbon2_recorder_raises_on_hung_camera_and_avoids_concurrent_close(monkeypatch, tmp_path):

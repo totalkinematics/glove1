@@ -25,6 +25,7 @@ from cad import kinematics as K
 from cad import parameters as P
 
 JOINT_HZ, CAMERA_HZ, TRACKER_HZ = 100, 30, 100
+CAMERA_START_TIMEOUT_MS = 5000  # cold-start stream warmup exceeds steady-state CAMERA_TIMEOUT_MS
 CAMERA_TIMEOUT_MS = 200  # bounded wait_for_frames timeout (6x 30 Hz period, << CAMERA_JOIN_TIMEOUT_S)
 CAMERA_JOIN_TIMEOUT_S = 2.0
 
@@ -93,13 +94,22 @@ class RealSenseCamera:
     blocking = True
 
     def __init__(self, width: int = 640, height: int = 480, fps: int = CAMERA_HZ,
-                 timeout_ms: int = CAMERA_TIMEOUT_MS) -> None:  # fmt: skip
+                 timeout_ms: int = CAMERA_TIMEOUT_MS,
+                 start_timeout_ms: int = CAMERA_START_TIMEOUT_MS) -> None:  # fmt: skip
         import pyrealsense2 as rs
 
         self._timeout_ms = timeout_ms
         self._pipe, config = rs.pipeline(), rs.config()
         config.enable_stream(rs.stream.color, width, height, rs.format.rgb8, fps)
         self._pipe.start(config)
+        try:
+            self._pipe.wait_for_frames(start_timeout_ms)
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
 
     def read(self) -> np.ndarray | None:
         pipe = self._pipe
