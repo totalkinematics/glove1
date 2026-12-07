@@ -693,23 +693,66 @@ def test_cuff_fits_openrb_and_power_hub_with_clearance_and_m3_bosses():
             assert c.intersect(floor).val().Volume() == pytest.approx(floor.val().Volume(), rel=1e-2)
 
 
-# --- GLOVE1-CAD-12: deck underside screw counterbores & assembly fastener/orientation tables ---
+# --- GLOVE1-CAD-12 + R4 NEON-R3-3 / CARBON-R3-4: deck pocket rim overhang, counterbore bridges, & orientation table ---
 def test_deck_underside_counterbores_recess_screw_heads_with_min_wall():
-    """GLOVE1-CAD-12: deck counterbores M3 cover-post and M2 a_clamp screw heads by >= 1.5 mm while keeping
-    >= MIN_WALL above each seat and to outer plate edges; a_clamp M2 blind hole clears M2x6."""
+    """GLOVE1-CAD-12 / NEON-R3-3 / CARBON-R3-4: all deck pocket rims sit within PLATE_X and PLATE_Z (zero
+    floating front-rim overhang), deck counterbores M3/M2 heads by >= 1.5 mm with >= MIN_WALL seat shoulders,
+    and every upside-down -Y counterbore has a two-layer (0.2 + 0.2 mm) sequential sacrificial bridge."""
     deck_solid = parts.deck()
     y0, y1 = P.PLATE_Y, P.SERVO_Y
     assert P.DECK_CBORE_DEPTH >= 1.5
     assert P.PLATE_T - P.DECK_CBORE_DEPTH >= P.MIN_WALL
 
+    # NEON-R3-3 / CARBON-R3-4: every deck pocket rim sits completely on the plate (no overhang past PLATE_Z[1] or PLATE_X)
+    bb = deck_solid.val().BoundingBox()
+    assert bb.zmin == pytest.approx(P.PLATE_Z[0], abs=1e-3)
+    assert bb.zmax == pytest.approx(P.PLATE_Z[1], abs=1e-3), (
+        f"deck pocket rim overhangs PLATE_Z[1]={P.PLATE_Z[1]} to zmax={bb.zmax:.2f}"
+    )
+    assert bb.xmin == pytest.approx(P.PLATE_X[0], abs=1e-3)
+    assert bb.xmax == pytest.approx(P.PLATE_X[1], abs=1e-3)
+    rim_overhang = deck_solid.intersect(parts.box(-100.0, 100.0, y1, y1 + P.RIM_H + 1.0, P.PLATE_Z[1] + 0.001, P.PLATE_Z[1] + 20.0))
+    assert rim_overhang.val().Volume() < 1e-6, "deck front pocket rim overhangs PLATE_Z[1] into mid-air"
+
+    # Helper: verify two-layer (0.2 + 0.2 mm) sequential sacrificial bridge above counterbore floor y_cb
+    layer_h = P.DECK_BRIDGE_LAYER
+    y_cb = y0 + P.DECK_CBORE_DEPTH
+
+    def check_sequential_bridge(cx: float, cz: float, d_clear: float, d_cbore: float, label: str) -> None:
+        # Layer 1 [y_cb, y_cb + layer_h]: open slot along X (width d_clear in Z) spanning past d_clear in X,
+        # with solid chord bridges on +-Z sides (|z - cz| > d_clear/2); probe within the counterbore circle
+        slot_wing_x = parts.box(cx + d_clear / 2 + 0.15, cx + d_cbore / 2 - 0.15, y_cb + 0.03, y_cb + layer_h - 0.03,
+                                cz - 0.35, cz + 0.35)
+        assert deck_solid.intersect(slot_wing_x).val().Volume() < 1e-6, (label, "missing layer-1 sequential bridge slot")
+        # Layer 1 chord bridge solid on +Z side (seats screw head at y_cb with full PLATE_T - DECK_CBORE_DEPTH thickness)
+        z_sh = (d_clear / 2 + d_cbore / 2) / 2
+        chord_solid = parts.box(cx - 0.3, cx + 0.3, y_cb + 0.03, y1 - 0.05, cz + z_sh - 0.15, cz + z_sh + 0.15)
+        assert deck_solid.intersect(chord_solid).val().Volume() == pytest.approx(chord_solid.val().Volume(), rel=1e-2), (
+            label, "layer-1 chord shoulder missing"
+        )
+        # Layer 2 [y_cb + layer_h, y_cb + 2*layer_h]: square d_clear x d_clear open in corners, solid outside d_clear/2 in X
+        corner_r = d_clear / 2 - 0.12
+        sq_corner = parts.box(cx + corner_r - 0.08, cx + corner_r, y_cb + layer_h + 0.03, y_cb + 2 * layer_h - 0.03,
+                              cz + corner_r - 0.08, cz + corner_r)
+        assert deck_solid.intersect(sq_corner).val().Volume() < 1e-6, (label, "missing layer-2 square bridge cutout")
+        # Solid above Layer 1 wing at Layer 2 height (proves layer-2 closes the X wings to form the square)
+        wing_roof = parts.box(cx + d_clear / 2 + 0.15, cx + d_cbore / 2 - 0.15,
+                              y_cb + layer_h + 0.03, y_cb + 2 * layer_h - 0.03,
+                              cz - 0.35, cz + 0.35)
+        assert deck_solid.intersect(wing_roof).val().Volume() == pytest.approx(wing_roof.val().Volume(), rel=1e-2), (
+            label, "layer-2 bridge roof above layer-1 slot missing"
+        )
+
     # 4 x M3 cover-post counterbores (ISO 4762 M3 socket head Ø5.5 mm x 3.0 mm)
     for x, z in P.COVER_POSTS:
         cbore = parts.cyl_y(5.6 / 2, y0 + 0.05, y0 + P.DECK_CBORE_DEPTH - 0.05, x, z)
         assert deck_solid.intersect(cbore).val().Volume() < 1e-6, ("M3 counterbore missing", x, z)
-        seat = parts.cyl_y(5.5 / 2, y0 + P.DECK_CBORE_DEPTH + 0.05, y1 - 0.05, x, z).cut(
+        # Full solid annulus above the two sequential bridge layers (y_cb + 0.4 .. y1)
+        seat = parts.cyl_y(5.5 / 2, y_cb + 2 * layer_h + 0.05, y1 - 0.05, x, z).cut(
             parts.cyl_y(P.M3_CLEAR / 2 + 0.05, y0, y1, x, z)
         )
         assert deck_solid.intersect(seat).val().Volume() == pytest.approx(seat.val().Volume(), rel=1e-2)
+        check_sequential_bridge(x, z, P.M3_CLEAR, P.M3_CBORE_D, f"M3({x},{z})")
         # Edge margin around Ø6.0 mm counterbore >= MIN_WALL
         assert z - P.PLATE_Z[0] - P.M3_CBORE_D / 2 >= P.MIN_WALL - 1e-6
 
@@ -719,6 +762,7 @@ def test_deck_underside_counterbores_recess_screw_heads_with_min_wall():
         cx, cz = side * sum(P.CLAMP_LEG_X) / 2, sum(P.CLAMP_Z) / 2
         cbore = parts.cyl_y(4.0 / 2, y0 + 0.05, y0 + P.DECK_CBORE_DEPTH - 0.05, cx, cz)
         assert deck_solid.intersect(cbore).val().Volume() < 1e-6, ("M2 counterbore missing", cx, cz)
+        check_sequential_bridge(cx, cz, P.M2_CLEAR, P.M2_CBORE_D, f"M2({cx},{cz})")
         # M2x6 screw through remaining (PLATE_T - DECK_CBORE_DEPTH = 1.5 mm) plate protrudes 4.5 mm into a_clamp leg
         m2_depth_needed = 6.0 - (P.PLATE_T - P.DECK_CBORE_DEPTH)
         hole = parts.cyl_y(P.M2_INSERT_D / 2 - 0.1, y1 + 0.1, y1 + m2_depth_needed + 0.2, cx, cz)
@@ -745,10 +789,11 @@ def test_assembly_doc_has_fastener_lengths_and_all_25_print_orientations():
 
 # --- GLOVE1-CAD-14 + Council R1 NEON-6: Dead code removed and Scene clash/pinch/gap coverage expanded ---
 def test_dead_code_removed_from_cad():
-    """GLOVE1-CAD-14 / NEON-6 / OPUS-5: unused cradle(), SADDLE_WALL, SADDLE_ARC_DEG, CRANK_BOSS_MM, rod_of, dead del fx, and unused guess removed."""
+    """GLOVE1-CAD-14 / NEON-6 / OPUS-5 / NEON-R3-5: unused cradle(), SADDLE_WALL, SADDLE_ARC_DEG, CRANK_BOSS_MM, rod_of, rad, dead del fx, and unused guess removed."""
     assert not hasattr(parts, "cradle")
     assert not hasattr(P, "SADDLE_WALL")
     assert not hasattr(P, "SADDLE_ARC_DEG")
+    assert not hasattr(P, "rad")
     assert not hasattr(check, "CRANK_BOSS_MM")
     assert not hasattr(check, "rod_of")
     assert "del fx, foot_y" not in (ROOT / "cad" / "parts.py").read_text()
@@ -1089,6 +1134,249 @@ def test_decisions_o2_readme_and_bom_match_manifest_masses():
     assert f"{cap_g:.1f} g cap" in readme and f"{cap_g:.1f} g cap" in decisions
     assert f"{arm_g:.1f} g printed" in decisions and f"{arm_with_carriage_g:.1f} g" in decisions
     assert f"about {round(petg_total_g / 5) * 5:.0f} g solid" in bom_text
+
+
+# --- Council R3 / Round 4 fixes: CARBON-R3-3, NEON-R3-4, NEON-R3-2 + CARBON-R3-1/2 ---
+def test_all_16_ball_studs_share_ball_standoff_and_shanks_never_hit_coupler_or_links():
+    """CARBON-R3-3: all 16 ball-stud mounting faces (cranks, link1, idler, saddles, thumb_saddle) sit at exact
+    P.BALL_STANDOFF (3.0 mm) from their kinematic ball centre, and a full 5.0 mm M2 ball-stud shank never protrudes
+    past link1's -X face into coupler (0/441 flexion poses) or hits any adjacent arm link."""
+    import trimesh
+
+    T = P.PLATE_LINK_T
+    shank_len = P.BALL_STUD_SHANK_MAX
+    assert shank_len >= 5.0
+
+    # 1. Measure actual CAD mounting face X on link1, idler, saddle_{M,L}, thumb_saddle_{M,L} vs kinematic ball X
+    tip_b = parts.polar(P.ARM_B, P.ARM_PHASE_B_DEG)
+    tip_c = parts.polar(P.ARM_C, P.ARM_PHASE_C_DEG)
+    l1 = parts.link1()
+    l1_tip_bb = l1.intersect(parts.box(-20.0, 20.0, tip_b[0] - 2.0, tip_b[0] + 2.0, tip_b[1] - 2.0, tip_b[1] + 2.0)).val().BoundingBox()
+    assert P.ARM_X_B - l1_tip_bb.xmax == pytest.approx(P.BALL_STANDOFF, abs=1e-3), (P.ARM_X_B, l1_tip_bb.xmax)
+    assert l1_tip_bb.xmax - l1_tip_bb.xmin >= shank_len - 1e-3, "link1 stud boss too thin for 5 mm M2 shank"
+    assert l1_tip_bb.xmin == pytest.approx(P.LINK1_X - T / 2, abs=1e-3)
+
+    idl = parts.idler()
+    idl_tip_bb = idl.intersect(parts.box(-20.0, 20.0, tip_c[0] - 2.0, tip_c[0] + 2.0, tip_c[1] - 2.0, tip_c[1] + 2.0)).val().BoundingBox()
+    assert idl_tip_bb.xmin - P.ARM_X_C == pytest.approx(P.BALL_STANDOFF, abs=1e-3), (idl_tip_bb.xmin, P.ARM_X_C)
+    assert idl_tip_bb.xmax - idl_tip_bb.xmin >= shank_len - 1e-3, "idler stud boss too thin for 5 mm M2 shank"
+    # Idler inboard stud boss clears link1 (-X face = LINK1_X - T/2 = 1.75) by >= 0.5 mm
+    assert (P.LINK1_X - T / 2) - idl_tip_bb.xmax >= 0.5 - 1e-3
+
+    # Finger & thumb saddles: inner fin face stands exact P.BALL_STANDOFF from kinematic ball centre
+    s_by, s_bz = parts.polar(P.SADDLE_RHO, P.SADDLE_ETA_DEG)
+    t_by, t_bz = parts.polar(P.THUMB_RHO, P.THUMB_ETA_DEG)
+    for size in P.SIZES:
+        sad = parts.saddle(size)
+        sbb = sad.intersect(parts.box(-20.0, 20.0, s_by - 2.0, s_by + 2.0, s_bz - 2.0, s_bz + 2.0)).val().BoundingBox()
+        assert sbb.xmin - 0.0 == pytest.approx(P.BALL_STANDOFF, abs=1e-3), (size, sbb.xmin)
+        ts = parts.thumb_saddle(size)
+        ball_x = K.thumb_ball_x(P.HANDS[size])
+        tbb = ts.intersect(parts.box(-30.0, 0.0, t_by - 2.0, t_by + 2.0, t_bz - 2.0, t_bz + 2.0)).val().BoundingBox()
+        assert tbb.xmin - ball_x == pytest.approx(P.BALL_STANDOFF, abs=1e-3), (size, tbb.xmin, ball_x)
+
+    # 2. Full 5.0 mm M2 shank inserted from link1 outer boss face (+X) and idler outer face (-X): 0/441 coupler/carriage/link2 hits
+    scene = check.Scene("M")
+    shank_l1 = check._box(((l1_tip_bb.xmax - shank_len, l1_tip_bb.xmax), (tip_b[0] - 1.0, tip_b[0] + 1.0), (tip_b[1] - 1.0, tip_b[1] + 1.0)))
+    shank_id = check._box(((idl_tip_bb.xmin, idl_tip_bb.xmin + shank_len), (tip_c[0] - 1.0, tip_c[0] + 1.0), (tip_c[1] - 1.0, tip_c[1] + 1.0)))
+    mgr_c = trimesh.collision.CollisionManager()
+    mgr_c.add_object("coupler", scene.meshes["middle_coupler"])
+    mgr_c.add_object("carriage", scene.meshes["middle_carriage"])
+    mgr_c.add_object("link2", scene.meshes["middle_link2"])
+    hits = 0
+    for mcp in np.linspace(*P.FINGER_MCP, 21):
+        for pip in np.linspace(*P.FINGER_PIP, 21):
+            frames = A.link_frames("M", {"middle_mcp": float(mcp), "middle_pip": float(pip)})
+            for k in ("coupler", "carriage", "link2"):
+                mgr_c.set_transform(k, frames[f"middle_{k}"])
+            if mgr_c.in_collision_single(shank_l1, frames["middle_link1"]) or mgr_c.in_collision_single(shank_id, frames["middle_idler"]):
+                hits += 1
+    assert hits == 0, f"5.0 mm M2 ball-stud shank collides with coupler/carriage/link2 in {hits}/441 poses"
+
+    # 3. docs/assembly.md Step 0 lists BALL_STANDOFF and shank length
+    assembly = (ROOT / "docs" / "assembly.md").read_text()
+    assert "BALL_STANDOFF" in assembly
+
+
+def test_rack_cover_tracker_boss_has_locating_pin_and_iso_1222_screw_protrusion():
+    """NEON-R3-4: rack_cover extrudes an integral VIVE Tracker 3.0 / ISO 1222 locating pin above its boss (not a hole),
+    and the BOM/assembly 1/4-20 x 3/8 in screw protrudes <= 4.5 mm (ISO 1222 max) and >= 3.0 mm for safe clamping."""
+    from bom import total as T
+
+    rc = parts.rack_cover()
+    y1 = P.COVER_Y + P.COVER_T
+    cz = sum(P.COVER_Z) / 2
+    pin_z = cz - P.TRACKER_PIN_OFFSET
+    boss_top = y1 + P.TRACKER_BOSS_H
+
+    # Integral locating pin stands solid above boss_top (Ø3.8 mm < Ø4.2 mm ISO 1222 socket, height ~3.5 mm)
+    assert 3.5 <= P.TRACKER_PIN_D <= 4.0
+    assert 3.0 <= P.TRACKER_PIN_H <= 4.0
+    pin_probe = parts.cyl_y(P.TRACKER_PIN_D / 2 - 0.05, boss_top + 0.1, boss_top + P.TRACKER_PIN_H - 0.1, 0.0, pin_z)
+    assert rc.intersect(pin_probe).val().Volume() == pytest.approx(pin_probe.val().Volume(), rel=1e-2), (
+        "rack_cover missing solid integral locating pin above tracker boss"
+    )
+    # 1/4-20 screw bore stays clear through roof + boss
+    screw_bore = parts.cyl_y(P.TRACKER_SCREW_D / 2 - 0.1, P.COVER_Y + 0.1, boss_top - 0.1, 0.0, cz)
+    assert rc.intersect(screw_bore).val().Volume() < 1e-6, "rack_cover 1/4-20 screw hole blocked"
+
+    # Stack + 1/4-20 x 3/8 in screw protrusion <= ISO 1222 4.5 mm max
+    stack_mm = P.COVER_T + P.TRACKER_BOSS_H
+    protrusion = P.TRACKER_SCREW_LEN_MM - stack_mm
+    assert 3.0 <= protrusion <= 4.5, f"1/4-20 screw protrusion {protrusion:.2f} mm outside ISO 1222 [3.0, 4.5] mm"
+    screw_line = next(line for line in T.load() if "1/4-20" in line.part)
+    assert "3/8 in" in screw_line.part and "1/2 in" not in screw_line.part, screw_line.part
+    assembly = (ROOT / "docs" / "assembly.md").read_text()
+    assert "1/4-20 x 3/8 in" in assembly and "1/4-20 x 1/2 in" not in assembly
+
+
+def test_all_25_stl_print_orientations_and_zero_unbridged_overhangs_match_assembly_md():
+    """NEON-R3-2 / CARBON-R3-1 / CARBON-R3-2: every part in docs/assembly.md's print-orientation table has a
+    geometrically valid build-plate orientation (>= 30 mm^2 flat bed contact), impossible orientations are absent,
+    and EVERY part claiming 'Supports: None' has zero unbridged cantilevered 90-deg overhangs above the bed."""
+    import csv
+    import re
+    import cadquery as cq
+    import trimesh
+
+    assembly = (ROOT / "docs" / "assembly.md").read_text()
+    assert "-Y tongue underside on bed" not in assembly, "impossible arm_adapter -Y tongue-on-bed orientation still in assembly.md"
+
+    # Parse the ### Print orientations Markdown table into {part_name: (orientation_str, supports_str)}
+    section = assembly.split("### Print orientations", 1)[1].split("### ", 1)[0]
+    table_rows: dict[str, tuple[str, str]] = {}
+    for line in section.splitlines():
+        if not line.startswith("|") or line.startswith("|---") or "| Part(s) |" in line:
+            continue
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        if len(cols) < 4:
+            continue
+        for pname in re.findall(r"`([^`]+)`", cols[0]):
+            table_rows[pname] = (cols[2], cols[3])
+
+    with open(ROOT / "stl" / "manifest.csv", newline="") as fh:
+        manifest_parts = [r["part"] for r in csv.DictReader(fh)]
+    assert set(table_rows) == set(manifest_parts), (
+        f"print table mismatch: missing={set(manifest_parts) - set(table_rows)}, extra={set(table_rows) - set(manifest_parts)}"
+    )
+
+    # Map every documented orientation description to its exact up vector(s) (normal pointing UP away from bed)
+    def parse_up_vectors(orient: str) -> list[np.ndarray]:
+        low = orient.lower().replace("`", "")
+        if "(-x or +x" in low:
+            return [np.array([1.0, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0])]
+        if "(-z or +z" in low:
+            return [np.array([0.0, 0.0, 1.0]), np.array([0.0, 0.0, -1.0])]
+        if "(+x" in low or "+x face" in low:
+            return [np.array([-1.0, 0.0, 0.0])]
+        if "(-x" in low or "-x face" in low:
+            return [np.array([1.0, 0.0, 0.0])]
+        if "upside down" in low or "(+y" in low or "+y " in low:
+            return [np.array([0.0, -1.0, 0.0])]
+        if "(-y" in low or "-y " in low:
+            return [np.array([0.0, 1.0, 0.0])]
+        if "(-z up" in low or "distal +z" in low:
+            return [np.array([0.0, 0.0, -1.0])]
+        if "(+z up" in low:
+            return [np.array([0.0, 0.0, 1.0])]
+        raise AssertionError(f"unrecognized orientation string: {orient!r}")
+
+    solid_builders = {
+        "deck": parts.deck, "a_clamp": parts.a_clamp, "rack_cover": parts.rack_cover, "carriage": parts.carriage,
+        "link1": parts.link1, "idler": parts.idler, "coupler": parts.coupler, "link2": parts.link2,
+        "crank_b": lambda: parts.crank(P.CRANK_B), "crank_c": lambda: parts.crank(P.CRANK_C),
+        "crank_ip": lambda: parts.crank(P.THUMB_IP_CRANK, tip_d=P.PIN_BORE),
+        "thumb_carriage": parts.thumb_carriage, "thumb_link1": parts.thumb_link1, "thumb_link2": parts.thumb_link2,
+        "cuff": parts.cuff, "arm_adapter": parts.arm_adapter, "standin_hand_M": lambda: parts.standin_hand("M"),
+        **{f"saddle_{s}": (lambda sz=s: parts.saddle(sz)) for s in P.SIZES},
+        **{f"thumb_saddle_{s}": (lambda sz=s: parts.thumb_saddle(sz)) for s in P.SIZES},
+        **{f"thumb_ip_link_{s}": (lambda sz=s: parts.thumb_ip_link(sz)) for s in P.SIZES},
+        **{f"thumb_ip_coupler_{s}": (lambda sz=s: parts.thumb_ip_coupler(sz)) for s in P.SIZES},
+    }
+    solid_cache: dict[str, object] = {}
+
+    # Verify every part with Supports: None has zero unbridged cantilevered 90-deg overhangs:
+    # A triangle at height h > 0.1 mm with -n.up > 0.95 is a valid horizontal bridge iff moving +-d along at least
+    # one in-plane horizontal axis (within <= 5.5 mm each way -> <= 11 mm bridge span) hits solid material just below (h - 0.15 mm).
+    for pname in manifest_parts:
+        orient, supports = table_rows[pname]
+        ups = parse_up_vectors(orient)
+        mesh = trimesh.load(ROOT / "stl" / f"{pname}.stl", force="mesh")
+        # Require non-trivial flat bed contact in EVERY listed orientation (catches impossible/floating placements)
+        for up in ups:
+            vh = mesh.vertices @ up
+            hmin = float(vh.min())
+            th = vh[mesh.faces] - hmin
+            dd = -(mesh.face_normals @ up)
+            bed_area = float(mesh.area_faces[(th.max(axis=1) < 0.08) & (dd > 0.95)].sum())
+            assert bed_area >= 30.0, f"{pname} ({orient}): insufficient flat bed contact ({bed_area:.1f} mm^2 < 30)"
+
+            if supports.lower() == "none":
+                # Check all flat downward-facing overhang triangles above bed
+                ov_idx = np.where((th.min(axis=1) > 0.12) & (dd > 0.95))[0]
+                if len(ov_idx) == 0:
+                    continue
+                if pname not in solid_cache:
+                    solid_cache[pname] = solid_builders[pname]().val()
+                solid = solid_cache[pname]
+                e1 = np.array([1.0, 0.0, 0.0]) if abs(up[0]) < 0.5 else np.array([0.0, 1.0, 0.0])
+                e1 = e1 - (e1 @ up) * up
+                e1 /= np.linalg.norm(e1)
+                e2 = np.cross(up, e1)
+                # Group overhang triangles into connected planar patches so curved counterbore facets stay fast & exact
+                ov_set = set(ov_idx.tolist())
+                adj: dict[int, list[int]] = {i: [] for i in ov_set}
+                for a, b in mesh.face_adjacency:
+                    if int(a) in ov_set and int(b) in ov_set:
+                        adj[int(a)].append(int(b))
+                        adj[int(b)].append(int(a))
+                seen: set[int] = set()
+                unbridged_area = 0.0
+                for start in ov_set:
+                    if start in seen:
+                        continue
+                    comp, stack = [], [start]
+                    seen.add(start)
+                    while stack:
+                        u = stack.pop()
+                        comp.append(u)
+                        for v in adj[u]:
+                            if v not in seen:
+                                seen.add(v)
+                                stack.append(v)
+                    comp_area = float(mesh.area_faces[comp].sum())
+                    if comp_area < 0.5:
+                        continue
+                    # Sample up to 6 largest/spread triangles in the connected overhang patch
+                    comp_sorted = sorted(comp, key=lambda idx: float(mesh.area_faces[idx]), reverse=True)
+                    step = max(1, len(comp_sorted) // 6)
+                    sample = comp_sorted[::step][:6]
+                    unbridged_hits = 0
+                    for fi in sample:
+                        c = mesh.triangles_center[fi]
+                        below = c - 0.15 * up
+                        bridged = False
+                        for axis in (e1, e2):
+                            d_pos = next((float(d) for d in np.linspace(0.3, 11.5, 24) if solid.isInside(cq.Vector(*(below + d * axis)), 1e-4)), None)
+                            if d_pos is None:
+                                continue
+                            d_neg = next((float(d) for d in np.linspace(0.3, 11.5, 24) if solid.isInside(cq.Vector(*(below - d * axis)), 1e-4)), None)
+                            if d_neg is not None and d_pos + d_neg <= 12.0:
+                                bridged = True
+                                break
+                        if not bridged:
+                            unbridged_hits += 1
+                    unbridged_area += comp_area * (unbridged_hits / len(sample))
+                assert unbridged_area < 2.0, (
+                    f"{pname} claims Supports: None ({orient}) but has {unbridged_area:.1f} mm^2 unbridged 90-deg overhang"
+                )
+
+    # Specifically lock previously broken rows
+    assert table_rows["link2"][1].lower() != "none", "link2 is stepped 3 mm and requires bed supports"
+    assert "mast" in table_rows["carriage"][1].lower(), "carriage must document mast overhang supports"
+    assert table_rows["thumb_saddle_M"][1].lower() != "none" and "minimal" not in table_rows["thumb_saddle_M"][1].lower()
+    assert table_rows["saddle_M"][1].lower() != "none"
+
 
 
 

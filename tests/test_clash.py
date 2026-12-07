@@ -191,6 +191,73 @@ def test_multi_finger_antagonistic_corners_are_clear(scene):
     assert kept >= 4 and not bad, (kept, bad)
 
 
+def test_adjacent_finger_driven_balls_and_rods_clear_each_other(scene):
+    """Audit 2026-12-07 (NEON-R3-1): adjacent fingers' shoulder-axle driven ball links
+    (index_rod_C_arm <-> middle_rod_B_arm and middle_rod_C_arm <-> ring_rod_B_arm) must have
+    zero hard collisions and keep >= ROD_CLEARANCE across feasible pairwise finger poses on M and L."""
+    # Exact NEON-R3-1 counterexample poses (previously -0.50/-0.53 mm and -0.23 mm penetrations on M)
+    explicit = [
+        ("middle_hook_ring_flex_mcp>=0", {"middle_abd": 0.0, "middle_mcp": 10.0, "middle_pip": 100.0, "ring_abd": 6.0, "ring_mcp": 50.0, "ring_pip": 30.0}),
+        ("middle_hook_ext_ring_flex", {"middle_abd": 0.0, "middle_mcp": -10.0, "middle_pip": 100.0, "ring_abd": 5.25, "ring_mcp": 35.0, "ring_pip": 30.0}),
+        ("index_ext_middle_curl", {"index_abd": 0.0, "index_mcp": -10.0, "index_pip": 0.0, "middle_abd": 5.0, "middle_mcp": 45.0, "middle_pip": 100.0}),
+    ]
+    for label, q in explicit:
+        if scene.size == "M":
+            assert scene.feasible(q) and in_firmware_limits(scene.size, q), (scene.size, label)
+        elif not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+            continue
+        assert scene.clashes(q) == [], (scene.size, label, scene.clashes(q))
+        gaps = scene.inter_finger_rod_gaps(q)
+        for pair in (("index_rod_C_arm", "middle_rod_B_arm"), ("middle_rod_C_arm", "ring_rod_B_arm")):
+            assert gaps[pair] >= P.ROD_CLEARANCE, (scene.size, label, pair, gaps[pair])
+
+    # Pairwise sweep across adjacent finger corners (mcp x abd x pip for each finger)
+    kept = 0
+    tightest: list[tuple[float, tuple[str, str], dict[str, float]]] = []
+    hand = P.HANDS[scene.size]
+    for fa, fb in (("index", "middle"), ("middle", "ring")):
+        pair_key = (f"{fa}_rod_C_arm", f"{fb}_rod_B_arm")
+        # Precompute single-finger arm angles & driven balls so pairwise sweep is O(N) fast
+        states_a, states_b = [], []
+        for mcp in (-10.0, 10.0, 50.0, 90.0):
+            lo, hi = K.abd_range(fa, mcp)
+            for abd in sorted({lo, 0.0, hi}):
+                for pip in (0.0, 100.0):
+                    ang = K.arm_ik(K.ARMS[fa], K.saddle_ball(K.finger_frames(hand, fa, abd, mcp, pip)["middle"], P.SADDLE_RHO, P.SADDLE_ETA_DEG))
+                    states_a.append((abd, mcp, pip, K.driven_ball(K.ARMS[fa], K.RODS[fa, "C"], *ang)))
+        for mcp in (-10.0, 35.0, 50.0, 90.0):
+            lo, hi = K.abd_range(fb, mcp)
+            for abd in sorted({lo, 0.0, hi}):
+                for pip in (0.0, 30.0, 100.0):
+                    ang = K.arm_ik(K.ARMS[fb], K.saddle_ball(K.finger_frames(hand, fb, abd, mcp, pip)["middle"], P.SADDLE_RHO, P.SADDLE_ETA_DEG))
+                    states_b.append((abd, mcp, pip, K.driven_ball(K.ARMS[fb], K.RODS[fb, "B"], *ang)))
+        for abda, mcpa, pipa, arm_c in states_a:
+            for abdb, mcpb, pipb, arm_b in states_b:
+                q = {
+                    f"{fa}_abd": abda, f"{fa}_mcp": mcpa, f"{fa}_pip": pipa,
+                    f"{fb}_abd": abdb, f"{fb}_mcp": mcpb, f"{fb}_pip": pipb,
+                }
+                if check.hand_gap(scene.size, q) < 0:
+                    continue
+                gap = float(np.linalg.norm(arm_c - arm_b)) - P.BALL_LINK_D
+                kept += 1
+                if gap < P.ROD_CLEARANCE and scene.feasible(q) and in_firmware_limits(scene.size, q):
+                    pytest.fail(f"({scene.size}, {pair_key}, gap={gap:.3f} mm < {P.ROD_CLEARANCE}, {q})")
+                tightest.append((gap, pair_key, q))
+    assert kept >= 100, (scene.size, kept)
+    # Run full 3D Scene.clashes() on the 6 tightest feasible pairwise poses
+    tightest.sort(key=lambda t: t[0])
+    checked_3d = 0
+    for gap, pair_key, q in tightest:
+        if scene.feasible(q) and in_firmware_limits(scene.size, q):
+            assert gap >= P.ROD_CLEARANCE, (scene.size, pair_key, round(gap, 3), q)
+            assert scene.clashes(q) == [], (scene.size, pair_key, q, scene.clashes(q))
+            checked_3d += 1
+            if checked_3d >= 6:
+                break
+    assert checked_3d >= 6, (scene.size, checked_3d)
+
+
 def test_no_intra_link_mesh_overlaps(scene):
     """Audit 2026-12-07 (GLOVE1-CAD-14): parts mounted on the same rigid link must not overlap in volume."""
     assert scene.intra_link_overlaps() == []
