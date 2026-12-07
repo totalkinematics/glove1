@@ -144,8 +144,9 @@ def test_the_board_watchdog_and_the_mode_jumper_are_set_up_safely():  # Neon rev
     assert "digitalWrite(BDPIN_DXL_PWR_EN, LOW)" in sketch and "delay(500)" not in sketch and "dxl.begin" not in sketch
 
 
-def test_docs_match_custom_dxl2_transport():  # Council R5, NEON-R5-1
-    """README.md and docs/decisions.md must document firmware/src/dxl2.h, not Dynamixel2Arduino as a dependency."""
+def test_docs_match_custom_dxl2_transport():  # Council R5, NEON-R5-1, OPUS-R5-2
+    """README.md and docs/decisions.md must match firmware.ino's library dependencies bidirectionally
+    and list firmware/src/dxl2.h's concrete OpenRB-150 hardware unknowns in the bench bring-up checklist."""
     sketch = (FW / "firmware.ino").read_text()
     readme = (ROOT / "README.md").read_text()
     decisions = (ROOT / "docs" / "decisions.md").read_text()
@@ -154,6 +155,31 @@ def test_docs_match_custom_dxl2_transport():  # Council R5, NEON-R5-1
     assert "arduino-cli lib install Dynamixel2Arduino" not in readme
     assert "Dynamixel2Arduino sync calls" not in readme
     assert "using Dynamixel2Arduino" not in decisions
+
+    # Bidirectional check: every library installed by README's `arduino-cli lib install` is #included in firmware.ino, and vice versa.
+    readme_libs = {
+        tok.strip('"\'').split("@")[0]
+        for line in re.findall(r"^\s*arduino-cli\s+lib\s+install\s+(.+)$", readme, re.M)
+        for tok in line.split()
+        if not tok.startswith("-")
+    }
+    std_headers = {"Arduino", "math", "stddef", "stdint", "stdio", "stdlib", "string"}
+    sketch_libs = {
+        Path(hdr).stem
+        for hdr in re.findall(r"^\s*#include\s+<([^>]+)>", sketch, re.M)
+        if Path(hdr).stem not in std_headers
+    }
+    assert readme_libs == sketch_libs, f"README libs {readme_libs} != sketch #includes {sketch_libs}"
+
+    # Bench bring-up checklist in README.md must explicitly list dxl2.h's concrete hardware unknowns.
+    bench = readme[readme.index("Needs hardware:") : readme.index("Needs a vendor:")].lower()
+    for needle in ("firmware/src/dxl2.h", "turnaround", "bus_idle_us", "echo", "status return level", "baud", "eeprom", "50 ms", "read_us", "watchdog"):
+        assert needle in bench, f"missing {needle!r} from README Needs hardware checklist"
+
+    # Decision E1 must document the transport replacement and its bench verification items.
+    e1 = next(line for line in decisions.splitlines() if line.startswith("| E1 |")).lower()
+    for needle in ("firmware/src/dxl2.h", "turnaround", "echo", "status return level", "baud"):
+        assert needle in e1, f"missing {needle!r} from docs/decisions.md E1"
 
 
 def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):

@@ -70,7 +70,10 @@ The rules (cap, range, link loss, protocol) are in `firmware/src/controller.cpp`
 ## What is left
 
 Needs hardware:
-- Flash the sketch; confirm the custom `firmware/src/dxl2.h` Protocol 2.0 sync/read/write transport and the SAMD21 watchdog on the board.
+- Flash the sketch and verify the custom `firmware/src/dxl2.h` Protocol 2.0 transport and SAMD21 watchdog (including bootloader interaction) on the OpenRB-150:
+  - half-duplex TX-enable turnaround timing and whether the 300 µs `BUS_IDLE_US` idle guard is enough after an aborted Sync Read;
+  - whether OpenRB-150's half-duplex `Serial1` circuit echoes TX bytes onto RX during transmission (log RX during TX; confirm `dxl2.h` skips echoed instruction frames cleanly);
+  - XL330 Status Return Level (default `2`, all instructions) and 1 000 000 baud (`DXL_BAUD`) operation on OpenRB-150, Sync Read timing (`Q read_us` at `RETURN_DELAY_2US = 5`, 10 µs), and XL330 EEPROM write commit time against the 50 ms `DXL_EEPROM_TIMEOUT_MS` and 2 s `ENABLE_TIMEOUT_S`.
 - Measure the XL330's horn and output-axis dimensions and the ball link (assembly step 0): they are nominal.
 - Measure torque against current on one servo (`docs/calibration.md` section 4): the caps rest on a model until then. Measure the release time and the servo's refusal of an over-limit current (`docs/safety.md`).
 - Tune the position loop; measure how freely the arms back-drive.
