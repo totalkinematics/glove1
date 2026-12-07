@@ -395,7 +395,7 @@ def cuff() -> cq.Workplane:
             )
     slot_l, slot_w = P.STRAP_SLOT
     for sx in (1, -1):
-        for z in (-lz / 2 + 14, lz / 2 - 14):
+        for z in P.CUFF_STRAP_Z:
             out = out.cut(box(sx * (lx / 2 - 5) - slot_w / 2, sx * (lx / 2 - 5) + slot_w / 2, -1, t + 1, z - slot_l / 2, z + slot_l / 2))
     return out
 

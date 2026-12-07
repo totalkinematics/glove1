@@ -236,6 +236,7 @@ ARM_FLANGE_PCD, ARM_FLANGE_BOLT_D, ARM_FLANGE_D = 50.0, 6.6, 63.0  # ISO 9409-1-
 CUFF_SIZE = (86.0, 100.0, 3.0)
 OPENRB_SIZE, PHB_SIZE = (66.0, 25.0), (57.0, 48.0)  # published board envelopes (OpenRB-150, U2D2 Power Hub Board)
 CUFF_OPENRB_Z, CUFF_PHB_Z = -31.0, 18.0  # board centres along Z on the cuff (>= 12.5 mm apart, clear of edges)
+CUFF_STRAP_Z = (-6.0, 36.0)  # forearm cinch-strap slot centres along Z, clear of OpenRB-150's USB-C ends (Z=[-43.5, -18.5])
 OPENRB_HOLES = (60.0, 19.5)  # controller mounting holes, nominal (M2)
 PHB_HOLES = (42.0, 30.0)  # U2D2 power hub board mounting holes, nominal (M3)
 CAMERA_BOLT_SPACING = 20.0  # two M3 on the camera boss

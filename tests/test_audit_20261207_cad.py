@@ -400,10 +400,10 @@ def test_thumb_saddle_and_ip_link_slots_walls_and_3d_ties_clear_all_parts(size):
         assert tip.intersect(w_z).val().Volume() == pytest.approx(w_z.val().Volume(), rel=1e-2), (size, z_lo)
 
 
-# --- GLOVE1-CAD-9: cuff fits OpenRB-150 (66x25) + U2D2 Power Hub (57x48) with clearance and M3 bosses ---
+# --- GLOVE1-CAD-9 + Council R1 NEON-3: cuff fits OpenRB-150 + PHB with USB-C clearance and M3 boss walls ---
 def test_cuff_fits_openrb_and_power_hub_with_clearance_and_m3_bosses():
-    """GLOVE1-CAD-9: cuff must fit OpenRB-150 (66x25 mm) and U2D2 Power Hub (57x48 mm) without overlap/overhang,
-    and provide M3 insert bosses on the Power Hub side."""
+    """GLOVE1-CAD-9 / NEON-3: cuff fits OpenRB-150 (66x25) and U2D2 Power Hub (57x48) without overlap/overhang,
+    keeps both forearm strap slots clear of OpenRB-150's USB-C exit corridor, and provides >= MIN_WALL M3 insert bosses."""
     lx, lz, t = P.CUFF_SIZE
     openrb_w, openrb_h = P.OPENRB_SIZE  # (66.0, 25.0)
     phb_w, phb_h = P.PHB_SIZE  # (57.0, 48.0)
@@ -416,17 +416,44 @@ def test_cuff_fits_openrb_and_power_hub_with_clearance_and_m3_bosses():
     # Even if PHB is rotated 90 deg (48 x 57), it still fits without overlapping OpenRB or overhanging
     assert P.CUFF_PHB_Z - phb_w / 2 >= oz1 + 2.0
     assert P.CUFF_PHB_Z + phb_w / 2 <= lz / 2 - 2.0
-    # Strap slots at x = +-(lx/2 - 5) stay clear of both board widths
-    slot_inner_x = lx / 2 - 5.0 - P.STRAP_SLOT[1] / 2
+    # Strap slots at x = +-(lx/2 - 5) stay clear of both board widths and retain >= STRAP_BAR outer edge
+    slot_l, slot_w = P.STRAP_SLOT
+    slot_inner_x = lx / 2 - 5.0 - slot_w / 2
+    slot_outer_x = lx / 2 - 5.0 + slot_w / 2
     assert openrb_w / 2 <= slot_inner_x - 2.0 and phb_w / 2 <= slot_inner_x - 2.0
+    assert lx / 2 - slot_outer_x >= P.STRAP_BAR
 
-    # Verify M3 insert bores exist at PHB bosses and have >= MIN_WALL around M3_INSERT_OD
+    # NEON-3: every forearm strap slot must stay completely outside OpenRB-150's Z band [oz0, oz1],
+    # leaving an unobstructed USB-C cable/overmold & strain-relief exit corridor off both short ends (x=+-33 mm).
     c = parts.cuff()
+    for sx in (1, -1):
+        x0, x1 = sorted((sx * (openrb_w / 2 + 1.0), sx * (lx / 2 - 2.0)))
+        # Solid plate across the entire OpenRB-150 USB-C exit band (center +- 9 mm = 18 mm wide) proves no strap slot sits there
+        usbc_corridor = parts.box(x0, x1, 0.2, t - 0.2, P.CUFF_OPENRB_Z - 9.0, P.CUFF_OPENRB_Z + 9.0)
+        assert c.intersect(usbc_corridor).val().Volume() == pytest.approx(usbc_corridor.val().Volume(), rel=1e-2), (
+            f"cuff strap slot blocks OpenRB-150 USB-C exit corridor on {'+X' if sx > 0 else '-X'} end"
+        )
+    for sz_c in P.CUFF_STRAP_Z:
+        s0, s1 = sz_c - slot_l / 2, sz_c + slot_l / 2
+        assert s0 >= oz1 + 1.0 or s1 <= oz0 - 1.0, f"cuff strap slot Z=[{s0}, {s1}] overlaps OpenRB-150 Z=[{oz0}, {oz1}]"
+        assert s0 >= -lz / 2 + P.STRAP_BAR and s1 <= lz / 2 - P.STRAP_BAR
+        for sx in (1, -1):
+            x0, x1 = sorted((sx * (lx / 2 - 5.0) - slot_w / 2 + 0.1, sx * (lx / 2 - 5.0) + slot_w / 2 - 0.1))
+            slot_probe = parts.box(x0, x1, -0.5, t + 0.5, s0 + 0.1, s1 - 0.1)
+            assert c.intersect(slot_probe).val().Volume() < 1e-6, (sx, sz_c)
+
+    # Verify M3 insert bores exist at PHB bosses, have closed forearm floor, and solid >= MIN_WALL 360-deg wall around M3_INSERT_OD
     for sx in (1, -1):
         for sz in (1, -1):
             x, z = sx * P.PHB_HOLES[0] / 2, P.CUFF_PHB_Z + sz * P.PHB_HOLES[1] / 2
             bore = parts.cyl_y((P.M3_INSERT_D - 0.1) / 2, t + 4.0 - P.M3_INSERT_DEPTH + 0.2, t + 3.9, x, z)
             assert c.intersect(bore).val().Volume() < 1e-6, ("PHB M3 insert bore missing", x, z)
+            wall = parts.cyl_y(P.M3_INSERT_OD / 2 + P.MIN_WALL, t + 0.1, t + 3.9, x, z).cut(
+                parts.cyl_y(P.M3_INSERT_OD / 2, t, t + 4.0, x, z)
+            )
+            assert c.intersect(wall).val().Volume() == pytest.approx(wall.val().Volume(), rel=1e-2), (
+                "PHB boss wall < MIN_WALL around M3_INSERT_OD", x, z
+            )
             # Closed floor under forearm (y in [0, 1.5])
             floor = parts.cyl_y(2.0, 0.1, 1.5, x, z)
             assert c.intersect(floor).val().Volume() == pytest.approx(floor.val().Volume(), rel=1e-2)
