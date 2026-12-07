@@ -66,21 +66,6 @@ def horn_holes_x(solid: cq.Workplane, y: float = 0.0, z: float = 0.0) -> cq.Work
     return solid
 
 
-def cradle(radius: float, z0: float, z1: float) -> cq.Workplane:
-    """Thumb cradle: a padded ring over the back of the thumb, axis along Z, open on the -Y side, with strap ears."""
-    r_in = radius + P.SADDLE_PAD
-    r_out = r_in + P.SADDLE_WALL
-    ring = cyl_z(r_out, z0, z1).cut(cyl_z(r_in, z0 - 1, z1 + 1))
-    drop = r_in * math.sin(math.radians((P.SADDLE_ARC_DEG - 180) / 2))
-    ring = ring.cut(box(-r_out - 1, r_out + 1, -r_out - 1, -drop, z0 - 1, z1 + 1))
-    for side in (1, -1):  # strap bars: a 2.4 x 12 slot each side
-        lo, hi = sorted((side * (r_out - 0.6), side * (r_out + 4.8)))
-        ring = ring.union(box(lo, hi, -drop, -drop + 3.0, z0, z1))
-        lo, hi = sorted((side * (r_out + 0.9), side * (r_out + 3.3)))
-        ring = ring.cut(box(lo, hi, -drop - 1, -drop + 4, z0 + 1, z1 - 1))
-    return ring
-
-
 def cap(radius: float, z0: float, z1: float) -> cq.Workplane:
     """Finger cap: covers only the back of the finger, no wider than the finger itself, so neighbouring
     fingers can close. A 10 mm strap threads the two slots and goes round the finger."""
@@ -144,8 +129,11 @@ def deck() -> cq.Workplane:
         out = out.cut(box(x - lz / 2, x + lz / 2, y0 - 1, y1 + P.RIM_H + 1, z - lx / 2, z + lx / 2))
     for x, z in P.COVER_POSTS:
         out = out.cut(cyl_y(P.M3_CLEAR / 2, y0 - 1, y1 + 1, x, z))
+        out = out.cut(cyl_y(P.M3_CBORE_D / 2, y0 - 1, y0 + P.DECK_CBORE_DEPTH, x, z))
     for side in (1, -1):
-        out = out.cut(cyl_y(P.M2_CLEAR / 2, y0 - 1, y1 + 1, side * sum(P.CLAMP_LEG_X) / 2, sum(P.CLAMP_Z) / 2))
+        cx, cz = side * sum(P.CLAMP_LEG_X) / 2, sum(P.CLAMP_Z) / 2
+        out = out.cut(cyl_y(P.M2_CLEAR / 2, y0 - 1, y1 + 1, cx, cz))
+        out = out.cut(cyl_y(P.M2_CBORE_D / 2, y0 - 1, y0 + P.DECK_CBORE_DEPTH, cx, cz))
     return out
 
 
@@ -159,8 +147,8 @@ def a_clamp() -> cq.Workplane:
     out = out.union(box(tx0 + 2, tx1 - 8, ty1 + 0.3, top + 0.3, z0, z1))
     for side in (1, -1):
         leg = box(xi, xo, P.SERVO_Y, top + 0.3, z0, z1) if side > 0 else box(-xo, -xi, P.SERVO_Y, top + 0.3, z0, z1)
-        out = out.union(leg).cut(cyl_y(P.M2_INSERT_D / 2, P.SERVO_Y - 1, P.SERVO_Y + P.M2_INSERT_DEPTH, side * (xi + xo) / 2,
-                                       (z0 + z1) / 2))  # fmt: skip
+        out = out.union(leg).cut(cyl_y(P.M2_INSERT_D / 2, P.SERVO_Y - 1, P.SERVO_Y + P.M2_INSERT_DEPTH + 1.0,
+                                       side * (xi + xo) / 2, (z0 + z1) / 2))  # fmt: skip
     return out
 
 
@@ -330,10 +318,7 @@ def thumb_saddle(size: str) -> cq.Workplane:
     z0, z1 = P.THUMB_SADDLE_START, P.THUMB_SADDLE_START + P.THUMB_SADDLE_LEN
     out = cap(r, z0, z1)
     by, bz = polar(P.THUMB_RHO, P.THUMB_ETA_DEG)
-    fx = P.BALL_LINK_D / 2 + 0.5
     top = r + P.SADDLE_PAD + P.CAP_WALL
-    foot_y = math.sqrt(top**2 - (fx + T) ** 2) - 1.0
-    del fx, foot_y
     ball_x = K.thumb_ball_x(P.HANDS[size])  # the ball link stands off the back of the thumb; the fin is beside it
     fin_x = ball_x + P.BALL_LINK_D / 2 + 0.5
     edge = top * math.cos(math.asin(r / top))  # y of the cap's side edges

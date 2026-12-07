@@ -302,7 +302,7 @@ def _arm_from_servos(f: str, s: Mapping[str, float]) -> tuple[float, float, floa
     """Finger arm angles from its three servo angles: each pushrod is solved for its driven arm."""
     arm, yaw = ARMS[f], s[f"{f}_abd"] + HOME_ARM[f][0]
     out = []
-    for row, key, guess in (("B", "mcp", HOME_ARM[f][1]), ("C", "pip", HOME_ARM[f][2])):
+    for row, key in (("B", "mcp"), ("C", "pip")):
         rod = RODS[f, row]
         near = rod.home + s[f"{f}_{key}"]
         frame = arm.base @ rot("y", yaw)

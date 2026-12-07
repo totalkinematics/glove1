@@ -171,6 +171,31 @@ def test_finger_range_corners_inside_the_firmware_limits_are_clear(scene, finger
     assert kept >= 30 and not bad, (kept, bad)
 
 
+def test_multi_finger_antagonistic_corners_are_clear(scene):
+    """Audit 2026-12-07 (GLOVE1-CAD-14): simultaneous opposing multi-finger + thumb corners (not just single-finger)."""
+    poses = [
+        {"index_mcp": 90, "index_pip": 100, "middle_mcp": -10, "middle_pip": 0, "ring_mcp": 90, "ring_pip": 100},
+        {"index_mcp": -10, "index_pip": 0, "middle_mcp": 90, "middle_pip": 100, "ring_mcp": -10, "ring_pip": 0},
+        {"index_abd": 15, "index_mcp": 0, "index_pip": 100, "middle_mcp": 90, "middle_pip": 0, "ring_abd": -15, "ring_mcp": 0, "ring_pip": 100},
+        {"index_mcp": 90, "index_pip": 100, "middle_mcp": 45, "middle_pip": 50, "ring_mcp": -10, "ring_pip": 0, "thumb_opp": 80, "thumb_abd": 50, "thumb_mcp": 60, "thumb_ip": 80},
+        {"index_abd": 15, "index_mcp": -10, "index_pip": 0, "middle_abd": 0, "middle_mcp": 90, "middle_pip": 100, "ring_abd": -15, "ring_mcp": -10, "ring_pip": 0, "thumb_opp": 15, "thumb_abd": 50, "thumb_mcp": 0, "thumb_ip": 0},
+        {"index_mcp": 0, "index_pip": 100, "middle_mcp": 0, "middle_pip": 0, "ring_mcp": 90, "ring_pip": 100, "thumb_opp": 60, "thumb_abd": 30, "thumb_mcp": 40, "thumb_ip": 60},
+    ]
+    kept, bad = 0, {}
+    for i, q in enumerate(poses):
+        if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+            continue
+        kept += 1
+        if hits := clean(scene, q):
+            bad[i] = hits
+    assert kept >= 4 and not bad, (kept, bad)
+
+
+def test_no_intra_link_mesh_overlaps(scene):
+    """Audit 2026-12-07 (GLOVE1-CAD-14): parts mounted on the same rigid link must not overlap in volume."""
+    assert scene.intra_link_overlaps() == []
+
+
 @pytest.mark.parametrize("finger", P.FINGERS)
 def test_pushrods_ball_links_and_cranks_keep_their_clearance_over_the_whole_range(scene, finger):
     """Neon review 2026-12-02, C23: the back row's rod flies over the front row's crank and its ball link. Over a

@@ -19,13 +19,46 @@ These dimensions in `cad/parameters.py` are nominal: the XL330 drawing could not
 
 PETG, 0.4 mm nozzle, 0.2 mm layers, four perimeters. Flat plates (links, idlers, couplers, cranks) lie on the bed. Print `rack_cover` upside down, posts up, on supports from the bed: its camera tab stands 16 mm and its tracker boss 3.5 mm above the roof, so the roof's top face is printed over them. Print the finger caps and thumb saddles with the finger axis vertical. `standin_hand_M` is TPU 95A, back of the hand on the bed, and is needed only for execution mode. A medium hand needs the `_M` parts, a large hand the `_L` parts; everything else is common.
 
+### Print orientations
+
+| Part(s) | Material | Orientation on build plate | Supports | Structural / fit note |
+|---|---|---|---|---|
+| `deck` | PETG | Bottom face (`-Y`, counterbores) on bed, pocket rims up | None | Clean counterbores and vertical pocket walls |
+| `a_clamp` | PETG | Side face (`-Z` or `+Z`) flat on bed | None | Continuous XY perimeters through leg-to-bar corners (avoids Z-layer shear at legs) |
+| `rack_cover` | PETG | Upside down (roof down, posts up) | Bed supports under roof | Camera tab stands 16 mm and tracker boss 3.5 mm above roof |
+| `carriage` | PETG | Side face (`-X` or `+X`) flat on bed | Under horn plate overhang | Continuous XY perimeters through mast-to-plate neck (still blocked on stress: see `README.md`) |
+| `link1`, `idler`, `coupler`, `link2`, `thumb_link2` | PETG | Flat (`-X` or `+X` face) on bed | None | Continuous XY perimeters along bending span |
+| `crank_b`, `crank_c`, `crank_ip` | PETG | Flat (`-X` face) on bed | None | Round bore walls and strong crank arm |
+| `thumb_carriage` | PETG | Base underside (`-Y`) flat on bed, lips up | None | Flat horn seat; clean stop lips and tie slots |
+| `thumb_link1` | PETG | Flat (`-X` face) on bed, servo frame walls and tie lugs up | None | Continuous XY perimeters along arm; zero overhang on outer tie lugs |
+| `saddle_M`, `saddle_L`, `thumb_saddle_M`, `thumb_saddle_L` | PETG | Finger/thumb axis (`+Z`) vertical | Minimal under fin if needed | Clean circular bore and vertical strap/tie slots |
+| `thumb_ip_link_M`, `thumb_ip_link_L`, `thumb_ip_coupler_M`, `thumb_ip_coupler_L` | PETG | Flat (`-X` face) on bed | None | Continuous XY perimeters through pin boss and strap tab |
+| `cuff` | PETG | Underside (`-Y`) flat on bed, board bosses up | None | Smooth closed face against forearm |
+| `arm_adapter` | PETG | Side or tongue face down (`-Y` flat with supports under flange lower rim, or flange `-Z` face on bed with supports under tongue) | Yes | Print with flange `-Z` face on bed or angled so gussets tie tongue to flange without Z-delamination |
+| `standin_hand_M` | TPU 95A | Back of hand (`+Y` dorsal face) flat on bed | None | Flexure webs print flat along XY (execution-mode redesign pending: see `README.md`) |
+
+### Fastener and dowel lengths
+
+| Joint | Qty | Fastener / dowel | Stack & engagement note |
+|---|---|---|---|
+| `a_clamp` to `deck` | 2 | **M2x6** socket-head screw (from below into 1.5 mm deck counterbore) | 1.5 mm remaining plate -> 4.5 mm into 5.0 mm blind hole (3.0 mm M2 insert); head protrudes 0.5 mm into 3 mm foam |
+| `rack_cover` to `deck` (worn) | 4 | **M3x6** socket-head (or button-head) screw (from below into 1.5 mm deck counterbore) | 1.5 mm remaining plate -> 4.5 mm into 5.0 mm blind hole (4.0 mm M3 insert); socket head protrudes 1.5 mm into 3 mm foam (1.5 mm foam margin) |
+| `arm_adapter` + `deck` to `rack_cover` (execution) | 4 | **M3x10** socket-head screw (from below `arm_adapter`, deck foam removed) | 3.5 mm adapter + 3.0 mm deck = 6.5 mm stack -> 3.5 mm into 4.0 mm M3 insert (1.5 mm bottom clearance) |
+| `arm_adapter` flange to robot arm | 4 | **M6x12** socket-head screw | 6.0 mm flange -> 6.0 mm into ISO 9409-1-50-4-M6 robot flange threads |
+| Carriages & thumb links to XL330 horns | 20 | **M2x6** horn screw + **2 x M2 flat washer** (0.3 mm each) | 2.5 mm plate + 0.6 mm washers -> 2.9 mm into 3.0 mm horn (clear of case) |
+| Cranks & `thumb_carriage` to XL330 horns | 32 | **M2x6** horn screw + **1 x M2 flat washer** (0.3 mm) | 3.0 mm plate + 0.3 mm washer -> 2.7 mm into 3.0 mm horn (clear of case) |
+| `OpenRB-150` on `cuff` | 4 | **M2x6** screw into M2 tapped PETG bosses | Blind bosses leave 1.5 mm closed floor against forearm |
+| `U2D2 Power Hub` on `cuff` | 4 | **M3x6** screw into M3 heat-set inserts (4.0 mm) | Blind bosses leave 2.0 mm closed floor against forearm |
+| VIVE Tracker on `rack_cover` | 1 | **1/4-20 x 1/2 in** button-head screw (from below) | Threads into tracker base with locating pin engaged |
+| Shoulder, elbow, coupler, thumb IP pivots | 14 | **3 mm stainless dowel**: 10 mm (3x shoulder), 9 mm (3x elbow), 6 mm (6x finger coupler, 2x thumb IP) | Press-fit in carriage shoulder; running fit elsewhere, retained with thin CA on one plate only |
+
 Press M3 inserts into the four cover posts and the four power-hub bosses on `cuff`, and M2 inserts into the two legs of `a_clamp`. A cover post leaves 0.7 mm of plastic round its insert (an open decision, see the README): press each one slowly and square, and a post that splits means a new cover. Attach the deck's 3 mm foam pad to its underside with removable hook-and-loop strips rather than permanent glue so it comes off cleanly when `arm_adapter` bolts flush under the deck for execution mode. Line the caps and saddles with foam split to 1 mm, the ring finger's cap with foam split to 1.5 mm: the caps are made for the index and middle fingers, whose middle phalanx is 0.5 mm larger in radius than the ring finger's in both hand models.
 
 ## 2. Servos
 
 1. Give each servo its id (`docs/wiring.md`, servo bus), with the OpenRB-150 as the USB bridge before the glove's sketch is flashed. Mark it on the case.
 2. With DYNAMIXEL Wizard, turn every servo to 2048 counts (mid travel), then switch torque off. From here a horn is turned by hand only to line up its holes with the part that goes on it, and never more than 45 deg either way: a horn's four holes repeat every 90 deg, so one position always lies within 45 deg, and the controller refuses a home further than 50 deg from mid travel (`docs/calibration.md` section 1).
-3. Seat the three abduction servos (ids 1, 4, 7) in their pockets over the knuckles, horn up, short end forward. Seat the swing servo (id 10) between its rails on the radial edge, horn outward. Screw `a_clamp` down over them with two M2 screws from below.
+3. Seat the three abduction servos (ids 1, 4, 7) in their pockets over the knuckles, horn up, short end forward. Seat the swing servo (id 10) between its rails on the radial edge, horn outward. Screw `a_clamp` down over them with two **M2x6** screws from below into `deck`'s underside counterbores.
 4. Leave the six rack servos (front row ids 2, 5, 8; back row 3, 6, 9) out of their pockets until their cranks are on (step 4): in each row the horns face each other, the cranks 13 mm or less apart, and no screwdriver reaches a crank's screws once its neighbour is in.
 
 ## 3. Finger arms (three)
@@ -47,7 +80,7 @@ Make six pushrods from M2 threaded rod with a ball link on each end. Lengths are
 
 Fit each crank on the bench, one rack servo at a time, before the servo goes into its pocket. With the servo at mid travel (step 2.2) and torque off, put a ball stud in the tip of its crank (`crank_b` front row, `crank_c` back row), pointing away from the servo body, and screw the crank to the horn with the horn's M2x6 screws, one M2 flat washer (0.3 mm) under each head: the crank is 3 mm thick and the horn 3 mm, so a bare screw would end on the case. Turn the horn by hand only to the nearest position where its holes line up with the crank leaning as it does at home: upright is along the servo's long side towards its shaft end; the front-row cranks lean 14.5 deg (middle 20.8 deg) back from upright and the back-row cranks 15.3 deg (middle 7.4 deg) forward. Snap the rod's crank end onto the ball. Then stand the servo in its pocket, shaft end up, horn facing as the pocket allows, and snap the rod's other end onto its arm's ball. A crank put on a hole position out is 90 deg out, and the software home refuses it (`docs/calibration.md` section 1): take that servo out again to move it.
 
-Fit `rack_cover` over the rack with four M3 screws from below through the deck; its pads hold the six servos down.
+Fit `rack_cover` over the rack with four **M3x6** screws from below through `deck`'s underside counterbores (worn mode; do not use M3x8, which bottoms in the 5.0 mm post hole); its pads hold the six servos down. Execution mode swaps these for **M3x10** screws under `arm_adapter`.
 
 ## 5. Home
 

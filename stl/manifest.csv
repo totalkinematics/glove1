@@ -1,6 +1,6 @@
 part,file,qty,material,use,bbox_x,bbox_y,bbox_z,volume_mm3,mass_g
-deck,deck.stl,1,PETG,both,138.50,8.00,92.75,46486,59.0
-a_clamp,a_clamp.stl,1,PETG,both,101.50,29.00,9.50,6449,8.2
+deck,deck.stl,1,PETG,both,138.50,8.00,94.25,46962,59.6
+a_clamp,a_clamp.stl,1,PETG,both,101.50,29.00,9.50,6433,8.2
 rack_cover,rack_cover.stl,1,PETG,both,135.00,68.50,50.00,43523,55.3
 carriage,carriage.stl,3,PETG,both,19.00,15.00,36.50,1163,1.5
 link1,link1.stl,3,PETG,both,2.50,17.74,82.25,1547,2.0
@@ -14,7 +14,7 @@ thumb_carriage,thumb_carriage.stl,1,PETG,both,44.75,10.00,43.00,7472,9.5
 thumb_link1,thumb_link1.stl,1,PETG,both,10.00,33.00,87.00,5709,7.3
 thumb_link2,thumb_link2.stl,1,PETG,both,2.50,18.00,70.00,1565,2.0
 cuff,cuff.stl,1,PETG,worn,86.00,7.00,100.00,25818,32.8
-arm_adapter,arm_adapter.stl,1,PETG,execution,132.00,63.00,80.00,54922,69.8
+arm_adapter,arm_adapter.stl,1,PETG,execution,132.00,63.00,81.50,55615,70.6
 standin_hand_M,standin_hand_M.stl,1,TPU,execution,132.92,22.00,189.00,207927,251.6
 saddle_M,saddle_M.stl,3,PETG,both,16.00,18.11,34.50,939,1.2
 thumb_saddle_M,thumb_saddle_M.stl,1,PETG,both,27.00,12.34,65.32,3811,4.8

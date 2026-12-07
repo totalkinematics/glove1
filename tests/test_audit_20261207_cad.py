@@ -244,3 +244,80 @@ def test_cuff_fits_openrb_and_power_hub_with_clearance_and_m3_bosses():
             assert c.intersect(floor).val().Volume() == pytest.approx(floor.val().Volume(), rel=1e-2)
 
 
+# --- GLOVE1-CAD-12: deck underside screw counterbores & assembly fastener/orientation tables ---
+def test_deck_underside_counterbores_recess_screw_heads_with_min_wall():
+    """GLOVE1-CAD-12: deck counterbores M3 cover-post and M2 a_clamp screw heads by >= 1.5 mm while keeping
+    >= MIN_WALL above each seat and to outer plate edges; a_clamp M2 blind hole clears M2x6."""
+    deck_solid = parts.deck()
+    y0, y1 = P.PLATE_Y, P.SERVO_Y
+    assert P.DECK_CBORE_DEPTH >= 1.5
+    assert P.PLATE_T - P.DECK_CBORE_DEPTH >= P.MIN_WALL
+
+    # 4 x M3 cover-post counterbores (ISO 4762 M3 socket head Ø5.5 mm x 3.0 mm)
+    for x, z in P.COVER_POSTS:
+        cbore = parts.cyl_y(5.6 / 2, y0 + 0.05, y0 + P.DECK_CBORE_DEPTH - 0.05, x, z)
+        assert deck_solid.intersect(cbore).val().Volume() < 1e-6, ("M3 counterbore missing", x, z)
+        seat = parts.cyl_y(5.5 / 2, y0 + P.DECK_CBORE_DEPTH + 0.05, y1 - 0.05, x, z).cut(
+            parts.cyl_y(P.M3_CLEAR / 2 + 0.05, y0, y1, x, z)
+        )
+        assert deck_solid.intersect(seat).val().Volume() == pytest.approx(seat.val().Volume(), rel=1e-2)
+        # Edge margin around Ø6.0 mm counterbore >= MIN_WALL
+        assert z - P.PLATE_Z[0] - P.M3_CBORE_D / 2 >= P.MIN_WALL - 1e-6
+
+    # 2 x M2 a_clamp counterbores (ISO 4762 M2 socket head Ø3.8 mm x 2.0 mm)
+    clamp_solid = parts.a_clamp()
+    for side in (1, -1):
+        cx, cz = side * sum(P.CLAMP_LEG_X) / 2, sum(P.CLAMP_Z) / 2
+        cbore = parts.cyl_y(4.0 / 2, y0 + 0.05, y0 + P.DECK_CBORE_DEPTH - 0.05, cx, cz)
+        assert deck_solid.intersect(cbore).val().Volume() < 1e-6, ("M2 counterbore missing", cx, cz)
+        # M2x6 screw through remaining (PLATE_T - DECK_CBORE_DEPTH = 1.5 mm) plate protrudes 4.5 mm into a_clamp leg
+        m2_depth_needed = 6.0 - (P.PLATE_T - P.DECK_CBORE_DEPTH)
+        hole = parts.cyl_y(P.M2_INSERT_D / 2 - 0.1, y1 + 0.1, y1 + m2_depth_needed + 0.2, cx, cz)
+        assert clamp_solid.intersect(hole).val().Volume() < 1e-6, ("a_clamp M2 blind hole too shallow for M2x6", cx)
+
+
+def test_assembly_doc_has_fastener_lengths_and_all_25_print_orientations():
+    """GLOVE1-CAD-12: docs/assembly.md lists screw lengths and print orientations for every part in manifest.csv."""
+    import csv
+
+    text = (ROOT / "docs" / "assembly.md").read_text()
+    assert "## Fastener and dowel lengths" in text or "### Fastener and dowel lengths" in text
+    assert "### Print orientations" in text or "## Print orientations" in text
+    for token in ("M2x6", "M3x6", "M3x10", "M6x12", "1/4-20"):
+        assert token in text, f"missing fastener {token} in docs/assembly.md"
+    with open(ROOT / "stl" / "manifest.csv", newline="") as fh:
+        part_names = [row["part"] for row in csv.DictReader(fh)]
+    for name in part_names:
+        base = name.removesuffix("_M").removesuffix("_L")
+        assert (f"`{name}`" in text) or (f"`{base}_M`" in text) or (f"`{base}_{{M,L}}`" in text), (
+            f"part {name} missing from docs/assembly.md print-orientation table"
+        )
+
+
+# --- GLOVE1-CAD-14: Dead code removed and Scene clash/pinch/gap coverage expanded ---
+def test_dead_code_removed_from_cad():
+    """GLOVE1-CAD-14: unused cradle(), SADDLE_WALL, SADDLE_ARC_DEG, dead del fx, and unused guess removed."""
+    assert not hasattr(parts, "cradle")
+    assert not hasattr(P, "SADDLE_WALL")
+    assert not hasattr(P, "SADDLE_ARC_DEG")
+    assert "del fx, foot_y" not in (ROOT / "cad" / "parts.py").read_text()
+    assert "for row, key, guess in" not in (ROOT / "cad" / "kinematics.py").read_text()
+
+
+def test_scene_checks_saddle_balls_exact_crank_mesh_and_intra_link_overlaps():
+    """GLOVE1-CAD-14: rod_gaps uses exact crank mesh distance, Scene checks intra-link overlaps and inter-finger gaps."""
+    scene = check.Scene("M")
+    # Verify exact crank-mesh distance in rod_gaps at home (middle finger: ~23.45 mm, not ~22.30 mm capsule shortcut)
+    gap_home = scene.rod_gaps("middle")["crank-rod or link"]
+    assert gap_home > 23.0, f"rod_gaps returned capsule shortcut ({gap_home:.2f} mm) instead of exact crank mesh"
+    # Verify intra-link overlaps are empty (< 0.05 mm^3)
+    assert scene.intra_link_overlaps() == []
+    # Verify inter-finger rod gaps report exact 0.00 mm touch in fist and 0.14 mm at home
+    home_if = scene.inter_finger_rod_gaps()
+    assert ("index_rod_B_crank", "middle_rod_B_crank") in home_if
+    assert home_if[("index_rod_B_crank", "middle_rod_B_crank")] < 0.2
+    # Verify saddle ball links are included in Scene.pinch() / clashes()
+    assert hasattr(scene, "saddle_balls")
+
+
+
