@@ -121,3 +121,126 @@ def test_assembly_doc_resolves_execution_foam_and_m3x10_screw_stack():
     assert "Remove the deck's 3 mm foam pad" in text
     assert "M3x10" in text
 
+
+# --- GLOVE1-CAD-8: Thumb servo cable-tie retention, axial clearance, and tie-slot walls ---
+def test_bom_cable_ties_cover_thumb_servo_wrap_perimeters():
+    """GLOVE1-CAD-8: BOM cable ties must exceed the largest thumb-servo wrap perimeter by >= 25 mm."""
+    import re
+    from bom import total as T
+
+    tie_line = next(line for line in T.load() if re.search(r"cable ties", line.part, re.I))
+    m = re.search(r"(\d+)\s*mm", tie_line.part.split("x")[-1])
+    assert m, tie_line.part
+    tie_len_mm = int(m.group(1))
+    # Rectangular wrap perimeters: thumb_carriage + shoulder (~106.2), thumb_link1 + elbow (~109.0), thumb_saddle + IP (~97.0)
+    max_perimeter_mm = 110.0
+    assert tie_len_mm >= max_perimeter_mm + 25.0, (tie_len_mm, max_perimeter_mm)
+
+
+def test_thumb_link1_clears_thumb_link2_and_has_cable_tie_lugs():
+    """GLOVE1-CAD-8: thumb_link1 must leave >= 0.4 mm axial gap to thumb_link2 and have tie-lug slots on +X."""
+    link1_x_min = P.THUMB_LINK1_X - P.PLATE_LINK_T / 2
+    link2_x_max = P.PLATE_LINK_T / 2
+    assert link1_x_min - link2_x_max >= 0.4, f"thumb_link1/link2 axial gap {link1_x_min - link2_x_max:.2f} mm < 0.4"
+
+    # Verify thumb_link1 has tie lugs extending past the servo frame wall with open Z-through slots on +X
+    solid = parts.thumb_link1()
+    bb = solid.val().BoundingBox()
+    assert bb.ylen > P.XL330.w + 5.0 + 4.0, f"thumb_link1 missing outer tie lugs (ylen={bb.ylen:.2f})"
+    bx0 = P.THUMB_T3_FACE_X + P.XL330.horn_t
+    z0 = P.THUMB_LINK1 - (P.XL330.h - P.XL330.shaft_from_end)
+    z1 = P.THUMB_LINK1 + P.XL330.shaft_from_end
+    for sy in (1, -1):
+        for zc in (z0 + 5.0, z1 - 5.0):
+            y_lo, y_hi = sorted((sy * (P.XL330.w / 2 + 2.6), sy * (P.XL330.w / 2 + 4.9)))
+            slot_probe = parts.box(bx0 + 3.1, bx0 + 5.9, y_lo, y_hi, zc - 2.4, zc + 2.4)
+            assert solid.intersect(slot_probe).val().Volume() < 1e-6, (sy, zc)
+            # Outer wall beyond slot (>= MIN_WALL = 1.2 mm) must be solid
+            wall_lo, wall_hi = sorted((sy * (P.XL330.w / 2 + 5.0), sy * (P.XL330.w / 2 + 5.0 + P.MIN_WALL)))
+            wall_probe = parts.box(bx0 + 3.1, bx0 + 5.9, wall_lo, wall_hi, zc - 2.4, zc + 2.4)
+            assert solid.intersect(wall_probe).val().Volume() == pytest.approx(wall_probe.val().Volume(), rel=1e-2)
+
+
+def test_thumb_carriage_riser_stop_lip_and_tie_slot_walls():
+    """GLOVE1-CAD-8: thumb_carriage riser meets servo bottom (no 0.5 mm gap), has a -Z lip, and tie wall >= MIN_WALL."""
+    S = P.XL330
+    solid = parts.thumb_carriage()
+    sy, sz = P.THUMB_SHOULDER[1], P.THUMB_SHOULDER[0]
+    x0, x1 = P.THUMB_T2_FACE_X + S.horn_t, P.THUMB_T2_FACE_X + S.horn_t + S.d
+    z0, z1 = sz - (S.h - S.shaft_from_end), sz + S.shaft_from_end
+    servo_y0 = sy - S.w / 2
+    # Riser reaches right up to servo_y0 (y = 4.0) with no 0.5 mm floating gap
+    riser_top = parts.box(x0 + 2, x1 - 2, servo_y0 - 0.5, servo_y0, z0 + 6, z1 - 6)
+    assert solid.intersect(riser_top).val().Volume() == pytest.approx(riser_top.val().Volume(), rel=1e-2)
+    # -Z stop lip exists above servo_y0
+    neg_z_lip = parts.box(x0 + 2, x1 - 2, servo_y0, servo_y0 + 2.0, z0 - 2.4, z0 - 0.4)
+    assert solid.intersect(neg_z_lip).val().Volume() == pytest.approx(neg_z_lip.val().Volume(), rel=1e-2)
+    # Wall between tie slots and riser (x0 - MIN_WALL .. x0) is solid PETG
+    for z in (z0 + 13, z1 - 8):
+        wall_probe = parts.box(x0 - P.MIN_WALL, x0, 0.2, P.THUMB_BED_T - 0.2, z - 2.0, z + 2.0)
+        assert solid.intersect(wall_probe).val().Volume() == pytest.approx(wall_probe.val().Volume(), rel=1e-2)
+
+
+@pytest.mark.parametrize("size", P.SIZES)
+def test_thumb_saddle_and_ip_link_slot_walls_meet_min_wall(size):
+    """GLOVE1-CAD-8: thumb_saddle tie-slot walls and thumb_ip_link strap-slot walls must be >= MIN_WALL (1.2 mm)."""
+    S = P.XL330
+    r = P.HANDS[size].radii["thumb"][0]
+    g = parts.thumb_ip(size)
+    bed_y = g["y"] - S.w / 2
+    bx0, bx1 = r - S.d, r
+    body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)
+    ts = parts.thumb_saddle(size)
+    for z in (body[0] + 5, body[1] - 6):
+        # Solid >= MIN_WALL strip on the outer -X edge of the bed
+        w_neg = parts.box(bx0 - 1.0, bx0 - 1.0 + P.MIN_WALL, bed_y - P.THUMB_BED_GAP + 0.1, bed_y - 0.1, z - 2.0, z + 2.0)
+        assert ts.intersect(w_neg).val().Volume() == pytest.approx(w_neg.val().Volume(), rel=1e-2), (size, z, "-X")
+        # Solid >= MIN_WALL strip on the outer +X edge of the bed (flush at bx1 = r)
+        w_pos = parts.box(bx1 - P.MIN_WALL, bx1, bed_y - P.THUMB_BED_GAP + 0.1, bed_y - 0.1, z - 2.0, z + 2.0)
+        assert ts.intersect(w_pos).val().Volume() == pytest.approx(w_pos.val().Volume(), rel=1e-2), (size, z, "+X")
+
+    rd = P.HANDS[size].radii["thumb"][2]
+    tz0, tz1 = P.THUMB_TIP_TAB_Z
+    top = rd + P.SADDLE_PAD
+    tip = parts.thumb_ip_link(size)
+    # Outer +X wall of strap tab >= MIN_WALL
+    w_x = parts.box(rd - P.MIN_WALL, rd, top + 0.1, top + 2.4, tz0 + 1.5, tz1 - 1.5)
+    assert tip.intersect(w_x).val().Volume() == pytest.approx(w_x.val().Volume(), rel=1e-2), (size, "tip +X")
+    # Both Z end walls of strap tab >= MIN_WALL
+    for z_lo, z_hi in ((tz0 - 0.5, tz0 - 0.5 + P.MIN_WALL), (tz1 + 0.5 - P.MIN_WALL, tz1 + 0.5)):
+        w_z = parts.box(rd - 3.6, rd - 1.4, top + 0.1, top + 2.4, z_lo, z_hi)
+        assert tip.intersect(w_z).val().Volume() == pytest.approx(w_z.val().Volume(), rel=1e-2), (size, z_lo)
+
+
+# --- GLOVE1-CAD-9: cuff fits OpenRB-150 (66x25) + U2D2 Power Hub (57x48) with clearance and M3 bosses ---
+def test_cuff_fits_openrb_and_power_hub_with_clearance_and_m3_bosses():
+    """GLOVE1-CAD-9: cuff must fit OpenRB-150 (66x25 mm) and U2D2 Power Hub (57x48 mm) without overlap/overhang,
+    and provide M3 insert bosses on the Power Hub side."""
+    lx, lz, t = P.CUFF_SIZE
+    openrb_w, openrb_h = P.OPENRB_SIZE  # (66.0, 25.0)
+    phb_w, phb_h = P.PHB_SIZE  # (57.0, 48.0)
+    assert lz >= openrb_h + phb_h + 15.0
+    # Check envelopes inside cuff plate and non-overlapping along Z (with >= 5 mm clearance)
+    oz0, oz1 = P.CUFF_OPENRB_Z - openrb_h / 2, P.CUFF_OPENRB_Z + openrb_h / 2
+    pz0, pz1 = P.CUFF_PHB_Z - phb_h / 2, P.CUFF_PHB_Z + phb_h / 2
+    assert oz0 >= -lz / 2 + 2.0 and pz1 <= lz / 2 - 2.0
+    assert pz0 - oz1 >= 5.0, f"OpenRB/PHB Z clearance {pz0 - oz1:.1f} mm < 5.0"
+    # Even if PHB is rotated 90 deg (48 x 57), it still fits without overlapping OpenRB or overhanging
+    assert P.CUFF_PHB_Z - phb_w / 2 >= oz1 + 2.0
+    assert P.CUFF_PHB_Z + phb_w / 2 <= lz / 2 - 2.0
+    # Strap slots at x = +-(lx/2 - 5) stay clear of both board widths
+    slot_inner_x = lx / 2 - 5.0 - P.STRAP_SLOT[1] / 2
+    assert openrb_w / 2 <= slot_inner_x - 2.0 and phb_w / 2 <= slot_inner_x - 2.0
+
+    # Verify M3 insert bores exist at PHB bosses and have >= MIN_WALL around M3_INSERT_OD
+    c = parts.cuff()
+    for sx in (1, -1):
+        for sz in (1, -1):
+            x, z = sx * P.PHB_HOLES[0] / 2, P.CUFF_PHB_Z + sz * P.PHB_HOLES[1] / 2
+            bore = parts.cyl_y((P.M3_INSERT_D - 0.1) / 2, t + 4.0 - P.M3_INSERT_DEPTH + 0.2, t + 3.9, x, z)
+            assert c.intersect(bore).val().Volume() < 1e-6, ("PHB M3 insert bore missing", x, z)
+            # Closed floor under forearm (y in [0, 1.5])
+            floor = parts.cyl_y(2.0, 0.1, 1.5, x, z)
+            assert c.intersect(floor).val().Volume() == pytest.approx(floor.val().Volume(), rel=1e-2)
+
+

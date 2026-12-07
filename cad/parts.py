@@ -266,11 +266,13 @@ def thumb_carriage() -> cq.Workplane:
     z0, z1 = sz - (S.h - S.shaft_from_end), sz + S.shaft_from_end
     t = P.THUMB_BED_T
     out = box(-S.horn_d / 2 - 1, x1 + 2.5, 0, t, -S.horn_d / 2 - 1, z1 + 2.5)
-    rim_y = sy - S.w / 2 - 0.5
-    out = out.union(box(x0 - 0.3, x1 + 2.5, t, rim_y, z1 + 0.3, z1 + 2.5)).union(box(x1 + 0.3, x1 + 2.5, t, rim_y + 6, z0, z1 + 2.5))
-    out = out.union(box(x0, x1, t, rim_y, z0 + 4, z1 - 4))  # riser under the body
-    for z in (z0 + 13, z1 - 8):  # cable-tie slots either side of the body, the front one clear of the horn screws
-        out = out.cut(box(x0 - 3.2, x0 - 0.6, -1, t + 1, z - 2.5, z + 2.5))
+    servo_y0 = sy - S.w / 2
+    out = out.union(box(x0 - 0.3, x1 + 2.5, t, servo_y0 + 4.0, z1 + 0.3, z1 + 2.5))  # +Z stop lip
+    out = out.union(box(x0 - 0.3, x1 + 2.5, t, servo_y0 + 4.0, z0 - 2.5, z0 - 0.3))  # -Z stop lip
+    out = out.union(box(x1 + 0.3, x1 + 2.5, t, servo_y0 + 6.0, z0 - 2.5, z1 + 2.5))  # rear wall
+    out = out.union(box(x0, x1, t, servo_y0, z0 + 4, z1 - 4))  # riser flush under the servo body
+    for z in (z0 + 13, z1 - 8):  # cable-tie slots >= MIN_WALL from riser, clear of horn screws
+        out = out.cut(box(x0 - 3.9, x0 - 1.3, -1, t + 1, z - 2.5, z + 2.5))
     out = out.cut(cyl_y(P.M2_CLEAR / 2 + 0.6, -1, t + 1))
     for k in range(4):
         z, x = polar(S.horn_pcd / 2, 45 + 90 * k)
@@ -286,8 +288,16 @@ def thumb_link1() -> cq.Workplane:
     out = bar((0, 0), (0, z0), 9.0, x0, r0=S.horn_d / 2 + 1, r1=4.5)
     out = out.union(box(x0, x0 + T, -S.w / 2 - 2.5, S.w / 2 + 2.5, z0 - 2.5, z1 + 2.5))
     bx0 = P.THUMB_T3_FACE_X + S.horn_t  # elbow servo body starts here
-    wall = box(x0 + T, bx0 + 7, -S.w / 2 - 2.5, S.w / 2 + 2.5, z0 - 2.5, z1 + 2.5)
-    out = out.union(wall.cut(box(x0, bx0 + 8, -S.w / 2 - 0.3, S.w / 2 + 0.3, z0 - 0.3, z1 + 0.3)))
+    wall = box(x0 + T, bx0 + 7.5, -S.w / 2 - 2.5, S.w / 2 + 2.5, z0 - 2.5, z1 + 2.5)
+    out = out.union(wall.cut(box(x0, bx0 + 8.5, -S.w / 2 - 0.3, S.w / 2 + 0.3, z0 - 0.3, z1 + 0.3)))
+    # Outer cable-tie lugs on +Y/-Y walls: ties route strictly at x >= bx0 + 3.0, clear of thumb_link2 (x <= 1.25).
+    for sy in (1, -1):
+        y_in, y_out = sorted((sy * (S.w / 2 + 2.5), sy * (S.w / 2 + 2.5 + 4.0)))
+        slot_y0, slot_y1 = sorted((sy * (S.w / 2 + 2.5), sy * (S.w / 2 + 2.5 + 2.5)))
+        for zc in (z0 + 5.0, z1 - 5.0):
+            lug = box(x0, bx0 + 7.5, y_in, y_out, zc - 2.5, zc + 2.5)
+            slot = box(bx0 + 3.0, bx0 + 6.0, slot_y0, slot_y1, zc - 3.5, zc + 3.5)
+            out = out.union(lug).cut(slot)
     out = out.cut(cyl_x(S.horn_d / 2 + 0.7, -5, 10, 0, a))  # the elbow horn passes through the plate
     return horn_holes_x(out)
 
@@ -333,12 +343,12 @@ def thumb_saddle(size: str) -> cq.Workplane:
     body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)  # long end towards the thumb tip
     bed_y = g["y"] - S.w / 2
     bx0, bx1 = r - S.d, r
-    bed = box(bx0, bx1, bed_y - P.THUMB_BED_GAP, bed_y, z0, body[1])
-    post = box(-6, 6, top - 2.0, bed_y - P.THUMB_BED_GAP + 0.1, z0, z1)
+    bed = box(bx0 - 1.0, bx1, bed_y - P.THUMB_BED_GAP, bed_y, z0, body[1])
+    post = box(-6, 5.0, top - 2.0, bed_y - P.THUMB_BED_GAP + 0.1, z0, z1)
     out = out.union(bed).union(post)
-    for z in (body[0] + 5, body[1] - 6):  # cable-tie slots
+    for z in (body[0] + 5, body[1] - 6):  # cable-tie slots with >= MIN_WALL outer walls on both sides
         out = out.cut(box(bx0 + 0.4, bx0 + 3.0, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, z - 2.5, z + 2.5))
-        out = out.cut(box(bx1 - 3.0, bx1 - 0.4, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, z - 2.5, z + 2.5))
+        out = out.cut(box(bx1 - 3.9, bx1 - 1.3, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, z - 2.5, z + 2.5))
     return out.cut(cyl_z(r + P.SADDLE_PAD, -20.0, body[1] + 5.0))
 
 
@@ -357,20 +367,25 @@ def thumb_ip_link(size: str) -> cq.Workplane:
     top = rd + P.SADDLE_PAD
     k = polar(P.THUMB_IP_CRANK, g["crank0"])
     out = pin(bar(k, (top + 1.25, (tz0 + tz1) / 2), 7.0, x0, r0=3.5, r1=3.5), *k)
-    tab = box(x0, rd, top, top + 2.5, tz0, tz1).cut(box(rd - 3.5, rd - 1.0, top - 1, top + 4, tz0 + 1, tz1 - 1))
+    tab = box(x0, rd, top, top + 2.5, tz0 - 0.5, tz1 + 0.5).cut(
+        box(rd - 3.8, rd - 1.3, top - 1, top + 4, tz0 + 1, tz1 - 1)
+    )
     return out.union(tab)
 
 
 # --- Accessories -----------------------------------------------------------------------------
 def cuff() -> cq.Workplane:
-    """Forearm tray for the controller and the power hub. Frame: its own; +Y up."""
+    """Forearm tray for the controller (M2 bosses) and the power hub (M3 insert bosses). Frame: its own; +Y up."""
     lx, lz, t = P.CUFF_SIZE
     out = box(-lx / 2, lx / 2, 0, t, -lz / 2, lz / 2).edges("|Y").fillet(4.0)
-    for (bx, bz), (hx, hz) in (((0, -16), P.OPENRB_HOLES), ((0, 15), P.PHB_HOLES)):
-        for sx in (1, -1):
-            for sz in (1, -1):
-                x, z = bx + sx * hx / 2, bz + sz * hz / 2
-                out = out.union(cyl_y(3.0, t, t + 4, x, z)).cut(cyl_y(P.M2_TAP / 2, t - 1, t + 5, x, z))
+    for sx in (1, -1):
+        for sz in (1, -1):
+            x, z = sx * P.OPENRB_HOLES[0] / 2, P.CUFF_OPENRB_Z + sz * P.OPENRB_HOLES[1] / 2
+            out = out.union(cyl_y(3.0, t, t + 4.0, x, z)).cut(cyl_y(P.M2_TAP / 2, 1.5, t + 5.0, x, z))
+            x, z = sx * P.PHB_HOLES[0] / 2, P.CUFF_PHB_Z + sz * P.PHB_HOLES[1] / 2
+            out = out.union(cyl_y(3.8, t, t + 4.0, x, z)).cut(
+                cyl_y(P.M3_INSERT_D / 2, t + 4.0 - P.M3_INSERT_DEPTH, t + 5.0, x, z)
+            )
     slot_l, slot_w = P.STRAP_SLOT
     for sx in (1, -1):
         for z in (-lz / 2 + 14, lz / 2 - 14):

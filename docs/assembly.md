@@ -13,13 +13,13 @@ These dimensions in `cad/parameters.py` are nominal: the XL330 drawing could not
 | `XL330.horn_d`, `horn_t` | 16 mm, 3 mm | horn diameter; how far it stands above the case, which is as deep as a horn screw may reach below the part |
 | `XL330.horn_pcd` | 11 mm | pitch circle of the horn's four screw holes |
 | `BALL_LINK_D` | 7 mm | ball-link body diameter |
-| `OPENRB_HOLES`, `PHB_HOLES` | 60 x 19.5 mm, 42 x 30 mm | mounting-hole spacing and diameter of the controller and the hub (the hub comes with plastic supporters and rivets, not screws; step 7.2 uses M2 screws) |
+| `OPENRB_HOLES`, `PHB_HOLES` | 60 x 19.5 mm, 42 x 30 mm | mounting-hole spacing and diameter of the controller (66 x 25 mm, M2) and the hub (57 x 48 mm, M3; the hub ships with M3 plastic supporters and rivets, while `cuff` provides M3 heat-set insert bosses for M3x6 screws) |
 
 ## 1. Print
 
 PETG, 0.4 mm nozzle, 0.2 mm layers, four perimeters. Flat plates (links, idlers, couplers, cranks) lie on the bed. Print `rack_cover` upside down, posts up, on supports from the bed: its camera tab stands 16 mm and its tracker boss 3.5 mm above the roof, so the roof's top face is printed over them. Print the finger caps and thumb saddles with the finger axis vertical. `standin_hand_M` is TPU 95A, back of the hand on the bed, and is needed only for execution mode. A medium hand needs the `_M` parts, a large hand the `_L` parts; everything else is common.
 
-Press M3 inserts into the four cover posts and M2 inserts into the two legs of `a_clamp`. A cover post leaves 0.7 mm of plastic round its insert (an open decision, see the README): press each one slowly and square, and a post that splits means a new cover. Attach the deck's 3 mm foam pad to its underside with removable hook-and-loop strips rather than permanent glue so it comes off cleanly when `arm_adapter` bolts flush under the deck for execution mode. Line the caps and saddles with foam split to 1 mm, the ring finger's cap with foam split to 1.5 mm: the caps are made for the index and middle fingers, whose middle phalanx is 0.5 mm larger in radius than the ring finger's in both hand models.
+Press M3 inserts into the four cover posts and the four power-hub bosses on `cuff`, and M2 inserts into the two legs of `a_clamp`. A cover post leaves 0.7 mm of plastic round its insert (an open decision, see the README): press each one slowly and square, and a post that splits means a new cover. Attach the deck's 3 mm foam pad to its underside with removable hook-and-loop strips rather than permanent glue so it comes off cleanly when `arm_adapter` bolts flush under the deck for execution mode. Line the caps and saddles with foam split to 1 mm, the ring finger's cap with foam split to 1.5 mm: the caps are made for the index and middle fingers, whose middle phalanx is 0.5 mm larger in radius than the ring finger's in both hand models.
 
 ## 2. Servos
 
@@ -66,13 +66,13 @@ The elbows then stand 32 to 40 mm above the plate and 82 to 86 mm ahead of its e
 Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/calibration.md` section 1), at the nearest hole position (step 2.2).
 
 1. Screw `thumb_carriage` to the swing servo's horn, one washer under each head as in step 4: its bed is 3 mm thick. Lay the shoulder servo (id 11) on its bed, horn towards the arm, and tie it down with two cable ties through the slots.
-2. Screw `thumb_link1` to the shoulder horn, with two M2 flat washers under each screw head as in step 3.4 (it is 2.5 mm thick there too). Seat the elbow servo (id 12) in the frame at its far end, horn through the plate, and tie it. Screw `thumb_link2` to the elbow horn, washers as for `thumb_link1`, with a 12 mm M2 stud and a ball link at its tip, held and pulled as in step 3.3.
+2. Screw `thumb_link1` to the shoulder horn, with two M2 flat washers under each screw head as in step 3.4 (it is 2.5 mm thick there too). Seat the elbow servo (id 12) in the frame at its far end, horn through the plate, and tie it with two 150 mm cable ties threaded through the outer side lugs and wrapped around the servo's rear face and frame ends (keeping both ties strictly on the servo side of `thumb_link1`, clear of `thumb_link2`). Screw `thumb_link2` to the elbow horn, washers as for `thumb_link1`, with a 12 mm M2 stud and a ball link at its tip, held and pulled as in step 3.3.
 3. On the thumb saddle: tie the IP servo (id 13) to the bed, long end towards the thumb tip, horn on the back of the thumb. Screw `crank_ip` to its horn, one washer as in step 4. Pin `thumb_ip_coupler` to the crank and to `thumb_ip_link` with 6 mm dowels, retaining each dowel with a drop of cyanoacrylate on one plate only (as in step 3.2). Screw a ball stud into the saddle's fin.
 
 ## 7. Wear
 
 1. Thread a 20 mm strap through each pair of deck slots (wrist, palm) and two through the cuff. Thread 10 mm one-wrap through each cap, the thumb saddle and the tip link.
-2. Mount the controller and the hub on the cuff's bosses with M2 screws. Wire as `docs/wiring.md`.
+2. Mount the OpenRB-150 controller on `cuff`'s four M2 bosses with M2x6 screws and the U2D2 Power Hub on `cuff`'s four M3 insert bosses with M3x6 screws. Wire as `docs/wiring.md`.
 3. Put the deck on the back of the hand with the abduction servos over the knuckles. Strap the wrist, then the palm (the strap comes up through the thumb web). Strap the cuff on the forearm.
 4. Strap each cap on the middle phalanx, 5 mm past the PIP crease, fin towards the knuckle. Snap each arm's ball link onto its cap. Do the same for the thumb saddle on the proximal phalanx and the tip link over the thumb tip.
 5. Bolt the tracker to the rack cover with a 1/4-20 screw from below and check that it sits flat on its boss. Do not bolt the camera to the tab: with its two threads at mid-height (assumed: its drawing was not read) it hangs 8.5 mm below the cover there, in the path of the index and middle fingers' back-row pushrods (an open decision, see the README).
