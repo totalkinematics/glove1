@@ -105,8 +105,14 @@ def main(argv: list[str] | None = None) -> int:
             if status.get("bus") != "ok":
                 print("the servo bus does not answer (hub switched off?): no joint angles to show")
             else:
-                hand = K.hand_angles(P.HANDS[args.size], glove.heartbeat().named())
-                print("operator joints, deg:", {name: round(v) for name, v in hand.items()})
+                servo = glove.heartbeat().named()
+                print("servo joints, deg:", {name: round(v, 1) for name, v in servo.items()})
+                try:
+                    hand = K.hand_angles(P.HANDS[args.size], servo)
+                except K.Unreachable as exc:
+                    print(f"operator joints: unreachable (bench / unclipped / check home): {exc}")
+                else:
+                    print("operator joints, deg:", {name: round(v) for name, v in hand.items()})
         elif args.command == "record":
             if not args.target:
                 ap.error("record needs an output file")

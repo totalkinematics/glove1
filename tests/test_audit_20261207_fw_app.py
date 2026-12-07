@@ -1909,6 +1909,48 @@ def test_neon_r6_2_sim_controller_enforces_link_timeout_before_refreshing_last_c
     assert not ok_n and reply_n == "ERR bad byte in line" and not ctrl_b.enabled and ctrl_b.reason == "link"
 
 
+# --- Council R6 fixes: CARBON-R6-1 (app.main info handles K.Unreachable on bench poses) ----------------
+def test_carbon_r6_1_info_handles_unreachable_bench_pose_without_crashing(capsys, monkeypatch):
+    """Following docs/calibration.md section 4 (hold index_pip=5000 on an empty glove, then Ctrl-C, then info),
+    app.main info must catch K.Unreachable, print status and all servo angles, and return 0."""
+    from cad import kinematics as K
+
+    clock = ManualClock(1_000_000_000)
+    sim = SimGlove(operator=None)
+    link = SimLink(sim, clock)
+    glove = GloveClient(link, clock)
+    glove.enable()
+    for _ in range(30):
+        glove.torque([5000.0 if n == "index_pip" else 0.0 for n in P.JOINT_NAMES])
+        clock.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+    clock.advance_ms(150)
+    link.poll()  # silent host -> link release
+
+    # Sanity check: the resulting empty-glove bench pose is genuinely K.Unreachable for both M and L.
+    for size in P.SIZES:
+        with pytest.raises(K.Unreachable):
+            K.hand_angles(P.HANDS[size], glove.heartbeat().named())
+
+    class _PersistentLink:
+        """Wraps SimLink without disconnecting on close() so we can inspect both sizes M and L."""
+
+        def request(self, line: str, timeout_s=None) -> str:
+            return link.request(line, timeout_s=timeout_s)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "SerialLink", lambda port: _PersistentLink())
+    for size in P.SIZES:
+        assert cli.main(["info", "--port", "bench", "--size", size]) == 0
+        out = capsys.readouterr().out
+        assert "'reason': 'link'" in out and "'bus': 'ok'" in out
+        assert "servo joints, deg:" in out and "'index_pip':" in out
+        assert "unreachable" in out.lower()
+
+
+
 
 
 
