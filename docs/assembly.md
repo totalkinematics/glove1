@@ -35,7 +35,7 @@ PETG, 0.4 mm nozzle, 0.2 mm layers, four perimeters. Flat plates (links, idlers,
 | `saddle_M`, `saddle_L`, `thumb_saddle_M`, `thumb_saddle_L` | PETG | Finger/thumb axis (`+Z`) vertical | Minimal under fin if needed | Clean circular bore and vertical strap/tie slots |
 | `thumb_ip_link_M`, `thumb_ip_link_L`, `thumb_ip_coupler_M`, `thumb_ip_coupler_L` | PETG | Flat (`-X` face) on bed | None | Continuous XY perimeters through pin boss and strap tab |
 | `cuff` | PETG | Underside (`-Y`) flat on bed, board bosses up | None | Smooth closed face against forearm |
-| `arm_adapter` | PETG | Side or tongue face down (`-Y` flat with supports under flange lower rim, or flange `-Z` face on bed with supports under tongue) | Yes | Print with flange `-Z` face on bed or angled so gussets tie tongue to flange without Z-delamination |
+| `arm_adapter` | PETG | On its side (`-X` or `+X` face) or flat (`-Y` tongue underside on bed with supports under the lower flange rim) | Yes | Continuous XY perimeters tie the tongue, gussets, and flange across the cantilever bending root without Z-delamination (do not print on the flange `-Z` face, which puts layer seams straight across the root) |
 | `standin_hand_M` | TPU 95A | Back of hand (`+Y` dorsal face) flat on bed | None | Flexure webs print flat along XY (execution-mode redesign pending: see `README.md`) |
 
 ### Fastener and dowel lengths

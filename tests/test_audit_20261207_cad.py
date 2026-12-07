@@ -576,17 +576,27 @@ def test_scene_checks_saddle_balls_exact_crank_mesh_and_intra_link_overlaps():
     "to 476 MPa (all 3 servos) von Mises at worn cap, link1 hits 101-165 MPa, and abduction horn takes 1.36 N.m roll",
 )
 def test_carriage_neck_and_link1_stay_below_petg_strength_at_worn_cap():
-    """GLOVE1-CAD-1: carriage bridge neck and link1 out-of-plane bending must stay below printed PETG strength (~40 MPa)."""
+    """GLOVE1-CAD-1 / NEON-4: measure real CAD solids parts.carriage() and parts.link1() cross-sections and
+    assert von Mises neck stress and link1 out-of-plane bending stay below printed PETG strength (~40 MPa)."""
     from tests.test_cad import force_matrix
+
+    # Slice the actual CAD solid parts.carriage() at the bridge neck plane z = (CARRIAGE_PLATE_Z[1] + MAST_DEEP_Z) / 2
+    z_neck_local = (P.CARRIAGE_PLATE_Z[1] + P.MAST_DEEP_Z) / 2
+    neck_slice = parts.carriage().intersect(parts.box(-20.0, 20.0, -20.0, 80.0, z_neck_local - 0.05, z_neck_local + 0.05))
+    nbb = neck_slice.val().BoundingBox()
+    a_s, b_s = max(nbb.xlen, nbb.ylen), min(nbb.xlen, nbb.ylen)
+    neck_y = (nbb.ymin + nbb.ymax) / 2
+
+    # Slice the actual CAD solid parts.link1() at mid-span z = LINK1 / 2
+    l1_slice = parts.link1().intersect(parts.box(-20.0, 20.0, -30.0, 30.0, P.LINK1 / 2 - 0.05, P.LINK1 / 2 + 0.05))
+    lbb = l1_slice.val().BoundingBox()
+    l1_t, l1_w = lbb.xlen, lbb.ylen
 
     hand = P.HANDS["L"]
     q = K.full({"middle_mcp": 90.0, "middle_pip": 100.0})
     m = force_matrix(hand, q, "middle")
     ball = K.hand_balls(hand, q)["middle"]
-    neck_y = (P.HORN_TOP_Y + P.SHOULDER_Y + P.MAST_TOP) / 2
-    neck_z = P.LANE_Z["middle"] + (P.CARRIAGE_PLATE_Z[1] + P.MAST_DEEP_Z) / 2
-    neck_p = np.array([P.LANE_X["middle"], neck_y, neck_z])
-    a_s, b_s = (P.SHOULDER_Y + P.MAST_TOP) - P.HORN_TOP_Y, P.PLATE_LINK_T
+    neck_p = np.array([P.LANE_X["middle"], neck_y, P.LANE_Z["middle"] + z_neck_local])
     ratio = a_s / b_s
     j_over_ab3 = 1 / 3 - 64 / (math.pi**5 * ratio) * sum(
         math.tanh((2 * n + 1) * math.pi * ratio / 2) / (2 * n + 1) ** 5 for n in range(20)
@@ -601,7 +611,7 @@ def test_carriage_neck_and_link1_stay_below_petg_strength_at_worn_cap():
     vm_neck = math.hypot(sigma_y, math.sqrt(3.0) * tau_z)
 
     # link1 out-of-plane bending at elbow force (L_eff = LINK1 - HUB_R = 67.5 mm)
-    sigma_link1 = abs(f_worn[0]) * (P.LINK1 - P.HUB_R) / (P.LINK_W * P.PLATE_LINK_T**2 / 6.0)
+    sigma_link1 = abs(f_worn[0]) * (P.LINK1 - P.HUB_R) / (l1_w * l1_t**2 / 6.0)
     assert vm_neck < 40.0 and sigma_link1 < 40.0, f"carriage VM={vm_neck:.1f} MPa, link1 bending={sigma_link1:.1f} MPa"
 
 
@@ -609,29 +619,33 @@ def test_carriage_neck_and_link1_stay_below_petg_strength_at_worn_cap():
     strict=True,
     raises=AssertionError,
     reason="owner's decision (Audit 2026-12-07, GLOVE1-CAD-4): rack X spacing puts index_B/middle_B and "
-    "middle_C/ring_C Ø7 mm ball links 7.000 mm apart (0.00 mm clearance in curl/fist) and ring_B 0.55 mm from middle_mcp",
+    "middle_C/ring_C Ø7 mm ball links 7.000 mm apart (0.00 mm clearance in curl/fist) and ring_B 0.50-0.55 mm from middle_mcp",
 )
 @pytest.mark.parametrize("size", P.SIZES)
 def test_inter_finger_ball_links_and_servos_keep_rod_clearance(size):
-    """GLOVE1-CAD-4: all inter-finger pushrods, ball links, and adjacent rack servos keep >= ROD_CLEARANCE (1.0 mm)."""
+    """GLOVE1-CAD-4 / NEON-4: all inter-finger pushrods, ball links, and adjacent rack servos keep >= ROD_CLEARANCE (1.0 mm)
+    across home, flex, spread, hyperextended, and antagonistic poses."""
     scene = check.Scene(size)
     flex = lambda mcp, pip: {f"{f}_{j}": v for f in P.FINGERS for j, v in (("mcp", mcp), ("pip", pip))}  # noqa: E731
+    poses = (
+        ("home", None),
+        ("half_fist", flex(45, 50)),
+        ("fist", flex(90, 100)),
+        ("spread", {"index_abd": 15, "ring_abd": -15}),
+        ("hyperextended", flex(-10, 0)),
+        ("ring_radial_hyper", {"ring_abd": 15.0, "ring_mcp": -10.0, "ring_pip": 50.0}),
+        ("antagonistic", {"index_mcp": 90, "index_pip": 100, "middle_mcp": -10, "middle_pip": 0, "ring_mcp": 90, "ring_pip": 100}),
+    )
     worst = (math.inf, None, None)
-    for name, q in (("home", None), ("half_fist", flex(45, 50)), ("fist", flex(90, 100))):
+    for name, q in poses:
         for pair, gap in scene.inter_finger_rod_gaps(q).items():
             if gap < worst[0]:
                 worst = (gap, name, pair)
     assert worst[0] >= P.ROD_CLEARANCE, f"worst inter-finger clearance {worst[0]:.2f} mm at {worst[1]}: {worst[2]}"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="owner's decision (Audit 2026-12-07, GLOVE1-CAD-5): 10/13 XL330 pockets lack rear-face cable-exit cutouts "
-    "(the 3 abduction servos sit flat on solid deck inside 5 mm rims at 0.25 mm clearance); measure XL330 connectors at step 0",
-)
-def test_all_servo_pockets_have_rear_cable_exit_clearance():
-    """GLOVE1-CAD-5: every XL330 servo pocket must leave clear cable exit behind the servo's rear face (-Z_servo)."""
+def _blocked_servo_rear_pockets() -> list[tuple[str, float]]:
+    """Probe the FULL rear face ([-S.w/2, S.w/2] x [-(S.h - S.shaft_from_end), S.shaft_from_end]) of all 13 servos."""
     S = P.XL330
     hosts = {
         "deck": parts.deck(),
@@ -645,8 +659,8 @@ def test_all_servo_pockets_have_rear_cable_exit_clearance():
             continue
         corners = np.array([
             [x, y, z, 1.0]
-            for x in (-5.0, 5.0)
-            for y in (-5.0, 5.0)
+            for x in (-S.w / 2, S.w / 2)
+            for y in (-(S.h - S.shaft_from_end), S.shaft_from_end)
             for z in (-S.horn_t - S.d - 3.0, -S.horn_t - S.d - 0.1)
         ])
         tc = (inst.local @ corners.T).T[:, :3]
@@ -654,7 +668,31 @@ def test_all_servo_pockets_have_rear_cable_exit_clearance():
         vol = hosts[inst.link].intersect(probe).val().Volume()
         if vol > 1e-3:
             blocked.append((inst.name, round(vol, 1)))
-    assert not blocked, f"servos with rear cable-exit face blocked by solid print: {blocked}"
+    return blocked
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="owner's decision (Audit 2026-12-07, GLOVE1-CAD-5): 11/13 XL330 pockets lack rear-face cable-exit cutouts "
+    "(3 abduction + 6 rack + thumb_yaw + thumb_shoulder); measure XL330 connectors at step 0",
+)
+def test_all_servo_pockets_have_rear_cable_exit_clearance():
+    """GLOVE1-CAD-5 / NEON-4: every XL330 servo pocket must leave clear cable exit across the full servo rear face (-Z_servo)."""
+    blocked = _blocked_servo_rear_pockets()
+    assert not blocked, f"servos with rear cable-exit face blocked by solid print ({len(blocked)}/13): {blocked}"
+
+
+def test_cad5_rear_face_probe_sees_all_11_blocked_pockets():
+    """Council R1 NEON-4: verify the GLOVE1-CAD-5 full-rear-face probe catches all 11 blocked pockets (not just 4/11)."""
+    blocked_names = {name for name, _ in _blocked_servo_rear_pockets()}
+    expected_11 = {
+        "servo_index_abd", "servo_index_mcp", "servo_index_pip",
+        "servo_middle_abd", "servo_middle_mcp", "servo_middle_pip",
+        "servo_ring_abd", "servo_ring_mcp", "servo_ring_pip",
+        "servo_thumb_yaw", "servo_thumb_shoulder",
+    }
+    assert blocked_names == expected_11
 
 
 @pytest.mark.xfail(
@@ -664,19 +702,33 @@ def test_all_servo_pockets_have_rear_cable_exit_clearance():
     "+36.3 deg (+19.3 deg past firmware limit +17 deg) and square finger prisms (corner R=11.3 mm) do not fit circular caps (r_in=9 mm)",
 )
 def test_standin_hand_m_is_within_firmware_limits_and_fits_circular_caps():
-    """GLOVE1-CAD-10: standin_hand_M must sit within firmware servo limits and fit inside circular saddle_M caps."""
+    """GLOVE1-CAD-10 / NEON-4: inspect the real CAD solid parts.standin_hand('M') for thumb limits and finger cap fit."""
     hm = P.HANDS["M"]
-    top = P.PLATE_Y - 4.0
-    cx, _, cz = hm.cmc
-    lm = hm.lengths["thumb"][0]
-    r_t = hm.radii["thumb"][0]
-    s_deg = P.THUMB_SPLAY0 + K.HAND_HOME["thumb_abd"]
-    prox = K.trans(cx - 6.0, top - r_t, cz + 4.0) @ K.rot("y", s_deg) @ K.trans(0, 0, lm)
-    ball = K.point(
-        prox,
-        P.THUMB_RHO * math.sin(math.radians(P.THUMB_ETA_DEG)),
-        r_t + P.THUMB_BALL_BACK,
-        P.THUMB_RHO * math.cos(math.radians(P.THUMB_ETA_DEG)),
+    sh = parts.standin_hand("M")
+
+    # 1. Measure real thumb proximal segment orientation, centroid, and dorsal face from parts.standin_hand("M")
+    thumb_solid = sh.intersect(parts.box(33.5, 150.0, -50.0, 50.0, -100.0, 100.0))
+    tbb = thumb_solid.val().BoundingBox()
+    segs = sorted(
+        [(s.Center().x, np.array([s.Center().x, s.Center().y, s.Center().z]), s.BoundingBox(), s)
+         for s in thumb_solid.intersect(parts.box(33.5, 150.0, -50.0, tbb.ymax - 2.0, -100.0, 100.0)).solids().vals()],
+        key=lambda t: t[0],
+    )
+    assert len(segs) >= 3, f"expected 3 thumb segments in standin_hand_M, got {len(segs)}"
+    c_prox, c_dist = segs[1][1], segs[2][1]
+    axis = (c_dist - c_prox) / np.linalg.norm(c_dist - c_prox)
+    ppts = np.array([[v.x, v.y, v.z] for v in segs[1][3].tessellate(0.2)[0]])
+    p_mcp = c_prox + (float(np.min((ppts - c_prox) @ axis)) - 7.0) * axis
+    r_t = (tbb.ymax - segs[1][2].ymin) / 2
+    dorsal = np.array([0.0, 1.0, 0.0])
+    in_plane = np.cross(dorsal, axis)
+    in_plane /= np.linalg.norm(in_plane)
+    if in_plane[0] < 0:
+        in_plane = -in_plane
+    ball = np.array([p_mcp[0], tbb.ymax - r_t, p_mcp[2]]) + (
+        P.THUMB_RHO * math.cos(math.radians(P.THUMB_ETA_DEG)) * axis
+        + P.THUMB_RHO * math.sin(math.radians(P.THUMB_ETA_DEG)) * in_plane
+        + (r_t + P.THUMB_BALL_BACK) * dorsal
     )
     yaw, alpha, _ = K.arm_ik(K.ARMS["thumb"], ball)
     y0, a0, _ = K.HOME_ARM["thumb"]
@@ -685,19 +737,30 @@ def test_standin_hand_m_is_within_firmware_limits_and_fits_circular_caps():
     j_sh = next(j for j in P.JOINTS if j.name == "thumb_shoulder")
     assert j_yaw.lo <= tyaw <= j_yaw.hi, f"standin_hand_M thumb_yaw={tyaw:+.1f} outside [{j_yaw.lo}, {j_yaw.hi}]"
     assert j_sh.lo <= tsh <= j_sh.hi, f"standin_hand_M thumb_shoulder={tsh:+.1f} outside [{j_sh.lo}, {j_sh.hi}]"
-    # Rectangular finger prism corner radius must fit inside circular cap bore (r + SADDLE_PAD)
-    r_mid = hm.radii["index"][1]
-    assert math.hypot(r_mid, r_mid) <= r_mid + P.SADDLE_PAD
+
+    # 2. Slice middle finger's middle phalanx on parts.standin_hand("M") and measure real circumscribing radius vs circular cap r_in
+    zm = hm.mcp["middle"][2] + hm.lengths["middle"][0] + hm.lengths["middle"][1] / 2
+    mid_slice = sh.intersect(parts.box(-11.0, 11.0, -40.0, 40.0, zm - 0.05, zm + 0.05))
+    mbb = mid_slice.val().BoundingBox()
+    verts, _ = mid_slice.val().tessellate(0.05)
+    pts = np.array([[v.x, v.y] for v in verts])
+    cx_m, cy_m = (mbb.xmin + mbb.xmax) / 2, (mbb.ymin + mbb.ymax) / 2
+    max_r_mid = float(np.max(np.hypot(pts[:, 0] - cx_m, pts[:, 1] - cy_m)))
+    assert max_r_mid <= hm.radii["middle"][1] + P.SADDLE_PAD, (
+        f"standin_hand_M middle finger radius {max_r_mid:.2f} mm > circular cap r_in {hm.radii['middle'][1] + P.SADDLE_PAD:.1f} mm"
+    )
 
 
-# --- Honesty holds for owner-decision blockers + GLOVE1-FWA-14 ---
+# --- Honesty holds for owner-decision blockers + GLOVE1-FWA handoffs + Council R1 NEON-4/6 ---
 def test_docs_honestly_hold_all_open_owner_decision_blockers_and_open_hand_teleop_start():
-    """GLOVE1-CAD-1,4,5,10 & GLOVE1-FWA-14: docs must honestly hold every blocked print/mode and open-hand teleop start."""
+    """GLOVE1-CAD-1,4,5,10, GLOVE1-FWA handoffs, & NEON-4/6: docs honestly hold every blocked print/mode,
+    count 11 of 13 blocked servo pockets, fix arm_adapter orientation & W4 d27, and include firmware-app handoffs."""
     readme = (ROOT / "README.md").read_text()
     safety = (ROOT / "docs" / "safety.md").read_text()
     assembly = (ROOT / "docs" / "assembly.md").read_text()
     decisions = (ROOT / "docs" / "decisions.md").read_text()
     calibration = (ROOT / "docs" / "calibration.md").read_text()
+    wiring = (ROOT / "docs" / "wiring.md").read_text()
 
     # GLOVE1-CAD-1: carriage neck torsion + link1 bending + horn roll moment in powered-wear holds
     for text, label in ((readme, "README"), (safety, "safety"), (calibration, "calibration")):
@@ -709,18 +772,30 @@ def test_docs_honestly_hold_all_open_owner_decision_blockers_and_open_hand_teleo
     assert "0.00 mm" in readme and "ball link" in readme.lower()
     assert "0.00 mm" in decisions and "0.00 mm" in assembly
 
-    # GLOVE1-CAD-5: XL330 rear connector/cable exit in step 0 and pocket hold
+    # GLOVE1-CAD-5 & NEON-4: XL330 rear connector/cable exit in step 0 and accurate 11 of 13 pocket count
     assert "JST" in assembly and "cable" in assembly.lower()
-    assert "cable-exit" in readme.lower() or "cable exit" in readme.lower()
+    assert "11 of 13" in readme and "10 of 13" not in readme
 
     # GLOVE1-CAD-10: standin_hand_M execution-mode blocker disclosed
     assert "standin_hand_M" in readme and "36.3 deg" in readme
     assert "36.3 deg" in decisions and "standin_hand_M" in assembly
 
-    # GLOVE1-FWA-14: open-hand teleop start requirement documented
+    # NEON-6: arm_adapter print orientation recommends side (+-X) or -Y flat (never flange -Z face on bed) and W4 uses d27
+    assert "flange `-Z` face on bed with supports under tongue" not in assembly
+    assert "do not print on the flange `-Z` face" in assembly
+    assert "d27 = V_G03" in wiring and "d26 =" not in wiring
+
+    # Firmware-app handoffs (fix-glove1-firmware-app.md):
+    # 1. dxl2.h self-contained Protocol 2.0 transport replacing Dynamixel2Arduino in README & decisions E1
+    assert "firmware/src/dxl2.h" in readme and "arduino-cli lib install Dynamixel2Arduino" not in readme
+    assert "firmware/src/dxl2.h" in decisions
+    # 2. Open-hand teleop start guard (HAND_HOME +- 15 deg) & --allow-curled in safety S5, calibration §3, README
     for text, label in ((safety, "safety"), (calibration, "calibration"), (readme, "README")):
         assert "open" in text.lower() and "teleop" in text.lower(), label
-    assert "curled hand" in safety.lower() or "hand open" in safety.lower()
+        assert "--allow-curled" in text, label
+    # 3. Calibration §4 bench checks for GLOVE1-FWA-1, 3, 9, 11
+    for token in ("GLOVE1-FWA-1", "GLOVE1-FWA-3", "GLOVE1-FWA-11", "GLOVE1-FWA-9", "0x80", "BDPIN_DXL_PWR_EN"):
+        assert token in calibration, token
 
 
 # --- GLOVE1-CAD-7: Firmware box limits hyperextension & honest safety/decisions docs ---
@@ -758,7 +833,7 @@ def test_wiring_w4_sequence_cli_hop1_scaling_and_aged_voltage():
     assert w.index("## Servo bus") < w.index("| W4 |"), "W4 must appear after Servo bus setup and firmware upload"
     assert "uv run python -m app.main hold thumb_ip=5000 --seconds 30 --port PORT" in w
     assert "155 mA" in w and "+73" in w
-    assert "4.4" in w and "8.6" in w and "V_G03" in w
+    assert "4.4" in w and "8.6" in w and "V_G03" in w and "d27" in w
     assert "at least 4.05 V aged" not in w
     assert "4.0 to 4.2 V aged" in w
     assert "self-heat" in w.lower() or "hot-fuse" in w.lower() or "fuse resistance rises" in w.lower()

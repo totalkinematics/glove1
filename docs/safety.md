@@ -68,7 +68,7 @@ A host that stops talking (an app that crashed or hung, or Ctrl-C) is this case.
 2. The 3 A fuse is fitted.
 3. On the bench with nothing in the glove, run `uv run python -m app.main hold index_pip=5000 --seconds 30 --port PORT` and press Ctrl-C: the arm goes limp at once. Run it again and pull the USB cable instead: the arm goes limp at once.
 4. Hub on, joints released: `info` and recording never enable torque. Put the glove on. **No step with torque on is done on a hand** until all four structural blockers are settled (`README.md`, What is left): `carriage`'s 2.5 x 3.5 mm neck (188–476 MPa von Mises torsion/bending and 1.36 N·m abduction horn roll moment), `link 1`'s bending (101–165 MPa), `link 2`'s bending (up to 92 MPa), and C24's 0.4 mm stud-tip walls. Open and close the hand fully. Nothing touches a finger except the caps.
-5. **Before running `teleop`:** hold your hand open and flat/neutral matching `hand1`'s resting open pose. Never start `teleop` with a curled hand (`GLOVE1-FWA-14`, owner decision): `hand1` jumps unslewed at full servo speed (458–1285 deg/s) to the first commanded pose on `E`.
+5. **Before running `teleop`:** hold your hand open and flat/neutral (`K.HAND_HOME` ± 15 deg) matching `hand1`'s resting open pose. `Bridge.start()` enforces this open-hand guard by default and refuses a curled hand (`GLOVE1-FWA-14`, `CROSS-03`) because `hand1` jumps unslewed at full servo speed (458–1285 deg/s) to the first commanded pose on `E`; pass `--allow-curled` only for an intentional curled start.
 6. Keep the other hand near the hub's switch from here on.
 
 ## Not yet proven on hardware
