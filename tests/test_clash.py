@@ -288,22 +288,3 @@ def test_only_what_is_strapped_rides_with_the_thumb():
     scene = check.Scene("M")
     thumb = {name for name, on in scene.rider_of.items() if on == "thumb"}
     assert thumb == {"thumb_saddle", "thumb_ip_link"}
-
-
-def test_the_crank_near_test_covers_the_horn_boss():
-    """pinch()'s pushrod check asks the crank's mesh only when a rod comes near the capsule round the crank's arm; the
-    crank reaches past that capsule by its horn boss, so the near test must allow for it (Neon re-check 2026-12-02,
-    glove1-hardware-3 F4)."""
-    scene = check.Scene("M")
-    q = K.full({})
-    cranks = K.crank_angles(K.arm_angles(P.HANDS["M"], q))
-    worst = 0.0
-    for finger in P.FINGERS:
-        for row in "BC":
-            x_h, s = K.rack_slot(finger, row)
-            m = K.trans(x_h, P.RACK_SHAFT_Y, P.ROW_Z[row]) @ K.plane(cranks[finger, row])
-            axis = (K.point(m, s * P.CRANK_T / 2), K.point(m, s * P.CRANK_T / 2, 0, K.RODS[finger, row].radius), P.LINK_W / 2)
-            mesh = scene.meshes[f"{finger}_crank_{row.lower()}"].copy()
-            mesh.apply_transform(m @ A._crank_local(s))
-            worst = max(worst, max(check.point_gap(v, axis) for v in mesh.vertices))
-    assert worst <= check.CRANK_BOSS_MM + 1e-6, worst

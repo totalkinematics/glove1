@@ -25,7 +25,7 @@ Choose `--size M` or `--size L`: the hand model that turns servo angles into the
 4. Fist: MCP near 90 deg. PIP reads near 100 deg only if the wearer's proximal phalanges match the hand model's to about a millimetre (M: index 43, middle 47, ring 43 mm; L: index 47, middle 52, ring 48 mm, joint to joint): near a fist each millimetre is about 10 deg of PIP (README, Known limits). Try the other size; keep the one that reads nearer, and note how far off the fist reads, because recordings carry that error.
 5. If a finger reads wrong when flat as well, its cap is misplaced: it belongs 5 mm past the PIP crease. If all fingers read wrong the same way, the deck has slid: the abduction servos belong over the knuckles. A PIP that is right flat and wrong only in a fist is the hand model's bone length, not the cap, and moving the cap does not fix it.
 6. Open and close slowly through the whole range and watch each arm. Nothing may touch a finger except its cap (safety S3).
-7. **Before starting `teleop`:** open the hand flat/neutral matching `hand1`'s resting open pose (never start `teleop` with a curled hand — `hand1` jumps unslewed to the first pose on `E`; see `docs/safety.md` S5 and `GLOVE1-FWA-14`).
+7. **Before starting `teleop`:** open the hand flat/neutral (`K.HAND_HOME` ± 15 deg) matching `hand1`'s resting open pose. `Bridge.start()` refuses curled starts > 15 deg from `K.HAND_HOME` by default (pass `--allow-curled` only for an intentional curled start — `hand1` jumps unslewed to the first pose on `E`; see `docs/safety.md` S5 and `GLOVE1-FWA-14`).
 
 ## 4. Safety checks (before the first powered wear, and after any firmware change)
 
@@ -53,6 +53,10 @@ On the bench, nothing in the glove. Unclip the rod from G03's crank (index PIP r
 | Host silent | `hold`, then Ctrl-C: the app stops without sending `X` | the scale falls to zero at once (the controller lets go within 120 ms); `info` shows `reason=link` |
 | USB pulled (gate) | `hold`, then pull the USB cable; then the same holding the controller's reset button instead | the scale falls to zero within about 100 ms; after reconnecting, `info` shows `reason=boot`. The controller dies with its USB power (`docs/wiring.md` W3), so only the servo's bus watchdog acts here. If the scale still reads, a servo whose watchdog has run out keeps its current: do not wear the glove (safety S2) |
 | Range | `hold`, and turn the crank by hand past G03's upper limit (`L` lists it) | no push beyond the limit |
+| Mid-chain unplug & HW error (`GLOVE1-FWA-1`) | During `hold`, unplug one servo mid-chain; separately trigger an overload/voltage Hardware Error Alert (`0x80`) on a bench servo | unplugging causes immediate `bus` release (`reason=bus`, scale drops to zero within 120 ms, no stale parser garbage on reconnect); a Hardware Error Alert (`0x80`) triggers immediate `release("fault")` (`reason=fault`, refusing `E` until power-cycled) |
+| EEPROM write commit timing (`GLOVE1-FWA-3`) | Run first `E` after factory reset (or switch worn/execution jumper) and measure `E` reply latency | selective EEPROM writes complete well within the host's 2.0 s `ENABLE_TIMEOUT_S` (`DXL_EEPROM_TIMEOUT_MS = 50` ms per register) with zero SAMD21 watchdog resets |
+| Reset-to-release latency (`GLOVE1-FWA-11`) | During `hold`, tap the OpenRB-150 reset button and time how long until the scale drops to zero | scale drops promptly with `BDPIN_DXL_PWR_EN` held `LOW` and no 500 ms power-FET delay before `controller->begin()` |
+| Sensors (`GLOVE1-FWA-9`) | With RealSense D405 and VIVE Tracker 3.0 connected, run `record --seconds 5 --port PORT` and inspect saved `.npz` | live color frames and valid tracker poses stamp on the host clock without stalling the 100 Hz joint loop; missing/disconnected tracker or dropped frames fail cleanly and close sensors on exit |
 
 ## 5. Still to calibrate on hardware
 
