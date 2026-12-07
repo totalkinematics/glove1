@@ -12,13 +12,13 @@ The first design set the caps from the straight line, at 478 and 683 mA, and sai
 
 | Case | Per actuator | Worst force on a finger | Share of 140 N |
 |---|---|---|---|
-| Worn mode cap | 0.07 N·m (155 mA) | 11.1 N | 8 % |
-| Execution mode cap (not worn) | 0.10 N·m (318 mA) | 15.8 N | 11 % |
-| Firmware bypassed, every servo stalled | 0.215 N·m (1.47 A) | 34.0 N | 24 % |
+| Worn mode cap | 0.07 N·m (155 mA) | 11.3 N | 8 % |
+| Execution mode cap (not worn) | 0.10 N·m (318 mA) | 16.1 N | 12 % |
+| Firmware bypassed, every servo stalled | 0.215 N·m (1.47 A) | 34.7 N | 25 % |
 
 These are stall forces. When the wearer pushes a joint back against a driving servo, the gearbox's friction adds to the motor's torque instead of taking from it, so the glove resists a moving finger harder than a scale reads at stall; the bench check of `docs/calibration.md` section 4 measures the stall case only.
 
-At the worn cap the pressure under the smallest cap (2 cm² of lined contact) is 5.6 N/cm², 3 % of the limit. The torque on any one of the wearer's joints is at most 0.17 N·m (abduction), 0.12 N·m (MCP and PIP) and 0.14 N·m (thumb). A finger's own grip is tens of times stronger than this: the wearer can always overpower the glove.
+At the worn cap the pressure under the smallest cap (2 cm² of lined contact) is 5.7 N/cm², 3 % of the limit. The torque on any one of the wearer's joints is at most 0.17 N·m (abduction), 0.12 N·m (MCP and PIP) and 0.14 N·m (thumb). A finger's own grip is tens of times stronger than this: the wearer can always overpower the glove.
 
 **Where it is enforced.**
 

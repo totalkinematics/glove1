@@ -12,30 +12,33 @@ These dimensions in `cad/parameters.py` are nominal: the XL330 drawing could not
 | `XL330.shaft_from_end` | 9.5 mm | output axis to the near end of the 34 mm side |
 | `XL330.horn_d`, `horn_t` | 16 mm, 3 mm | horn diameter; how far it stands above the case, which is as deep as a horn screw may reach below the part |
 | `XL330.horn_pcd` | 11 mm | pitch circle of the horn's four screw holes |
-| `BALL_LINK_D` | 7 mm | ball-link body diameter |
+| `BALL_LINK_D`, `BALL_STANDOFF` | 7 mm, 3 mm | ball-link body diameter; mounting-face to ball-centre standoff (all 16 studs share `BALL_STANDOFF`, with M2 threaded shank length `<= 5.0 mm` to fit `link1`/`idler`'s 5.0 mm tapped bosses flush) |
 | `OPENRB_HOLES`, `PHB_HOLES` | 60 x 19.5 mm, 42 x 30 mm | mounting-hole spacing and diameter of the controller (66 x 25 mm, M2) and the hub (57 x 48 mm, M3; the hub ships with M3 plastic supporters and rivets, while `cuff` provides M3 heat-set insert bosses for M3x6 screws) |
 | XL330 rear JST EH connector & X3P bend clearance | not yet modelled | connector location on the servo's rear face (`-Z_servo`), rear cable-channel exit, and plugged X3P cable bend radius. **Do not print `deck` or `thumb_carriage` before measuring this and adding cable-exit cutouts** (`GLOVE1-CAD-5`, `README.md`) |
 
 ## 1. Print
 
-PETG, 0.4 mm nozzle, 0.2 mm layers, four perimeters. Flat plates (links, idlers, couplers, cranks) lie on the bed. Print `rack_cover` upside down, posts up, on supports from the bed: its camera tab stands 16 mm and its tracker boss 3.5 mm above the roof, so the roof's top face is printed over them. Print the finger caps and thumb saddles with the finger axis vertical. `standin_hand_M` is TPU 95A, back of the hand on the bed, and is needed only for execution mode. A medium hand needs the `_M` parts, a large hand the `_L` parts; everything else is common.
+PETG, 0.4 mm nozzle, 0.2 mm layers, four perimeters. Flat plates (`link1`, `idler`, `coupler`, `thumb_link2`, cranks) lie `-X` face down on the bed; stepped `link2` prints `+X` face down on bed supports under its 3 mm stepped coupler arm. Print `rack_cover` upside down, posts up, on supports from the bed: its camera tab stands 16 mm and its tracker boss 3.5 mm (plus integral 3.5 mm locating pin) above the roof, so the roof's top face is printed over them. Print finger caps (`saddle_{M,L}`) with the distal `+Z` end ring on the bed (`-Z` up) and `thumb_saddle_{M,L}` with the flat `+Y` IP-servo bed on the bed (`-Y` up), both with supports. `standin_hand_M` is TPU 95A, back of the hand on the bed, and is needed only for execution mode. A medium hand needs the `_M` parts, a large hand the `_L` parts; everything else is common.
 
 ### Print orientations
 
 | Part(s) | Material | Orientation on build plate | Supports | Structural / fit note |
 |---|---|---|---|---|
-| `deck` | PETG | Bottom face (`-Y`, counterbores) on bed, pocket rims up | None | Clean counterbores and vertical pocket walls |
+| `deck` | PETG | Bottom face (`-Y`, counterbores) on bed, pocket rims up | None | Front middle-abd rim sits flush on plate (`94.25 mm`); 0.2 + 0.2 mm sequential counterbore bridges need no support |
 | `a_clamp` | PETG | Side face (`-Z` or `+Z`) flat on bed | None | Continuous XY perimeters through leg-to-bar corners (avoids Z-layer shear at legs) |
-| `rack_cover` | PETG | Upside down (roof down, posts up) | Bed supports under roof | Camera tab stands 16 mm and tracker boss 3.5 mm above roof |
-| `carriage` | PETG | Side face (`-X` or `+X`) flat on bed | Under horn plate overhang | Continuous XY perimeters through mast-to-plate neck (still blocked on stress: see `README.md`) |
-| `link1`, `idler`, `coupler`, `link2`, `thumb_link2` | PETG | Flat (`-X` or `+X` face) on bed | None | Continuous XY perimeters along bending span |
+| `rack_cover` | PETG | Upside down (`+Y` camera tab/boss down, posts up) | Bed supports under roof and tracker boss | Camera tab stands 16 mm and tracker boss 3.5 mm (+ integral 3.5 mm locating pin) above roof |
+| `carriage` | PETG | Side face (`-X` or `+X`) flat on bed | Bed supports under mast (`h = 8.25 mm`) and upper horn-plate half | Continuous XY perimeters through mast-to-plate neck (still blocked on stress: see `README.md`) |
+| `link1`, `idler`, `coupler`, `thumb_link2` | PETG | Flat (`-X` face) on bed | None | Continuous XY perimeters along bending span; `+X` stud bosses on `link1`/`idler` grow upward with zero overhangs |
+| `link2` | PETG | Flat (`+X` main-beam face) on bed | Bed supports under stepped coupler arm (`h = 3.0 mm`) | 59 mm bending blade lies flat on plate with continuous XY perimeters; coupler arm steps 3.0 mm to `X = -1.75` |
 | `crank_b`, `crank_c`, `crank_ip` | PETG | Flat (`-X` face) on bed | None | Round bore walls and strong crank arm |
 | `thumb_carriage` | PETG | Base underside (`-Y`) flat on bed, lips up | None | Flat horn seat; clean stop lips and tie slots |
 | `thumb_link1` | PETG | Flat (`-X` face) on bed, servo frame walls and side tie slots up | None | Continuous XY perimeters along arm; zero wall overhangs; 3.6 mm Z-span recessed channel bridges need no support |
-| `saddle_M`, `saddle_L`, `thumb_saddle_M`, `thumb_saddle_L` | PETG | Finger/thumb axis (`+Z`) vertical | Minimal under fin if needed | Clean circular bore and vertical strap/tie slots |
-| `thumb_ip_link_M`, `thumb_ip_link_L`, `thumb_ip_coupler_M`, `thumb_ip_coupler_L` | PETG | Flat (`-X` face) on bed | None | Continuous XY perimeters through pin boss and strap tab |
+| `saddle_M`, `saddle_L` | PETG | Distal `+Z` cap end ring (`Z = +19.0`) flat on bed (`-Z` up) | Bed supports under fin tip and 10 mm vertical strap-slot roofs | Seats 48-53 mm² end ring flat on bed with circular bore vertical |
+| `thumb_saddle_M`, `thumb_saddle_L` | PETG | Flat IP-servo bed top face (`+Y`) on bed (`-Y` up) | Bed/tree supports under raised thumb cap and ball fin | 1117-1160 mm² flat bed adhesion; recessed underside cable-tie channels face upward and print cleanly without support |
+| `thumb_ip_link_M`, `thumb_ip_link_L` | PETG | Flat (`-X` face) on bed | None | Continuous XY perimeters through pin boss and strap tab; 10 mm Z-span strap slot bridges cleanly between end walls |
+| `thumb_ip_coupler_M`, `thumb_ip_coupler_L` | PETG | Flat (`-X` or `+X` face) on bed | None | Continuous XY perimeters along link span |
 | `cuff` | PETG | Underside (`-Y`) flat on bed, board bosses up | None | Smooth closed face against forearm |
-| `arm_adapter` | PETG | On its side (`-X` or `+X` face) or flat (`-Y` tongue underside on bed with supports under the lower flange rim) | Yes | Continuous XY perimeters tie the tongue, gussets, and flange across the cantilever bending root without Z-delamination (do not print on the flange `-Z` face, which puts layer seams straight across the root) |
+| `arm_adapter` | PETG | Side face (`-X` or `+X`) flat on bed | Yes (bed supports under cantilevered tongue, flange, and gussets) | Continuous XY perimeters tie the tongue, gussets, and flange across the cantilever bending root without Z-delamination (do not print on the flange `-Z` face, which puts layer seams straight across the root) |
 | `standin_hand_M` | TPU 95A | Back of hand (`+Y` dorsal face) flat on bed | None | Flexure webs print flat along XY (execution-mode redesign pending: see `README.md`) |
 
 ### Fastener and dowel lengths
@@ -50,7 +53,7 @@ PETG, 0.4 mm nozzle, 0.2 mm layers, four perimeters. Flat plates (links, idlers,
 | Cranks & `thumb_carriage` to XL330 horns | 32 | **M2x6** horn screw + **1 x M2 flat washer** (0.3 mm) | 3.0 mm plate + 0.3 mm washer -> 2.7 mm into 3.0 mm horn (clear of case) |
 | `OpenRB-150` on `cuff` | 4 | **M2x6** screw into M2 tapped PETG bosses | Blind bosses leave 1.5 mm closed floor against forearm |
 | `U2D2 Power Hub` on `cuff` | 4 | **M3x6** screw into M3 heat-set inserts (4.0 mm) | Blind bosses leave 2.0 mm closed floor against forearm |
-| VIVE Tracker on `rack_cover` | 1 | **1/4-20 x 1/2 in** button-head screw (from below) | Threads into tracker base with locating pin engaged |
+| VIVE Tracker on `rack_cover` | 1 | **1/4-20 x 3/8 in** button-head screw (from below) | 9.5 mm screw through 6.0 mm roof+boss stack -> 3.5 mm thread engagement (`<= ISO 1222 4.5 mm` max); integral Ø3.8 x 3.5 mm locating pin engages tracker socket |
 | Shoulder, elbow, coupler, thumb IP pivots | 14 | **3 mm stainless dowel**: 10 mm (3x shoulder), 9 mm (3x elbow), 6 mm (6x finger coupler, 2x thumb IP) | Press-fit in carriage shoulder; running fit elsewhere, retained with thin CA on one plate only |
 
 Press M3 inserts into the four cover posts and the four power-hub bosses on `cuff`, and M2 inserts into the two legs of `a_clamp`. A cover post leaves 0.7 mm of plastic round its insert (an open decision, see the README): press each one slowly and square, and a post that splits means a new cover. Attach the deck's 3 mm foam pad to its underside with removable hook-and-loop strips rather than permanent glue so it comes off cleanly when `arm_adapter` bolts flush under the deck for execution mode. Line the caps and saddles with foam split to 1 mm, the ring finger's cap with foam split to 1.5 mm: the caps are made for the index and middle fingers, whose middle phalanx is 0.5 mm larger in radius than the ring finger's in both hand models.
@@ -66,7 +69,7 @@ Press M3 inserts into the four cover posts and the four power-hub bosses on `cuf
 
 1. Press a 3 mm dowel, cut to 10 mm, into the carriage's shoulder boss. Slide the idler on one side and link 1 on the other. They must turn freely.
 2. Pin link 2 to link 1 at the elbow with a 9 mm dowel. Pin the coupler to the idler's arm and to link 2's arm with 6 mm dowels. Retain each dowel with a drop of cyanoacrylate on one plate only.
-3. Screw a ball stud into the tip of link 1's drive arm and into the tip of the idler's arm, pointing away from the mast. Thread a 12 mm M2 stud into the tip of link 2 and a ball link onto it. The stud's hole runs along the 2.5 mm plate and leaves 0.4 mm of plastic either side (an open decision, see the README): hold the tip flat between the vise's jaws while the stud goes in, then clamp the link flat in the vise with 15 mm of its tip standing out and, with a luggage scale on the ball link, pull 30 N along the link and push 11 N across its face: twice what a stalled arm can put along a link 2, and the most the worn cap can put across one, which is where the thin walls are. Reprint a link whose tip whitens, splits or loosens. This pull checks a print; it is not a margin: the worn cap puts up to 10.9 N across a link 2, an execution cap 15.4 N and a stall 33 N, and the 0.4 mm walls and link 2's bending past its elbow hub are open (C24, README). Until the owner settles them, do not wear the glove with torque on.
+3. Screw a ball stud (`BALL_STANDOFF = 3 mm`, shank `<= 5.0 mm`, trim flush if longer) into the 5.0 mm tapped boss at the tip of link 1's drive arm (`+X` side) and into the 5.0 mm tapped boss at the tip of the idler's arm (`-X` side), pointing away from the mast — the bosses seat a full 5.0 mm M2 shank with zero protrusion past link 1's `-X` face into `coupler`. Thread a 12 mm M2 stud into the tip of link 2 and a ball link onto it. The stud's hole runs along the 2.5 mm plate and leaves 0.4 mm of plastic either side (an open decision, see the README): hold the tip flat between the vise's jaws while the stud goes in, then clamp the link flat in the vise with 15 mm of its tip standing out and, with a luggage scale on the ball link, pull 35 N along the link and push 12 N across its face: twice what a stalled arm can put along a link 2, and the most the worn cap can put across one, which is where the thin walls are. Reprint a link whose tip whitens, splits or loosens. This pull checks a print; it is not a margin: the worn cap puts up to 11.2 N across a link 2, an execution cap 16.0 N and a stall 34 N, and the 0.4 mm walls and link 2's bending past its elbow hub are open (C24, README). Until the owner settles them, do not wear the glove with torque on.
 4. Screw the carriage to the abduction servo's horn with the horn's M2x6 screws, two M2 flat washers (0.3 mm each) under each head: the carriage is 2.5 mm thick and the horn 3 mm, so a bare 6 mm screw would reach 0.5 mm past the horn into the case and drag the output. The carriage points straight along its finger's lane, with the horn turned to the nearest position where the holes line up (step 2.2).
 
 ## 4. Rack and pushrods
@@ -75,11 +78,11 @@ Make six pushrods from M2 threaded rod with a ball link on each end. Lengths are
 
 | Finger | MCP rod (front row to link 1) | PIP rod (back row to idler) |
 |---|---|---|
-| Index | 66.2 mm | 90.1 mm |
-| Middle | 69.7 mm | 93.9 mm |
-| Ring | 64.2 mm | 88.2 mm |
+| Index | 66.7 mm | 91.3 mm |
+| Middle | 69.7 mm | 94.5 mm |
+| Ring | 64.7 mm | 89.4 mm |
 
-Fit each crank on the bench, one rack servo at a time, before the servo goes into its pocket. With the servo at mid travel (step 2.2) and torque off, put a ball stud in the tip of its crank (`crank_b` front row, `crank_c` back row), pointing away from the servo body, and screw the crank to the horn with the horn's M2x6 screws, one M2 flat washer (0.3 mm) under each head: the crank is 3 mm thick and the horn 3 mm, so a bare screw would end on the case. Turn the horn by hand only to the nearest position where its holes line up with the crank leaning as it does at home: upright is along the servo's long side towards its shaft end; the front-row cranks lean 14.5 deg (middle 20.8 deg) back from upright and the back-row cranks 15.3 deg (middle 7.4 deg) forward. Snap the rod's crank end onto the ball. Then stand the servo in its pocket, shaft end up, horn facing as the pocket allows, and snap the rod's other end onto its arm's ball. A crank put on a hole position out is 90 deg out, and the software home refuses it (`docs/calibration.md` section 1): take that servo out again to move it.
+Fit each crank on the bench, one rack servo at a time, before the servo goes into its pocket. With the servo at mid travel (step 2.2) and torque off, put a ball stud in the tip of its crank (`crank_b` front row, `crank_c` back row), pointing away from the servo body, and screw the crank to the horn with the horn's M2x6 screws, one M2 flat washer (0.3 mm) under each head: the crank is 3 mm thick and the horn 3 mm, so a bare screw would end on the case. Turn the horn by hand only to the nearest position where its holes line up with the crank leaning as it does at home: upright is along the servo's long side towards its shaft end; the front-row cranks lean 13.5 deg (middle 19.8 deg) back from upright and the back-row cranks 15.3 deg (middle 7.4 deg) forward. Snap the rod's crank end onto the ball. Then stand the servo in its pocket, shaft end up, horn facing as the pocket allows, and snap the rod's other end onto its arm's ball. A crank put on a hole position out is 90 deg out, and the software home refuses it (`docs/calibration.md` section 1): take that servo out again to move it.
 
 Fit `rack_cover` over the rack with four **M3x6** screws from below through `deck`'s underside counterbores (worn mode; do not use M3x8, which bottoms in the 5.0 mm post hole); its pads hold the six servos down. Execution mode swaps these for **M3x10** screws under `arm_adapter`. *(Hold: adjacent rack crank Ø7 mm ball links `index_B`/`middle_B` and `middle_C`/`ring_C` currently sit 7.00 mm apart with **0.00 mm** clearance during curl/fist, and `ring_B` clears `servo_middle_mcp` by 0.50 mm in the worst reachable pose; hold printing `deck`/`rack_cover` until rack X spacing is widened — `GLOVE1-CAD-4`.)*
 
@@ -89,9 +92,9 @@ The home pose of each finger arm puts its ball at these dimensions (medium hand,
 
 | Arm | Ball centre above the plate | Ball centre ahead of the front edge |
 |---|---|---|
-| Index | 2.8 mm | 25.0 mm |
-| Middle | 2.8 mm | 32.0 mm |
-| Ring | 2.8 mm | 23.0 mm |
+| Index | 2.8 mm | 24.3 mm |
+| Middle | 2.8 mm | 31.2 mm |
+| Ring | 2.8 mm | 22.3 mm |
 
 The elbows then stand 32 to 40 mm above the plate and 82 to 86 mm ahead of its edge. If an arm is off by more than 2 mm with its ball held at these dimensions, a rod is the wrong length: adjust it (a crank one hole position out is 90 deg out, not 2 mm). Final home is taken in software, one arm at a time (`docs/calibration.md` section 1).
 
@@ -109,7 +112,7 @@ Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/ca
 2. Mount the OpenRB-150 controller on `cuff`'s four M2 bosses with M2x6 screws and the U2D2 Power Hub on `cuff`'s four M3 insert bosses with M3x6 screws. Wire as `docs/wiring.md`.
 3. Put the deck on the back of the hand with the abduction servos over the knuckles. Strap the wrist, then the palm (the strap comes up through the thumb web). Strap the cuff on the forearm.
 4. Strap each cap on the middle phalanx, 5 mm past the PIP crease, fin towards the knuckle. Snap each arm's ball link onto its cap. Do the same for the thumb saddle on the proximal phalanx and the tip link over the thumb tip.
-5. Bolt the tracker to the rack cover with a 1/4-20 screw from below and check that it sits flat on its boss. Do not bolt the camera to the tab: with its two threads at mid-height (assumed: its drawing was not read) it hangs 8.5 mm below the cover there, in the path of the index and middle fingers' back-row pushrods (an open decision, see the README).
+5. Bolt the tracker to the rack cover with a 1/4-20 x 3/8 in button-head screw from below, engaging the integral Ø3.8 x 3.5 mm locating pin in the tracker's socket, and check that it sits flat on its boss. Do not bolt the camera to the tab: with its two threads at mid-height (assumed: its drawing was not read) it hangs 8.5 mm below the cover there, in the path of the index and middle fingers' back-row pushrods (an open decision, see the README).
 
 ## Execution mode
 
