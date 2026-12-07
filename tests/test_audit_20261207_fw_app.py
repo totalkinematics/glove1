@@ -1008,4 +1008,51 @@ def test_neon3_sim_reentrant_enable_zeroes_all_currents_before_configure():
     assert seen_goal_at_cfg0 == [0]
 
 
+def test_carbon4_sim_matches_firmware_across_32bit_millis_rollover(tmp_path):
+    """SimController must match C++ Controller byte-for-byte across 32-bit millis() wraparound (rate, S, Q age_ms)."""
+    import subprocess
+
+    from app.sim import SimBus, SimController
+    from tests.test_firmware import build
+
+    start_ms = 0xFFFFFFFA  # 6 ms before 32-bit wraparound
+    script = [
+        f"# start {start_ms}",
+        "E",
+        "P " + " ".join(["0.0"] * N),
+        "! 0 2060",  # +12 counts on joint 0 right across 0xFFFFFFFA -> 0x00000004 (10 ms -> rate != 0, -KD active)
+        "@ 10",
+        "Q",  # age_ms must be 10 (NOT -4294967286)
+        "H",  # S 4 1 ... and measured current must include -KD * rate damping
+        "@ 10",
+        "H",
+        "@ 120",  # link timeout across post-rollover timestamps
+        "Q",
+    ]
+    exe = build(tmp_path, "firmware_replay.cpp")
+    fw_out = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60).stdout.splitlines()
+
+    # Run Python SimController both with pre-wrapped uint32 timestamps and unbounded monotonic timestamps (> 2**32).
+    for wrap_input in (True, False):
+        bus = SimBus()
+        sim = SimController(bus)
+        now = start_ms
+        py_out = ["BEGIN ok" if sim.begin(now) else "BEGIN fault"]
+        for line in script[1:]:
+            if line.startswith("@"):
+                for _ in range(0, int(line[1:]), P.CONTROL_PERIOD_MS):
+                    now = (now + P.CONTROL_PERIOD_MS) & 0xFFFFFFFF if wrap_input else now + P.CONTROL_PERIOD_MS
+                    bus.advance(P.CONTROL_PERIOD_MS)
+                    sim.tick(now)
+            elif line.startswith("!"):
+                j, counts = (int(v) for v in line[1:].split())
+                bus.servo[j].position = counts
+            else:
+                py_out.append(sim.handle(line, now)[1])
+        assert py_out == fw_out
+        assert any("age_ms=10 " in line for line in py_out)
+        assert any(line.startswith("S 4 1 ") for line in py_out)
+
+
+
 
