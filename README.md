@@ -21,7 +21,7 @@ Thirteen DYNAMIXEL XL330-M077-T servos, each reading and driving one joint. Nine
 | `cad/` | `parameters.py` (every dimension, limit and safety number), `kinematics.py` (hand, arms, pushrods), `parts.py` (CadQuery parts), `assembly.py` and `check.py` (posed clash and pinch checks), `build_all.py` |
 | `stl/` | the generated prints and `manifest.csv` |
 | `bom/` | `bom.csv`, `excluded.csv` (tracker and camera), `total.py` |
-| `firmware/` | `src/controller.cpp` (the rules, hardware-free), `firmware.ino` (OpenRB-150 sketch), `config.h` (generated) |
+| `firmware/` | `src/controller.cpp` (the rules, hardware-free), `src/dxl2.h` (Protocol 2.0 transport), `firmware.ino` (OpenRB-150 sketch), `config.h` (generated) |
 | `app/` | `sim.py` (simulated glove), `link.py`, `recorder.py`, `mapping.py` and `teleop.py` (hand1 bridge), `policy.py`, `main.py` |
 | `docs/` | spec, decisions, assembly, wiring, calibration, safety |
 | `tests/` | the pytest acceptance suite and the firmware host tests |
@@ -53,12 +53,11 @@ With the glove, replace `--sim` with `--port PORT --home home.json` (and `--hand
 ```
 arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/ROBOTIS-GIT/OpenRB-150/master/package_openrb_index.json
 arduino-cli core install arduino:samd OpenRB-150:samd
-arduino-cli lib install Dynamixel2Arduino
 arduino-cli compile -b OpenRB-150:samd:OpenRB-150 firmware
 arduino-cli upload -b OpenRB-150:samd:OpenRB-150 -p PORT firmware
 ```
 
-The rules (cap, range, link loss, protocol) are in `firmware/src/controller.cpp` and are compiled and tested on the host. The sketch compiles for the board (OpenRB-150:samd 0.2.1, Dynamixel2Arduino 0.8.1, on 2026-12-01); `tests/test_firmware.py` compiles it whenever the board package is installed and skips that check otherwise. It has not yet run on a board.
+The rules (cap, range, link loss, protocol) are in `firmware/src/controller.cpp` and the self-contained DYNAMIXEL Protocol 2.0 transport is in `firmware/src/dxl2.h`; both are compiled and tested on the host, with no `Dynamixel2Arduino` library dependency (only the `OpenRB-150:samd` board package is needed; `usb_to_dynamixel` in that package is only for initial servo ID setup per `docs/wiring.md`). The sketch compiles for the board (OpenRB-150:samd 0.2.1, zero warnings, on 2026-12-07); `tests/test_firmware.py` compiles it whenever the board package is installed and skips that check otherwise. It has not yet run on a board.
 
 ## What the tests hold
 
@@ -71,7 +70,7 @@ The rules (cap, range, link loss, protocol) are in `firmware/src/controller.cpp`
 ## What is left
 
 Needs hardware:
-- Flash the sketch; confirm the Dynamixel2Arduino sync calls and the SAMD21 watchdog on the board.
+- Flash the sketch; confirm the custom `firmware/src/dxl2.h` Protocol 2.0 sync/read/write transport and the SAMD21 watchdog on the board.
 - Measure the XL330's horn and output-axis dimensions and the ball link (assembly step 0): they are nominal.
 - Measure torque against current on one servo (`docs/calibration.md` section 4): the caps rest on a model until then. Measure the release time and the servo's refusal of an over-limit current (`docs/safety.md`).
 - Tune the position loop; measure how freely the arms back-drive.

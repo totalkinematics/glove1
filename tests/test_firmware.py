@@ -125,6 +125,18 @@ def test_the_board_watchdog_and_the_mode_jumper_are_set_up_safely():  # Neon rev
     assert "digitalWrite(BDPIN_DXL_PWR_EN, LOW)" in sketch and "delay(500)" not in sketch and "dxl.begin" not in sketch
 
 
+def test_docs_match_custom_dxl2_transport():  # Council R5, NEON-R5-1
+    """README.md and docs/decisions.md must document firmware/src/dxl2.h, not Dynamixel2Arduino as a dependency."""
+    sketch = (FW / "firmware.ino").read_text()
+    readme = (ROOT / "README.md").read_text()
+    decisions = (ROOT / "docs" / "decisions.md").read_text()
+    assert '#include "src/dxl2.h"' in sketch and "<Dynamixel2Arduino.h>" not in sketch
+    assert "src/dxl2.h" in readme and "src/dxl2.h" in decisions
+    assert "arduino-cli lib install Dynamixel2Arduino" not in readme
+    assert "Dynamixel2Arduino sync calls" not in readme
+    assert "using Dynamixel2Arduino" not in decisions
+
+
 def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):
     cli = shutil.which("arduino-cli")
     if not cli:
