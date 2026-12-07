@@ -1105,3 +1105,79 @@ def test_neon5_sim_enable_pose_read_upstream_hw_alert_reports_fault():
     assert reply == "ERR fault: a servo reports a hardware error"
     assert all(s.torque == 0 for s in bus.servo)
 
+
+# --- Council R3 fixes: OPUS-2 (Recorder re-entry refusal while previous camera reader thread is still alive) ---
+def test_opus2_recorder_refuses_reentry_while_previous_camera_thread_alive(monkeypatch):
+    """Calling Recorder.record() while a previous hung camera reader thread is still alive must fail immediately without spawning a second reader."""
+    import threading
+    import numpy as np
+
+    from app import recorder as rec_mod
+
+    monkeypatch.setattr(rec_mod, "CAMERA_JOIN_TIMEOUT_S", 0.15, raising=False)
+    orig_thread = rec_mod.threading.Thread
+    created_threads: list[threading.Thread] = []
+
+    def spy_thread(*args, **kwargs):
+        t = orig_thread(*args, **kwargs)
+        created_threads.append(t)
+        return t
+
+    monkeypatch.setattr(rec_mod.threading, "Thread", spy_thread)
+
+    release_cam = threading.Event()
+    entered_read = threading.Event()
+    count_lock = threading.Lock()
+    read_calls = 0
+
+    class HungCamera:
+        blocking = True
+
+        def read(self):
+            nonlocal read_calls
+            with count_lock:
+                read_calls += 1
+            entered_read.set()
+            release_cam.wait(timeout=5.0)
+            return np.zeros((2, 2, 3), np.uint8)
+
+        def close(self):
+            pass
+
+    sim = SimGlove(lambda _t: {})
+    glove = GloveClient(SimLink(sim))
+    rec = rec_mod.Recorder(glove, camera=HungCamera())
+    try:
+        with pytest.raises(RuntimeError, match="did not stop cleanly"):
+            rec.record(0.05)
+        assert entered_read.is_set()
+        assert rec.camera_thread_alive
+        hung_thread = rec._cam_thread
+        assert hung_thread is not None and hung_thread is created_threads[0]
+        assert len(created_threads) == 1
+        with count_lock:
+            assert read_calls == 1
+        joints_before = len(rec.joint)
+
+        # Second record() while hung_thread is still alive must fail immediately at entry without starting a second reader.
+        with pytest.raises(RuntimeError, match="previous camera reader thread is still running"):
+            rec.record(0.05)
+        assert rec._cam_thread is hung_thread
+        assert rec.camera_thread_alive
+        assert len(created_threads) == 1
+        with count_lock:
+            assert read_calls == 1
+        assert len(rec.joint) == joints_before
+    finally:
+        release_cam.set()
+        for t in created_threads:
+            if t.is_alive():
+                t.join(timeout=1.0)
+
+    # Once the hung reader exits, camera_thread_alive clears and subsequent recording succeeds cleanly.
+    assert not rec.camera_thread_alive
+    rec.record(0.05)
+    assert not rec.camera_thread_alive
+    assert len(created_threads) == 2
+
+
