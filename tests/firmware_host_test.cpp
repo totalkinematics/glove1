@@ -1466,30 +1466,32 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
     CHECK(sink.blocked_violations == 0);
   }
 
-  // 4. Slow E / tick CPU time credited via blocked_ms does not falsely expire STALL_TIMEOUT_MS,
+  // 4. Hardware Bulk IN drain across a slow 120 ms command (E) makes progress with 0 drops,
   //    bogus (size_t)-1 write return does not corrupt ring indices, and 32-bit wraparound works cleanly.
   {
     glove1::ReplyTx tx;
     FakeUsbSink sink;
     tx.send_line("FIRST", 1000);
+    tx.send_line("SECOND", 1000);
     sink.bank_busy = true;
-    tx.credit_blocked(1040, 40);  // 40 ms spent in tick()
-    tx.send_line("SECOND", 1160, 120);  // 120 ms spent in E
-    tx.pump(sink, 1160);  // effective host-stall elapsed is 0 ms < 60 ms -> nothing dropped!
-    CHECK(tx.pending() && tx.dropped() == 0);
+    // While CPU is busy inside a 120 ms E, SAMD21 USB hardware clears BK1RDY when the healthy host drains Bank 1.
+    sink.host_drain();
+    tx.pump(sink, 1120);  // avail > 0 -> makes progress and refreshes last_progress_ms_, 0 drops!
+    CHECK(tx.dropped() == 0 && sink.bank_busy);
 
     // Bogus (size_t)-1 return (arduino:samd CDC.cpp reset quirk) leaves ring intact (ASan+UBSan safe).
+    tx.send_line("THIRD", 1125);
     sink.host_drain();
     sink.return_bogus_minus1 = true;
-    tx.pump(sink, 1165);
+    tx.pump(sink, 1130);
     CHECK(tx.pending() && tx.dropped() == 0);
     sink.return_bogus_minus1 = false;
     sink.clear_wire();
     for (int i = 0; i < 4; ++i) {
-      tx.pump(sink, 1170 + (uint32_t)i);
+      tx.pump(sink, 1135 + (uint32_t)i);
       sink.host_drain();
     }
-    CHECK(!tx.pending() && !strcmp(sink.wire, "FIRST\r\nSECOND\r\n"));
+    CHECK(!tx.pending() && !strcmp(sink.wire, "THIRD\r\n"));
 
     // 32-bit millis() rollover across 0xFFFFFFFF -> 0x00000000 still triggers stall drop cleanly.
     tx.send_line("WRAP", 0xFFFFFFE0u);
@@ -1527,6 +1529,139 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
     CHECK(!tx.pending() && tx.sep_pending() == 0);
     CHECK(!strncmp(sink.wire, "\r\n", 2));
     CHECK(sink.wire_len >= 6 && !strcmp(sink.wire + sink.wire_len - 4, "OK\r\n"));
+  }
+}
+
+static void test_overrun_ticks_yield_usb_window_and_preserve_stall_timeout() {  // Council R7, NEON-R7-1
+  // Mirror firmware.ino's loop() timing against a Bus whose failed writes consume realistic DXL timeout ms.
+  struct TimedUsbSink {
+    char wire[2048] = {};
+    size_t wire_len = 0;
+    bool bank_busy = false;
+    bool host_reading = true;
+    uint32_t drain_at_ms = 0;
+    int chunks = 0;
+
+    void service(uint32_t now_ms) {
+      if (bank_busy && host_reading && (int32_t)(now_ms - drain_at_ms) >= 0) bank_busy = false;
+    }
+    int availableForWrite() const { return bank_busy ? 0 : 63; }
+    size_t write(const uint8_t *data, size_t len) {
+      if (bank_busy || len == 0 || len > 63) return 0;
+      for (size_t i = 0; i < len && wire_len + 1 < sizeof wire; ++i) wire[wire_len++] = (char)data[i];
+      wire[wire_len] = 0;
+      bank_busy = true;
+      chunks++;
+      return len;
+    }
+  };
+
+  struct SlowBus : FakeBus {
+    uint32_t *clock_ms;
+    uint32_t fail_write_ms;
+    SlowBus(uint32_t *clk, uint32_t fail_ms) : clock_ms(clk), fail_write_ms(fail_ms) {}
+    bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t size) override {
+      const bool ok = FakeBus::write(id, addr, value, size);
+      if (!ok) *clock_ms += fail_write_ms;
+      return ok;
+    }
+    uint32_t now_ms(uint32_t) const override { return *clock_ms; }
+  };
+
+  // 1. Healthy host querying L while hub is off (5 ms and 8 ms per offline servo -> 65 ms and 104 ms ticks):
+  //    advance_tick_deadline() yields a full 10 ms USB window after the overrun tick so all 5 chunks of L
+  //    drain in ONE tick (well under SerialLink's 500 ms read timeout, instead of 5 ticks / 325-520 ms).
+  const uint32_t per_servo_cases[] = {5, 8};
+  for (uint32_t per_servo_ms : per_servo_cases) {
+    uint32_t clk = 1000;
+    SlowBus bus(&clk, per_servo_ms);
+    bus.power = false;
+    glove1::Controller c(bus, false);
+    CHECK(!c.begin(clk));  // all 13 off_[] == true
+    uint32_t next_tick_ms = clk + 1;  // overrun tick hits right after chunk 1 enters Bank 1
+
+    glove1::ReplyTx tx;
+    TimedUsbSink sink;
+    CHECK(c.handle("L", clk, reply, sizeof reply));
+    char expected[520];
+    snprintf(expected, sizeof expected, "%s\r\n", reply);
+    CHECK(strlen(expected) > 250);  // >= 5 USB chunks
+    tx.send_line(reply, clk);
+
+    const uint32_t t_start = clk;
+    int ticks_run = 0;
+    for (int step = 0; step < 500 && tx.pending(); ++step) {
+      if ((int32_t)(clk - next_tick_ms) >= 0) {
+        c.tick(clk);
+        next_tick_ms = glove1::advance_tick_deadline(next_tick_ms, clk);
+        ticks_run++;
+      }
+      sink.service(clk);
+      const bool was_busy = sink.bank_busy;
+      tx.pump(sink, clk);
+      if (!was_busy && sink.bank_busy) sink.drain_at_ms = clk + 1;  // 1 ms USB Full Speed frame
+      clk += 1;
+    }
+    CHECK(!tx.pending() && tx.dropped() == 0);
+    CHECK(!strcmp(sink.wire, expected));
+    CHECK(sink.chunks == 5);
+    CHECK(ticks_run == 1);  // chunks 2..5 drain inside the single 10 ms post-tick window (not 5 ticks!)
+    CHECK(clk - t_start <= per_servo_ms * NUM_JOINTS + 15);  // ~70 ms or ~109 ms (<< 500 ms SerialLink timeout)
+  }
+
+  // 2. Stalled host during overrun ticks (hub off: 65 ms/tick; and 2 unconfirmed off_ servos: 11 ms/tick):
+  //    STALL_TIMEOUT_MS (60 ms) MUST fire cleanly instead of staying permanently defeated by credit_blocked().
+  const int offline_counts[] = {NUM_JOINTS, 2};
+  for (int offline : offline_counts) {
+    uint32_t clk = 2000;
+    SlowBus bus(&clk, offline == 2 ? 6 : 5);  // 2*6 = 12 ms/tick or 13*5 = 65 ms/tick (both > 10 ms)
+    glove1::Controller c(bus, false);
+    if (offline == NUM_JOINTS) {
+      bus.power = false;
+      CHECK(!c.begin(clk));
+    } else {
+      CHECK(c.begin(clk) && c.handle("E", clk, reply, sizeof reply));
+      bus.deaf = 0;
+      bus.deaf_writes = 1000;
+      bus.dead = 1;
+      CHECK(c.handle("X", clk, reply, sizeof reply));  // joints 0 and 1 stay off_[] = true
+    }
+    uint32_t next_tick_ms = clk + CONTROL_PERIOD_MS;
+
+    glove1::ReplyTx tx;
+    TimedUsbSink sink;
+    sink.host_reading = false;  // host stopped reading USB Bulk IN!
+    CHECK(c.handle("L", clk, reply, sizeof reply));
+    tx.send_line(reply, clk);
+    tx.pump(sink, clk);  // chunk 1 fills Bank 1 (BK1RDY = 1), remainder stays pending
+    CHECK(sink.bank_busy && tx.pending());
+
+    const uint32_t t_start = clk;
+    for (int step = 0; step < 200 && tx.pending(); ++step) {
+      if ((int32_t)(clk - next_tick_ms) >= 0) {
+        c.tick(clk);
+        next_tick_ms = glove1::advance_tick_deadline(next_tick_ms, clk);
+      }
+      tx.pump(sink, clk);
+      clk += 1;
+    }
+    const uint32_t elapsed = clk - t_start;
+    CHECK(!tx.pending() && tx.dropped() == 1 && tx.sep_pending() == 2);
+    CHECK(elapsed <= glove1::ReplyTx::STALL_TIMEOUT_MS + (uint32_t)offline * 6 + CONTROL_PERIOD_MS + 5);
+  }
+
+  // 3. Exact 100 Hz phase preserved on normal (< 10 ms) ticks and across 32-bit millis() wraparound.
+  {
+    uint32_t next_tick = 1000;
+    CHECK(glove1::advance_tick_deadline(next_tick, 1003) == 1010);  // 3 ms tick: exact 100 Hz phase
+    CHECK(glove1::advance_tick_deadline(next_tick, 1009) == 1010);  // 9 ms tick: still on phase
+    CHECK(glove1::advance_tick_deadline(next_tick, 1010) == 1020);  // exact 10 ms overrun: yields 10 ms window
+    CHECK(glove1::advance_tick_deadline(next_tick, 1069) == 1079);  // 69 ms overrun: yields 10 ms window
+    // 32-bit wraparound across 0xFFFFFFFF -> 0x00000000:
+    CHECK(glove1::advance_tick_deadline(0xFFFFFFF8u, 0xFFFFFFFBu) == 0x00000002u);  // normal 3 ms tick across wrap
+    CHECK(glove1::advance_tick_deadline(0xFFFFFFF8u, 0x0000003Du) == 0x00000047u);  // 69 ms overrun across wrap
+    // Slow E (120 ms) before a normal 3 ms tick: no catch-up burst, yields 10 ms window.
+    CHECK(glove1::advance_tick_deadline(1000, 1123) == 1133);
   }
 }
 
@@ -1651,6 +1786,7 @@ int main() {
   test_enable_pose_read_upstream_hw_alert_reports_fault();
   test_failed_read_and_unconfirmed_release_clear_fresh_immediately();
   test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing();
+  test_overrun_ticks_yield_usb_window_and_preserve_stall_timeout();
   test_late_command_past_link_timeout_cannot_suppress_release();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();

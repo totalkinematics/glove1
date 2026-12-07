@@ -167,6 +167,21 @@ def test_sketch_ticks_before_pumping_serial():  # Council R6, NEON-R6-2
     assert loop_body.index("controller->tick(") < loop_body.index("controller->pump(")
 
 
+def test_sketch_schedules_next_tick_after_tick_without_stall_credit():  # Council R7, NEON-R7-1
+    """loop() must update next_tick_ms AFTER controller->tick(now) via advance_tick_deadline() so overrun
+    ticks (>= CONTROL_PERIOD_MS, e.g. hub off) yield a USB RX/TX window instead of running back-to-back,
+    and must not credit tick/command CPU duration against ReplyTx::STALL_TIMEOUT_MS."""
+    sketch = (FW / "firmware.ino").read_text()
+    serial_tx = (FW / "src" / "serial_tx.hpp").read_text()
+    loop_body = sketch[sketch.index("void loop()") :]
+    tick_pos = loop_body.index("controller->tick(")
+    deadline_pos = loop_body.index("advance_tick_deadline(")
+    assert tick_pos < deadline_pos
+    # next_tick_ms must not be mutated before controller->tick(now) inside loop().
+    assert "next_tick_ms +=" not in loop_body[:tick_pos] and "next_tick_ms =" not in loop_body[:tick_pos]
+    assert "credit_blocked" not in sketch and "credit_blocked" not in serial_tx
+
+
 def test_docs_match_custom_dxl2_transport():  # Council R5, NEON-R5-1, OPUS-R5-2
     """README.md and docs/decisions.md must match firmware.ino's library dependencies bidirectionally
     and list firmware/src/dxl2.h's concrete OpenRB-150 hardware unknowns in the bench bring-up checklist."""

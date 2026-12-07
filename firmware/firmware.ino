@@ -174,12 +174,10 @@ void loop() {
   watchdog_feed();
   const uint32_t now = millis();
   if ((int32_t)(now - next_tick_ms) >= 0) {
-    next_tick_ms += CONTROL_PERIOD_MS;
-    if ((int32_t)(now - next_tick_ms) >= 0) next_tick_ms = now + CONTROL_PERIOD_MS;  // fell behind: do not burst
     controller->tick(now);  // link timeout, range check and servo update before reading buffered commands (NEON-R6-2)
     digitalWrite(LED_BUILTIN, controller->enabled() ? HIGH : LOW);
-    const uint32_t after_tick = millis();
-    reply_tx.credit_blocked(after_tick, after_tick - now);
+    // Clamp AFTER tick() so overrun ticks (>= 10 ms, e.g. hub off) yield a full USB RX/TX window (NEON-R7-1).
+    next_tick_ms = glove1::advance_tick_deadline(next_tick_ms, millis());
   }
   const uint32_t cmd_now = millis();
   reply_tx.pump(usb_tx, cmd_now);
@@ -187,7 +185,7 @@ void loop() {
   // bytes with no newline, cannot keep loop() from tick() and the link timeout.
   if (controller->pump(Serial, cmd_now, reply, sizeof reply)) {
     const uint32_t tx_now = millis();
-    reply_tx.send_line(reply, tx_now, tx_now - cmd_now);
+    reply_tx.send_line(reply, tx_now);
     reply_tx.pump(usb_tx, tx_now);
     digitalWrite(LED_BUILTIN, controller->enabled() ? HIGH : LOW);
   }

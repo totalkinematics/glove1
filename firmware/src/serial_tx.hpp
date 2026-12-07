@@ -19,6 +19,16 @@
 
 namespace glove1 {
 
+// Advance the 100 Hz control-tick schedule AFTER controller->tick(now) completes (Council R7, NEON-R7-1).
+// Preserves exact CONTROL_PERIOD_MS phase on normal (< 10 ms) ticks; if a tick overruns (e.g. servo hub off,
+// >= 2 unconfirmed off_ servos, or a slow E command), yields a full CONTROL_PERIOD_MS window from after_tick_ms
+// so loop() never re-enters tick() back-to-back and starving USB CDC RX/TX (ReplyTx::pump).
+inline uint32_t advance_tick_deadline(uint32_t next_tick_ms, uint32_t after_tick_ms) {
+  next_tick_ms += CONTROL_PERIOD_MS;
+  if ((int32_t)(after_tick_ms - next_tick_ms) >= 0) next_tick_ms = after_tick_ms + CONTROL_PERIOD_MS;
+  return next_tick_ms;
+}
+
 class ReplyTx {
  public:
   // Long enough to tolerate brief host USB jitter, short enough to clear stalled backlogs well
@@ -41,19 +51,14 @@ class ReplyTx {
   uint8_t sep_pending() const { return sep_pending_; }
   uint32_t dropped() const { return dropped_; }
 
-  // Credit CPU time spent inside slow blocking operations (e.g. E EEPROM commits or bus-down ticks)
-  // so controller work is not charged against the host USB TX stall deadline.
-  void credit_blocked(uint32_t now_ms, uint32_t blocked_ms) {
-    if (count_ == 0 || blocked_ms == 0) return;
-    const uint32_t elapsed = now_ms - last_progress_ms_;
-    last_progress_ms_ = elapsed >= blocked_ms ? (uint32_t)(last_progress_ms_ + blocked_ms) : now_ms;
-  }
-
   // Queue one reply line (without trailing CR/LF) in FIFO order. If the ring lacks space, whole
   // oldest queued lines are dropped first so newer replies (such as OK to X) are never lost behind
   // a stalled backlog; if a dropped line was already partially on the wire, a recovery CR/LF
   // separator is latched to terminate it cleanly before the next line begins.
-  void send_line(const char *s, uint32_t now_ms, uint32_t blocked_ms = 0) {
+  // Note: SAMD21's USB peripheral autonomously serves host Bulk IN tokens and clears BK1RDY while
+  // the CPU is busy inside tick() or E, so healthy hosts always make progress on the next pump()
+  // without artificially crediting CPU time (which would defeat STALL_TIMEOUT_MS on overrun ticks).
+  void send_line(const char *s, uint32_t now_ms) {
     size_t n = s ? strlen(s) : 0;
     if (n > MAX_REPLY_LEN) n = MAX_REPLY_LEN;
     const size_t need = n + 2;  // payload + "\r\n"
@@ -63,8 +68,6 @@ class ReplyTx {
     }
     if (count_ == 0) {
       last_progress_ms_ = now_ms;
-    } else if (blocked_ms > 0) {
-      credit_blocked(now_ms, blocked_ms);
     }
     for (size_t i = 0; i < n; ++i) {
       const char c = s[i];
