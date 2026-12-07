@@ -80,9 +80,10 @@ class Runner:
     def run(self, seconds: float) -> list[State]:
         """Run the policy for `seconds`, then release the joints. Returns the states seen."""
         self.glove.check(allow_execution=self.allow_execution)
-        state, states = self.glove.enable(), []
-        start = self.clock()
+        states: list[State] = []
         try:
+            state = self.glove.enable()
+            start = self.clock()
             while (now := self.clock()) - start < seconds * 1e9:
                 action = np.asarray(self.policy.act(self.observe(state, (now - start) / 1e9)), float)
                 if action.shape != (len(P.JOINTS),) or not np.all(np.isfinite(action)):
@@ -90,6 +91,12 @@ class Runner:
                 state = self.glove.position(action)
                 states.append(state)
                 self.sleep(max(0.0, (now + self.period_ns - self.clock()) / 1e9))
-        finally:
+        except BaseException:
+            try:
+                self.glove.stop()
+            except Exception:
+                pass
+            raise
+        else:
             self.glove.stop()
         return states

@@ -200,11 +200,11 @@ def test_cross03_bridge_start_refuses_curled_hand_accepts_hand_home_and_allows_o
     b2.stop()
 
 
-def test_fwa7_bridge_start_enables_hand1_first_and_rolls_back_on_failure():
-    """hand1 failure during Bridge.start() must leave worn glove off; glove failure must roll back hand1."""
+def test_fwa7_bridge_start_rolls_back_both_devices_on_failure():
+    """Either hand1 or glove failure during Bridge.start() must roll back and leave both devices stopped."""
     from app.teleop import Bridge, Hand1, SimHand1
 
-    # Case 1: hand1 rail fault -> glove is never left energized.
+    # Case 1: hand1 rail fault -> glove is immediately stopped by rollback.
     clock, sim, link, glove = _rig(lambda _t: {})
     hand1 = SimHand1(lambda: clock() // 1_000_000)
     hand1.fail("rail")
@@ -213,7 +213,7 @@ def test_fwa7_bridge_start_enables_hand1_first_and_rolls_back_on_failure():
     assert sum(1 for s in sim.bus.servo if s.torque) == 0
     assert not sim.controller.enabled and not hand1.enabled
 
-    # Case 2: hand1 enables, then glove fails E -> hand1 is stopped by rollback!
+    # Case 2: glove fails E (servo 2 missing) -> both devices stay stopped.
     hand1.fail(None)
     sim.bus.dead = 2  # servo 2 missing -> glove E fails with ERR fault
     with pytest.raises(GloveError):
@@ -618,6 +618,132 @@ def test_cross07_live_bridge_against_tkhand_simulated_hand():
     bridge.stop()
 
 
+# --- Council R2 fixes: NEON-1 & CARBON-1 (Bridge.start enable order & mid-enable rollback) -------------
+def test_neon1_bridge_start_survives_slow_glove_enable_without_hand1_timeout():
+    """A 400 ms XL330 EEPROM glove.enable() (> HAND1_TIMEOUT_MS=300 ms) must NOT time out hand1 during Bridge.start()."""
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    clock, sim, link, glove = _rig(lambda _t: {})
+    hand1 = SimHand1(lambda: clock() // 1_000_000)
+    sent_hand1: list[str] = []
+
+    class SlowEnableLink:
+        def request(self, line: str, timeout_s=None) -> str:
+            if line == "E":
+                clock.advance_ms(400)  # realistic XL330 EEPROM commit delay > HAND1_TIMEOUT_MS (300 ms)
+            return link.request(line, timeout_s=timeout_s)
+
+    class SpyHand1Link:
+        def request(self, line: str) -> str:
+            sent_hand1.append(line.split()[0])
+            return hand1.request(line)
+
+    slow_glove = GloveClient(SlowEnableLink(), clock)
+    bridge = Bridge(slow_glove, Hand1(SpyHand1Link()))
+    bridge.start()
+    assert sent_hand1 == ["L", "P", "E"]
+    assert hand1.enabled and sim.controller.enabled and sum(1 for s in sim.bus.servo if s.torque) == N
+    # Immediate step must succeed (hand1 did NOT time out during glove.enable()).
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
+    bridge.step()
+    bridge.stop()
+    assert not hand1.enabled and sum(1 for s in sim.bus.servo if s.torque) == 0
 
 
+@pytest.mark.parametrize("exc_cls", [KeyboardInterrupt, GloveError])
+def test_carbon1_bridge_start_rolls_back_both_devices_on_interrupt_during_glove_enable(exc_cls):
+    """If glove.enable() raises after E energized the worn glove, Bridge.start() unconditionally sends X to both devices."""
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    clock, sim, link, _ = _rig(lambda _t: {})
+    hand1 = SimHand1(lambda: clock() // 1_000_000)
+    stops: list[str] = []
+
+    class InterruptOnGloveE:
+        def request(self, line: str, timeout_s=None) -> str:
+            reply = link.request(line, timeout_s=timeout_s)
+            if line == "X":
+                stops.append("glove")
+            if line == "E":
+                raise exc_cls("interrupted after E reached glove")
+            return reply
+
+    class SpyHand1Link:
+        def request(self, line: str) -> str:
+            if line == "X":
+                stops.append("hand1")
+            return hand1.request(line)
+
+    bridge = Bridge(GloveClient(InterruptOnGloveE(), clock), Hand1(SpyHand1Link()))
+    with pytest.raises(exc_cls):
+        bridge.start()
+    # Zero elapsed ticks: both devices immediately stopped via X, glove released first.
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0
+    assert not sim.controller.enabled and not hand1.enabled
+    assert stops == ["glove", "hand1"]
+
+
+@pytest.mark.parametrize("exc_cls", [KeyboardInterrupt, RuntimeError])
+def test_carbon1_bridge_start_rolls_back_both_devices_on_interrupt_during_hand1_enable(exc_cls):
+    """If hand1.enable() raises after E energized hand1, Bridge.start() stops glove first and then hand1 immediately."""
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    clock, sim, link, _ = _rig(lambda _t: {})
+    hand1 = SimHand1(lambda: clock() // 1_000_000)
+    stops: list[str] = []
+
+    class SpyGloveLink:
+        def request(self, line: str, timeout_s=None) -> str:
+            if line == "X":
+                stops.append("glove")
+            return link.request(line, timeout_s=timeout_s)
+
+    class InterruptOnHand1E:
+        def request(self, line: str) -> str:
+            reply = hand1.request(line)
+            if line == "X":
+                stops.append("hand1")
+            if line == "E":
+                raise exc_cls("interrupted after E reached hand1")
+            return reply
+
+    bridge = Bridge(GloveClient(SpyGloveLink(), clock), Hand1(InterruptOnHand1E()))
+    with pytest.raises(exc_cls):
+        bridge.start()
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0
+    assert not sim.controller.enabled and not hand1.enabled
+    assert stops == ["glove", "hand1"]
+
+
+@pytest.mark.parametrize("exc_cls", [KeyboardInterrupt, GloveError])
+def test_carbon1_runner_run_stops_glove_on_interrupt_during_enable_and_preserves_error(exc_cls):
+    """Runner.run() wraps enable() so any error/KeyboardInterrupt sends X immediately without masking primary errors."""
+    from app.link import LinkError
+    from app.policy import Runner
+
+    clock, sim, link, _ = _rig(None, execution_mode=True)
+
+    class InterruptOnE:
+        def __init__(self, fail_stop: bool = False) -> None:
+            self.fail_stop = fail_stop
+
+        def request(self, line: str, timeout_s=None) -> str:
+            if line == "X" and self.fail_stop:
+                raise LinkError("port gone on stop")
+            reply = link.request(line, timeout_s=timeout_s)
+            if line == "E":
+                raise exc_cls("interrupted after E reached glove")
+            return reply
+
+    policy = type("P", (), {"act": lambda _, obs: [0.0] * N})()
+    runner = Runner(GloveClient(InterruptOnE(), clock), policy, clock=clock, allow_execution=True)
+    with pytest.raises(exc_cls):
+        runner.run(0.2)
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0 and not sim.controller.enabled
+
+    # Secondary LinkError from stop() must not mask the primary exception from enable().
+    runner2 = Runner(GloveClient(InterruptOnE(fail_stop=True), clock), policy, clock=clock, allow_execution=True)
+    with pytest.raises(exc_cls):
+        runner2.run(0.2)
 
