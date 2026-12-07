@@ -30,6 +30,8 @@ _SEP = re.compile(r"[ \t\r\n,]+")
 
 
 def fixed2(v: float) -> str:
+    if not (-2.0e7 < v < 2.0e7):  # NaN, inf or out of 32-bit fixed-point range (matches controller.cpp)
+        return "nan"
     c = int(v * 100.0 + (0.5 if v >= 0.0 else -0.5))
     return f"{'-' if c < 0 else ''}{abs(c) // 100}.{abs(c) % 100:02d}"
 
@@ -199,9 +201,15 @@ class SimController:
         ok = bus.write(dxl_id, ADDR["torque"], 0) and bus.write(dxl_id, ADDR["watchdog"], 0)
         delay, drive, mode, limit = read_back() if ok else (None,) * 4
         ok = limit is not None
-        if ok and not right():  # EEPROM: written only when wrong
-            ok = (bus.write(dxl_id, ADDR["return_delay"], RETURN_DELAY_2US) and bus.write(dxl_id, ADDR["drive"], 0)
-                  and bus.write(dxl_id, ADDR["current_limit"], self.cap_ma) and bus.write(dxl_id, ADDR["mode"], CURRENT_MODE))  # fmt: skip
+        if ok and not right():  # EEPROM: write only individual registers that differ (GLOVE1-FWA-3)
+            if delay != RETURN_DELAY_2US:
+                ok = ok and bus.write(dxl_id, ADDR["return_delay"], RETURN_DELAY_2US)
+            if drive != 0:
+                ok = ok and bus.write(dxl_id, ADDR["drive"], 0)
+            if limit != self.cap_ma:
+                ok = ok and bus.write(dxl_id, ADDR["current_limit"], self.cap_ma)
+            if mode != CURRENT_MODE:
+                ok = ok and bus.write(dxl_id, ADDR["mode"], CURRENT_MODE)
             delay, drive, mode, limit = read_back() if ok else (None,) * 4
             ok = limit is not None
         goal = bus.read(dxl_id, ADDR["goal"]) if ok and bus.write(dxl_id, ADDR["goal"], 0) else None
@@ -247,9 +255,9 @@ class SimController:
         return True
 
     def tick(self, now_ms: int) -> None:
-        dt = (now_ms - self.last_tick_ms) / 1000.0
+        dt = min((now_ms - self.last_tick_ms) & 0xFFFFFFFF, 50) / 1000.0
         self.last_tick_ms = now_ms
-        if self.enabled and now_ms - self.last_cmd_ms > P.LINK_TIMEOUT_MS:
+        if self.enabled and ((now_ms - self.last_cmd_ms) & 0xFFFFFFFF) > P.LINK_TIMEOUT_MS:
             self.release("link")
         pending = False
         for j, joint in enumerate(P.JOINTS):
@@ -293,6 +301,8 @@ class SimController:
         return f"S {now_ms} {1 if self.enabled else 0} {angles} {currents}"
 
     def handle(self, line: str, now_ms: int) -> tuple[bool, str]:
+        if "\x00" in line:
+            return False, "ERR bad byte in line"
         s = line.lstrip(BLANK)
         cmd, args = s[:1], s[1:]
         bare = not args.strip(BLANK)

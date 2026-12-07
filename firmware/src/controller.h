@@ -66,6 +66,10 @@ class Bus {
   virtual bool hw_alert() const { return false; }
   // Microseconds the last read_state() took, for the bench; 0 where nothing measures it.
   virtual uint32_t read_us() const { return 0; }
+  // Live millisecond clock for stamping completion of slow commands (E); returns fallback_ms on host fakes without one.
+  virtual uint32_t now_ms(uint32_t fallback_ms) const { return fallback_ms; }
+  // Feed the hardware watchdog during multi-servo configuration loops.
+  virtual void pet_watchdog() {}
 };
 
 class Controller {
@@ -120,6 +124,7 @@ class Controller {
   char line_[512];
   size_t line_len_ = 0;
   bool overlong_ = false;
+  bool bad_byte_ = false;
 };
 
 }  // namespace glove1

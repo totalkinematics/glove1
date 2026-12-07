@@ -33,6 +33,12 @@ struct FakeBus : glove1::Bus {
   int refused = 0;         // Goal Current writes a servo refused (over its Current Limit)
   int frames = 0;
   bool hw_alert_ = false;
+  uint32_t *live_clock_ms = nullptr;  // optional simulated live clock advanced during bus ops
+  uint32_t write_delay_ms = 0;
+  int watchdog_pets = 0;
+
+  uint32_t now_ms(uint32_t fallback_ms) const override { return live_clock_ms ? *live_clock_ms : fallback_ms; }
+  void pet_watchdog() override { watchdog_pets++; }
 
   int find(uint8_t id) const {
     for (int j = 0; j < NUM_JOINTS; j++)
@@ -56,6 +62,7 @@ struct FakeBus : glove1::Bus {
     return true;
   }
   bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t) override {
+    if (live_clock_ms && write_delay_ms) *live_clock_ms += write_delay_ms;
     const int j = find(id);
     if (j < 0) return false;
     if (j == deaf && deaf_writes > 0) {

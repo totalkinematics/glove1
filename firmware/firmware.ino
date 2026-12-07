@@ -11,9 +11,39 @@
 
 #define DXL_SERIAL Serial1
 const uint32_t DXL_TIMEOUT_MS = 5;
+// XL330 EEPROM writes (addr < 64) commit to flash-emulated EEPROM and can take 10-40 ms (GLOVE1-FWA-3).
+const uint32_t DXL_EEPROM_TIMEOUT_MS = 50;
+const uint16_t DXL_EEPROM_END_ADDR = 64;
 // Sync Read: per-packet timeout. Covers the first packet even at the factory return delay (~1 ms),
 // and a dead servo costs 3 ms of the tick, not 10 (tests/test_firmware.py works the numbers).
 const uint32_t DXL_SYNC_READ_TIMEOUT_MS = 3;
+
+// The SAMD21's own watchdog. A loop that stops for WATCHDOG_MS resets the controller, and setup() then switches
+// every servo's torque off: a hung controller lets go by itself, not only through the servos' bus watchdog.
+const uint32_t WATCHDOG_MS = 500;  // the slowest pass, E with no servo answering, takes about 130 ms
+
+static void watchdog_begin() {
+  // GCLK2 from the 32.768 kHz ultra-low-power oscillator, divided by 2^(4+1): 1.024 kHz for the WDT.
+  GCLK->GENDIV.reg = GCLK_GENDIV_ID(2) | GCLK_GENDIV_DIV(4);
+  while (GCLK->STATUS.bit.SYNCBUSY) {
+  }
+  GCLK->GENCTRL.reg = GCLK_GENCTRL_ID(2) | GCLK_GENCTRL_GENEN | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_DIVSEL;
+  while (GCLK->STATUS.bit.SYNCBUSY) {
+  }
+  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;
+  while (GCLK->STATUS.bit.SYNCBUSY) {
+  }
+  WDT->CONFIG.reg = WDT_CONFIG_PER_512;  // 512 cycles of 1.024 kHz: WATCHDOG_MS
+  while (WDT->STATUS.bit.SYNCBUSY) {  // CONFIG crosses into the 1 kHz domain: enable only once it has landed
+  }
+  WDT->CTRL.reg = WDT_CTRL_ENABLE;
+  while (WDT->STATUS.bit.SYNCBUSY) {
+  }
+}
+
+static void watchdog_feed() {
+  if (!WDT->STATUS.bit.SYNCBUSY) WDT->CLEAR.reg = WDT_CLEAR_CLEAR_KEY;  // a clear still syncing counts already
+}
 
 // Sync-read block: Present Current (126, 2 bytes), Present Velocity (128, 4), Present Position (132, 4).
 static const uint16_t STATE_BLOCK_LEN = 10;
@@ -31,7 +61,8 @@ class DxlBus : public glove1::Bus {
   }
 
   bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t size) override {
-    return proto_.write_reg(id, addr, value, size, DXL_TIMEOUT_MS);
+    const uint32_t timeout = addr < DXL_EEPROM_END_ADDR ? DXL_EEPROM_TIMEOUT_MS : DXL_TIMEOUT_MS;
+    return proto_.write_reg(id, addr, value, size, timeout);
   }
   bool read(uint8_t id, uint16_t addr, uint8_t size, uint32_t &value) override {
     return proto_.read_reg(id, addr, size, value, DXL_TIMEOUT_MS);
@@ -60,6 +91,8 @@ class DxlBus : public glove1::Bus {
   }
   bool hw_alert() const override { return hw_alert_; }
   uint32_t read_us() const override { return read_us_; }
+  uint32_t now_ms(uint32_t) const override { return millis(); }
+  void pet_watchdog() override { watchdog_feed(); }
 
  private:
   dxl2::Transport<decltype(DXL_SERIAL), ArduinoClock> proto_;
@@ -75,27 +108,6 @@ static glove1::Controller *controller;
 static char reply[512];
 static uint32_t next_tick_ms;
 
-// The SAMD21's own watchdog. A loop that stops for WATCHDOG_MS resets the controller, and setup() then switches
-// every servo's torque off: a hung controller lets go by itself, not only through the servos' bus watchdog.
-const uint32_t WATCHDOG_MS = 500;  // the slowest pass, E with no servo answering, takes about 130 ms
-
-static void watchdog_begin() {
-  // GCLK2 from the 32.768 kHz ultra-low-power oscillator, divided by 2^(4+1): 1.024 kHz for the WDT.
-  GCLK->GENDIV.reg = GCLK_GENDIV_ID(2) | GCLK_GENDIV_DIV(4);
-  GCLK->GENCTRL.reg = GCLK_GENCTRL_ID(2) | GCLK_GENCTRL_GENEN | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_DIVSEL;
-  while (GCLK->STATUS.bit.SYNCBUSY) {
-  }
-  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;
-  while (GCLK->STATUS.bit.SYNCBUSY) {
-  }
-  WDT->CONFIG.reg = WDT_CONFIG_PER_512;  // 512 cycles of 1.024 kHz: WATCHDOG_MS
-  while (WDT->STATUS.bit.SYNCBUSY) {  // CONFIG crosses into the 1 kHz domain: enable only once it has landed
-  }
-  WDT->CTRL.reg = WDT_CTRL_ENABLE;
-  while (WDT->STATUS.bit.SYNCBUSY) {
-  }
-}
-
 // The mode jumper (D2 to GND) chooses the execution cap. It is sampled MODE_SAMPLES times about 1 ms apart at boot,
 // and execution mode needs every sample low: a glitch, or a pull-up still rising on the first read, keeps worn.
 const int MODE_SAMPLES = 5;
@@ -106,10 +118,6 @@ static bool execution_jumper() {
     delay(1);
   }
   return true;
-}
-
-static void watchdog_feed() {
-  if (!WDT->STATUS.bit.SYNCBUSY) WDT->CLEAR.reg = WDT_CLEAR_CLEAR_KEY;  // a clear still syncing counts already
 }
 
 void setup() {

@@ -110,9 +110,13 @@ def test_the_board_watchdog_and_the_mode_jumper_are_set_up_safely():  # Neon rev
     mode jumper is sampled several times at boot and execution mode needs every sample low: a glitch keeps worn."""
     sketch = (FW / "firmware.ino").read_text()
     body = sketch[sketch.index("static void watchdog_begin()") : sketch.index("static void watchdog_feed()")]
+    gendiv, genctrl = body.index("GCLK->GENDIV.reg"), body.index("GCLK->GENCTRL.reg")
     clk, config, ctrl = body.index("GCLK->CLKCTRL.reg"), body.index("WDT->CONFIG.reg"), body.index("WDT->CTRL.reg")
+    assert "while (GCLK->STATUS.bit.SYNCBUSY)" in body[gendiv:genctrl]
     assert "while (GCLK->STATUS.bit.SYNCBUSY)" in body[clk:config]
     assert "while (WDT->STATUS.bit.SYNCBUSY)" in body[config:ctrl]
+    eeprom_ms = int(re.search(r"DXL_EEPROM_TIMEOUT_MS = (\d+);", sketch).group(1))
+    assert eeprom_ms >= 40 and "DXL_EEPROM_TIMEOUT_MS" in sketch[sketch.index("bool write(") :]
     m = re.search(r"static bool execution_jumper\(\) \{(.*?)\n\}", sketch, re.S)
     assert m and "digitalRead(MODE_PIN) != LOW" in m.group(1) and "return false" in m.group(1)
     assert int(re.search(r"MODE_SAMPLES = (\d+);", sketch).group(1)) >= 5

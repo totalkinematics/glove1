@@ -607,8 +607,88 @@ static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
   CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
 }
 
+static void test_embedded_nul_bytes_are_rejected() {  // Audit 2026-12-07, GLOVE1-FWA-4
+  Rig r;
+  CHECK(r.c.begin(r.now));
+  auto feed_buf = [&](const char *buf, size_t n) {
+    bool done = false;
+    for (size_t i = 0; i < n; i++) done = r.c.feed(buf[i], r.now, reply, sizeof reply);
+    return done;
+  };
+  const char bad_e[] = {'E', '\0', 'g', 'a', 'r', 'b', 'a', 'g', 'e', '\n'};
+  CHECK(feed_buf(bad_e, sizeof bad_e) && !strncmp(reply, "ERR", 3) && !r.c.enabled());
+  CHECK(r.cmd("E") && r.c.enabled());
+  r.run(90);
+  const char bad_h[] = {'H', '\0', 'g', 'a', 'r', 'b', 'a', 'g', 'e', '\n'};
+  CHECK(feed_buf(bad_h, sizeof bad_h) && !strncmp(reply, "ERR", 3));
+  r.run(20);  // 110 ms since E: rejected NUL line did not refresh link timer
+  CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+}
+
+static void test_selective_eeprom_writes_on_mode_change() {  // Audit 2026-12-07, GLOVE1-FWA-3
+  Rig r;
+  CHECK(r.c.begin(r.now));
+  for (auto &s : r.bus.servo) s.current_limit = EXEC_CURRENT_CAP_MA;  // only CURRENT_LIMIT differs
+  r.bus.eeprom_writes = 0;
+  r.bus.watchdog_pets = 0;
+  CHECK(r.cmd("E") && r.c.enabled());
+  CHECK(r.bus.eeprom_writes == NUM_JOINTS);  // 13 writes, not 52
+  CHECK(r.bus.watchdog_pets >= NUM_JOINTS);  // watchdog fed per servo during E
+}
+
+static void test_slow_enable_does_not_self_timeout() {  // Audit 2026-12-07, GLOVE1-FWA-2
+  Rig r;
+  CHECK(r.c.begin(r.now));
+  r.bus.live_clock_ms = &r.now;
+  r.bus.write_delay_ms = 2;  // 13 * (~5 writes) * 2 ms = ~130 ms > LINK_TIMEOUT_MS!
+  const uint32_t t_start = r.now;
+  CHECK(r.c.handle("E", t_start, reply, sizeof reply));
+  CHECK(r.now - t_start > LINK_TIMEOUT_MS);  // E genuinely took > 100 ms
+  r.bus.write_delay_ms = 0;
+  // Immediate tick right after slow E must NOT release with reason=link!
+  char prefix[32];
+  snprintf(prefix, sizeof prefix, "S %lu 1 ", (unsigned long)r.now);
+  CHECK(!strncmp(reply, prefix, strlen(prefix)));
+  r.now += 5;
+  r.c.tick(r.now);
+  CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS);
+  // Full LINK_TIMEOUT_MS budget still runs from completion of E.
+  r.run(LINK_TIMEOUT_MS - 10);
+  CHECK(r.c.enabled());
+  r.run(30);
+  CHECK(!r.c.enabled() && !strcmp(r.c.reason(), "link"));
+}
+
+static void test_32bit_unsigned_timestamps_and_bounds() {  // Audit 2026-12-07, GLOVE1-FWA-12
+  Rig r;
+  r.now = 0x80000005u;  // 24.85 days uptime: MSB set in uint32_t
+  CHECK(r.c.begin(r.now) && r.cmd("H"));
+  CHECK(!strncmp(reply, "S 2147483653 ", 13));  // must not print negative on 32-bit or 64-bit
+  // Out-of-range multi-turn encoder position (> 2e7 deg) must format as "nan", not overflow long UB.
+  r.bus.servo[0].position = 250000000;
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("H") && strstr(reply, " nan "));
+  // Large tick dt (e.g. 200 ms after a stall/slow command) must be clamped to <= 50 ms slew step.
+  Rig dt_rig;
+  CHECK(dt_rig.c.begin(dt_rig.now) && dt_rig.cmd("E"));
+  char line[256];
+  dt_rig.all("P", 30.0, line);
+  CHECK(dt_rig.cmd(line));
+  dt_rig.now += 200;
+  CHECK(dt_rig.cmd("H"));     // keep link alive so we test slew dt clamping specifically
+  dt_rig.c.tick(dt_rig.now);  // clamped dt=50 ms -> target = 18.0 deg (unclamped would be 30.0 deg)
+  dt_rig.all("P", 0.0, line);
+  CHECK(dt_rig.cmd(line));
+  dt_rig.run(50);  // 5 * 3.6 deg = 18.0 deg back to 0.0 -> goal current returns to 0 (unclamped would still be > 0)
+  CHECK(dt_rig.c.enabled() && dt_rig.bus.servo[0].goal == 0);
+}
+
 int main() {
   test_dxl2_transport_hardening();
+  test_embedded_nul_bytes_are_rejected();
+  test_selective_eeprom_writes_on_mode_change();
+  test_slow_enable_does_not_self_timeout();
+  test_32bit_unsigned_timestamps_and_bounds();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();
   test_mid_run_hardware_error_alert_releases_immediately();
