@@ -259,13 +259,16 @@ class Bridge:
                 )
         self._glove_enabled = False
         self._hand1_enabled = False
+        self.hand1.command(to_hand1(operator))  # verify hand1 link and pose while unpowered (E jumps to this pose)
         try:
-            # Verify and enable hand1 BEFORE energizing the worn glove, rolling back on any failure (GLOVE1-FWA-7).
-            self.hand1.command(to_hand1(operator))  # E sends hand1 to its last pose: make that this one
-            self.hand1.enable()
+            # Enable glove BEFORE hand1: glove.enable() may commit XL330 EEPROM (up to 2.0 s >> hand1's 300 ms
+            # timeout) and finishes at 0 mA with a fresh link clock, while hand1.enable() takes ~7 ms (max 50 ms
+            # serial timeout << glove1's 100 ms link timeout). Mark both before enabling so any error or
+            # KeyboardInterrupt mid-enable unconditionally sends X to both devices (glove first).
+            self._glove_enabled = True
             self._hand1_enabled = True
             self.glove.enable()
-            self._glove_enabled = True
+            self.hand1.enable()
         except BaseException:
             self._rollback()
             raise

@@ -185,7 +185,11 @@ class Transport {
         case PARAM:
           crc = crc16_update(crc, b);
           raw_rem--;
-          if (expect_stuff && b == 0xFD) {
+          if (expect_stuff) {
+            if (b != 0xFD) {
+              need_idle_wait_ = true;
+              return false;
+            }
             expect_stuff = false;
             prev2 = 0;
             prev1 = 0;
@@ -207,7 +211,8 @@ class Transport {
           break;
         case CRC_H:
           rx_crc |= (uint16_t)b << 8;
-          if (rx_crc != crc || rx_id != expected_id || out_len != expected_len || (rx_err & ERR_PROTO_MASK) != 0) {
+          if (expect_stuff || rx_crc != crc || rx_id != expected_id || out_len != expected_len ||
+              (rx_err & ERR_PROTO_MASK) != 0) {
             need_idle_wait_ = true;
             return false;
           }
@@ -215,7 +220,7 @@ class Transport {
           return true;
       }
     }
-    if (st != H0) need_idle_wait_ = true;
+    need_idle_wait_ = true;  // wait for half-duplex bus idle even after H0 timeout (late status arrival guard)
     return false;
   }
 
@@ -283,6 +288,7 @@ class Transport {
       uint8_t err = 0;
       if (!rx_status(ids[j], out + (size_t)j * block_len, block_len, per_packet_timeout_ms * 1000UL, &err)) {
         need_idle_wait_ = true;  // remaining servos in the ID list may still be transmitting
+        if (any_hw_alert) *any_hw_alert = alert;  // preserve upstream 0x80 HW alert across partial Sync Read
         return false;
       }
       if ((err & ERR_ALERT_BIT) != 0) alert = true;

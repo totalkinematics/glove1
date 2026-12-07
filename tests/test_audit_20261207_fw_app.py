@@ -200,11 +200,11 @@ def test_cross03_bridge_start_refuses_curled_hand_accepts_hand_home_and_allows_o
     b2.stop()
 
 
-def test_fwa7_bridge_start_enables_hand1_first_and_rolls_back_on_failure():
-    """hand1 failure during Bridge.start() must leave worn glove off; glove failure must roll back hand1."""
+def test_fwa7_bridge_start_rolls_back_both_devices_on_failure():
+    """Either hand1 or glove failure during Bridge.start() must roll back and leave both devices stopped."""
     from app.teleop import Bridge, Hand1, SimHand1
 
-    # Case 1: hand1 rail fault -> glove is never left energized.
+    # Case 1: hand1 rail fault -> glove is immediately stopped by rollback.
     clock, sim, link, glove = _rig(lambda _t: {})
     hand1 = SimHand1(lambda: clock() // 1_000_000)
     hand1.fail("rail")
@@ -213,7 +213,7 @@ def test_fwa7_bridge_start_enables_hand1_first_and_rolls_back_on_failure():
     assert sum(1 for s in sim.bus.servo if s.torque) == 0
     assert not sim.controller.enabled and not hand1.enabled
 
-    # Case 2: hand1 enables, then glove fails E -> hand1 is stopped by rollback!
+    # Case 2: glove fails E (servo 2 missing) -> both devices stay stopped.
     hand1.fail(None)
     sim.bus.dead = 2  # servo 2 missing -> glove E fails with ERR fault
     with pytest.raises(GloveError):
@@ -359,7 +359,7 @@ def test_fwa9_realsense_handles_missing_frame_and_closes(monkeypatch):
         pipeline=lambda: types.SimpleNamespace(
             start=lambda cfg: None,
             stop=lambda: stopped.append(True),
-            wait_for_frames=lambda: types.SimpleNamespace(get_color_frame=lambda: color_frame[0]),
+            wait_for_frames=lambda timeout_ms=5000: types.SimpleNamespace(get_color_frame=lambda: color_frame[0]),
         ),
     )
     monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
@@ -616,6 +616,463 @@ def test_cross07_live_bridge_against_tkhand_simulated_hand():
     bridge.start()
     assert tk_link.hand.enabled and sum(1 for s in sim_glove.bus.servo if s.torque) == N
     bridge.stop()
+
+
+# --- Council R2 fixes: NEON-1 & CARBON-1 (Bridge.start enable order & mid-enable rollback) -------------
+def test_neon1_bridge_start_survives_slow_glove_enable_without_hand1_timeout():
+    """A 400 ms XL330 EEPROM glove.enable() (> HAND1_TIMEOUT_MS=300 ms) must NOT time out hand1 during Bridge.start()."""
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    clock, sim, link, glove = _rig(lambda _t: {})
+    hand1 = SimHand1(lambda: clock() // 1_000_000)
+    sent_hand1: list[str] = []
+
+    class SlowEnableLink:
+        def request(self, line: str, timeout_s=None) -> str:
+            if line == "E":
+                clock.advance_ms(400)  # realistic XL330 EEPROM commit delay > HAND1_TIMEOUT_MS (300 ms)
+            return link.request(line, timeout_s=timeout_s)
+
+    class SpyHand1Link:
+        def request(self, line: str) -> str:
+            sent_hand1.append(line.split()[0])
+            return hand1.request(line)
+
+    slow_glove = GloveClient(SlowEnableLink(), clock)
+    bridge = Bridge(slow_glove, Hand1(SpyHand1Link()))
+    bridge.start()
+    assert sent_hand1 == ["L", "P", "E"]
+    assert hand1.enabled and sim.controller.enabled and sum(1 for s in sim.bus.servo if s.torque) == N
+    # Immediate step must succeed (hand1 did NOT time out during glove.enable()).
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
+    bridge.step()
+    bridge.stop()
+    assert not hand1.enabled and sum(1 for s in sim.bus.servo if s.torque) == 0
+
+
+@pytest.mark.parametrize("exc_cls", [KeyboardInterrupt, GloveError])
+def test_carbon1_bridge_start_rolls_back_both_devices_on_interrupt_during_glove_enable(exc_cls):
+    """If glove.enable() raises after E energized the worn glove, Bridge.start() unconditionally sends X to both devices."""
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    clock, sim, link, _ = _rig(lambda _t: {})
+    hand1 = SimHand1(lambda: clock() // 1_000_000)
+    stops: list[str] = []
+
+    class InterruptOnGloveE:
+        def request(self, line: str, timeout_s=None) -> str:
+            reply = link.request(line, timeout_s=timeout_s)
+            if line == "X":
+                stops.append("glove")
+            if line == "E":
+                raise exc_cls("interrupted after E reached glove")
+            return reply
+
+    class SpyHand1Link:
+        def request(self, line: str) -> str:
+            if line == "X":
+                stops.append("hand1")
+            return hand1.request(line)
+
+    bridge = Bridge(GloveClient(InterruptOnGloveE(), clock), Hand1(SpyHand1Link()))
+    with pytest.raises(exc_cls):
+        bridge.start()
+    # Zero elapsed ticks: both devices immediately stopped via X, glove released first.
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0
+    assert not sim.controller.enabled and not hand1.enabled
+    assert stops == ["glove", "hand1"]
+
+
+@pytest.mark.parametrize("exc_cls", [KeyboardInterrupt, RuntimeError])
+def test_carbon1_bridge_start_rolls_back_both_devices_on_interrupt_during_hand1_enable(exc_cls):
+    """If hand1.enable() raises after E energized hand1, Bridge.start() stops glove first and then hand1 immediately."""
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    clock, sim, link, _ = _rig(lambda _t: {})
+    hand1 = SimHand1(lambda: clock() // 1_000_000)
+    stops: list[str] = []
+
+    class SpyGloveLink:
+        def request(self, line: str, timeout_s=None) -> str:
+            if line == "X":
+                stops.append("glove")
+            return link.request(line, timeout_s=timeout_s)
+
+    class InterruptOnHand1E:
+        def request(self, line: str) -> str:
+            reply = hand1.request(line)
+            if line == "X":
+                stops.append("hand1")
+            if line == "E":
+                raise exc_cls("interrupted after E reached hand1")
+            return reply
+
+    bridge = Bridge(GloveClient(SpyGloveLink(), clock), Hand1(InterruptOnHand1E()))
+    with pytest.raises(exc_cls):
+        bridge.start()
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0
+    assert not sim.controller.enabled and not hand1.enabled
+    assert stops == ["glove", "hand1"]
+
+
+@pytest.mark.parametrize("exc_cls", [KeyboardInterrupt, GloveError])
+def test_carbon1_runner_run_stops_glove_on_interrupt_during_enable_and_preserves_error(exc_cls):
+    """Runner.run() wraps enable() so any error/KeyboardInterrupt sends X immediately without masking primary errors."""
+    from app.link import LinkError
+    from app.policy import Runner
+
+    clock, sim, link, _ = _rig(None, execution_mode=True)
+
+    class InterruptOnE:
+        def __init__(self, fail_stop: bool = False) -> None:
+            self.fail_stop = fail_stop
+
+        def request(self, line: str, timeout_s=None) -> str:
+            if line == "X" and self.fail_stop:
+                raise LinkError("port gone on stop")
+            reply = link.request(line, timeout_s=timeout_s)
+            if line == "E":
+                raise exc_cls("interrupted after E reached glove")
+            return reply
+
+    policy = type("P", (), {"act": lambda _, obs: [0.0] * N})()
+    runner = Runner(GloveClient(InterruptOnE(), clock), policy, clock=clock, allow_execution=True)
+    with pytest.raises(exc_cls):
+        runner.run(0.2)
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0 and not sim.controller.enabled
+
+    # Secondary LinkError from stop() must not mask the primary exception from enable().
+    runner2 = Runner(GloveClient(InterruptOnE(fail_stop=True), clock), policy, clock=clock, allow_execution=True)
+    with pytest.raises(exc_cls):
+        runner2.run(0.2)
+
+
+# --- Council R2 fixes: NEON-2, CARBON-2, NEON-4 (Recorder camera race, close, pose shape, bus tail) ---
+def test_neon2_carbon2_realsense_uses_bounded_timeout_and_guards_closed_pipe(monkeypatch):
+    """RealSenseCamera.read() passes bounded timeout (<= 200 ms) to wait_for_frames and returns None after close()."""
+    import sys
+    import types
+    import numpy as np
+
+    from app.recorder import RealSenseCamera
+
+    seen_timeouts: list[int] = []
+    buf = np.zeros((2, 2, 3), np.uint8)
+
+    def fake_wait(timeout_ms: int = 5000):
+        seen_timeouts.append(timeout_ms)
+        return types.SimpleNamespace(get_color_frame=lambda: types.SimpleNamespace(get_data=lambda: buf))
+
+    rs = types.SimpleNamespace(
+        stream=types.SimpleNamespace(color=0),
+        format=types.SimpleNamespace(rgb8=0),
+        config=lambda: types.SimpleNamespace(enable_stream=lambda *a: None),
+        pipeline=lambda: types.SimpleNamespace(start=lambda cfg: None, stop=lambda: None, wait_for_frames=fake_wait),
+    )
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
+    cam = RealSenseCamera()
+    frame = cam.read()
+    assert frame is not None and seen_timeouts == [200]
+    cam.close()
+    assert cam.read() is None
+
+
+def test_neon2_carbon2_recorder_raises_on_hung_camera_and_avoids_concurrent_close(monkeypatch, tmp_path):
+    """A stalled camera exceeding join timeout raises cleanly, never races camera.close(), and still closes tracker."""
+    import threading
+    import numpy as np
+
+    from app import recorder as rec_mod
+
+    monkeypatch.setattr(rec_mod, "CAMERA_JOIN_TIMEOUT_S", 0.15, raising=False)
+    release_cam = threading.Event()
+    entered_read = threading.Event()
+    events: list[str] = []
+
+    class HungCamera:
+        blocking = True
+
+        def read(self):
+            entered_read.set()
+            release_cam.wait(timeout=5.0)
+            events.append("read_exit")
+            return np.zeros((2, 2, 3), np.uint8)
+
+        def close(self):
+            events.append("camera_close")
+
+    class SpyTracker:
+        def read(self):
+            return None
+
+        def close(self):
+            events.append("tracker_close")
+
+    try:
+        # 1. Direct Recorder raises RuntimeError instead of silently returning partial frames.
+        sim = SimGlove(lambda _t: {})
+        glove = GloveClient(SimLink(sim))
+        rec = rec_mod.Recorder(glove, camera=HungCamera())
+        with pytest.raises(RuntimeError, match="camera"):
+            rec.record(0.05)
+        assert entered_read.is_set()
+        assert rec.camera_thread_alive
+    finally:
+        release_cam.set()
+        if rec._cam_thread is not None:
+            rec._cam_thread.join(timeout=1.0)
+
+    # 2. CLI path with hanging camera skips concurrent camera.close() and still calls tracker.close().
+    events.clear()
+    release_cam.clear()
+    entered_read.clear()
+    exited_read = threading.Event()
+
+    class HungCamera2:
+        blocking = True
+
+        def read(self):
+            entered_read.set()
+            release_cam.wait(timeout=5.0)
+            exited_read.set()
+            return np.zeros((2, 2, 3), np.uint8)
+
+        def close(self):
+            events.append("camera_close")
+
+    try:
+        sim2 = SimGlove(lambda _t: {})
+        monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: SimLink(sim2))
+        monkeypatch.setattr(cli, "RealSenseCamera", HungCamera2)
+        monkeypatch.setattr(cli, "ViveTracker", SpyTracker)
+        with pytest.raises(RuntimeError, match="camera"):
+            cli.main(["record", str(tmp_path / "hung.npz"), "--port", "/dev/fake", "--camera", "--tracker", "--seconds", "0.05"])
+        assert "camera_close" not in events  # must NOT call pipe.stop() concurrently with live read()!
+        assert "tracker_close" in events  # tracker.close() MUST still run!
+    finally:
+        release_cam.set()
+        exited_read.wait(timeout=1.0)
+
+    # 3. Clean camera error propagates out of Recorder/CLI and thread exits BEFORE camera.close().
+    fail_events: list[str] = []
+
+    class FailingCamera:
+        blocking = True
+
+        def read(self):
+            fail_events.append("read_fail")
+            raise RuntimeError("USB camera disconnected")
+
+        def close(self):
+            fail_events.append("camera_close")
+
+    class SpyTracker3:
+        def read(self):
+            return None
+
+        def close(self):
+            fail_events.append("tracker_close")
+
+    sim3 = SimGlove(lambda _t: {})
+    monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: SimLink(sim3))
+    monkeypatch.setattr(cli, "RealSenseCamera", FailingCamera)
+    monkeypatch.setattr(cli, "ViveTracker", SpyTracker3)
+    with pytest.raises(RuntimeError, match="USB camera disconnected"):
+        cli.main(["record", str(tmp_path / "fail.npz"), "--port", "/dev/fake", "--camera", "--tracker", "--seconds", "0.2"])
+    assert fail_events == ["read_fail", "camera_close", "tracker_close"]
+
+
+def test_neon2_main_record_always_closes_tracker_and_preserves_primary_error(monkeypatch, tmp_path):
+    """camera.close() errors must never skip tracker.close() or mask a primary recording exception."""
+    import numpy as np
+
+    closed: list[str] = []
+
+    class BadCloseCamera:
+        blocking = False
+
+        def read(self):
+            return np.zeros((2, 2, 3), np.uint8)
+
+        def close(self):
+            closed.append("camera")
+            raise RuntimeError("camera close failed")
+
+    class GoodTracker:
+        def read(self):
+            return None
+
+        def close(self):
+            closed.append("tracker")
+
+    monkeypatch.setattr(cli, "RealSenseCamera", BadCloseCamera)
+    monkeypatch.setattr(cli, "ViveTracker", GoodTracker)
+
+    # Case A: record succeeds, camera.close() raises -> tracker.close() still runs and camera close error propagates.
+    sim1 = SimGlove(lambda _t: {})
+    monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: SimLink(sim1))
+    with pytest.raises(RuntimeError, match="camera close failed"):
+        cli.main(["record", str(tmp_path / "a.npz"), "--port", "/dev/fake", "--camera", "--tracker", "--seconds", "0.05"])
+    assert closed == ["camera", "tracker"]
+
+    # Case B: record fails (bus down) AND camera.close() raises -> tracker.close() runs AND GloveError is NOT masked!
+    closed.clear()
+    sim2 = SimGlove(lambda _t: {})
+    sim2.bus.power = False
+    sim2.controller.tick(sim2.now_ms + P.CONTROL_PERIOD_MS)
+    monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: SimLink(sim2))
+    with pytest.raises(GloveError, match="bus"):
+        cli.main(["record", str(tmp_path / "b.npz"), "--port", "/dev/fake", "--camera", "--tracker", "--seconds", "0.05"])
+    assert closed == ["camera", "tracker"]
+
+
+def test_carbon2_recorder_save_preserves_2d_pose_shape_when_occluded(tmp_path):
+    """When all tracker reads are occluded (None), Recorder.save() must write pose with shape (0, 7), not (0,)."""
+    import numpy as np
+
+    from app.recorder import Recorder
+
+    class OccludedTracker:
+        def read(self):
+            return None
+
+    clock, sim, link, glove = _rig(lambda _t: {})
+    rec = Recorder(glove, tracker=OccludedTracker(), clock=clock, sleep=lambda s: (clock.advance_ms(max(s, 0.001) * 1000), link.poll()))
+    rec.record(0.05)
+    out = rec.save(tmp_path / "occluded.npz")
+    with np.load(out) as data:
+        assert data["pose"].shape == (0, 7)
+        assert data["pose"][:, :3].shape == (0, 3)
+        assert data["frames"].shape == (0, 0, 0, 3)
+
+
+def test_neon4_recorder_detects_bus_down_on_short_recording_and_final_tail():
+    """Recorder.record() must raise GloveError if servo bus drops during a < 1.0 s clip or in a final < 1.0 s tail."""
+    from app.recorder import Recorder
+
+    # Subcase A: 0.5 s recording (< 1.0 s), hub dies at sample 5.
+    clock, sim, link, glove = _rig(lambda _t: {})
+    rec = Recorder(glove, clock=clock, sleep=lambda s: (clock.advance_ms(max(s, 0.001) * 1000), link.poll()))
+    orig_sample = rec.sample_joints
+
+    def drop_at_5():
+        orig_sample()
+        if len(rec.joint) == 5:
+            sim.bus.power = False
+
+    rec.sample_joints = drop_at_5
+    with pytest.raises(GloveError, match="bus"):
+        rec.record(0.5)
+
+    # Subcase B: 1.3 s recording, hub dies in the final 0.3 s tail (at sample 110).
+    clock2, sim2, link2, glove2 = _rig(lambda _t: {})
+    rec2 = Recorder(glove2, clock=clock2, sleep=lambda s: (clock2.advance_ms(max(s, 0.001) * 1000), link2.poll()))
+    orig_sample2 = rec2.sample_joints
+
+    def drop_at_110():
+        orig_sample2()
+        if len(rec2.joint) == 110:
+            sim2.bus.power = False
+
+    rec2.sample_joints = drop_at_110
+    with pytest.raises(GloveError, match="bus"):
+        rec2.record(1.3)
+
+
+# --- Council R2 fixes: NEON-3 (re-entrant E zeroing) & CARBON-4 (SimController 32-bit rollover parity) ---
+def test_neon3_sim_reentrant_enable_zeroes_all_currents_before_configure():
+    """SimController.handle('E') must zero all 13 Goal Currents before configure() touches Servo 0."""
+    from app.sim import ADDR, SimBus, SimController
+
+    bus = SimBus()
+    ctrl = SimController(bus)
+    assert ctrl.begin(1000)
+    assert ctrl.handle("E", 1000)[0] and ctrl.enabled
+    assert ctrl.handle("T " + " ".join(["155.0"] * N), 1000)[0]
+    ctrl.tick(1010)
+    assert bus.servo[-1].driving() and abs(bus.servo[-1].goal) == P.WORN_CURRENT_CAP_MA
+
+    seen_goal_at_cfg0: list[int] = []
+    orig_write = bus.write
+
+    def spy_write(dxl_id: int, addr: int, value: int) -> bool:
+        if not seen_goal_at_cfg0 and dxl_id == P.JOINTS[0].dxl_id and addr == ADDR["torque"] and value == 0:
+            seen_goal_at_cfg0.append(bus.servo[-1].goal)
+        return orig_write(dxl_id, addr, value)
+
+    bus.write = spy_write
+    bus.dead = 0
+    ok, _ = ctrl.handle("E", 1010)
+    assert not ok and not ctrl.enabled
+    assert seen_goal_at_cfg0 == [0]
+
+
+def test_carbon4_sim_matches_firmware_across_32bit_millis_rollover(tmp_path):
+    """SimController must match C++ Controller byte-for-byte across 32-bit millis() wraparound (rate, S, Q age_ms)."""
+    import subprocess
+
+    from app.sim import SimBus, SimController
+    from tests.test_firmware import build
+
+    start_ms = 0xFFFFFFFA  # 6 ms before 32-bit wraparound
+    script = [
+        f"# start {start_ms}",
+        "E",
+        "P " + " ".join(["0.0"] * N),
+        "! 0 2060",  # +12 counts on joint 0 right across 0xFFFFFFFA -> 0x00000004 (10 ms -> rate != 0, -KD active)
+        "@ 10",
+        "Q",  # age_ms must be 10 (NOT -4294967286)
+        "H",  # S 4 1 ... and measured current must include -KD * rate damping
+        "@ 10",
+        "H",
+        "@ 120",  # link timeout across post-rollover timestamps
+        "Q",
+    ]
+    exe = build(tmp_path, "firmware_replay.cpp")
+    fw_out = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60).stdout.splitlines()
+
+    # Run Python SimController both with pre-wrapped uint32 timestamps and unbounded monotonic timestamps (> 2**32).
+    for wrap_input in (True, False):
+        bus = SimBus()
+        sim = SimController(bus)
+        now = start_ms
+        py_out = ["BEGIN ok" if sim.begin(now) else "BEGIN fault"]
+        for line in script[1:]:
+            if line.startswith("@"):
+                for _ in range(0, int(line[1:]), P.CONTROL_PERIOD_MS):
+                    now = (now + P.CONTROL_PERIOD_MS) & 0xFFFFFFFF if wrap_input else now + P.CONTROL_PERIOD_MS
+                    bus.advance(P.CONTROL_PERIOD_MS)
+                    sim.tick(now)
+            elif line.startswith("!"):
+                j, counts = (int(v) for v in line[1:].split())
+                bus.servo[j].position = counts
+            else:
+                py_out.append(sim.handle(line, now)[1])
+        assert py_out == fw_out
+        assert any("age_ms=10 " in line for line in py_out)
+        assert any(line.startswith("S 4 1 ") for line in py_out)
+
+
+# --- Council R2 fixes: NEON-5 & CARBON-3 (partial Sync Read upstream 0x80 HW alert parity in SimController) ---
+def test_neon5_carbon3_sim_partial_sync_read_upstream_hw_alert_releases_on_tick_1():
+    """Upstream servo hw_error + downstream servo dropout in one Sync Read must release SimController on tick 1 as fault."""
+    from app.sim import SimBus, SimController
+
+    bus = SimBus()
+    ctrl = SimController(bus)
+    assert ctrl.begin(1000)
+    assert ctrl.handle("E", 1000)[0] and ctrl.enabled
+    assert ctrl.handle("T " + " ".join(["100.0"] * N), 1000)[0]
+    ctrl.tick(1010)
+    assert ctrl.enabled and all(s.torque == 1 for s in bus.servo)
+
+    # Upstream servo 11 sets hw_error while downstream servo 12 drops out: tick 1 must immediately release as fault!
+    bus.servo[N - 2].hw_error = 0x01
+    bus.dead = N - 1
+    ctrl.tick(1020)
+    assert not ctrl.enabled and ctrl.fault and ctrl.reason == "fault"
+    assert all(s.torque == 0 and s.goal == 0 for s in bus.servo[:-1])
 
 
 

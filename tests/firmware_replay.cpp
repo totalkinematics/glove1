@@ -16,6 +16,10 @@ int main() {
   while (fgets(line, sizeof line, stdin)) {
     line[strcspn(line, "\n")] = 0;
     if (!c) {
+      if (!strncmp(line, "# start ", 8)) {
+        now = (uint32_t)strtoul(line + 8, nullptr, 10);
+        continue;
+      }
       c = new glove1::Controller(bus, !strcmp(line, "# execution"));
       printf("%s\n", c->begin(now) ? "BEGIN ok" : "BEGIN fault");
       if (line[0] == '#') continue;

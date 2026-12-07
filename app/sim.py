@@ -155,13 +155,23 @@ class SimBus:
         if self.fail_reads > 0:
             self.fail_reads -= 1
             return None
+        had_fail_frame = self.fail_frames > 0
         if not self._frame():
+            # Upstream servos 0..dead-1 answered before servo `dead` timed out in the Sync Read frame.
+            if not had_fail_frame and self.power and self.dead > 0:
+                self.hw_alert = any(s.hw_error != 0 for s in self.servo[: self.dead])
             return None
         self.hw_alert = any(s.hw_error != 0 for s in self.servo)
         return [s.position for s in self.servo], [s.goal if s.driving() else 0 for s in self.servo]
 
     def write_currents(self, ma: list[int]) -> bool:
+        had_fail_frame = self.fail_frames > 0
         if not self._frame():
+            # Broadcast Sync Write has no reply: if power is on and only one servo is dead, live servos still receive it.
+            if not had_fail_frame and self.power and self.dead >= 0:
+                for j, (s, v) in enumerate(zip(self.servo, ma)):
+                    if j != self.dead:
+                        self._goal(s, v)
             return False
         for s, v in zip(self.servo, ma):
             self._goal(s, v)
@@ -217,6 +227,7 @@ class SimController:
         return goal == 0 and hw == 0 and right()
 
     def begin(self, now_ms: int) -> bool:
+        now_ms &= 0xFFFFFFFF
         self.last_cmd_ms = self.last_tick_ms = self.last_read_ms = now_ms
         self.enabled, self.fault = False, False
         self.bus.write_currents([0] * N)  # a reset under a live hub: every goal to zero first
@@ -256,6 +267,7 @@ class SimController:
         return True
 
     def tick(self, now_ms: int) -> None:
+        now_ms &= 0xFFFFFFFF
         raw_dt = (now_ms - self.last_tick_ms) & 0xFFFFFFFF
         if raw_dt >= 0x80000000:
             raw_dt = 0
@@ -274,11 +286,14 @@ class SimController:
         self.fresh = False
         if pending:
             return
-        if self._read_angles((now_ms - self.last_read_ms) / 1000.0):  # rate over the time since the last good read
+        if self._read_angles(((now_ms - self.last_read_ms) & 0xFFFFFFFF) / 1000.0):  # rate over the time since the last good read
             self.last_read_ms = now_ms
             if self.bus.hw_alert and self.enabled:
                 self.fault = True
                 self.release("fault")
+        elif self.bus.hw_alert and self.enabled:
+            self.fault = True
+            self.release("fault")
         else:
             self.bus_errors += 1
             if self.bus_errors >= BUS_ERROR_LIMIT and self.enabled:
@@ -309,9 +324,10 @@ class SimController:
     def _state_line(self, now_ms: int) -> str:
         angles = " ".join(fixed2(a) for a in self.angle)
         currents = " ".join(str(j.sign * m) for j, m in zip(P.JOINTS, self.measured_ma))
-        return f"S {now_ms} {1 if self.enabled else 0} {angles} {currents}"
+        return f"S {now_ms & 0xFFFFFFFF} {1 if self.enabled else 0} {angles} {currents}"
 
     def handle(self, line: str, now_ms: int) -> tuple[bool, str]:
+        now_ms &= 0xFFFFFFFF
         if "\x00" in line:
             return False, "ERR bad byte in line"
         s = line.lstrip(BLANK)
@@ -329,7 +345,8 @@ class SimController:
             self.release("stop")
             reply = "OK"
         elif cmd == "E" and bare:
-            self.fault = False
+            self.enabled, self.fault = False, False
+            self.bus.write_currents([0] * N)
             for j, joint in enumerate(P.JOINTS):
                 if self.configure(joint.dxl_id):
                     self.off[j] = False
@@ -339,8 +356,13 @@ class SimController:
                 self.release("fault")
                 ok, reply = False, "ERR fault: a servo did not confirm its setup or reports a hardware error"
             elif not self._read_angles(0.0):  # the pose the goals start from, and the one E answers with
-                self.release("bus")
-                ok, reply = False, "ERR bus: the servos' angles could not be read"
+                if self.bus.hw_alert:
+                    self.fault = True
+                    self.release("fault")
+                    ok, reply = False, "ERR fault: a servo reports a hardware error"
+                else:
+                    self.release("bus")
+                    ok, reply = False, "ERR bus: the servos' angles could not be read"
             elif self.bus.hw_alert:
                 self.fault = True
                 self.release("fault")
@@ -378,7 +400,7 @@ class SimController:
                 state = True
         elif cmd == "Q" and bare:
             reply = (f"OK en={1 if self.enabled else 0} reason={self.reason} mode={mode} cap_ma={self.cap_ma}"
-                     f" age_ms={now_ms - self.last_cmd_ms} bus={'ok' if self.fresh else 'down'} read_us={self.bus.read_us()}")  # fmt: skip
+                     f" age_ms={(now_ms - self.last_cmd_ms) & 0xFFFFFFFF} bus={'ok' if self.fresh else 'down'} read_us={self.bus.read_us()}")  # fmt: skip
         elif cmd == "L" and bare:
             reply = "OK " + " ".join(f"{j.name}={fixed2(j.lo)}:{fixed2(j.hi)}" for j in P.JOINTS)
         elif cmd == "Z":

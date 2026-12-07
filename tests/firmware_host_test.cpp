@@ -366,7 +366,7 @@ static void test_enable_reads_the_pose_before_torque_comes_on() {  // Neon revie
   for (int j = 0; j < NUM_JOINTS; j++) CHECK(fabs(r.c.angle(j) - JOINTS[j].sign * deg) < 1e-9);
   CHECK(!strncmp(reply, "S ", 2) && strstr(reply, " 1 8.79 "));
   CHECK(r.cmd("X"));
-  r.bus.fail_frames = 1;  // the read fails: no torque, and the host is told
+  r.bus.fail_reads = 1;  // the read fails: no torque, and the host is told
   CHECK(!r.cmd("E") && strstr(reply, "ERR bus") && !r.c.enabled() && r.torque_on() == 0);
 }
 
@@ -606,6 +606,68 @@ static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
   uart.clear_rx();
   uart.arm_reply(p1, n_err);
   CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
+
+  // 7. H0 timeout (0 RX bytes) must still set need_idle_wait_ so a late status packet cannot collide (NEON-5).
+  uart.clear_rx();
+  CHECK(proto.sync_write(glove1::ADDR_GOAL_CURRENT, 2, ids, zeros, 2));  // clears idle_wait_pending()
+  CHECK(!proto.idle_wait_pending());
+  CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 3));  // times out in H0
+  CHECK(proto.idle_wait_pending());
+
+  // 8. Illegal unstuffed FF FF FD <non-0xFD> or trailing FF FF FD must be rejected even with valid CRC (CARBON-3).
+  auto make_raw_status = [](uint8_t id, uint8_t err, const uint8_t *raw_params, size_t raw_len, uint8_t *out) {
+    out[0] = 0xFF;
+    out[1] = 0xFF;
+    out[2] = 0xFD;
+    out[3] = 0x00;
+    out[4] = id;
+    const uint16_t field_len = (uint16_t)(raw_len + 4);  // inst(1) + err(1) + raw_params + crc(2)
+    out[5] = (uint8_t)(field_len & 0xFFu);
+    out[6] = (uint8_t)(field_len >> 8);
+    out[7] = dxl2::INST_STATUS;
+    out[8] = err;
+    for (size_t i = 0; i < raw_len; i++) out[9 + i] = raw_params[i];
+    size_t n = 9 + raw_len;
+    uint16_t crc = 0;
+    for (size_t i = 0; i < n; i++) crc = dxl2::crc16_update(crc, out[i]);
+    out[n++] = (uint8_t)(crc & 0xFFu);
+    out[n++] = (uint8_t)(crc >> 8);
+    return n;
+  };
+  {
+    uint8_t raw_pkt[32];
+    const uint8_t illegal_mid[4] = {0xFF, 0xFF, 0xFD, 0x07};
+    const size_t rn1 = make_raw_status(3, 0x00, illegal_mid, sizeof illegal_mid, raw_pkt);
+    uart.clear_rx();
+    uart.arm_reply(raw_pkt, rn1);
+    CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 5));
+    CHECK(proto.idle_wait_pending());
+
+    const uint8_t illegal_end[3] = {0xFF, 0xFF, 0xFD};
+    const size_t rn2 = make_raw_status(3, 0x00, illegal_end, sizeof illegal_end, raw_pkt);
+    uart.clear_rx();
+    uart.push_rx(raw_pkt, rn2);
+    CHECK(!proto.rx_status(3, dummy, 3, 5000, &err));
+    CHECK(proto.idle_wait_pending());
+
+    // Control: properly stuffed FF FF FD FD (3-byte payload FF FF FD) is accepted.
+    const size_t rn3 = make_status_packet(3, 0x00, illegal_end, sizeof illegal_end, raw_pkt, sizeof raw_pkt);
+    uart.clear_rx();
+    uart.push_rx(raw_pkt, rn3);
+    CHECK(proto.rx_status(3, dummy, 3, 5000, &err));
+    CHECK(dummy[0] == 0xFF && dummy[1] == 0xFF && dummy[2] == 0xFD);
+  }
+
+  // 9. Partial sync_read preserves upstream servo's 0x80 HW alert when downstream servo times out (NEON-5, CARBON-3).
+  {
+    const size_t n_alert = make_status_packet(1, 0x80, blk, 10, p1, sizeof p1);  // servo 1 sets 0x80; servo 2 silent
+    uart.clear_rx();
+    uart.arm_reply(p1, n_alert);
+    alert = false;
+    CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
+    CHECK(alert);
+    CHECK(proto.idle_wait_pending());
+  }
 }
 
 static void test_embedded_nul_bytes_are_rejected() {  // Audit 2026-12-07, GLOVE1-FWA-4
@@ -738,23 +800,7 @@ static void test_range_rule_both_limits_negative_sign_position_mode_and_nan() { 
     r.run(CONTROL_PERIOD_MS);
     CHECK(r.bus.servo[j].goal == JOINTS[j].sign * 100);
 
-    // 3. Position mode (P): wearer pushes joint past lo while target/rate asks outward -> range rule still zeroes outward push.
-    r.bus.servo[j].position = lo_pos;
-    r.run(CONTROL_PERIOD_MS);  // angle settles at lo - 2 deg, rate -> 0
-    r.all("P", -500.0, line);  // clamped to lo, target starts at lo - 2 -> slews inward (+), test outward via hi+rate:
-    // Actually push joint past hi while P holds hi -> positive velocity towards hi would only ask negative PD;
-    // force target > angle at hi by starting inside hi and moving servo to hi+2 while commanding P = hi (goal == hi),
-    // or verify negative rate at lo+0 -> simpler: at lo - 2, move to lo - 4 (negative rate -> +KD, wait: move FROM lo-4 TO lo-2 -> positive rate -> -KD asks outward negative current at lo - 2 -> MUST be blocked to 0!).
-    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 4.0) * COUNTS_PER_REV / 360.0);
-    r.run(CONTROL_PERIOD_MS);
-    r.all("P", JOINTS[j].lo, line);  // target starts at lo - 4, goal = lo
-    CHECK(r.cmd(line));
-    // Jump servo outward from hi to hi+10 while commanding P = hi -> target <= hi < angle -> PD asks negative (inward), allowed.
-    // Now move servo inward rapidly while still below lo (lo-5 -> lo-1): positive rate makes -KD*rate negative (outward!),
-    // while target is at lo-5 (< angle lo-1) -> KP*(target - angle) is ALSO negative (outward!) -> range rule MUST clamp to 0!
-    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 1.0) * COUNTS_PER_REV / 360.0);
-    r.run(CONTROL_PERIOD_MS);
-    // target was lo - 4 + 3.6 = lo - 0.4 > lo - 1? Make initial lo - 10 so target = lo - 6.4 < angle = lo - 1 -> outward want < 0!
+    // 3. Position mode (P) past lo: target = lo - 6.4 < angle = lo - 1, rate > 0 -> outward want < 0 -> blocked to 0.
     r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 10.0) * COUNTS_PER_REV / 360.0);
     r.run(CONTROL_PERIOD_MS);
     r.all("T", 0.0, line);  // drop to T then back to P so target_ snaps to lo - 10
@@ -762,8 +808,19 @@ static void test_range_rule_both_limits_negative_sign_position_mode_and_nan() { 
     r.all("P", JOINTS[j].lo, line);
     CHECK(r.cmd(line));
     r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 1.0) * COUNTS_PER_REV / 360.0);
-    r.run(CONTROL_PERIOD_MS);  // angle = lo - 1 < lo, target = lo - 6.4 < angle, rate > 0 -> want < 0 (outward) -> MUST be 0!
-    CHECK(r.bus.servo[j].goal == 0);
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.c.angle(j) <= JOINTS[j].lo && r.bus.servo[j].goal == 0);
+
+    // 4. Position mode (P) past hi: target = hi + 6.4 > angle = hi + 1, rate < 0 -> outward want > 0 -> blocked to 0.
+    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].hi + 10.0) * COUNTS_PER_REV / 360.0);
+    r.run(CONTROL_PERIOD_MS);
+    r.all("T", 0.0, line);  // drop to T then back to P so target_ snaps to hi + 10
+    CHECK(r.cmd(line));
+    r.all("P", JOINTS[j].hi, line);
+    CHECK(r.cmd(line));
+    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].hi + 1.0) * COUNTS_PER_REV / 360.0);
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.c.angle(j) >= JOINTS[j].hi && r.bus.servo[j].goal == 0);
   }
 }
 
@@ -829,6 +886,55 @@ static void test_partial_enable_write_failures_mode_switch_and_wraparound() {  /
   }
 }
 
+static void test_reentrant_enable_zeroes_all_currents_before_configure() {  // Audit 2026-12-07, NEON-3
+  struct SpyBus : FakeBus {
+    bool saw_first_cfg = false;
+    int16_t servo12_goal_at_cfg0 = 999;
+    bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t size) override {
+      if (!saw_first_cfg && id == JOINTS[0].id && addr == glove1::ADDR_TORQUE_ENABLE && value == 0) {
+        saw_first_cfg = true;
+        servo12_goal_at_cfg0 = servo[NUM_JOINTS - 1].goal;
+      }
+      return FakeBus::write(id, addr, value, size);
+    }
+  };
+  SpyBus bus;
+  glove1::Controller c(bus, false);
+  uint32_t now = 1000;
+  CHECK(c.begin(now));
+  CHECK(c.handle("E", now, reply, sizeof reply) && c.enabled());
+  char line[256] = "T";
+  for (int j = 0; j < NUM_JOINTS; j++) strcat(line, " 155.0");
+  CHECK(c.handle(line, now, reply, sizeof reply));
+  now += CONTROL_PERIOD_MS;
+  bus.advance(CONTROL_PERIOD_MS);
+  c.tick(now);
+  CHECK(bus.servo[NUM_JOINTS - 1].driving() && abs(bus.servo[NUM_JOINTS - 1].goal) == WORN_CURRENT_CAP_MA);
+  // Re-entrant E while enabled: all 13 servos must be zeroed via Sync Write BEFORE configure() touches Servo 0!
+  bus.saw_first_cfg = false;
+  bus.servo12_goal_at_cfg0 = 999;
+  bus.dead = 0;  // Servo 0 unresponsive during re-entrant E
+  CHECK(!c.handle("E", now, reply, sizeof reply) && !c.enabled());
+  CHECK(bus.saw_first_cfg && bus.servo12_goal_at_cfg0 == 0);
+}
+
+static void test_partial_sync_read_upstream_hw_alert_releases_on_tick_1() {  // Audit 2026-12-07, NEON-5, CARBON-3
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+  char line[256];
+  r.all("T", 100.0, line);
+  CHECK(r.cmd(line));
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS);
+  // Upstream servo 11 flags hardware error (0x80) while end-of-chain servo 12 browns out in the same Sync Read:
+  // controller must release immediately on tick 1 with reason="fault" (not wait 3 ticks for reason="bus").
+  r.bus.servo[NUM_JOINTS - 2].hw_error = 0x01;
+  r.bus.dead = NUM_JOINTS - 1;
+  r.run(CONTROL_PERIOD_MS);  // ONLY 1 tick!
+  CHECK(!r.c.enabled() && r.c.fault() && !strcmp(r.c.reason(), "fault"));
+  for (int j = 0; j < NUM_JOINTS - 1; j++) CHECK(r.bus.servo[j].torque == 0 && r.bus.servo[j].goal == 0);
+}
+
 int main() {
   test_dxl2_transport_hardening();
   test_embedded_nul_bytes_are_rejected();
@@ -838,6 +944,8 @@ int main() {
   test_z_updates_angles_immediately_without_tick();
   test_range_rule_both_limits_negative_sign_position_mode_and_nan();
   test_partial_enable_write_failures_mode_switch_and_wraparound();
+  test_reentrant_enable_zeroes_all_currents_before_configure();
+  test_partial_sync_read_upstream_hw_alert_releases_on_tick_1();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();
   test_mid_run_hardware_error_alert_releases_immediately();
