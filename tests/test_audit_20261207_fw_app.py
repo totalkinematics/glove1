@@ -1497,3 +1497,59 @@ def test_carbon_r5_1_serial_link_skips_replytx_blank_crlf_and_handles_timeout_an
     with pytest.raises(KeyboardInterrupt, match="Ctrl-C during readline"):
         link.request("E", timeout_s=2.0)
 
+
+# --- Council R5 fixes: CARBON-R5-2 (fresh_ cleared on failed E pose read, dead-bus release/Z, unconfirmed X) ---
+def test_carbon_r5_2_failed_enable_or_unconfirmed_release_clears_fresh_immediately():
+    """With zero elapsed ticks after a failed E pose read, dead-hub E/Z, or unconfirmed torque-off X,
+    Q must report bus=down and present_counts() / Recorder must refuse stale angles immediately."""
+    from app.recorder import Recorder
+
+    # 1. Failed E pose read (fail_reads=1) -> immediate Q bus=down and present_counts()/Recorder refusal.
+    clock, sim, link, glove = _rig(None)
+    assert glove.query()["bus"] == "ok"
+    sim.bus.fail_reads = 1
+    with pytest.raises(GloveError, match="ERR bus"):
+        glove.enable()
+    assert glove.query()["bus"] == "down"
+    with pytest.raises(GloveError, match="bus"):
+        glove.present_counts()
+    rec = Recorder(glove, clock=clock, sleep=lambda s: (clock.advance_ms(s * 1000), link.poll()))
+    with pytest.raises(GloveError, match="bus"):
+        rec.record(0.1)
+
+    # 2. Failed E on dead hub (power=False -> release("fault") fails torque-off) -> immediate Q bus=down.
+    clock2, sim2, link2, glove2 = _rig(None)
+    assert glove2.query()["bus"] == "ok"
+    sim2.bus.power = False
+    with pytest.raises(GloveError, match="ERR fault"):
+        glove2.enable()
+    assert glove2.query()["bus"] == "down"
+    with pytest.raises(GloveError, match="bus"):
+        glove2.present_counts()
+
+    # 3. Unconfirmed TORQUE_ENABLE=0 on X (deaf servo, off[5]=True) -> immediate Q bus=down.
+    clock3, sim3, link3, glove3 = _rig(None)
+    glove3.enable()
+    sim3.bus.deaf = 5
+    sim3.bus.deaf_writes = 10
+    glove3.stop()
+    assert sim3.bus.servo[5].driving()
+    assert glove3.query()["bus"] == "down"
+    with pytest.raises(GloveError, match="bus"):
+        glove3.present_counts()
+
+    # 4. Control: X on a healthy bus keeps bus=ok and present_counts() working with zero ticks elapsed.
+    clock4, sim4, link4, glove4 = _rig(None)
+    glove4.enable()
+    glove4.stop()
+    assert glove4.query()["bus"] == "ok"
+    assert len(glove4.present_counts()) == N
+
+    # 5. Bare Z on dead bus also clears bus=ok immediately (zero ticks elapsed).
+    clock5, sim5, link5, glove5 = _rig(None)
+    assert glove5.query()["bus"] == "ok"
+    sim5.bus.power = False
+    with pytest.raises(GloveError, match="bus down"):
+        glove5.set_home()
+    assert glove5.query()["bus"] == "down"
+

@@ -250,12 +250,15 @@ class SimController:
     def release(self, reason: str) -> None:
         self.bus.write_currents([0] * N)
         self.off = [not self.bus.write(j.dxl_id, ADDR["torque"], 0) for j in P.JOINTS]
+        if any(self.off):
+            self.fresh = False
         self.enabled, self.reason = False, reason
         self.want_ma = [0.0] * N
 
     def _read_angles(self, dt: float) -> bool:
         state = self.bus.read_state()
         if state is None:
+            self.fresh = False
             return False
         self.fresh = True
         position, self.measured_ma = state
@@ -435,6 +438,7 @@ class SimController:
                             self.angle[j] = 0.0
                         self.rate[j] = 0.0
                 elif bus_down:
+                    self.fresh = False
                     reply = "ERR home: servo bus down"
                 else:
                     reply = "ERR home must be 13 counts within the trim limit of mid travel"

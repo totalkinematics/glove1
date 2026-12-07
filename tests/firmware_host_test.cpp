@@ -961,6 +961,54 @@ static void test_enable_pose_read_upstream_hw_alert_reports_fault() {  // Audit 
   for (int j = 0; j < NUM_JOINTS; j++) CHECK(bus.servo[j].torque == 0);
 }
 
+static void test_failed_read_and_unconfirmed_release_clear_fresh_immediately() {  // Council R5, CARBON-R5-2
+  // 1. Failed E pose read (fail_reads=1) must immediately mark bus=down (zero ticks elapsed).
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    CHECK(r.cmd("Q") && strstr(reply, "bus=ok"));
+    r.bus.fail_reads = 1;
+    CHECK(!r.cmd("E") && strstr(reply, "ERR bus") && !r.c.enabled());
+    CHECK(r.cmd("Q") && strstr(reply, "bus=down"));
+  }
+  // 2. Failed E on a dead hub (power=false -> configure fails -> release("fault") fails torque-off) -> immediate bus=down.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    CHECK(r.cmd("Q") && strstr(reply, "bus=ok"));
+    r.bus.power = false;
+    CHECK(!r.cmd("E") && strstr(reply, "ERR fault") && !r.c.enabled());
+    CHECK(r.cmd("Q") && strstr(reply, "bus=down"));
+  }
+  // 3. Unconfirmed TORQUE_ENABLE=0 on X (deaf servo, off_[5]=true) must immediately mark bus=down (zero ticks elapsed).
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    CHECK(r.cmd("Q") && strstr(reply, "bus=ok"));
+    r.bus.deaf = 5;
+    r.bus.deaf_writes = 10;
+    CHECK(r.cmd("X") && !r.c.enabled());
+    CHECK(r.bus.servo[5].driving());
+    CHECK(r.cmd("Q") && strstr(reply, "bus=down"));
+  }
+  // 4. Control: X on a healthy bus where all 13 servos confirm TORQUE_ENABLE=0 keeps bus=ok immediately.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    CHECK(r.cmd("X") && !r.c.enabled() && r.torque_on() == 0);
+    CHECK(r.cmd("Q") && strstr(reply, "bus=ok"));
+  }
+  // 5. Bare Z on a dead bus must also immediately clear bus=ok so Q reports bus=down with zero ticks elapsed.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    CHECK(r.cmd("Q") && strstr(reply, "bus=ok"));
+    r.bus.power = false;
+    CHECK(!r.cmd("Z") && strstr(reply, "ERR home: servo bus down"));
+    CHECK(r.cmd("Q") && strstr(reply, "bus=down"));
+  }
+}
+
 int main() {
   test_dxl2_transport_hardening();
   test_embedded_nul_bytes_are_rejected();
@@ -973,6 +1021,7 @@ int main() {
   test_reentrant_enable_zeroes_all_currents_before_configure();
   test_partial_sync_read_upstream_hw_alert_releases_on_tick_1();
   test_enable_pose_read_upstream_hw_alert_reports_fault();
+  test_failed_read_and_unconfirmed_release_clear_fresh_immediately();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();
   test_mid_run_hardware_error_alert_releases_immediately();

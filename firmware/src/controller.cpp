@@ -159,7 +159,12 @@ double Controller::limit(int j, double want, double deg) const {
 
 void Controller::release(const char *reason) {
   bus_.write_currents(ZERO_MA);  // one frame, no reply: every goal to zero whatever becomes of the writes below
-  for (int j = 0; j < NUM_JOINTS; j++) off_[j] = !bus_.write(JOINTS[j].id, ADDR_TORQUE_ENABLE, 0, 1);  // tick() retries
+  bool pending = false;
+  for (int j = 0; j < NUM_JOINTS; j++) {
+    off_[j] = !bus_.write(JOINTS[j].id, ADDR_TORQUE_ENABLE, 0, 1);  // tick() retries
+    pending = pending || off_[j];
+  }
+  if (pending) fresh_ = false;
   enabled_ = false;
   reason_ = reason;
   for (int j = 0; j < NUM_JOINTS; j++) want_ma_[j] = 0.0;
@@ -168,7 +173,10 @@ void Controller::release(const char *reason) {
 // One Sync Read of every servo: angles, rates over dt (0 when dt is 0), measured currents. False if any servo failed.
 bool Controller::read_angles(double dt) {
   int32_t position[NUM_JOINTS];
-  if (!bus_.read_state(position, measured_ma_)) return false;
+  if (!bus_.read_state(position, measured_ma_)) {
+    fresh_ = false;
+    return false;
+  }
   fresh_ = true;
   for (int j = 0; j < NUM_JOINTS; j++) {
     pos_[j] = position[j];
@@ -438,6 +446,7 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
           rate_[j] = 0.0;
         }
       } else if (bus_down) {
+        fresh_ = false;
         put(p, end, "ERR home: servo bus down");
       } else {
         put(p, end, "ERR home must be 13 counts within the trim limit of mid travel");
