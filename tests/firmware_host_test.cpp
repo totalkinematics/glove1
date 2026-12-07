@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "../firmware/src/dxl2.h"
+#include "../firmware/src/serial_tx.hpp"
 #include "fake_bus.hpp"
 
 using glove1::Controller;
@@ -1329,6 +1330,202 @@ static void test_failed_read_and_unconfirmed_release_clear_fresh_immediately() {
   }
 }
 
+static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() {  // Council R6, NEON-R6-1
+  // SAMD21-like single-bank Bulk IN USB sink: write() sets bank_busy=true (BK1RDY=1) until host_drain() clears it.
+  // Any attempt to call write() while bank_busy==true or with len > 63 would block 70 ms on SAMD21 and fails CHECK.
+  struct FakeUsbSink {
+    char wire[8192] = {};
+    size_t wire_len = 0;
+    bool bank_busy = false;
+    bool return_bogus_minus1 = false;
+    int max_chunk_seen = 0;
+    int write_calls = 0;
+    int blocked_violations = 0;
+    int max_avail = 63;
+
+    int availableForWrite() const { return bank_busy ? 0 : max_avail; }
+    size_t write(const uint8_t *data, size_t len) {
+      write_calls++;
+      if (bank_busy || len > 63) blocked_violations++;
+      if ((int)len > max_chunk_seen) max_chunk_seen = (int)len;
+      if (return_bogus_minus1) return (size_t)-1;  // simulates arduino:samd CDC.cpp returning (uint32_t)-1 on reset
+      for (size_t i = 0; i < len && wire_len + 1 < sizeof wire; ++i) wire[wire_len++] = (char)data[i];
+      wire[wire_len] = 0;
+      bank_busy = true;
+      return len;
+    }
+    void host_drain() { bank_busy = false; }
+    void clear_wire() {
+      wire_len = 0;
+      wire[0] = 0;
+    }
+  };
+
+  // 1. Multi-packet streaming of full S and L replies in <=63 B chunks, including ring-buffer wraparound.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    glove1::ReplyTx tx;
+    FakeUsbSink sink;
+
+    CHECK(r.cmd("L"));
+    char expected_l[520];
+    snprintf(expected_l, sizeof expected_l, "%s\r\n", reply);
+    CHECK(strlen(expected_l) > 200);
+    tx.send_line(reply, r.now);
+
+    // Pump repeatedly across multiple host drains to wrap past CAPACITY (2048 B) as well.
+    for (int rep = 0; rep < 10; ++rep) {
+      if (rep > 0) tx.send_line(reply, r.now);
+      sink.clear_wire();
+      int guard = 0;
+      while ((tx.pending() || tx.sep_pending() > 0) && guard++ < 64) {
+        tx.pump(sink, r.now);
+        sink.host_drain();
+      }
+      CHECK(!tx.pending() && tx.sep_pending() == 0);
+      CHECK(!strcmp(sink.wire, expected_l));
+    }
+    CHECK(sink.blocked_violations == 0);
+    CHECK(sink.max_chunk_seen == 63);
+    CHECK(tx.dropped() == 0);
+  }
+
+  // 2. Hung host near link timeout: stalled USB TX NEVER blocks loop() / tick(); joints release within RELEASE_TIME_MS.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    char line[256];
+    r.all("T", 155.0, line);
+    CHECK(r.cmd(line));
+    r.run(90);  // t = now + 90 ms; servos still holding 155 mA
+    CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS);
+
+    glove1::ReplyTx tx;
+    FakeUsbSink sink;
+    // Host sends rejected line at t = +95 ms and hangs without draining USB Bulk IN.
+    r.now += 5;
+    CHECK(!r.cmd("bogus"));
+    tx.send_line(reply, r.now);
+    tx.pump(sink, r.now);
+    CHECK(sink.bank_busy);  // Bank 1 occupied and host is NOT draining it!
+
+    // Queue another big state reply while stalled; loop ticks keep running every 10 ms without blocking!
+    char big_s[256];
+    memset(big_s, 'A', 180);
+    big_s[180] = 0;
+    tx.send_line(big_s, r.now);
+    const int writes_before = sink.write_calls;
+
+    // Advance 25 ms (total 120 ms = RELEASE_TIME_MS since last accepted T): tick() runs cleanly and releases!
+    for (int step = 0; step < 3; ++step) {
+      tx.pump(sink, r.now);
+      r.now += CONTROL_PERIOD_MS;
+      r.bus.advance(CONTROL_PERIOD_MS);
+      r.c.tick(r.now);
+    }
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+    CHECK(sink.write_calls == writes_before);  // zero writes attempted while BK1RDY == 1
+    CHECK(sink.blocked_violations == 0);
+
+    // Advance past STALL_TIMEOUT_MS (60 ms): stalled queued reply drops cleanly!
+    r.now += glove1::ReplyTx::STALL_TIMEOUT_MS;
+    tx.pump(sink, r.now);
+    CHECK(!tx.pending() && tx.dropped() >= 1);
+  }
+
+  // 3. Partial-line stall drop emits recovery "\r\n" separator before the next reply ("OK") on recovery.
+  {
+    glove1::ReplyTx tx;
+    FakeUsbSink sink;
+    char long_reply[200];
+    memset(long_reply, 'S', 180);
+    long_reply[180] = 0;
+    tx.send_line(long_reply, 1000);
+    tx.pump(sink, 1000);  // first 63 bytes enter Bank 1 -> mid_line_ == true
+    CHECK(sink.wire_len == 63 && sink.bank_busy && tx.pending());
+
+    // Host hangs for STALL_TIMEOUT_MS -> remainder of long_reply drops and sep_pending_ latches to 2 ("\r\n").
+    tx.pump(sink, 1000 + glove1::ReplyTx::STALL_TIMEOUT_MS);
+    CHECK(!tx.pending() && tx.dropped() == 1 && tx.sep_pending() == 2);
+
+    // Host recovers and sends X -> "OK" queued; wire receives "\r\n" FIRST (terminating the 63 B prefix), then "OK\r\n"!
+    tx.send_line("OK", 1070);
+    sink.host_drain();
+    tx.pump(sink, 1070);  // sends "\r\n" (one USB packet)
+    CHECK(tx.sep_pending() == 0 && tx.pending() && sink.bank_busy);
+    sink.host_drain();
+    tx.pump(sink, 1071);  // sends "OK\r\n"
+    CHECK(!tx.pending() && tx.sep_pending() == 0);
+    CHECK(sink.wire_len == 63 + 2 + 4);
+    CHECK(!memcmp(sink.wire + 63, "\r\nOK\r\n", 6));
+    CHECK(sink.blocked_violations == 0);
+  }
+
+  // 4. Slow E / tick CPU time credited via blocked_ms does not falsely expire STALL_TIMEOUT_MS,
+  //    bogus (size_t)-1 write return does not corrupt ring indices, and 32-bit wraparound works cleanly.
+  {
+    glove1::ReplyTx tx;
+    FakeUsbSink sink;
+    tx.send_line("FIRST", 1000);
+    sink.bank_busy = true;
+    tx.credit_blocked(1040, 40);  // 40 ms spent in tick()
+    tx.send_line("SECOND", 1160, 120);  // 120 ms spent in E
+    tx.pump(sink, 1160);  // effective host-stall elapsed is 0 ms < 60 ms -> nothing dropped!
+    CHECK(tx.pending() && tx.dropped() == 0);
+
+    // Bogus (size_t)-1 return (arduino:samd CDC.cpp reset quirk) leaves ring intact (ASan+UBSan safe).
+    sink.host_drain();
+    sink.return_bogus_minus1 = true;
+    tx.pump(sink, 1165);
+    CHECK(tx.pending() && tx.dropped() == 0);
+    sink.return_bogus_minus1 = false;
+    sink.clear_wire();
+    for (int i = 0; i < 4; ++i) {
+      tx.pump(sink, 1170 + (uint32_t)i);
+      sink.host_drain();
+    }
+    CHECK(!tx.pending() && !strcmp(sink.wire, "FIRST\r\nSECOND\r\n"));
+
+    // 32-bit millis() rollover across 0xFFFFFFFF -> 0x00000000 still triggers stall drop cleanly.
+    tx.send_line("WRAP", 0xFFFFFFE0u);
+    sink.bank_busy = true;
+    tx.pump(sink, 0x00000010u);  // elapsed = 48 ms < 60 ms -> still pending
+    CHECK(tx.pending());
+    tx.pump(sink, 0x0000001Cu);  // elapsed = 60 ms >= STALL_TIMEOUT_MS -> dropped
+    CHECK(!tx.pending() && tx.dropped() == 1);
+  }
+
+  // 5. Ring overflow drops oldest whole lines first while preserving newest reply and recovery CR/LF.
+  {
+    glove1::ReplyTx tx;
+    FakeUsbSink sink;
+    char big[500];
+    memset(big, 'B', 499);
+    big[499] = 0;
+    tx.send_line(big, 2000);
+    tx.pump(sink, 2000);  // 63 bytes of line 0 sent -> mid_line_ = true
+    CHECK(sink.bank_busy);
+    // Queue 4 more 501-byte lines + OK -> 438 + 2004 + 4 = 2446 > CAPACITY (2048 B), forcing oldest mid-line drop + sep_pending_ = 2.
+    tx.send_line(big, 2001);
+    tx.send_line(big, 2002);
+    tx.send_line(big, 2003);
+    tx.send_line(big, 2004);
+    tx.send_line("OK", 2005);
+    CHECK(tx.dropped() >= 1 && tx.sep_pending() == 2);
+    sink.clear_wire();
+    sink.host_drain();
+    int guard = 0;
+    while ((tx.pending() || tx.sep_pending() > 0) && guard++ < 64) {
+      tx.pump(sink, 2005);
+      sink.host_drain();
+    }
+    CHECK(!tx.pending() && tx.sep_pending() == 0);
+    CHECK(!strncmp(sink.wire, "\r\n", 2));
+    CHECK(sink.wire_len >= 6 && !strcmp(sink.wire + sink.wire_len - 4, "OK\r\n"));
+  }
+}
+
 int main() {
   test_dxl2_transport_hardening();
   test_dxl2_skips_echoed_and_non_status_frames();
@@ -1344,6 +1541,7 @@ int main() {
   test_partial_sync_read_upstream_hw_alert_releases_on_tick_1();
   test_enable_pose_read_upstream_hw_alert_reports_fault();
   test_failed_read_and_unconfirmed_release_clear_fresh_immediately();
+  test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();
   test_mid_run_hardware_error_alert_releases_immediately();

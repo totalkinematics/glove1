@@ -8,6 +8,7 @@
 #include "config.h"
 #include "src/controller.h"
 #include "src/dxl2.h"
+#include "src/serial_tx.hpp"
 
 #define DXL_SERIAL Serial1
 const uint32_t DXL_TIMEOUT_MS = 5;
@@ -103,8 +104,37 @@ class DxlBus : public glove1::Bus {
   bool hw_alert_ = false;
 };
 
+// Non-blocking SAMD21 USB CDC Bulk IN sink (Council R6, NEON-R6-1).
+// arduino:samd Serial_::availableForWrite() always returns EPX_SIZE - 1 without checking BK1RDY, and
+// USBDeviceClass::send() busy-waits up to TX_TIMEOUT_MS (70 ms) per stalled packet. Inspecting the
+// Bulk IN endpoint's BK1RDY flag directly guarantees loop() never blocks waiting on a hung host.
+static_assert(glove1::ReplyTx::MAX_CHUNK <= EPX_SIZE - 1, "ReplyTx chunk must fit in one USB Bulk IN packet");
+
+class UsbTxSink {
+ public:
+  int availableForWrite() const {
+    if (!USBDevice.configured()) return 0;
+    for (uint8_t ep = 1; ep < USB_EPT_NUM; ++ep) {
+      if (USB->DEVICE.DeviceEndpoint[ep].EPCFG.bit.EPTYPE1 == 3) {  // Bulk IN (USBCore.cpp initEP)
+        return USB->DEVICE.DeviceEndpoint[ep].EPSTATUS.bit.BK1RDY ? 0 : (EPX_SIZE - 1);
+      }
+    }
+    return 0;
+  }
+  size_t write(const uint8_t *data, size_t len) {
+    if (len == 0) return 0;
+    if (len >= EPX_SIZE) len = EPX_SIZE - 1;
+    if (availableForWrite() <= 0) return 0;
+    const size_t wrote = Serial.write(data, len);
+    // CDC.cpp returns (uint32_t)-1 cast to size_t if USBDeviceClass::send() fails (e.g. USB reset).
+    return wrote <= len ? wrote : 0;
+  }
+};
+
 static DxlBus bus;
 static glove1::Controller *controller;
+static UsbTxSink usb_tx;
+static glove1::ReplyTx reply_tx;
 static char reply[512];
 static uint32_t next_tick_ms;
 
@@ -142,14 +172,22 @@ void setup() {
 
 void loop() {
   watchdog_feed();
+  const uint32_t cmd_now = millis();
+  reply_tx.pump(usb_tx, cmd_now);
   // At most one line and SERIAL_BYTES_PER_PASS bytes per pass: a host that writes faster than this reads, or streams
   // bytes with no newline, cannot keep loop() from tick() and the link timeout.
-  if (controller->pump(Serial, millis(), reply, sizeof reply)) Serial.println(reply);
+  if (controller->pump(Serial, cmd_now, reply, sizeof reply)) {
+    const uint32_t tx_now = millis();
+    reply_tx.send_line(reply, tx_now, tx_now - cmd_now);
+    reply_tx.pump(usb_tx, tx_now);
+  }
   const uint32_t now = millis();
   if ((int32_t)(now - next_tick_ms) >= 0) {
     next_tick_ms += CONTROL_PERIOD_MS;
     if ((int32_t)(now - next_tick_ms) >= 0) next_tick_ms = now + CONTROL_PERIOD_MS;  // fell behind: do not burst
     controller->tick(now);
     digitalWrite(LED_BUILTIN, controller->enabled() ? HIGH : LOW);
+    const uint32_t after_tick = millis();
+    reply_tx.credit_blocked(after_tick, after_tick - now);
   }
 }

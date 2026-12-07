@@ -144,6 +144,16 @@ def test_the_board_watchdog_and_the_mode_jumper_are_set_up_safely():  # Neon rev
     assert "digitalWrite(BDPIN_DXL_PWR_EN, LOW)" in sketch and "delay(500)" not in sketch and "dxl.begin" not in sketch
 
 
+def test_sketch_uses_nonblocking_usb_reply_tx():  # Council R6, NEON-R6-1
+    """SAMD21 Serial.println() blocks up to 70 ms per stalled Bulk IN packet in USBCore.cpp, breaching RELEASE_TIME_MS.
+    firmware.ino must route every reply through non-blocking ReplyTx gated on USBDevice.configured() and BK1RDY."""
+    sketch = (FW / "firmware.ino").read_text()
+    assert '#include "src/serial_tx.hpp"' in sketch
+    assert "Serial.println(" not in sketch and "Serial.print(" not in sketch
+    assert "ReplyTx" in sketch and "USBDevice.configured()" in sketch and "BK1RDY" in sketch
+    assert "reply_tx.send_line(" in sketch and "reply_tx.pump(" in sketch
+
+
 def test_docs_match_custom_dxl2_transport():  # Council R5, NEON-R5-1, OPUS-R5-2
     """README.md and docs/decisions.md must match firmware.ino's library dependencies bidirectionally
     and list firmware/src/dxl2.h's concrete OpenRB-150 hardware unknowns in the bench bring-up checklist."""
