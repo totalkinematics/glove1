@@ -270,6 +270,13 @@ class SimController:
             self.angle[j] = deg
         return True
 
+    def _check_link_timeout(self, now_ms: int) -> None:
+        age = (now_ms - self.last_cmd_ms) & 0xFFFFFFFF
+        if age >= 0x80000000:
+            age -= 0x100000000
+        if self.enabled and age > P.LINK_TIMEOUT_MS:
+            self.release("link")
+
     def tick(self, now_ms: int) -> None:
         now_ms &= 0xFFFFFFFF
         raw_dt = (now_ms - self.last_tick_ms) & 0xFFFFFFFF
@@ -277,11 +284,7 @@ class SimController:
             raw_dt = 0
         dt = min(raw_dt, 50) / 1000.0
         self.last_tick_ms = now_ms
-        age = (now_ms - self.last_cmd_ms) & 0xFFFFFFFF
-        if age >= 0x80000000:
-            age -= 0x100000000
-        if self.enabled and age > P.LINK_TIMEOUT_MS:
-            self.release("link")
+        self._check_link_timeout(now_ms)
         pending = False
         for j, joint in enumerate(P.JOINTS):
             if self.off[j]:
@@ -332,6 +335,7 @@ class SimController:
 
     def handle(self, line: str, now_ms: int) -> tuple[bool, str]:
         now_ms &= 0xFFFFFFFF
+        self._check_link_timeout(now_ms)
         if len(line.replace("\x00", "").encode()) >= LINE_MAX_BYTES:
             return False, "ERR line too long"
         if "\x00" in line:

@@ -172,6 +172,15 @@ void setup() {
 
 void loop() {
   watchdog_feed();
+  const uint32_t now = millis();
+  if ((int32_t)(now - next_tick_ms) >= 0) {
+    next_tick_ms += CONTROL_PERIOD_MS;
+    if ((int32_t)(now - next_tick_ms) >= 0) next_tick_ms = now + CONTROL_PERIOD_MS;  // fell behind: do not burst
+    controller->tick(now);  // link timeout, range check and servo update before reading buffered commands (NEON-R6-2)
+    digitalWrite(LED_BUILTIN, controller->enabled() ? HIGH : LOW);
+    const uint32_t after_tick = millis();
+    reply_tx.credit_blocked(after_tick, after_tick - now);
+  }
   const uint32_t cmd_now = millis();
   reply_tx.pump(usb_tx, cmd_now);
   // At most one line and SERIAL_BYTES_PER_PASS bytes per pass: a host that writes faster than this reads, or streams
@@ -180,14 +189,6 @@ void loop() {
     const uint32_t tx_now = millis();
     reply_tx.send_line(reply, tx_now, tx_now - cmd_now);
     reply_tx.pump(usb_tx, tx_now);
-  }
-  const uint32_t now = millis();
-  if ((int32_t)(now - next_tick_ms) >= 0) {
-    next_tick_ms += CONTROL_PERIOD_MS;
-    if ((int32_t)(now - next_tick_ms) >= 0) next_tick_ms = now + CONTROL_PERIOD_MS;  // fell behind: do not burst
-    controller->tick(now);
     digitalWrite(LED_BUILTIN, controller->enabled() ? HIGH : LOW);
-    const uint32_t after_tick = millis();
-    reply_tx.credit_blocked(after_tick, after_tick - now);
   }
 }

@@ -157,6 +157,10 @@ double Controller::limit(int j, double want, double deg) const {
   return ma;
 }
 
+void Controller::check_link_timeout(uint32_t now_ms) {
+  if (enabled_ && (int32_t)(now_ms - last_cmd_ms_) > LINK_TIMEOUT_MS) release("link");
+}
+
 void Controller::release(const char *reason) {
   bus_.write_currents(ZERO_MA);  // one frame, no reply: every goal to zero whatever becomes of the writes below
   bool pending = false;
@@ -192,7 +196,7 @@ void Controller::tick(uint32_t now_ms) {
   if (raw_dt_ms < 0) raw_dt_ms = 0;
   const double dt = (raw_dt_ms > 50 ? 50 : raw_dt_ms) / 1000.0;  // cap slew dt after a slow command (GLOVE1-FWA-12)
   last_tick_ms_ = now_ms;
-  if (enabled_ && (int32_t)(now_ms - last_cmd_ms_) > LINK_TIMEOUT_MS) release("link");
+  check_link_timeout(now_ms);
 
   // A servo that missed its torque-off is asked again every tick, and nobody is polled until it confirms: the
   // Sync Read would reset its bus watchdog, and with the bus quiet the watchdog stops it if the retries cannot.
@@ -277,10 +281,12 @@ bool Controller::feed(char c, uint32_t now_ms, char *reply, size_t cap) {
   overlong_ = false;
   bad_byte_ = false;
   if (overlong) {
+    check_link_timeout(bus_.now_ms(now_ms));
     char *p = reply;
     put(p, reply + cap - 1, "ERR line too long");
     *p = 0;
   } else if (bad_byte) {
+    check_link_timeout(bus_.now_ms(now_ms));
     char *p = reply;
     put(p, reply + cap - 1, "ERR bad byte in line");
     *p = 0;
@@ -291,6 +297,9 @@ bool Controller::feed(char c, uint32_t now_ms, char *reply, size_t cap) {
 }
 
 bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t cap) {
+  // Enforce link timeout before accepting any late command so a delayed line past LINK_TIMEOUT_MS
+  // cannot refresh last_cmd_ms_ and suppress release (Council R6, NEON-R6-2, safety S2).
+  check_link_timeout(bus_.now_ms(now_ms));
   char *p = reply, *end = reply + cap - 1;
   while (blank(*line)) line++;
   const char cmd = *line;

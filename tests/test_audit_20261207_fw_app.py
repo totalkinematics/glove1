@@ -1831,6 +1831,85 @@ def test_carbon_r5_3_sim_controller_matches_cpp_feed_on_512_byte_line_limit(tmp_
     assert py_results == cpp_results
 
 
+# --- Council R6 fixes: NEON-R6-2 (SimController pre-command LINK_TIMEOUT_MS enforcement) ---------------
+def test_neon_r6_2_sim_controller_enforces_link_timeout_before_refreshing_last_cmd_ms():
+    """A late command arriving past LINK_TIMEOUT_MS before tick() must release all joints with reason='link'
+    and never refresh last_cmd_ms to suppress link-loss release (including across 32-bit millis() wraparound)."""
+    from app.sim import SimBus, SimController
+
+    t_cmd = "T " + " ".join(["155.0"] * N)
+    p_cmd = "P " + " ".join(["10.0"] * N)
+
+    # 1. Late T at age=101 ms and 151 ms before tick(): releases immediately and refuses T.
+    for late_ms in (P.LINK_TIMEOUT_MS + 1, 151):
+        bus = SimBus()
+        ctrl = SimController(bus)
+        assert ctrl.begin(1000) and ctrl.handle("E", 1000)[0]
+        assert ctrl.handle(t_cmd, 1000)[0]
+        ctrl.tick(1010)
+        assert ctrl.enabled and all(s.torque == 1 for s in bus.servo)
+        ok, reply = ctrl.handle(t_cmd, 1000 + late_ms)
+        assert not ok and reply == "ERR disabled: link"
+        assert not ctrl.enabled and ctrl.reason == "link"
+        assert all(s.torque == 0 and s.goal == 0 for s in bus.servo)
+
+    # 2. Late P at age=101 ms: releases immediately and refuses P.
+    bus = SimBus()
+    ctrl = SimController(bus)
+    assert ctrl.begin(1000) and ctrl.handle("E", 1000)[0]
+    ok, reply = ctrl.handle(p_cmd, 1000 + P.LINK_TIMEOUT_MS + 1)
+    assert not ok and reply == "ERR disabled: link"
+    assert not ctrl.enabled and ctrl.reason == "link" and all(s.torque == 0 for s in bus.servo)
+
+    # 3. Late H and Q at age=109 ms: release immediately and report disabled/link.
+    bus_h = SimBus()
+    ctrl_h = SimController(bus_h)
+    assert ctrl_h.begin(1000) and ctrl_h.handle("E", 1000)[0]
+    ok_h, reply_h = ctrl_h.handle("H", 1109)
+    assert ok_h and reply_h.startswith("S 1109 0 ")
+    assert not ctrl_h.enabled and ctrl_h.reason == "link" and all(s.torque == 0 for s in bus_h.servo)
+
+    bus_q = SimBus()
+    ctrl_q = SimController(bus_q)
+    assert ctrl_q.begin(1000) and ctrl_q.handle("E", 1000)[0]
+    ok_q, reply_q = ctrl_q.handle("Q", 1109)
+    assert ok_q and "en=0 reason=link" in reply_q and "age_ms=109" in reply_q
+    assert not ctrl_q.enabled and ctrl_q.reason == "link" and all(s.torque == 0 for s in bus_q.servo)
+
+    # 4. Late X (stays stopped) and late E (cleanly re-enables with zeroed goals).
+    bus_xe = SimBus()
+    ctrl_xe = SimController(bus_xe)
+    assert ctrl_xe.begin(1000) and ctrl_xe.handle("E", 1000)[0]
+    ok_x, reply_x = ctrl_xe.handle("X", 1150)
+    assert ok_x and reply_x == "OK" and not ctrl_xe.enabled and ctrl_xe.reason == "stop"
+    assert ctrl_xe.handle("E", 1150)[0] and ctrl_xe.enabled
+    assert ctrl_xe.handle(t_cmd, 1150)[0]
+    ctrl_xe.tick(1160)
+    ok_e, reply_e = ctrl_xe.handle("E", 1310)
+    assert ok_e and reply_e.startswith("S 1310 1 ") and ctrl_xe.enabled and ctrl_xe.reason == "none"
+    assert all(s.goal == 0 for s in bus_xe.servo)
+
+    # 5. Exact boundary (age == 100 ms) stays enabled; 32-bit wraparound past 100 ms releases.
+    bus_w = SimBus()
+    ctrl_w = SimController(bus_w)
+    assert ctrl_w.begin(0xFFFFFFC0) and ctrl_w.handle("E", 0xFFFFFFC0)[0]
+    assert ctrl_w.handle(t_cmd, 0x00000024)[0] and ctrl_w.enabled  # exact 100 ms: accepted
+    ok_w, reply_w = ctrl_w.handle(t_cmd, 0x00000089)  # +101 ms past 0x24: released
+    assert not ok_w and reply_w == "ERR disabled: link"
+    assert not ctrl_w.enabled and ctrl_w.reason == "link" and all(s.torque == 0 for s in bus_w.servo)
+
+    # 6. Overlong / NUL lines past LINK_TIMEOUT_MS release immediately too.
+    bus_b = SimBus()
+    ctrl_b = SimController(bus_b)
+    assert ctrl_b.begin(1000) and ctrl_b.handle("E", 1000)[0]
+    ok_o, reply_o = ctrl_b.handle("x" * 512, 1105)
+    assert not ok_o and reply_o == "ERR line too long" and not ctrl_b.enabled and ctrl_b.reason == "link"
+    assert ctrl_b.handle("E", 1105)[0]
+    ok_n, reply_n = ctrl_b.handle("H\x00", 1210)
+    assert not ok_n and reply_n == "ERR bad byte in line" and not ctrl_b.enabled and ctrl_b.reason == "link"
+
+
+
 
 
 

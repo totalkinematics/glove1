@@ -1052,14 +1052,18 @@ static void test_32bit_unsigned_timestamps_and_bounds() {  // Audit 2026-12-07, 
   r.bus.servo[0].position = 250000000;
   r.run(CONTROL_PERIOD_MS);
   CHECK(r.cmd("H") && strstr(reply, " nan "));
-  // Large tick dt (e.g. 200 ms after a stall/slow command) must be clamped to <= 50 ms slew step.
+  // Large tick dt (200 ms between ticks while heartbeats stay within LINK_TIMEOUT_MS) must clamp slew dt to <= 50 ms.
   Rig dt_rig;
   CHECK(dt_rig.c.begin(dt_rig.now) && dt_rig.cmd("E"));
   char line[256];
   dt_rig.all("P", 30.0, line);
   CHECK(dt_rig.cmd(line));
-  dt_rig.now += 200;
-  CHECK(dt_rig.cmd("H"));     // keep link alive so we test slew dt clamping specifically
+  dt_rig.now += 80;
+  CHECK(dt_rig.cmd("H"));
+  dt_rig.now += 80;
+  CHECK(dt_rig.cmd("H"));
+  dt_rig.now += 40;
+  CHECK(dt_rig.cmd("H"));     // 200 ms elapsed since last_tick_ms_, each H <= 80 ms <= LINK_TIMEOUT_MS
   dt_rig.c.tick(dt_rig.now);  // clamped dt=50 ms -> target = 18.0 deg (unclamped would be 30.0 deg)
   dt_rig.all("P", 0.0, line);
   CHECK(dt_rig.cmd(line));
@@ -1526,6 +1530,111 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
   }
 }
 
+static void test_late_command_past_link_timeout_cannot_suppress_release() {  // Council R6, NEON-R6-2
+  char line[256];
+
+  // 1. Late T at age=101 ms (before tick(110)) and age=151 ms: must release immediately and refuse T.
+  const uint32_t late_cases[] = {LINK_TIMEOUT_MS + 1, 151};
+  for (uint32_t late_ms : late_cases) {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    r.all("T", 155.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS && r.bus.servo[0].goal == WORN_CURRENT_CAP_MA);
+    // Advance clock to late_ms past last accepted command WITHOUT calling tick() first!
+    r.now += late_ms - CONTROL_PERIOD_MS;
+    CHECK(!r.cmd(line) && !strcmp(reply, "ERR disabled: link"));
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+    for (auto &s : r.bus.servo) CHECK(s.goal == 0);
+  }
+
+  // 2. Late P at age=101 ms: releases immediately and refuses P.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    r.all("P", 10.0, line);
+    CHECK(r.cmd(line));
+    r.now += LINK_TIMEOUT_MS + 1;
+    CHECK(!r.cmd(line) && !strcmp(reply, "ERR disabled: link"));
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+  }
+
+  // 3. Late H at age=109 ms: releases immediately and reports enabled=0 in state line.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    r.now += 109;
+    CHECK(r.cmd("H") && !strncmp(reply, "S 1109 0 ", 9));
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+  }
+
+  // 4. Late Q at age=109 ms: releases immediately and reports en=0 reason=link age_ms=109.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    r.now += 109;
+    CHECK(r.cmd("Q") && strstr(reply, "en=0 reason=link") && strstr(reply, "age_ms=109"));
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+  }
+
+  // 5. Late X stays released (reason=stop); late E cleanly re-enables with zeroed goals.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    r.all("T", 100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    r.now += 150;
+    CHECK(r.cmd("X") && !strcmp(reply, "OK") && !r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "stop"));
+    CHECK(r.cmd("E") && r.c.enabled() && r.torque_on() == NUM_JOINTS);
+    r.all("T", 100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    r.now += 150;
+    CHECK(r.cmd("E") && r.c.enabled() && r.torque_on() == NUM_JOINTS && !strcmp(r.c.reason(), "none"));
+    for (auto &s : r.bus.servo) CHECK(s.goal == 0);
+  }
+
+  // 6. Control boundary: T at exact age == LINK_TIMEOUT_MS (100 ms) is still accepted.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    r.all("T", 50.0, line);
+    r.now += LINK_TIMEOUT_MS;
+    CHECK(r.cmd(line) && r.c.enabled() && r.torque_on() == NUM_JOINTS);
+  }
+
+  // 7. 32-bit unsigned millis() wraparound across 0xFFFFFFFF -> 0x00000000 with late command before tick().
+  {
+    Rig r;
+    r.now = 0xFFFFFFC0u;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    r.all("T", 100.0, line);
+    CHECK(r.cmd(line));
+    r.now = 0x00000025u;  // elapsed = 101 ms > LINK_TIMEOUT_MS
+    CHECK(!r.cmd(line) && !strcmp(reply, "ERR disabled: link"));
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+  }
+
+  // 8. Overlong and NUL-bearing lines via feed() past LINK_TIMEOUT_MS also release immediately.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    r.now += LINK_TIMEOUT_MS + 5;
+    for (int i = 0; i < 512; ++i) r.c.feed('x', r.now, reply, sizeof reply);
+    CHECK(r.c.feed('\n', r.now, reply, sizeof reply) && !strcmp(reply, "ERR line too long"));
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+
+    CHECK(r.cmd("E") && r.c.enabled());
+    r.now += LINK_TIMEOUT_MS + 5;
+    r.c.feed('H', r.now, reply, sizeof reply);
+    r.c.feed('\0', r.now, reply, sizeof reply);
+    CHECK(r.c.feed('\n', r.now, reply, sizeof reply) && !strcmp(reply, "ERR bad byte in line"));
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+  }
+}
+
 int main() {
   test_dxl2_transport_hardening();
   test_dxl2_skips_echoed_and_non_status_frames();
@@ -1542,6 +1651,7 @@ int main() {
   test_enable_pose_read_upstream_hw_alert_reports_fault();
   test_failed_read_and_unconfirmed_release_clear_fresh_immediately();
   test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing();
+  test_late_command_past_link_timeout_cannot_suppress_release();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();
   test_mid_run_hardware_error_alert_releases_immediately();

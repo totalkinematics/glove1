@@ -105,6 +105,7 @@ class Controller {
  private:
   bool configure(uint8_t id);
   bool read_angles(double dt);
+  void check_link_timeout(uint32_t now_ms);
   void release(const char *reason);
   void state_line(uint32_t now_ms, char *reply, size_t cap) const;
 
