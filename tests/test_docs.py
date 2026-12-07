@@ -138,6 +138,17 @@ def test_the_readme_states_the_mass_on_the_hand():
     assert f"About {round(grams, -1):.0f} g sits on the back of the hand" in README and f"prints {prints:.0f} g" in README
 
 
+def test_decisions_and_bom_match_manifest_printed_masses():
+    """Audit 2026-12-07 (GLOVE1-CAD-13): printed arm, cap, and total PETG masses stay in sync with stl/manifest.csv."""
+    rows = [line.split(",") for line in (ROOT / "stl" / "manifest.csv").read_text().splitlines()[1:]]
+    mass = {r[0]: float(r[9]) for r in rows}
+    arm = sum(mass[p] for p in ("link1", "idler", "coupler", "link2"))
+    petg = sum(int(r[2]) * float(r[9]) for r in rows if r[3] == "PETG")
+    assert f"{mass['saddle_M']:.1f} g cap" in README and f"{mass['saddle_M']:.1f} g cap" in DOCS["decisions"]
+    assert f"{arm:.1f} g printed ({arm + mass['carriage']:.1f} g including its carriage)" in DOCS["decisions"]
+    assert f"about {round(petg / 5) * 5:.0f} g solid" in (ROOT / "bom" / "bom.csv").read_text()
+
+
 def test_decisions_state_the_design_numbers():
     d = DOCS["decisions"]
     for value in (f"{P.LINK1:.0f} mm", f"{P.LINK2:.0f} mm", f"{P.THUMB_LINK1:.0f} mm", f"{P.THUMB_LINK2:.0f} mm",

@@ -475,5 +475,70 @@ def test_docs_honestly_hold_all_open_owner_decision_blockers_and_open_hand_teleo
     assert "curled hand" in safety.lower() or "hand open" in safety.lower()
 
 
+# --- GLOVE1-CAD-7: Firmware box limits hyperextension & honest safety/decisions docs ---
+def test_firmware_box_limits_allow_hyperextension_and_docs_state_per_servo_box_honestly():
+    """GLOVE1-CAD-7: P.JOINTS is an independent per-servo box that admits coupled hyperextension (PIP < -40 deg),
+    so docs/safety.md S3 and docs/decisions.md F4 must state per-servo box limits accurately rather than claiming
+    firmware prevents pushing a finger past its anatomical range."""
+    import random
+
+    rng = random.Random(42)
+    min_pip = 0.0
+    for _ in range(1000):
+        s = {j.name: rng.uniform(j.lo, j.hi) for j in P.JOINTS}
+        try:
+            q = K.hand_angles(P.HANDS["M"], s)
+        except K.Unreachable:
+            continue
+        min_pip = min(min_pip, q["index_pip"], q["middle_pip"], q["ring_pip"])
+    assert min_pip < -40.0, f"expected coupled PIP hyperextension inside P.JOINTS, got min_pip={min_pip:.1f}"
+
+    safety = (ROOT / "docs" / "safety.md").read_text()
+    decisions = (ROOT / "docs" / "decisions.md").read_text()
+    assert "so feedback cannot push a finger into a limit" not in safety
+    assert "Feedback must never drive a finger past its range" not in decisions
+    assert "independent per-servo" in safety.lower()
+    assert "independent per-servo" in decisions.lower()
+    assert "hyperextension" in safety.lower() and "hyperextension" in decisions.lower()
+
+
+# --- GLOVE1-CAD-11: docs/wiring.md W4 ordering, CLI, hop-1 scaling, aged voltage ---
+def test_wiring_w4_sequence_cli_hop1_scaling_and_aged_voltage():
+    """GLOVE1-CAD-11: W4 runs after Servo bus setup & firmware upload, gives full CLI with --seconds 30 --port PORT
+    and ~155 mA check, handles longer hop-1 cable scaling (4.4 / 8.6), and fixes aged worn voltage (4.0 to 4.2 V)."""
+    w = (ROOT / "docs" / "wiring.md").read_text()
+    assert w.index("## Servo bus") < w.index("| W4 |"), "W4 must appear after Servo bus setup and firmware upload"
+    assert "uv run python -m app.main hold thumb_ip=5000 --seconds 30 --port PORT" in w
+    assert "155 mA" in w and "+73" in w
+    assert "4.4" in w and "8.6" in w and "V_G03" in w
+    assert "at least 4.05 V aged" not in w
+    assert "4.0 to 4.2 V aged" in w
+    assert "self-heat" in w.lower() or "hot-fuse" in w.lower() or "fuse resistance rises" in w.lower()
+
+
+# --- GLOVE1-CAD-13: Printed mass parity against stl/manifest.csv ---
+def test_decisions_o2_readme_and_bom_match_manifest_masses():
+    """GLOVE1-CAD-13: moving-arm mass, cap mass, and total PETG mass in docs/decisions.md, README.md, and bom/bom.csv
+    must match stl/manifest.csv."""
+    import csv
+
+    with open(ROOT / "stl" / "manifest.csv", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    mass = {r["part"]: float(r["mass_g"]) for r in rows}
+    arm_g = sum(mass[p] for p in ("link1", "idler", "coupler", "link2"))
+    arm_with_carriage_g = arm_g + mass["carriage"]
+    cap_g = mass["saddle_M"]
+    petg_total_g = sum(int(r["qty"]) * float(r["mass_g"]) for r in rows if r["material"] == "PETG")
+
+    decisions = (ROOT / "docs" / "decisions.md").read_text()
+    readme = (ROOT / "README.md").read_text()
+    bom_text = (ROOT / "bom" / "bom.csv").read_text()
+
+    assert f"{cap_g:.1f} g cap" in readme and f"{cap_g:.1f} g cap" in decisions
+    assert f"{arm_g:.1f} g printed" in decisions and f"{arm_with_carriage_g:.1f} g" in decisions
+    assert f"about {round(petg_total_g / 5) * 5:.0f} g solid" in bom_text
+
+
+
 
 
