@@ -236,14 +236,31 @@ def crank(radius: float, tip_d: float = P.M2_TAP) -> cq.Workplane:
 def saddle(size: str) -> cq.Workplane:
     """Strapped to the middle phalanx; the fin carries link 2's ball. Frame: PIP, +Z along the phalanx, +Y dorsal."""
     r = P.HANDS[size].radii["index"][1]
+    r_in = r + P.SADDLE_PAD
+    r_out = r_in + P.CAP_WALL
+    half = math.degrees(math.asin(r / r_out))
+    slot_ang = math.radians(-(half - 14.0))
     z0, z1 = P.SADDLE_START, P.SADDLE_START + P.SADDLE_LEN
     out = cap(r, z0, z1)
     by, bz = polar(P.SADDLE_RHO, P.SADDLE_ETA_DEG)
     fx = P.BALL_LINK_D / 2 + 0.5  # the fin stands beside the ball link
-    top = r + P.SADDLE_PAD + P.CAP_WALL
-    foot_y = math.sqrt(top**2 - (fx + T) ** 2) - 0.8
-    fin = bar((foot_y, z0 + 3), (by, bz), 6.0, fx, r0=3.0, r1=3.5).union(bar((foot_y, z1 - 3), (by, bz), 6.0, fx, r0=3.0, r1=3.5))
-    return out.union(fin).cut(cyl_z(r + P.SADDLE_PAD, -20.0, z1 + 5.0)).cut(cyl_x(P.M2_TAP / 2, fx - 1, fx + T + 1, by, bz))
+    foot_y = math.sqrt(r_out**2 - (fx + T) ** 2) - 0.8
+    # Anchor the fin on the cap's two solid 2 mm end rings (z=[z0,z0+2] and [z1-2,z1]) and bridge above the +X
+    # strap slot + dorsal crown strap corridor so both 10 mm strap slots stay 100% open across all Z-slices.
+    y_slot_clear = -1.0 * math.sin(slot_ang) + (r_out + 2.2) * math.cos(slot_ang)
+    y_crown_clear = math.sqrt((r_out + 1.8) ** 2 - fx**2)
+    y_bridge = max(y_slot_clear, y_crown_clear) + 2.5
+    front_post = box(fx, fx + T, foot_y, y_bridge + 1.0, z0, z0 + 2.0)
+    rear_post = box(fx, fx + T, foot_y, y_bridge + 1.0, z1 - 2.0, z1)
+    truss = bar((y_bridge, z0 + 1.5), (by, bz), 5.0, fx, r0=2.0, r1=3.5).union(
+        bar((y_bridge, z1 - 1.5), (by, bz), 5.0, fx, r0=2.0, r1=3.5)
+    ).intersect(box(fx - 1, fx + T + 1, -50, 50, -50, z1))
+    out = out.union(front_post).union(rear_post).union(truss)
+    out = out.cut(cyl_z(r_in, -20.0, z1 + 5.0))
+    for side in (1, -1):
+        slot = box(-1.0, 1.0, r_in - 1.0, r_out + 2.2, z0 + 2.0, z1 - 2.0).rotate((0, 0, 0), (0, 0, 1), side * (half - 14.0))
+        out = out.cut(slot)
+    return out.cut(cyl_x(P.M2_TAP / 2, fx - 1, fx + T + 1, by, bz))
 
 
 # --- Thumb arm ----------------------------------------------------------------------------

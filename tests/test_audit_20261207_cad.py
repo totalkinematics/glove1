@@ -41,6 +41,56 @@ def test_strapped_parts_do_not_intrude_into_foam_bore(size):
 
 
 @pytest.mark.parametrize("size", P.SIZES)
+def test_all_saddle_and_tip_strap_slots_are_100pct_open_across_z_slices(size):
+    """Council R1 NEON-1: every finger cap and tip-link strap slot must allow a full 10 mm strap
+    through every Z-slice (0/41 blocked slices) plus crown passage over the cap, never sealed by the ball fin."""
+    import cadquery as cq
+
+    hand = P.HANDS[size]
+    # 1. Finger saddles (both -X and +X slots + 1.5 mm dorsal crown strap clearance over cap)
+    r_f = hand.radii["index"][1]
+    r_in_f = r_f + P.SADDLE_PAD
+    r_out_f = r_in_f + P.CAP_WALL
+    half_f = math.degrees(math.asin(r_f / r_out_f))
+    z0_f, z1_f = P.SADDLE_START, P.SADDLE_START + P.SADDLE_LEN
+    sad = parts.saddle(size)
+    sad_solid = sad.val()
+    for side, lbl in ((1, "-X"), (-1, "+X")):
+        ang = math.radians(side * (half_f - 14.0))
+        strap = parts.box(-0.95, 0.95, r_in_f - 0.5, r_out_f + 2.0, z0_f + 2.02, z1_f - 2.02).rotate(
+            (0, 0, 0), (0, 0, 1), side * (half_f - 14.0)
+        )
+        vol = sad.intersect(strap).val().Volume()
+        assert vol < 1e-6, f"saddle_{size} {lbl} strap slot blocked ({vol:.3f} mm^3)"
+        # 41 Z-slice through-wall open-width probe along the full 10 mm slot span
+        blocked_slices = 0
+        for zv in np.linspace(z0_f + 2.05, z1_f - 2.05, 41):
+            for u in np.linspace(-0.92, 0.92, 9):
+                for rv in np.linspace(r_in_f, r_out_f + 2.0, 9):
+                    px = u * math.cos(ang) - rv * math.sin(ang)
+                    py = u * math.sin(ang) + rv * math.cos(ang)
+                    if sad_solid.isInside(cq.Vector(px, py, float(zv)), 1e-4):
+                        blocked_slices += 1
+                        break
+                else:
+                    continue
+                break
+        assert blocked_slices == 0, f"saddle_{size} {lbl} strap slot has {blocked_slices}/41 blocked Z-slices"
+    crown_strap = parts.cyl_z(r_out_f + 1.5, z0_f + 2.05, z1_f - 2.05).cut(
+        parts.cyl_z(r_out_f + 0.05, z0_f + 2.0, z1_f - 2.0)
+    )
+    assert sad.intersect(crown_strap).val().Volume() < 1e-6, f"saddle_{size} fin blocks dorsal crown strap"
+
+    # 2. Thumb IP tip link strap slot
+    rd = hand.radii["thumb"][2]
+    tz0, tz1 = P.THUMB_TIP_TAB_Z
+    top_d = rd + P.SADDLE_PAD
+    tip = parts.thumb_ip_link(size)
+    tip_strap = parts.box(rd - 3.7, rd - 1.4, top_d - 0.5, top_d + 3.0, tz0 + 1.05, tz1 - 1.05)
+    assert tip.intersect(tip_strap).val().Volume() < 1e-6, f"thumb_ip_link_{size} strap slot blocked"
+
+
+@pytest.mark.parametrize("size", P.SIZES)
 def test_scene_bore_and_own_digit_adjacent_phalanx_clear(size):
     """GLOVE1-CAD-2: Scene catches bore intrusions and strapped parts clear adjacent phalanges of their own digit."""
     scene = check.Scene(size)
