@@ -161,3 +161,18 @@ def test_tk1_is_written_in_lower_case():
 @pytest.mark.parametrize("command", re.findall(r"^uv run python (\S+\.py)", README, re.M))
 def test_readme_commands_point_at_real_files(command):
     assert (ROOT / command).exists()
+
+
+def test_state_line_fields_match_between_controller_wiring_and_decisions_f6():  # Council R8, NEON-R8-1, OPUS-R8-2
+    """firmware/src/controller.h, docs/wiring.md, and docs/decisions.md F6 must name the same S state-line fields in order."""
+    hdr = (ROOT / "firmware" / "src" / "controller.h").read_text()
+    m = re.search(r"S\s+<ms>\s+<enabled>\s+<fresh>\s+<13 x deg>\s+<13 x mA measured>", hdr)
+    assert m is not None, "controller.h missing canonical S state-line format comment"
+    wiring = DOCS["wiring"]
+    assert "S <controller ms> <enabled> <fresh> <13 angles, deg from home> <13 measured currents, mA>" in wiring
+    f6_line = next(line for line in DOCS["decisions"].splitlines() if line.startswith("| F6 |"))
+    for cmd in ("`E`", "`H`", "`T`", "`P`"):
+        assert cmd in f6_line, f"F6 missing command {cmd}"
+    ordered_terms = ["controller time", "enabled", "fresh", "13 angles", "13 measured currents"]
+    positions = [f6_line.index(term) for term in ordered_terms]
+    assert positions == sorted(positions), f"F6 state-line field order mismatch: {positions}"

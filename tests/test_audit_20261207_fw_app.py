@@ -2267,14 +2267,14 @@ def test_opus_r7_1_openrb_warning_gate_is_hermetic_against_build_cache(tmp_path)
     assert "unused_probe_variable" in combined3 and "warning:" in combined3.lower(), f"run 3 missed warning:\n{combined3[-2000:]}"
 
 
-# --- Council R7 fixes: OPUS-R7-2 (S-line fresh flag & immediate Recorder abort on sub-second bus outages) ---
+# --- Council R7/R8 fixes: OPUS-R7-2 & OPUS-R8-1 (S-line fresh flag, transient tolerance, sustained-outage abort) ---
 def test_opus_r7_2_recorder_aborts_immediately_on_subsecond_servo_bus_outage():
-    """A 0.5 s servo-bus outage strictly between once-a-second boundaries (e.g. 0.3-0.8 s or 1.2-1.95 s)
-    must surface fresh=0 on the S state line and cause Recorder to raise GloveError immediately instead
-    of silently storing frozen joint angles."""
-    from app.recorder import Recorder
+    """A sustained sub-second servo-bus outage (>= 3 ticks, matching firmware BUS_ERROR_LIMIT) strictly between
+    once-a-second boundaries (e.g. 0.3-0.8 s, 1.2-1.95 s, or 0.45-0.49 s) must surface fresh=0 on the S state line
+    and cause Recorder to raise GloveError without storing any frozen joint angles."""
+    from app.recorder import MAX_CONSECUTIVE_STALE, Recorder
 
-    for outage_start, outage_end in ((0.3, 0.8), (1.2, 1.95), (0.45, 0.47)):
+    for outage_start, outage_end in ((0.3, 0.8), (1.2, 1.95), (0.45, 0.49)):
         clock, sim, link, glove = _rig(cli.demo_operator)
         start_ns = clock()
 
@@ -2287,10 +2287,11 @@ def test_opus_r7_2_recorder_aborts_immediately_on_subsecond_servo_bus_outage():
         rec = Recorder(glove, clock=clock, sleep=sleep_with_outage)
         with pytest.raises(GloveError, match="bus|stale"):
             rec.record(2.0)
-        # Must abort at the start of the outage without storing any samples during the outage window.
+        # Must abort at the outage without storing any frozen samples during the outage window.
         assert all((r[0] - start_ns) / 1e9 < outage_start + 0.015 for r in rec.joint)
 
-    # Direct SimController & GloveClient S-line fresh flag parity across bus-down and recovery.
+    # Direct SimController & GloveClient S-line fresh flag parity: 1..2 stale ticks are skipped without storing,
+    # and the MAX_CONSECUTIVE_STALE-th (3rd) consecutive stale sample aborts with GloveError.
     clock2, sim2, link2, glove2 = _rig(cli.demo_operator)
     s_ok = glove2.heartbeat()
     assert s_ok.fresh is True
@@ -2300,6 +2301,9 @@ def test_opus_r7_2_recorder_aborts_immediately_on_subsecond_servo_bus_outage():
     s_stale = glove2.heartbeat()
     assert s_stale.fresh is False
     rec_direct = Recorder(glove2, clock=clock2, sleep=lambda s: (clock2.advance_ms(max(s, 0.001) * 1000), link2.poll()))
+    for _ in range(MAX_CONSECUTIVE_STALE - 1):
+        rec_direct.sample_joints()
+        assert rec_direct.joint == []
     with pytest.raises(GloveError, match="bus|stale"):
         rec_direct.sample_joints()
     assert rec_direct.joint == []
@@ -2307,6 +2311,62 @@ def test_opus_r7_2_recorder_aborts_immediately_on_subsecond_servo_bus_outage():
     clock2.advance_ms(P.CONTROL_PERIOD_MS)
     link2.poll()
     assert glove2.heartbeat().fresh is True
+
+
+def test_opus_r8_1_recorder_tolerates_transient_read_glitches(tmp_path, monkeypatch):
+    """OPUS-R8-1: 1 or 2 transient failed servo reads (within firmware BUS_ERROR_LIMIT=3) must skip stale ticks
+    without storing frozen angles and complete the recording, including via `record --sim`."""
+    import numpy as np
+
+    from app.recorder import Recorder
+    from app.sim import SimController
+
+    for fail_count in (1, 2):
+        clock, sim, link, glove = _rig(cli.demo_operator)
+        injected = [False]
+        start_ns = clock()
+
+        def sleep_with_glitch(s: float, n: int = fail_count) -> None:
+            clock.advance_ms(max(s, 0.001) * 1000)
+            elapsed_s = (clock() - start_ns) / 1e9
+            if not injected[0] and elapsed_s >= 1.0:
+                sim.bus.fail_reads = n
+                injected[0] = True
+            link.poll()
+
+        rec = Recorder(glove, clock=clock, sleep=sleep_with_glitch)
+        rec.record(2.0)
+        assert len(rec.joint) == 200 - fail_count, (fail_count, len(rec.joint))
+        ts = np.array([r[0] for r in rec.joint], dtype=np.int64)
+        gaps_ms = np.diff(ts) / 1e6
+        expected_gap_ms = (fail_count + 1) * P.CONTROL_PERIOD_MS
+        assert np.count_nonzero(np.isclose(gaps_ms, expected_gap_ms, atol=0.5)) == 1
+        assert np.all(gaps_ms <= expected_gap_ms + 0.5)
+
+    # CLI `record --sim --seconds 1` with 1 transient failed read mid-recording still writes the .npz file.
+    orig_sim_init = SimController.__init__
+    holder: list[SimController] = []
+
+    def _capture_sim(self, *args, **kwargs):
+        orig_sim_init(self, *args, **kwargs)
+        holder.append(self)
+
+    orig_sample = Recorder.sample_joints
+    count = [0]
+
+    def _inject_once(self):
+        count[0] += 1
+        if count[0] == 30 and holder:
+            holder[0].bus.fail_reads = 1
+        return orig_sample(self)
+
+    monkeypatch.setattr(SimController, "__init__", _capture_sim)
+    monkeypatch.setattr(Recorder, "sample_joints", _inject_once)
+    out = tmp_path / "transient.npz"
+    assert cli.main(["record", str(out), "--sim", "--seconds", "1.0"]) == 0
+    assert out.exists()
+    with np.load(out) as d:
+        assert len(d["t_joint"]) >= 90
 
 
 # --- Council R7 fixes: OPUS-R7-3 (record --sim honors --camera and --tracker flags like run) -----------

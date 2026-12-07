@@ -29,6 +29,18 @@ inline uint32_t advance_tick_deadline(uint32_t next_tick_ms, uint32_t after_tick
   return next_tick_ms;
 }
 
+// Run one due control tick and re-anchor next_tick_ms using a fresh post-tick clock read (OPUS-R8-3).
+// Shared directly between firmware/firmware.ino and tests/firmware_host_test.cpp so the sketch's
+// overrun-scheduling order cannot drift from the host regression tests.
+template <typename NowFn, typename TickFn>
+inline bool run_due_tick(uint32_t& next_tick_ms, NowFn now_fn, TickFn tick_fn) {
+  const uint32_t now = now_fn();
+  if ((int32_t)(now - next_tick_ms) < 0) return false;
+  tick_fn(now);
+  next_tick_ms = advance_tick_deadline(next_tick_ms, now_fn());
+  return true;
+}
+
 class ReplyTx {
  public:
   // Long enough to tolerate brief host USB jitter, short enough to clear stalled backlogs well

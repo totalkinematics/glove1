@@ -172,12 +172,10 @@ void setup() {
 
 void loop() {
   watchdog_feed();
-  const uint32_t now = millis();
-  if ((int32_t)(now - next_tick_ms) >= 0) {
-    controller->tick(now);  // link timeout, range check and servo update before reading buffered commands (NEON-R6-2)
+  // Link timeout, range check and servo update run before reading buffered commands (NEON-R6-2),
+  // and run_due_tick re-anchors next_tick_ms using a post-tick millis() read (NEON-R7-1, OPUS-R8-3).
+  if (glove1::run_due_tick(next_tick_ms, millis, [](uint32_t now) { controller->tick(now); })) {
     digitalWrite(LED_BUILTIN, controller->enabled() ? HIGH : LOW);
-    // Clamp AFTER tick() so overrun ticks (>= 10 ms, e.g. hub off) yield a full USB RX/TX window (NEON-R7-1).
-    next_tick_ms = glove1::advance_tick_deadline(next_tick_ms, millis());
   }
   const uint32_t cmd_now = millis();
   reply_tx.pump(usb_tx, cmd_now);

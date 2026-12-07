@@ -1591,9 +1591,7 @@ static void test_overrun_ticks_yield_usb_window_and_preserve_stall_timeout() {  
     const uint32_t t_start = clk;
     int ticks_run = 0;
     for (int step = 0; step < 500 && tx.pending(); ++step) {
-      if ((int32_t)(clk - next_tick_ms) >= 0) {
-        c.tick(clk);
-        next_tick_ms = glove1::advance_tick_deadline(next_tick_ms, clk);
+      if (glove1::run_due_tick(next_tick_ms, [&]() { return clk; }, [&](uint32_t now) { c.tick(now); })) {
         ticks_run++;
       }
       sink.service(clk);
@@ -1638,10 +1636,7 @@ static void test_overrun_ticks_yield_usb_window_and_preserve_stall_timeout() {  
 
     const uint32_t t_start = clk;
     for (int step = 0; step < 200 && tx.pending(); ++step) {
-      if ((int32_t)(clk - next_tick_ms) >= 0) {
-        c.tick(clk);
-        next_tick_ms = glove1::advance_tick_deadline(next_tick_ms, clk);
-      }
+      glove1::run_due_tick(next_tick_ms, [&]() { return clk; }, [&](uint32_t now) { c.tick(now); });
       tx.pump(sink, clk);
       clk += 1;
     }
