@@ -1,0 +1,623 @@
+"""Regression tests for 2026-12-07 audit findings (GLOVE1-FWA-1..14, CROSS-03, CROSS-07)."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from app import main as cli
+from app.link import GloveClient, GloveError, ManualClock, SimLink
+from app.sim import SimGlove
+from cad import parameters as P
+
+N = len(P.JOINTS)
+
+
+def _rig(operator=None, execution_mode: bool = False, size: str = "M"):
+    clock = ManualClock(5_000_000_000)
+    sim = SimGlove(operator, size, execution_mode)
+    link = SimLink(sim, clock)
+    glove = GloveClient(link, clock)
+    return clock, sim, link, glove
+
+
+# --- GLOVE1-FWA-5: Z immediate angle refresh, bus=down refusal, home --arm & info --home ----------------
+def test_fwa5_set_home_updates_angles_immediately_without_tick():
+    """Z and Z <counts> must refresh angle_ immediately so present_counts() never double-counts."""
+    clock, sim, link, glove = _rig(None)
+    # Move joint 0 by +100 counts (index_abd, sign=+1) and tick once so controller sees it.
+    sim.deg[0] = 100.0 * 360.0 / P.SERVO_COUNTS_PER_REV
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
+    assert sim.bus.servo[0].position == 2148
+    # Exact home --arm sequence: set_home(start) immediately followed by present_counts() with ZERO ticks elapsed!
+    start = [2148] + [2048] * (N - 1)
+    glove.set_home(start)
+    assert glove.heartbeat().angles[0] == pytest.approx(0.0, abs=0.01)
+    assert glove.present_counts()[0] == 2148  # previously 2248 (double-counted +100!)
+
+
+def test_fwa5_present_counts_and_bare_z_refuse_bus_down():
+    """present_counts() (used by home --arm) and bare Z must fail when hub power is off (bus=down)."""
+    clock, sim, link, glove = _rig(None)
+    sim.bus.power = False
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
+    assert glove.query()["bus"] == "down"
+    with pytest.raises(GloveError, match="bus"):
+        glove.present_counts()
+    with pytest.raises(GloveError):
+        glove.set_home()  # bare Z
+
+
+def test_fwa5_info_with_home_file_reflects_home_immediately(tmp_path, capsys, monkeypatch):
+    """main.py info --home FILE must display post-home angles immediately without waiting for a 10 ms tick."""
+    home = tmp_path / "home.json"
+    home.write_text(json.dumps([2148] + [2048] * (N - 1)))
+    clock, sim, link, _ = _rig(None)
+    sim.deg[0] = 100.0 * 360.0 / P.SERVO_COUNTS_PER_REV
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
+    monkeypatch.setattr(cli, "SimLink", lambda *a, **kw: link)
+    assert cli.main(["info", "--sim", "--home", str(home)]) == 0
+    out = capsys.readouterr().out
+    # With zero=2148 and servo[0]=2148, index_abd should read 0 deg, not 9 deg!
+    assert "'index_abd': 0" in out
+
+
+# --- GLOVE1-FWA-6 & GLOVE1-FWA-3 (host): GloveClient validation and SerialLink E timeout ----------------
+class _CannedLink:
+    def __init__(self, replies: dict[str, str]):
+        self.replies = replies
+
+    def request(self, line: str) -> str:
+        cmd = line.split()[0]
+        return self.replies[cmd]
+
+
+def test_fwa6_check_rejects_reordered_and_duplicate_limits():
+    """GloveClient.check() must verify exact joint order; limits() must reject duplicates and malformed spans."""
+    reversed_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in reversed(P.JOINTS))
+    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0"
+    client = GloveClient(_CannedLink({"L": reversed_l, "Q": good_q}))
+    with pytest.raises(GloveError, match="limits|order"):
+        client.check()
+
+    dup_l = "OK index_abd=-16.00:19.00 index_abd=-16.00:19.00"
+    with pytest.raises(GloveError):
+        GloveClient(_CannedLink({"L": dup_l})).limits()
+
+    for bad_l in ("OK index_abd=-16.00:nan", "OK index_abd=bad", "OK index_abd=1:2:3", "OK index_abd=10.0:5.0"):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"L": bad_l})).limits()
+
+
+def test_fwa6_torque_and_position_reject_non_finite_and_wrong_length():
+    """±inf/nan or wrong-length torque/position vectors must raise GloveError without driving servos."""
+    clock, sim, link, glove = _rig(None)
+    glove.enable()
+    for bad in ([float("inf")] * N, [float("-inf")] * N, [float("nan")] * N, [0.0] * (N - 1)):
+        with pytest.raises(GloveError):
+            glove.torque(bad)
+        with pytest.raises(GloveError):
+            glove.position(bad)
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
+    assert sim.bus.max_goal == 0
+
+
+def test_fwa6_state_and_query_reject_nan_and_malformed_replies():
+    """Malformed/nan replies in _state(), query(), and check() must raise GloveError, not raw ValueError/KeyError."""
+    bad_states = [
+        "S 100 1 " + " ".join(["nan"] + ["0.00"] * (N - 1)) + " " + " ".join(["0"] * N),
+        "S 100 1 " + " ".join(["inf"] + ["0.00"] * (N - 1)) + " " + " ".join(["0"] * N),
+        "S 100 2 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
+        "S not_an_int 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
+    ]
+    for reply in bad_states:
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"H": reply})).heartbeat()
+
+    # Stray V reply to Q (missing '=') must raise GloveError, not raw ValueError.
+    with pytest.raises(GloveError):
+        GloveClient(_CannedLink({"Q": "OK glove1 0.1.0 XL330-M077-T worn cap_ma=155"})).query()
+
+    good_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS)
+    for bad_q in ("OK en=0 reason=boot", "OK mode=worn cap_ma=oops"):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"L": good_l, "Q": bad_q})).check()
+
+
+def test_fwa3_serial_link_uses_extended_timeout_for_enable_and_restores_default(monkeypatch):
+    """GloveClient.enable() must pass an extended timeout (>= 1.5 s) on SerialLink for XL330 EEPROM writes."""
+    import serial
+
+    from app.link import SerialLink
+
+    seen_timeouts: list[float] = []
+
+    class FakePort:
+        def __init__(self, port, baud, timeout=None, write_timeout=None):
+            self.timeout = timeout
+            self.write_timeout = write_timeout
+
+        def reset_input_buffer(self):
+            pass
+
+        def write(self, data):
+            return len(data)
+
+        def readline(self):
+            seen_timeouts.append(self.timeout)
+            return ("S 10 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N) + "\n").encode()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(serial, "Serial", FakePort)
+    link = SerialLink("/dev/fake", timeout_s=0.5)
+    glove = GloveClient(link)
+    glove.enable()
+    assert seen_timeouts == [pytest.approx(2.0)] or (len(seen_timeouts) == 1 and seen_timeouts[0] >= 1.5)
+    assert link._port.timeout == pytest.approx(0.5)  # restored after E
+    glove.heartbeat()
+    assert seen_timeouts[-1] == pytest.approx(0.5)
+
+
+# --- GLOVE1-FWA-7, GLOVE1-FWA-8, GLOVE1-FWA-14, CROSS-03: teleop startup safety & Jacobian --------------
+def test_cross03_bridge_start_refuses_curled_hand_accepts_hand_home_and_allows_override():
+    """Bridge.start() refuses a curled hand by default, accepts HAND_HOME (non-zero thumb), and supports allow_curled."""
+    from app.teleop import Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+
+    curled_pose = {"index_mcp": 65.0, "index_pip": 60.0, "middle_mcp": 60.0}
+    clock, sim, link, glove = _rig(lambda _t: curled_pose)
+    # Advance sim so servos settle at the curled pose before start().
+    for _ in range(30):
+        clock.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+    hand1 = SimHand1(lambda: clock() // 1_000_000)
+    bridge = Bridge(glove, Hand1(hand1))
+    with pytest.raises(RuntimeError, match="index_mcp"):
+        bridge.start()
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0
+    assert not hand1.enabled
+
+    # Explicit opt-in allows curled start.
+    Bridge(glove, Hand1(hand1), allow_curled=True).start()
+    assert sum(1 for s in sim.bus.servo if s.torque) == N and hand1.enabled
+    Bridge(glove, Hand1(hand1)).stop()
+
+    # Open hand at HAND_HOME (including thumb_opp=30, thumb_abd=20, thumb_mcp=10, thumb_ip=10) must be accepted!
+    clock2, sim2, link2, glove2 = _rig(lambda _t: K.HAND_HOME)
+    clock2.advance_ms(P.CONTROL_PERIOD_MS)
+    link2.poll()
+    hand1_open = SimHand1(lambda: clock2() // 1_000_000)
+    b2 = Bridge(glove2, Hand1(hand1_open))
+    b2.start()
+    assert sum(1 for s in sim2.bus.servo if s.torque) == N and hand1_open.enabled
+    b2.stop()
+
+
+def test_fwa7_bridge_start_enables_hand1_first_and_rolls_back_on_failure():
+    """hand1 failure during Bridge.start() must leave worn glove off; glove failure must roll back hand1."""
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    # Case 1: hand1 rail fault -> glove is never left energized.
+    clock, sim, link, glove = _rig(lambda _t: {})
+    hand1 = SimHand1(lambda: clock() // 1_000_000)
+    hand1.fail("rail")
+    with pytest.raises(RuntimeError, match="servo power|rail"):
+        Bridge(glove, Hand1(hand1)).start()
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0
+    assert not sim.controller.enabled and not hand1.enabled
+
+    # Case 2: hand1 enables, then glove fails E -> hand1 is stopped by rollback!
+    hand1.fail(None)
+    sim.bus.dead = 2  # servo 2 missing -> glove E fails with ERR fault
+    with pytest.raises(GloveError):
+        Bridge(glove, Hand1(hand1)).start()
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0
+    assert not hand1.enabled
+
+
+def test_fwa7_cross03_main_teleop_preserves_startup_error_and_uses_hand1_50ms_timeout(monkeypatch):
+    """main.py teleop opens hand1 with 50 ms timeout (matching tkhand) and never masks primary startup/loop errors."""
+    from app.link import LinkError
+
+    opened: dict[str, dict] = {}
+    closed: list[str] = []
+
+    class FakeSerial:
+        def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
+            opened[port] = {"baud": baud, "timeout_s": timeout_s}
+            self.port = port
+            self.inner = SimLink(SimGlove(cli.demo_operator)) if port == "glove" else None
+
+        def request(self, line):
+            if self.port == "hand1":
+                raise LinkError(f"no reply to {line[:1]!r}")
+            return self.inner.request(line)
+
+        def close(self):
+            closed.append(self.port)
+
+    monkeypatch.setattr(cli, "SerialLink", FakeSerial)
+    with pytest.raises(LinkError, match="no reply to 'L'"):
+        cli.main(["teleop", "--port", "glove", "--hand1-port", "hand1", "--seconds", "0.1"])
+    assert opened["hand1"]["timeout_s"] == pytest.approx(0.05)
+    assert sorted(closed) == ["glove", "hand1"]
+
+
+def test_fwa8_servo_currents_short_circuits_zero_torque_and_handles_boundary(monkeypatch):
+    """servo_currents() must skip K.jacobian() when torque is all zeros and handle boundary Unreachable cleanly."""
+    from app import mapping as M
+    from cad import kinematics as K
+
+    def boom(*_a, **_kw):
+        raise AssertionError("K.jacobian should not be called for zero torque")
+
+    monkeypatch.setattr(K, "jacobian", boom)
+    zero = dict.fromkeys(K.HAND_NAMES, 0.0)
+    assert M.servo_currents(P.HANDS["M"], K.HAND_HOME, zero) == [0.0] * N
+
+    # Non-zero torque when central-difference K.jacobian raises Unreachable on one side: must fall back cleanly.
+    monkeypatch.setattr(K, "jacobian", lambda *_a, **_kw: (_ for _ in ()).throw(K.Unreachable("boundary")))
+    res = M.servo_currents(P.HANDS["M"], K.HAND_HOME, {**zero, "index_mcp": -0.02})
+    assert len(res) == N and all(isinstance(v, float) for v in res)
+    assert any(abs(v) > 0.0 for v in res[:3])  # one-sided difference succeeded on index arm
+
+
+# --- GLOVE1-FWA-9 & GLOVE1-FWA-13: Recorder, sensors, PolicyRunner, CLI edge cases ----------------------
+def test_fwa9_recorder_refuses_bus_down():
+    """Recorder.record() must refuse to log all-zero episodes when servo bus is down."""
+    from app.recorder import Recorder
+
+    clock, sim, link, glove = _rig(None)
+    sim.bus.power = False
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
+    rec = Recorder(glove, clock=clock, sleep=lambda s: (clock.advance_ms(s * 1000), link.poll()))
+    with pytest.raises(GloveError, match="bus"):
+        rec.record(0.2)
+    assert len(rec.joint) == 0
+
+
+def test_fwa9_vive_tracker_honors_pose_valid_and_closes(monkeypatch):
+    """ViveTracker raises RuntimeError if missing, returns None when occluded, and shuts down OpenVR on close()."""
+    import sys
+    import types
+
+    from app.recorder import Recorder, ViveTracker
+
+    shutdowns = []
+    pose_state = {"connected": True, "valid": False, "mat": [[0.0] * 4 for _ in range(3)]}
+
+    class FakeVR:
+        def __init__(self, has_tracker: bool):
+            self.has_tracker = has_tracker
+
+        def getTrackedDeviceClass(self, idx):
+            return 3 if (self.has_tracker and idx == 2) else 0
+
+        def getDeviceToAbsoluteTrackingPose(self, *_a):
+            p = types.SimpleNamespace(
+                bDeviceIsConnected=pose_state["connected"],
+                bPoseIsValid=pose_state["valid"],
+                mDeviceToAbsoluteTracking=types.SimpleNamespace(m=pose_state["mat"]),
+            )
+            return [p] * 4
+
+    has_tracker = [False]
+    ov = types.SimpleNamespace(
+        VRApplication_Other=0,
+        TrackingUniverseStanding=1,
+        k_unMaxTrackedDeviceCount=4,
+        TrackedDeviceClass_GenericTracker=3,
+        init=lambda _mode: FakeVR(has_tracker[0]),
+        shutdown=lambda: shutdowns.append(True),
+    )
+    monkeypatch.setitem(sys.modules, "openvr", ov)
+
+    # No tracker present -> RuntimeError (not StopIteration) and OpenVR shut down cleanly.
+    with pytest.raises(RuntimeError, match="tracker"):
+        ViveTracker()
+    assert len(shutdowns) == 1
+
+    has_tracker[0] = True
+    tracker = ViveTracker()
+    assert tracker.read() is None  # occluded (bPoseIsValid=False): must NOT return (0,0,0,0,0,0,1)
+    # Recorder skips occluded None poses instead of logging zeros.
+    clock, sim, link, glove = _rig(lambda _t: {})
+    rec = Recorder(glove, tracker=tracker, clock=clock, sleep=lambda s: (clock.advance_ms(max(s, 0.001) * 1000), link.poll()))
+    rec.record(0.05)
+    assert len(rec.poses) == 0
+
+    pose_state["valid"] = True
+    pose_state["mat"] = [[1.0, 0.0, 0.0, 0.1], [0.0, 1.0, 0.0, 0.2], [0.0, 0.0, 1.0, 0.3]]
+    got = tracker.read()
+    assert got is not None and got[:3] == pytest.approx((0.1, 0.2, 0.3))
+    tracker.close()
+    tracker.close()  # idempotent
+    assert len(shutdowns) == 2
+
+
+def test_fwa9_realsense_handles_missing_frame_and_closes(monkeypatch):
+    """RealSenseCamera handles missing color frames without AttributeError and stops pipeline on close()."""
+    import sys
+    import types
+
+    from app.recorder import RealSenseCamera
+
+    stopped = []
+    color_frame = [None]
+    rs = types.SimpleNamespace(
+        stream=types.SimpleNamespace(color=0),
+        format=types.SimpleNamespace(rgb8=0),
+        config=lambda: types.SimpleNamespace(enable_stream=lambda *a: None),
+        pipeline=lambda: types.SimpleNamespace(
+            start=lambda cfg: None,
+            stop=lambda: stopped.append(True),
+            wait_for_frames=lambda: types.SimpleNamespace(get_color_frame=lambda: color_frame[0]),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
+    cam = RealSenseCamera()
+    assert cam.read() is None
+    cam.close()
+    cam.close()  # idempotent
+    assert len(stopped) == 1
+
+
+def test_fwa9_blocking_camera_decoupled_onto_background_thread():
+    """A blocking 30 Hz camera (33 ms/frame) must NOT stall 100 Hz joint logging in Recorder."""
+    import time
+    import numpy as np
+
+    from app.recorder import Recorder
+
+    class SlowCamera:
+        def read(self):
+            time.sleep(0.033)
+            return np.zeros((4, 4, 3), np.uint8)
+
+    sim = SimGlove(lambda _t: {})
+    link = SimLink(sim)
+    glove = GloveClient(link)
+    rec = Recorder(glove, camera=SlowCamera())
+    rec.record(0.25)
+    # Without background thread: 0.25 s / 0.033 s <= ~8 joint samples; decoupled: ~20-25 joint samples!
+    assert len(rec.joint) >= 16, f"joint logging stalled by blocking camera: only {len(rec.joint)} samples"
+    assert len(rec.frames) >= 4
+
+
+def test_fwa13_runner_observe_handles_unreachable_and_replay_validates_inputs(tmp_path):
+    """Runner.observe() tolerates bench Unreachable servo poses; ReplayPolicy rejects non-monotonic or NaN episodes."""
+    import numpy as np
+
+    from app.policy import ReplayPolicy, Runner
+    from cad import kinematics as K
+    from tests.test_cad import firmware_box_samples
+
+    bad_servo = None
+    for s in firmware_box_samples(500, 3):
+        try:
+            K.hand_angles(P.HANDS["M"], s)
+        except K.Unreachable:
+            bad_servo = s
+            break
+    assert bad_servo is not None
+
+    clock, sim, link, glove = _rig(None, execution_mode=True)
+    runner = Runner(glove, type("P", (), {"act": lambda _, obs: [0.0] * N})(), clock=clock, allow_execution=True)
+    state = glove.heartbeat()
+    import dataclasses
+
+    bad_state = dataclasses.replace(state, angles=tuple(bad_servo[n] for n in P.JOINT_NAMES))
+    obs = runner.observe(bad_state, 0.1)
+    assert obs["hand_deg"] is None and obs["servo_deg"].shape == (N,)
+
+    # ReplayPolicy validation: non-monotonic t_joint, 2D t_joint, non-finite servo_deg
+    base = {"t_joint": np.array([0, 10_000_000], np.int64), "servo_deg": np.zeros((2, N)), "joint_names": np.array(P.JOINT_NAMES)}
+    np.savez(tmp_path / "nonmono.npz", **(base | {"t_joint": np.array([20_000_000, 10_000_000], np.int64)}))
+    np.savez(tmp_path / "nan.npz", **(base | {"servo_deg": np.full((2, N), np.nan)}))
+    np.savez(tmp_path / "ndim.npz", **(base | {"t_joint": np.array([[0], [10_000_000]], np.int64)}))
+    for name in ("nonmono", "nan", "ndim"):
+        with pytest.raises(ValueError, match="episode"):
+            ReplayPolicy(tmp_path / f"{name}.npz")
+
+
+def test_fwa13_cli_validates_seconds_hold_and_closes_link_on_check_error(monkeypatch):
+    """CLI rejects --seconds <= 0 and bad hold mA cleanly via ap.error, and closes link even when check() fails."""
+    for argv in (
+        ["teleop", "--sim", "--seconds", "0"],
+        ["hold", "index_pip=100", "--sim", "--seconds", "0"],
+        ["record", "out.npz", "--sim", "--seconds", "-1"],
+        ["run", "ep.npz", "--sim", "--seconds", "nan"],
+        ["hold", "index_pip=abc", "--sim", "--seconds", "0.1"],
+        ["hold", "index_pip=inf", "--sim", "--seconds", "0.1"],
+        ["hold", "index_pip", "--sim", "--seconds", "0.1"],
+    ):
+        with pytest.raises(SystemExit):
+            cli.main(argv)
+
+    closed = []
+
+    class FakePortLink:
+        def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
+            self.inner = SimLink(SimGlove(None, execution_mode=True))
+
+        def request(self, line):
+            return self.inner.request(line)
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(cli, "SerialLink", FakePortLink)
+    with pytest.raises(GloveError, match="execution"):
+        cli.main(["teleop", "--port", "/dev/fake", "--hand1-port", "/dev/h1", "--seconds", "0.1"])
+    assert closed == [True]
+
+
+# --- CROSS-07: SimHand1 firmware parity & live cross-repo glove1 <-> tkhand wire contract ---------------
+def test_cross07_simhand1_matches_hand1_firmware_rail_format_and_debounce():
+    """SimHand1 matches tkhand firmware: 3-tick rail debounce (RAIL_LOW_PERIODS=3) and voltage rail error format."""
+    from app.mapping import HAND1_NAMES
+    from app.teleop import HAND1_PERIOD_MS, SimHand1
+
+    now = [0]
+    hand1 = SimHand1(lambda: now[0])
+    assert hand1.request("P " + " ".join(["0"] * len(HAND1_NAMES))).startswith("OK P")
+    assert hand1.request("E") == "OK E"
+    # Rail drop must debounce across 2 ticks (20 ms) and trip on the 3rd tick (30 ms), matching RAIL_LOW_PERIODS = 3.
+    hand1.fail("rail")
+    now[0] += HAND1_PERIOD_MS
+    assert hand1.request("Q").split()[1] == "1"  # tick 1: still enabled
+    now[0] += HAND1_PERIOD_MS
+    assert hand1.request("Q").split()[1] == "1"  # tick 2: still enabled
+    now[0] += HAND1_PERIOD_MS
+    assert hand1.request("Q").split()[1:3] == ["0", "rail"]  # tick 3: tripped
+    # E under rail fault must include the voltage format matching tkhand/firmware/src/controller.cpp.
+    e_reply = hand1.request("E")
+    assert e_reply.startswith("ERR no servo power: rail ") and "needs 4.50 V" in e_reply
+
+
+def _load_tkhand_simulated_hand():
+    """Dynamically load sibling tkhand/hand1's SimulatedHand without polluting glove1's sys.modules['cad']."""
+    import importlib.util
+    import os
+    import sys
+    import types
+    from pathlib import Path
+
+    from tests.test_mapping import find_hand1_repo
+
+    repo = find_hand1_repo(os.environ, Path(__file__).resolve().parents[2])
+    params_path = repo / "cad" / "parameters.py"
+    sim_path = repo / "app" / "sim.py"
+    if not (params_path.exists() and sim_path.exists()):
+        pytest.skip(f"no hand1/tkhand checkout with app/sim.py at {repo}")
+
+    saved = {k: sys.modules.get(k) for k in ("cad", "cad.parameters")}
+    try:
+        spec_p = importlib.util.spec_from_file_location("_tkhand_parameters", params_path)
+        tk_params = importlib.util.module_from_spec(spec_p)
+        sys.modules["_tkhand_parameters"] = tk_params
+        spec_p.loader.exec_module(tk_params)
+
+        fake_cad = types.ModuleType("cad")
+        fake_cad.parameters = tk_params
+        sys.modules["cad"] = fake_cad
+        sys.modules["cad.parameters"] = tk_params
+
+        spec_s = importlib.util.spec_from_file_location("_tkhand_sim", sim_path)
+        tk_sim = importlib.util.module_from_spec(spec_s)
+        sys.modules["_tkhand_sim"] = tk_sim
+        spec_s.loader.exec_module(tk_sim)
+        return tk_sim.SimulatedHand, tk_params
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_cross07_live_bridge_against_tkhand_simulated_hand():
+    """End-to-end wire contract test: glove1 Bridge talking directly to tkhand's real SimulatedHand."""
+    from app.mapping import HAND1_NAMES
+    from app.teleop import Bridge, Hand1
+
+    SimulatedHand, tk_params = _load_tkhand_simulated_hand()
+
+    open_pose: dict[str, float] = {}
+    phase = {"closing": False, "t0": 0.0}
+
+    def operator(t: float) -> dict[str, float]:
+        if not phase["closing"]:
+            return open_pose
+        k = min((t - phase["t0"]) / 1.0, 1.0)
+        return {
+            "index_mcp": 80.0 * k,
+            "index_pip": 70.0 * k,
+            "middle_mcp": 60.0 * k,
+            "ring_mcp": 50.0 * k,
+            "thumb_opp": 30.0 + 30.0 * k,
+        }
+
+    clock, sim_glove, link, glove = _rig(operator)
+
+    class TkHandLink:
+        """Minimal tick-driven wire adapter around tkhand.app.sim.SimulatedHand."""
+
+        def __init__(self) -> None:
+            self.hand = SimulatedHand()
+            self._last_ms = clock() // 1_000_000
+            self.hand.begin(self._last_ms)
+            self.sent: list[str] = []
+
+        def _poll(self) -> None:
+            now = clock() // 1_000_000
+            while self._last_ms + tk_params.CONTROL_PERIOD_MS <= now:
+                self._last_ms += tk_params.CONTROL_PERIOD_MS
+                self.hand.tick(self._last_ms)
+
+        def request(self, line: str) -> str:
+            self._poll()
+            self.sent.append(line.split()[0])
+            return self.hand.handle(line, clock() // 1_000_000)[1]
+
+    tk_link = TkHandLink()
+    bridge = Bridge(glove, Hand1(tk_link))
+
+    # 1 & 2. Startup: L handshake + P + E on open HAND_HOME pose.
+    bridge.start()
+    assert tk_link.sent == ["L", "P", "E"]
+    assert tk_link.hand.enabled and sum(1 for s in sim_glove.bus.servo if s.torque) == N
+
+    # 3. Closed-loop motion for 1.5 s: verify driven joints track with exact signs and zero spurious feedback.
+    phase["closing"] = True
+    phase["t0"] = 0.0
+    for _ in range(150):
+        state, goals, torque = bridge.step()
+        clock.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+    assert goals["index_mcp_flex"] == pytest.approx(80.0, abs=2.5)
+    assert goals["index_pip_flex"] == pytest.approx(70.0, abs=2.5)
+    assert goals["middle_mcp_flex"] == pytest.approx(60.0, abs=2.5)
+    assert goals["pinky_mcp_flex"] == pytest.approx(goals["ring_mcp_flex"], abs=1e-6)
+    assert goals["thumb_cmc_rot"] == pytest.approx(60.0, abs=2.5)
+    # Estimates match targets on all 15 driven joints -> real hand1 gives zero force feedback!
+    idx_mcp = HAND1_NAMES.index("index_mcp_flex")
+    assert tk_link.hand.estimate[idx_mcp] == pytest.approx(80.0, abs=3.0)
+    assert all(abs(v) < 0.005 for v in torque.values())
+
+    # 4. Rail drop debounce (RAIL_LOW_PERIODS = 3 = 30 ms): rides out 20 ms, trips on 3rd tick!
+    tk_link._poll()  # sync tkhand clock to current time before injecting the rail drop
+    tk_link.hand.rail_v = 3.0
+    clock.advance_ms(20)
+    link.poll()
+    bridge.step()  # 2 ticks of low rail: still enabled!
+    clock.advance_ms(10)
+    link.poll()
+    with pytest.raises(RuntimeError, match="rail"):
+        bridge.step()  # 3rd tick: hand1 tripped on rail!
+    bridge.stop()
+    assert sum(1 for s in sim_glove.bus.servo if s.torque) == 0 and not tk_link.hand.enabled
+
+    # 5. E11 post-stop contract: bare E is refused until a fresh P; recovery after rail & open hand succeeds!
+    tk_link.hand.rail_v = tk_params.SERVO_BUS_V
+    assert tk_link.request("E").startswith("ERR send P first")
+    phase["closing"] = False
+    for _ in range(40):  # operator returns to open HAND_HOME
+        clock.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+    bridge.start()
+    assert tk_link.hand.enabled and sum(1 for s in sim_glove.bus.servo if s.torque) == N
+    bridge.stop()
+
+
+
+
+

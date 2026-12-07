@@ -190,6 +190,8 @@ def test_present_counts_read_back_every_servo():
     """Home is taken one arm at a time (docs/calibration.md section 1): the app reads the counts back."""
     rig = Rig(None)
     rig.glove.set_home([2048 + 30 * j for j in range(N)])
+    # Zero elapsed ticks after set_home(): present_counts() must already match true positions (GLOVE1-FWA-5, FWA-10).
+    assert rig.glove.present_counts() == [s.position for s in rig.sim.bus.servo]
     rig.sim.deg = [7.5 * (j - 6) for j in range(N)]
     rig.sleep(0.02)
     assert rig.glove.present_counts() == [s.position for s in rig.sim.bus.servo] != [2048] * N
@@ -424,8 +426,9 @@ def test_teleop_closes_both_serial_links(monkeypatch):  # Neon review 2026-12-02
     closed = []
 
     class FakeSerial:
-        def __init__(self, port, baud=P.USB_BAUD):
+        def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
             self.port = port
+            self.timeout_s = timeout_s
             self.inner = (SimLink(SimGlove(cli.demo_operator)) if port == "glove"
                           else SimHand1(lambda: time.monotonic_ns() // 1_000_000))  # fmt: skip
 
@@ -440,10 +443,10 @@ def test_teleop_closes_both_serial_links(monkeypatch):  # Neon review 2026-12-02
     assert sorted(closed) == ["glove", "hand1"]
 
 
-def test_simulated_hand1_answers_as_hand1s_firmware_does():  # Neon review 2026-12-02, cross-repo; hand1 6fdccd0
-    """tkhand firmware/src/controller.cpp at 7ca5544: E from off goes straight to the latest pose, and after a stop only
+def test_simulated_hand1_answers_as_hand1s_firmware_does():  # Neon review 2026-12-02, cross-repo; Audit 2026-12-07 CROSS-07
+    """tkhand firmware/src/controller.cpp at 0ddae41: E from off goes straight to the latest pose, and after a stop only
     once a new P has come; P refuses a value that is not a number; Q neither drives nor keeps the hand on, and reports
-    the ms since the last command; a board or rail fault stops the hand with that reason."""
+    the ms since the last command; a board fault stops in 1 period and a rail fault debounces across 3 periods."""
     now = [0]
     hand1 = SimHand1(lambda: now[0])
     n = len(HAND1_NAMES)
@@ -464,13 +467,23 @@ def test_simulated_hand1_answers_as_hand1s_firmware_does():  # Neon review 2026-
     assert hand1.request("Q").split()[1:3] == ["0", "timeout"]
     assert hand1.request("E").startswith("ERR send P first")  # the goals may be the grasp it stopped in
     assert hand1.request("P " + " ".join(["0"] * n)).startswith("OK P") and hand1.request("E") == "OK E"
-    for reason in ("board", "rail"):
-        hand1.fail(reason)
-        now[0] += 10
-        with pytest.raises(RuntimeError, match=reason):
-            Hand1(hand1).loads()
-        hand1.fail(None)
-        assert hand1.request("P " + " ".join(["0"] * n)).startswith("OK P") and hand1.request("E") == "OK E"
+    # Board fault trips in 1 period (10 ms).
+    hand1.fail("board")
+    now[0] += 10
+    with pytest.raises(RuntimeError, match="board"):
+        Hand1(hand1).loads()
+    hand1.fail(None)
+    assert hand1.request("P " + " ".join(["0"] * n)).startswith("OK P") and hand1.request("E") == "OK E"
+    # Rail fault debounces across RAIL_LOW_PERIODS = 3 periods (30 ms) and formats rail voltage in E error.
+    hand1.fail("rail")
+    now[0] += 20  # 2 periods: still riding out dip
+    assert hand1.request("Q").split()[1] == "1"
+    now[0] += 10  # 3rd period: trips rail
+    with pytest.raises(RuntimeError, match="rail"):
+        Hand1(hand1).loads()
+    assert "ERR no servo power: rail " in hand1.request("E")
+    hand1.fail(None)
+    assert hand1.request("P " + " ".join(["0"] * n)).startswith("OK P") and hand1.request("E") == "OK E"
 
 
 def curled_then_open(t: float) -> dict[str, float]:

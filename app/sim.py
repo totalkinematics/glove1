@@ -30,6 +30,8 @@ _SEP = re.compile(r"[ \t\r\n,]+")
 
 
 def fixed2(v: float) -> str:
+    if not (-2.0e7 < v < 2.0e7):  # NaN, inf or out of 32-bit fixed-point range (matches controller.cpp)
+        return "nan"
     c = int(v * 100.0 + (0.5 if v >= 0.0 else -0.5))
     return f"{'-' if c < 0 else ''}{abs(c) // 100}.{abs(c) % 100:02d}"
 
@@ -69,6 +71,7 @@ class SimBus:
         self.fail_reads = 0  # the next read_state calls fail; writes still land (tests/fake_bus.hpp)
         self.max_goal = 0
         self.refused = 0
+        self.hw_alert = False
 
     def _find(self, dxl_id: int) -> int:
         for j, joint in enumerate(P.JOINTS):
@@ -148,11 +151,13 @@ class SimBus:
         return 0  # nothing measures it here, as in tests/fake_bus.hpp
 
     def read_state(self) -> tuple[list[int], list[int]] | None:
+        self.hw_alert = False
         if self.fail_reads > 0:
             self.fail_reads -= 1
             return None
         if not self._frame():
             return None
+        self.hw_alert = any(s.hw_error != 0 for s in self.servo)
         return [s.position for s in self.servo], [s.goal if s.driving() else 0 for s in self.servo]
 
     def write_currents(self, ma: list[int]) -> bool:
@@ -173,7 +178,7 @@ class SimController:
         self.off = [False] * N  # released, but its torque-off not yet confirmed
         self.reason = "boot"
         self.last_cmd_ms = self.last_tick_ms = self.last_read_ms = self.bus_errors = 0
-        self.zero = [HOME_COUNTS] * N
+        self.zero, self.pos = [HOME_COUNTS] * N, [HOME_COUNTS] * N
         self.angle, self.rate, self.want_ma = [0.0] * N, [0.0] * N, [0.0] * N
         self.goal, self.target, self.measured_ma = [0.0] * N, [0.0] * N, [0] * N
 
@@ -196,9 +201,15 @@ class SimController:
         ok = bus.write(dxl_id, ADDR["torque"], 0) and bus.write(dxl_id, ADDR["watchdog"], 0)
         delay, drive, mode, limit = read_back() if ok else (None,) * 4
         ok = limit is not None
-        if ok and not right():  # EEPROM: written only when wrong
-            ok = (bus.write(dxl_id, ADDR["return_delay"], RETURN_DELAY_2US) and bus.write(dxl_id, ADDR["drive"], 0)
-                  and bus.write(dxl_id, ADDR["current_limit"], self.cap_ma) and bus.write(dxl_id, ADDR["mode"], CURRENT_MODE))  # fmt: skip
+        if ok and not right():  # EEPROM: write only individual registers that differ (GLOVE1-FWA-3)
+            if delay != RETURN_DELAY_2US:
+                ok = ok and bus.write(dxl_id, ADDR["return_delay"], RETURN_DELAY_2US)
+            if drive != 0:
+                ok = ok and bus.write(dxl_id, ADDR["drive"], 0)
+            if limit != self.cap_ma:
+                ok = ok and bus.write(dxl_id, ADDR["current_limit"], self.cap_ma)
+            if mode != CURRENT_MODE:
+                ok = ok and bus.write(dxl_id, ADDR["mode"], CURRENT_MODE)
             delay, drive, mode, limit = read_back() if ok else (None,) * 4
             ok = limit is not None
         goal = bus.read(dxl_id, ADDR["goal"]) if ok and bus.write(dxl_id, ADDR["goal"], 0) else None
@@ -235,18 +246,25 @@ class SimController:
         state = self.bus.read_state()
         if state is None:
             return False
-        self.bus_errors, self.fresh = 0, True
+        self.fresh = True
         position, self.measured_ma = state
         for j, joint in enumerate(P.JOINTS):
+            self.pos[j] = position[j]
             deg = joint.sign * (position[j] - self.zero[j]) * DEG_PER_COUNT
             self.rate[j] = (deg - self.angle[j]) / dt if dt > 0.0 else 0.0
             self.angle[j] = deg
         return True
 
     def tick(self, now_ms: int) -> None:
-        dt = (now_ms - self.last_tick_ms) / 1000.0
+        raw_dt = (now_ms - self.last_tick_ms) & 0xFFFFFFFF
+        if raw_dt >= 0x80000000:
+            raw_dt = 0
+        dt = min(raw_dt, 50) / 1000.0
         self.last_tick_ms = now_ms
-        if self.enabled and now_ms - self.last_cmd_ms > P.LINK_TIMEOUT_MS:
+        age = (now_ms - self.last_cmd_ms) & 0xFFFFFFFF
+        if age >= 0x80000000:
+            age -= 0x100000000
+        if self.enabled and age > P.LINK_TIMEOUT_MS:
             self.release("link")
         pending = False
         for j, joint in enumerate(P.JOINTS):
@@ -258,11 +276,16 @@ class SimController:
             return
         if self._read_angles((now_ms - self.last_read_ms) / 1000.0):  # rate over the time since the last good read
             self.last_read_ms = now_ms
+            if self.bus.hw_alert and self.enabled:
+                self.fault = True
+                self.release("fault")
         else:
             self.bus_errors += 1
             if self.bus_errors >= BUS_ERROR_LIMIT and self.enabled:
                 self.release("bus")
         if not self.enabled:
+            if self.fresh:
+                self.bus_errors = 0
             return
         if not self.fresh:  # nothing is driven from an angle this tick did not read
             self.bus.write_currents([0] * N)
@@ -276,7 +299,9 @@ class SimController:
                 want = P.POSITION_KP_MA_PER_DEG * (self.target[j] - self.angle[j]) - P.POSITION_KD_MA_PER_DEG_S * self.rate[j]
             ma = self.limit(j, want, self.angle[j])
             out.append(joint.sign * int(ma + (0.5 if ma >= 0.0 else -0.5)))
-        if not self.bus.write_currents(out):
+        if self.bus.write_currents(out):
+            self.bus_errors = 0
+        else:
             self.bus_errors += 1
             if self.bus_errors >= BUS_ERROR_LIMIT:
                 self.release("bus")
@@ -287,6 +312,8 @@ class SimController:
         return f"S {now_ms} {1 if self.enabled else 0} {angles} {currents}"
 
     def handle(self, line: str, now_ms: int) -> tuple[bool, str]:
+        if "\x00" in line:
+            return False, "ERR bad byte in line"
         s = line.lstrip(BLANK)
         cmd, args = s[:1], s[1:]
         bare = not args.strip(BLANK)
@@ -314,6 +341,10 @@ class SimController:
             elif not self._read_angles(0.0):  # the pose the goals start from, and the one E answers with
                 self.release("bus")
                 ok, reply = False, "ERR bus: the servos' angles could not be read"
+            elif self.bus.hw_alert:
+                self.fault = True
+                self.release("fault")
+                ok, reply = False, "ERR fault: a servo reports a hardware error"
             else:
                 self.last_read_ms = now_ms
                 on = True
@@ -325,7 +356,7 @@ class SimController:
                     on = on and self.bus.read(joint.dxl_id, ADDR["torque"]) == 1  # acknowledged is not switched on
                 self.position_mode = False
                 if on:
-                    self.enabled, self.reason, state = True, "none", True
+                    self.enabled, self.bus_errors, self.reason, state = True, 0, "none", True
                 else:
                     self.release("bus")
                     ok, reply = False, "ERR bus: a servo did not take the enable"
@@ -357,15 +388,32 @@ class SimController:
             elif not listing:
                 v = None if bare else numbers(args)
                 ok = bare or v is not None
+                bus_down = False
                 zero = []
                 for j, joint in enumerate(P.JOINTS):
                     if not ok:
                         break
-                    raw = int(v[j]) if v is not None else self.bus.read(joint.dxl_id, ADDR["position"])
-                    ok = raw is not None and HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS <= raw <= HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
+                    if v is not None:
+                        raw = int(v[j])
+                    else:
+                        raw = self.bus.read(joint.dxl_id, ADDR["position"])
+                        if raw is None:
+                            bus_down, ok = True, False
+                            break
+                    ok = HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS <= raw <= HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
                     zero.append(raw)
                 if ok:
                     self.zero = zero
+                    for j, joint in enumerate(P.JOINTS):
+                        if v is not None:
+                            if self.fresh:
+                                self.angle[j] = joint.sign * (self.pos[j] - self.zero[j]) * DEG_PER_COUNT
+                        else:
+                            self.pos[j] = zero[j]
+                            self.angle[j] = 0.0
+                        self.rate[j] = 0.0
+                elif bus_down:
+                    reply = "ERR home: servo bus down"
                 else:
                     reply = "ERR home must be 13 counts within the trim limit of mid travel"
             if ok:

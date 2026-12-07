@@ -62,8 +62,14 @@ class Bus {
   // One frame each, every control tick, for all joints in order.
   virtual bool read_state(int32_t *position, int16_t *current_ma) = 0;
   virtual bool write_currents(const int16_t *current_ma) = 0;
+  // True if any servo's status packet in the last read_state() carried Protocol 2.0 Hardware Error Alert (0x80).
+  virtual bool hw_alert() const { return false; }
   // Microseconds the last read_state() took, for the bench; 0 where nothing measures it.
   virtual uint32_t read_us() const { return 0; }
+  // Live millisecond clock for stamping completion of slow commands (E); returns fallback_ms on host fakes without one.
+  virtual uint32_t now_ms(uint32_t fallback_ms) const { return fallback_ms; }
+  // Feed the hardware watchdog during multi-servo configuration loops.
+  virtual void pet_watchdog() {}
 };
 
 class Controller {
@@ -110,7 +116,7 @@ class Controller {
   const char *reason_;
   uint32_t last_cmd_ms_, last_tick_ms_, last_read_ms_;  // last_read_ms_: the last tick or E that read every servo
   int bus_errors_;
-  int32_t zero_[NUM_JOINTS];
+  int32_t zero_[NUM_JOINTS], pos_[NUM_JOINTS];
   double angle_[NUM_JOINTS], rate_[NUM_JOINTS];
   double want_ma_[NUM_JOINTS];              // T command
   double goal_[NUM_JOINTS], target_[NUM_JOINTS];  // P command and its slewed target
@@ -118,6 +124,7 @@ class Controller {
   char line_[512];
   size_t line_len_ = 0;
   bool overlong_ = false;
+  bool bad_byte_ = false;
 };
 
 }  // namespace glove1

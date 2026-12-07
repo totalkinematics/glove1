@@ -29,9 +29,18 @@ struct FakeBus : glove1::Bus {
   int eeprom_writes = 0;
   int fail_frames = 0;     // the next read_state / write_currents calls fail
   int fail_reads = 0;      // the next read_state calls fail; writes still land
+  int fail_writes = 0;     // the next write_currents calls fail; read_state still succeeds
+  int fail_enable_at = -1; // index of a servo whose TORQUE_ENABLE=1 write fails during E
   int max_goal = 0;        // largest |Goal Current| the controller ever asked for
   int refused = 0;         // Goal Current writes a servo refused (over its Current Limit)
   int frames = 0;
+  bool hw_alert_ = false;
+  uint32_t *live_clock_ms = nullptr;  // optional simulated live clock advanced during bus ops
+  uint32_t write_delay_ms = 0;
+  int watchdog_pets = 0;
+
+  uint32_t now_ms(uint32_t fallback_ms) const override { return live_clock_ms ? *live_clock_ms : fallback_ms; }
+  void pet_watchdog() override { watchdog_pets++; }
 
   int find(uint8_t id) const {
     for (int j = 0; j < NUM_JOINTS; j++)
@@ -55,6 +64,7 @@ struct FakeBus : glove1::Bus {
     return true;
   }
   bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t) override {
+    if (live_clock_ms && write_delay_ms) *live_clock_ms += write_delay_ms;
     const int j = find(id);
     if (j < 0) return false;
     if (j == deaf && deaf_writes > 0) {
@@ -65,6 +75,7 @@ struct FakeBus : glove1::Bus {
     s.quiet_ms = 0;
     switch (addr) {
       case glove1::ADDR_TORQUE_ENABLE:
+        if (value == 1 && j == fail_enable_at) return false;
         if (!(value && s.hw_error)) s.torque = value;
         return true;
       case glove1::ADDR_RETURN_DELAY_TIME:
@@ -120,7 +131,9 @@ struct FakeBus : glove1::Bus {
     for (auto &s : servo) s.quiet_ms = 0;
     return dead < 0;
   }
+  bool hw_alert() const override { return hw_alert_; }
   bool read_state(int32_t *position, int16_t *current_ma) override {
+    hw_alert_ = false;
     if (fail_reads > 0) {
       fail_reads--;
       frames++;
@@ -128,12 +141,18 @@ struct FakeBus : glove1::Bus {
     }
     if (!frame()) return false;
     for (int j = 0; j < NUM_JOINTS; j++) {
+      if (servo[j].hw_error != 0) hw_alert_ = true;
       position[j] = servo[j].position;
       current_ma[j] = servo[j].driving() ? servo[j].goal : 0;
     }
     return true;
   }
   bool write_currents(const int16_t *current_ma) override {
+    if (fail_writes > 0) {
+      fail_writes--;
+      frames++;
+      return false;
+    }
     if (!frame()) return false;
     for (int j = 0; j < NUM_JOINTS; j++) goal(servo[j], current_ma[j]);
     return true;

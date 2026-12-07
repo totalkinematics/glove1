@@ -15,24 +15,32 @@ void put(char *&p, char *end, const char *s) {
   while (*s && p < end) *p++ = *s++;
 }
 
-void put_int(char *&p, char *end, long v) {
-  char tmp[12];
+void put_uint(char *&p, char *end, unsigned long v) {
+  char tmp[24];  // 20 digits hold a 64-bit unsigned long on the host
   int n = 0;
-  unsigned long u = v < 0 ? (unsigned long)(-v) : (unsigned long)v;
   do {
-    tmp[n++] = (char)('0' + u % 10);
-    u /= 10;
-  } while (u);
-  if (v < 0 && p < end) *p++ = '-';
+    tmp[n++] = (char)('0' + v % 10);
+    v /= 10;
+  } while (v && n < (int)sizeof tmp);
   while (n && p < end) *p++ = tmp[--n];
+}
+
+void put_int(char *&p, char *end, long v) {
+  unsigned long u = v < 0 ? 0UL - (unsigned long)v : (unsigned long)v;  // avoids UB on LONG_MIN
+  if (v < 0 && p < end) *p++ = '-';
+  put_uint(p, end, u);
 }
 
 // Two decimals, rounded half away from zero; the Python simulator formats the same way.
 void put_fixed2(char *&p, char *end, double v) {
+  if (!(v > -2.0e7 && v < 2.0e7)) {  // NaN, inf or out of 32-bit fixed-point range: avoid UB
+    put(p, end, "nan");
+    return;
+  }
   long c = (long)(v * 100.0 + (v >= 0.0 ? 0.5 : -0.5));
   if (c < 0 && p < end) *p++ = '-';
-  unsigned long u = c < 0 ? (unsigned long)(-c) : (unsigned long)c;
-  put_int(p, end, (long)(u / 100));
+  unsigned long u = c < 0 ? 0UL - (unsigned long)c : (unsigned long)c;
+  put_uint(p, end, u / 100);
   if (p < end) *p++ = '.';
   if (p < end) *p++ = (char)('0' + (u % 100) / 10);
   if (p < end) *p++ = (char)('0' + u % 10);
@@ -86,7 +94,7 @@ Controller::Controller(Bus &bus, bool execution_mode)
       last_read_ms_(0),
       bus_errors_(0) {
   for (int j = 0; j < NUM_JOINTS; j++) {
-    zero_[j] = HOME_COUNTS;
+    zero_[j] = pos_[j] = HOME_COUNTS;
     angle_[j] = rate_[j] = want_ma_[j] = goal_[j] = target_[j] = 0.0;
     measured_ma_[j] = 0;
     off_[j] = false;
@@ -99,6 +107,7 @@ Controller::Controller(Bus &bus, bool execution_mode)
 // limit goes before the mode, because a change of mode sets Goal Current to the Current Limit (e-manual, Operating
 // Mode(11)). The EEPROM registers are written only when they read wrong, so that enabling does not wear them.
 bool Controller::configure(uint8_t id) {
+  bus_.pet_watchdog();
   uint32_t delay = 0xFF, drive = 99, mode = 99, limit = 0xFFFF, goal = 0xFFFF;
   auto read_back = [&]() {
     return bus_.read(id, ADDR_RETURN_DELAY_TIME, 1, delay) && bus_.read(id, ADDR_DRIVE_MODE, 1, drive) &&
@@ -108,10 +117,14 @@ bool Controller::configure(uint8_t id) {
     return delay == RETURN_DELAY_2US && drive == 0 && mode == MODE_CURRENT && limit == (uint32_t)cap_ma_;
   };
   bool ok = bus_.write(id, ADDR_TORQUE_ENABLE, 0, 1) && bus_.write(id, ADDR_BUS_WATCHDOG, 0, 1) && read_back();
-  if (ok && !right())
-    ok = bus_.write(id, ADDR_RETURN_DELAY_TIME, RETURN_DELAY_2US, 1) && bus_.write(id, ADDR_DRIVE_MODE, 0, 1) &&
-         bus_.write(id, ADDR_CURRENT_LIMIT, (uint32_t)cap_ma_, 2) &&
-         bus_.write(id, ADDR_OPERATING_MODE, MODE_CURRENT, 1) && read_back();
+  if (ok && !right()) {
+    // Write only EEPROM registers that actually differ, keeping CURRENT_LIMIT before OPERATING_MODE (GLOVE1-FWA-3).
+    if (delay != RETURN_DELAY_2US) ok = ok && bus_.write(id, ADDR_RETURN_DELAY_TIME, RETURN_DELAY_2US, 1);
+    if (drive != 0) ok = ok && bus_.write(id, ADDR_DRIVE_MODE, 0, 1);
+    if (limit != (uint32_t)cap_ma_) ok = ok && bus_.write(id, ADDR_CURRENT_LIMIT, (uint32_t)cap_ma_, 2);
+    if (mode != MODE_CURRENT) ok = ok && bus_.write(id, ADDR_OPERATING_MODE, MODE_CURRENT, 1);
+    ok = ok && read_back();
+  }
   // A servo latched in shutdown (overload, overheat, voltage) acknowledges Torque Enable 1 and stays limp: refuse it.
   uint32_t hw = 0xFF;
   ok = ok && bus_.write(id, ADDR_GOAL_CURRENT, 0, 2) && bus_.read(id, ADDR_GOAL_CURRENT, 2, goal) &&
@@ -123,7 +136,6 @@ bool Controller::configure(uint8_t id) {
 // one frame first, and a servo whose configure() fails stays marked off, as after a release: tick() asks it for
 // torque-off again and polls nobody until it confirms, so a servo that cannot hear is stopped by its own bus watchdog.
 bool Controller::begin(uint32_t now_ms) {
-  last_cmd_ms_ = last_tick_ms_ = last_read_ms_ = now_ms;
   enabled_ = false;
   fault_ = false;
   bus_.write_currents(ZERO_MA);
@@ -132,6 +144,8 @@ bool Controller::begin(uint32_t now_ms) {
     if (off_[j]) fault_ = true;
   }
   reason_ = fault_ ? "fault" : "boot";
+  now_ms = bus_.now_ms(now_ms);
+  last_cmd_ms_ = last_tick_ms_ = last_read_ms_ = now_ms;
   tick(now_ms);  // read the angles once, so the first state line is a reading
   return !fault_;
 }
@@ -155,10 +169,10 @@ void Controller::release(const char *reason) {
 bool Controller::read_angles(double dt) {
   int32_t position[NUM_JOINTS];
   if (!bus_.read_state(position, measured_ma_)) return false;
-  bus_errors_ = 0;
   fresh_ = true;
   for (int j = 0; j < NUM_JOINTS; j++) {
-    const double deg = JOINTS[j].sign * (position[j] - zero_[j]) * DEG_PER_COUNT;
+    pos_[j] = position[j];
+    const double deg = JOINTS[j].sign * ((double)position[j] - (double)zero_[j]) * DEG_PER_COUNT;
     rate_[j] = dt > 0.0 ? (deg - angle_[j]) / dt : 0.0;
     angle_[j] = deg;
   }
@@ -166,9 +180,11 @@ bool Controller::read_angles(double dt) {
 }
 
 void Controller::tick(uint32_t now_ms) {
-  const double dt = (now_ms - last_tick_ms_) / 1000.0;
+  int32_t raw_dt_ms = (int32_t)(now_ms - last_tick_ms_);
+  if (raw_dt_ms < 0) raw_dt_ms = 0;
+  const double dt = (raw_dt_ms > 50 ? 50 : raw_dt_ms) / 1000.0;  // cap slew dt after a slow command (GLOVE1-FWA-12)
   last_tick_ms_ = now_ms;
-  if (enabled_ && now_ms - last_cmd_ms_ > LINK_TIMEOUT_MS) release("link");
+  if (enabled_ && (int32_t)(now_ms - last_cmd_ms_) > LINK_TIMEOUT_MS) release("link");
 
   // A servo that missed its torque-off is asked again every tick, and nobody is polled until it confirms: the
   // Sync Read would reset its bus watchdog, and with the bus quiet the watchdog stops it if the retries cannot.
@@ -181,11 +197,19 @@ void Controller::tick(uint32_t now_ms) {
   if (pending) return;
 
   // The rate is taken over the time since the last good read, so a read lost in between is no derivative kick.
-  if (read_angles((now_ms - last_read_ms_) / 1000.0))
+  if (read_angles((now_ms - last_read_ms_) / 1000.0)) {
     last_read_ms_ = now_ms;
-  else if (++bus_errors_ >= BUS_ERROR_LIMIT && enabled_)
+    if (bus_.hw_alert() && enabled_) {  // Protocol 2.0 Hardware Error Alert (0x80): release immediately (GLOVE1-FWA-1)
+      fault_ = true;
+      release("fault");
+    }
+  } else if (++bus_errors_ >= BUS_ERROR_LIMIT && enabled_) {
     release("bus");
-  if (!enabled_) return;
+  }
+  if (!enabled_) {
+    if (fresh_) bus_errors_ = 0;
+    return;
+  }
   if (!fresh_) {  // nothing is driven from an angle this tick did not read: the range rule needs the real pose
     bus_.write_currents(ZERO_MA);
     return;
@@ -202,13 +226,16 @@ void Controller::tick(uint32_t now_ms) {
     const double ma = limit(j, want, angle_[j]);
     out[j] = (int16_t)(JOINTS[j].sign * (long)(ma + (ma >= 0.0 ? 0.5 : -0.5)));
   }
-  if (!bus_.write_currents(out) && ++bus_errors_ >= BUS_ERROR_LIMIT) release("bus");
+  if (bus_.write_currents(out))
+    bus_errors_ = 0;
+  else if (++bus_errors_ >= BUS_ERROR_LIMIT)
+    release("bus");
 }
 
 void Controller::state_line(uint32_t now_ms, char *reply, size_t cap) const {
   char *p = reply, *end = reply + cap - 1;
   put(p, end, "S ");
-  put_int(p, end, (long)now_ms);
+  put_uint(p, end, (unsigned long)now_ms);
   put(p, end, enabled_ ? " 1" : " 0");
   for (int j = 0; j < NUM_JOINTS; j++) {
     put(p, end, " ");
@@ -223,17 +250,28 @@ void Controller::state_line(uint32_t now_ms, char *reply, size_t cap) const {
 
 bool Controller::feed(char c, uint32_t now_ms, char *reply, size_t cap) {
   if (c != '\n') {
-    if (line_len_ + 1 < sizeof line_) line_[line_len_++] = c;
-    else overlong_ = true;
+    if (c == '\0') {
+      bad_byte_ = true;  // a NUL would truncate the line and run its prefix (GLOVE1-FWA-4)
+    } else if (line_len_ + 1 < sizeof line_) {
+      line_[line_len_++] = c;
+    } else {
+      overlong_ = true;
+    }
     return false;
   }
   line_[line_len_] = 0;
   const bool overlong = overlong_;
+  const bool bad_byte = bad_byte_;
   line_len_ = 0;
   overlong_ = false;
+  bad_byte_ = false;
   if (overlong) {
     char *p = reply;
     put(p, reply + cap - 1, "ERR line too long");
+    *p = 0;
+  } else if (bad_byte) {
+    char *p = reply;
+    put(p, reply + cap - 1, "ERR bad byte in line");
     *p = 0;
   } else {
     handle(line_, now_ms, reply, cap);
@@ -278,10 +316,16 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       release("bus");
       ok = false;
       put(p, end, "ERR bus: the servos' angles could not be read");
+    } else if (bus_.hw_alert()) {
+      fault_ = true;
+      release("fault");
+      ok = false;
+      put(p, end, "ERR fault: a servo reports a hardware error");
     } else {
-      last_read_ms_ = now_ms;
+      last_read_ms_ = bus_.now_ms(now_ms);
       bool on = true;
       for (int j = 0; j < NUM_JOINTS; j++) {  // Goal Current reads 0 on every servo before any torque comes on
+        bus_.pet_watchdog();
         want_ma_[j] = 0.0;
         goal_[j] = target_[j] = angle_[j];
         const uint8_t id = JOINTS[j].id;
@@ -293,6 +337,7 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       position_mode_ = false;
       if (on) {
         enabled_ = true;
+        bus_errors_ = 0;
         reason_ = "none";
         state = true;
       } else {
@@ -322,15 +367,16 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       state = true;
     }
   } else if (cmd == 'Q' && at_end(args)) {
+    const uint32_t cur_ms = bus_.now_ms(now_ms);
     put(p, end, enabled_ ? "OK en=1 reason=" : "OK en=0 reason=");
     put(p, end, reason_);
     put(p, end, execution_ ? " mode=execution cap_ma=" : " mode=worn cap_ma=");
     put_int(p, end, cap_ma_);
     put(p, end, " age_ms=");
-    put_int(p, end, (long)(now_ms - last_cmd_ms_));
+    put_uint(p, end, (unsigned long)(uint32_t)(cur_ms - last_cmd_ms_));
     put(p, end, fresh_ ? " bus=ok" : " bus=down");
     put(p, end, " read_us=");
-    put_int(p, end, (long)bus_.read_us());
+    put_uint(p, end, (unsigned long)bus_.read_us());
   } else if (cmd == 'L' && at_end(args)) {
     put(p, end, "OK");
     for (int j = 0; j < NUM_JOINTS; j++) {
@@ -352,20 +398,37 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       int32_t zero[NUM_JOINTS];
       uint32_t raw = 0;
       const bool given = !at_end(args);
+      bool bus_down = false;
       ok = given ? numbers(args, v) : true;
       for (int j = 0; ok && j < NUM_JOINTS; j++) {
         if (given) {
           zero[j] = (int32_t)v[j];
         } else {
-          ok = bus_.read(JOINTS[j].id, ADDR_PRESENT_POSITION, 4, raw);
+          if (!bus_.read(JOINTS[j].id, ADDR_PRESENT_POSITION, 4, raw)) {
+            bus_down = true;
+            ok = false;
+            break;
+          }
           zero[j] = (int32_t)raw;
         }
         ok = ok && zero[j] >= HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS && zero[j] <= HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS;
       }
-      if (ok)
-        for (int j = 0; j < NUM_JOINTS; j++) zero_[j] = zero[j];
-      else
+      if (ok) {
+        for (int j = 0; j < NUM_JOINTS; j++) {
+          zero_[j] = zero[j];
+          if (given) {
+            if (fresh_) angle_[j] = JOINTS[j].sign * ((double)pos_[j] - (double)zero_[j]) * DEG_PER_COUNT;
+          } else {
+            pos_[j] = zero[j];
+            angle_[j] = 0.0;
+          }
+          rate_[j] = 0.0;
+        }
+      } else if (bus_down) {
+        put(p, end, "ERR home: servo bus down");
+      } else {
         put(p, end, "ERR home must be 13 counts within the trim limit of mid travel");
+      }
     }
     if (ok) {
       put(p, end, "OK");
@@ -379,8 +442,9 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
     put(p, end, "ERR unknown command");
   }
   *p = 0;
-  if (ok) last_cmd_ms_ = now_ms;
-  if (ok && state) state_line(now_ms, reply, cap);
+  const uint32_t done_ms = bus_.now_ms(now_ms);
+  if (ok) last_cmd_ms_ = done_ms;
+  if (ok && state) state_line(done_ms, reply, cap);
   return ok;
 }
 

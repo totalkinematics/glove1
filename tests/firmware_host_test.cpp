@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../firmware/src/dxl2.h"
 #include "fake_bus.hpp"
 
 using glove1::Controller;
@@ -280,6 +281,7 @@ static void test_home_capture_and_parsing() {
   CHECK(r.c.begin(r.now));
   r.bus.servo[2].position = glove1::HOME_COUNTS + 100;
   CHECK(r.cmd("Z") && strstr(reply, "OK 2048 2048 2148"));
+  CHECK(r.c.angle(2) == 0.0);  // immediate refresh before next tick (GLOVE1-FWA-5, FWA-10)
   r.run(CONTROL_PERIOD_MS);
   CHECK(r.c.angle(2) == 0.0);
   r.bus.servo[3].position = glove1::HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS + 1;
@@ -403,9 +405,442 @@ static void test_a_servo_in_hardware_shutdown_blocks_enable() {  // Neon review 
   CHECK(r.cmd("E") && r.c.enabled() && r.torque_on() == NUM_JOINTS);
 }
 
+static void test_mid_run_hardware_error_alert_releases_immediately() {  // Audit 2026-12-07, GLOVE1-FWA-1
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+  char line[256];
+  r.all("T", 100.0, line);
+  CHECK(r.cmd(line));
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS && r.bus.servo[3].goal == 100);
+  r.bus.servo[3].hw_error = 0x20;  // overload / thermal / undervoltage alert mid-run
+  r.run(CONTROL_PERIOD_MS);        // ONE tick: must release immediately, not wait 3 ticks
+  CHECK(!r.c.enabled() && r.c.fault() && !strcmp(r.c.reason(), "fault") && r.torque_on() == 0);
+  for (auto &s : r.bus.servo) CHECK(s.goal == 0);
+}
+
+// --- Protocol 2.0 transport tests (Audit 2026-12-07, GLOVE1-FWA-1) -------------------------------------
+struct FakeClock {
+  uint32_t us = 0;
+  uint32_t step_us = 10;
+  uint32_t micros() {
+    us += step_us;
+    return us;
+  }
+};
+
+struct FakeUart {
+  uint8_t rx[1024];
+  size_t rx_head = 0, rx_tail = 0;
+  uint8_t tx[256];
+  size_t tx_len = 0;
+  uint32_t tx_at_us = 0;
+  FakeClock *clk = nullptr;
+  // Optional delayed bytes delivered only once clk->us >= deliver_at_us.
+  uint8_t delayed[128];
+  size_t delayed_len = 0;
+  uint32_t deliver_at_us = 0;
+  // Optional reply armed to arrive after the next write() completes.
+  uint8_t on_tx[128];
+  size_t on_tx_len = 0;
+  uint32_t on_tx_delay_us = 50;
+
+  void push_rx(const uint8_t *data, size_t n) {
+    for (size_t i = 0; i < n && rx_tail < sizeof rx; i++) rx[rx_tail++] = data[i];
+  }
+  void clear_rx() { rx_head = rx_tail = 0; }
+  void arm_reply(const uint8_t *data, size_t n, uint32_t delay_us = 50) {
+    on_tx_len = n < sizeof on_tx ? n : sizeof on_tx;
+    memcpy(on_tx, data, on_tx_len);
+    on_tx_delay_us = delay_us;
+  }
+  void pump_delayed() {
+    if (delayed_len && clk && clk->us >= deliver_at_us) {
+      push_rx(delayed, delayed_len);
+      delayed_len = 0;
+    }
+  }
+  int available() {
+    pump_delayed();
+    return (int)(rx_tail - rx_head);
+  }
+  int read() {
+    pump_delayed();
+    return rx_head < rx_tail ? rx[rx_head++] : -1;
+  }
+  size_t write(const uint8_t *data, size_t n) {
+    tx_len = n < sizeof tx ? n : sizeof tx;
+    memcpy(tx, data, tx_len);
+    if (clk) tx_at_us = clk->us;
+    if (on_tx_len && clk) {
+      memcpy(delayed, on_tx, on_tx_len);
+      delayed_len = on_tx_len;
+      deliver_at_us = clk->us + on_tx_delay_us;
+      on_tx_len = 0;
+    }
+    return n;
+  }
+  void flush() {}
+};
+
+static size_t make_status_packet(uint8_t id, uint8_t err, const uint8_t *params, size_t param_len, uint8_t *out,
+                                 size_t cap) {
+  // Build status packet: FF FF FD 00 ID LEN_L LEN_H 0x55 ERR [stuffed params] CRC_L CRC_H.
+  if (cap < 11) return 0;
+  out[0] = 0xFF;
+  out[1] = 0xFF;
+  out[2] = 0xFD;
+  out[3] = 0x00;
+  out[4] = id;
+  out[7] = dxl2::INST_STATUS;
+  out[8] = err;
+  size_t n = 9;
+  uint8_t prev2 = dxl2::INST_STATUS, prev1 = err;
+  for (size_t i = 0; i < param_len; i++) {
+    out[n++] = params[i];
+    if (prev2 == 0xFF && prev1 == 0xFF && params[i] == 0xFD) {
+      out[n++] = 0xFD;
+      prev2 = 0xFD;
+      prev1 = 0xFD;
+    } else {
+      prev2 = prev1;
+      prev1 = params[i];
+    }
+  }
+  const uint16_t field_len = (uint16_t)((n - 7) + 2);
+  out[5] = (uint8_t)(field_len & 0xFFu);
+  out[6] = (uint8_t)(field_len >> 8);
+  uint16_t crc = 0;
+  for (size_t i = 0; i < n; i++) crc = dxl2::crc16_update(crc, out[i]);
+  out[n++] = (uint8_t)(crc & 0xFFu);
+  out[n++] = (uint8_t)(crc >> 8);
+  return n;
+}
+
+static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
+  // 1. Reference CRC-16 check against ROBOTIS Protocol 2.0 PING example (ID=1 -> CRC 0x19 0x4E).
+  const uint8_t ping_pkt[] = {0xFF, 0xFF, 0xFD, 0x00, 0x01, 0x03, 0x00, 0x01};
+  uint16_t crc = 0;
+  for (uint8_t b : ping_pkt) crc = dxl2::crc16_update(crc, b);
+  CHECK(crc == 0x4E19u);
+
+  // 2. Stale RX bytes are drained before every transaction, and wrong-ID replies are rejected.
+  FakeClock clk;
+  FakeUart uart;
+  uart.clk = &clk;
+  dxl2::Transport<FakeUart, FakeClock> proto(uart, clk);
+
+  uint8_t stale[32], reply_ok[32];
+  const size_t stale_n = make_status_packet(5, 0x00, nullptr, 0, stale, sizeof stale);
+  // Queue a stale reply from servo 5 BEFORE writing to servo 6 -> prepare_bus() drains it, write times out (rejected).
+  uart.push_rx(stale, stale_n);
+  CHECK(!proto.write_reg(6, glove1::ADDR_TORQUE_ENABLE, 0, 1, 5));
+
+  // Late wrong-ID packet arriving AFTER transmit (from servo 5 while writing servo 6) -> rejected!
+  uart.clear_rx();
+  uart.arm_reply(stale, stale_n);
+  CHECK(!proto.write_reg(6, glove1::ADDR_TORQUE_ENABLE, 0, 1, 5));
+  CHECK(proto.idle_wait_pending());
+
+  // 3. Mid-packet timeout leaves zero retained parser state; subsequent write(TORQUE_ENABLE=0) still succeeds.
+  uart.clear_rx();
+  const uint8_t truncated[] = {0xFF, 0xFF, 0xFD, 0x00, 0x06, 0x0E, 0x00, 0x55, 0x00, 0xAA, 0xBB};
+  memcpy(uart.delayed, truncated, sizeof truncated);
+  uart.delayed_len = sizeof truncated;
+  uart.deliver_at_us = clk.us + 50;
+  uint8_t dummy[10];
+  uint8_t err = 0;
+  CHECK(!proto.rx_status(6, dummy, sizeof dummy, 500, &err));
+  const size_t ok_n = make_status_packet(6, 0x80, nullptr, 0, reply_ok, sizeof reply_ok);  // 0x80 HW alert still acks torque-off
+  uart.clear_rx();
+  uart.arm_reply(reply_ok, ok_n);
+  CHECK(proto.write_reg(6, glove1::ADDR_TORQUE_ENABLE, 0, 1, 5));
+
+  // 4. Byte stuffing/unstuffing round-trip on payload containing FF FF FD FD.
+  const uint8_t tricky[4] = {0xFF, 0xFF, 0xFD, 0xFD};
+  uint8_t stuffed_pkt[32];
+  const size_t sn = make_status_packet(3, 0x00, tricky, sizeof tricky, stuffed_pkt, sizeof stuffed_pkt);
+  CHECK(sn == 11 + 4 + 1);  // 1 stuffed 0xFD byte added
+  uart.clear_rx();
+  uart.arm_reply(stuffed_pkt, sn);
+  uint32_t read_val = 0;
+  CHECK(proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 5));
+  CHECK(read_val == 0xFDFDFFFFu);
+
+  // 5. Aborted Sync Read triggers half-duplex turnaround idle wait before next sync_write(ZERO_MA).
+  const uint8_t ids[2] = {1, 2};
+  uint8_t bad_crc[32], late_id2[32], blk[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  const size_t b1 = make_status_packet(1, 0x00, blk, 10, bad_crc, sizeof bad_crc);
+  bad_crc[b1 - 1] ^= 0xFF;  // corrupt CRC on servo 1
+  const size_t b2 = make_status_packet(2, 0x00, blk, 10, late_id2, sizeof late_id2);
+  uart.clear_rx();
+  uart.arm_reply(bad_crc, b1);
+  uint8_t out_buf[20];
+  bool alert = false;
+  CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
+  CHECK(proto.idle_wait_pending());
+  // Servo 2's in-flight reply arrives 100 us later; sync_write must wait until bus is idle >= BUS_IDLE_US before TX!
+  const uint32_t before_tx = clk.us;
+  memcpy(uart.delayed, late_id2, b2);
+  uart.delayed_len = b2;
+  uart.deliver_at_us = before_tx + 100;
+  const uint8_t zeros[4] = {};
+  CHECK(proto.sync_write(glove1::ADDR_GOAL_CURRENT, 2, ids, zeros, 2));
+  CHECK(uart.tx_at_us >= before_tx + 100 + dxl2::BUS_IDLE_US);
+  CHECK(uart.available() == 0);  // late_id2 was drained before TX
+
+  // 6. Sync Read flags Hardware Error Alert (0x80) and rejects protocol errors (0x01..0x7F).
+  uint8_t p1[32], p2[32], both[64];
+  const size_t n1 = make_status_packet(1, 0x00, blk, 10, p1, sizeof p1);
+  const size_t n2 = make_status_packet(2, 0x80, blk, 10, p2, sizeof p2);  // HW error alert on servo 2
+  memcpy(both, p1, n1);
+  memcpy(both + n1, p2, n2);
+  uart.clear_rx();
+  uart.arm_reply(both, n1 + n2);
+  alert = false;
+  CHECK(proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
+  CHECK(alert);
+
+  // Protocol error (e.g., 0x04 Data Range, 0 param bytes) must fail sync_read!
+  const size_t n_err = make_status_packet(1, 0x04, nullptr, 0, p1, sizeof p1);
+  uart.clear_rx();
+  uart.arm_reply(p1, n_err);
+  CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
+}
+
+static void test_embedded_nul_bytes_are_rejected() {  // Audit 2026-12-07, GLOVE1-FWA-4
+  Rig r;
+  CHECK(r.c.begin(r.now));
+  auto feed_buf = [&](const char *buf, size_t n) {
+    bool done = false;
+    for (size_t i = 0; i < n; i++) done = r.c.feed(buf[i], r.now, reply, sizeof reply);
+    return done;
+  };
+  const char bad_e[] = {'E', '\0', 'g', 'a', 'r', 'b', 'a', 'g', 'e', '\n'};
+  CHECK(feed_buf(bad_e, sizeof bad_e) && !strncmp(reply, "ERR", 3) && !r.c.enabled());
+  CHECK(r.cmd("E") && r.c.enabled());
+  r.run(90);
+  const char bad_h[] = {'H', '\0', 'g', 'a', 'r', 'b', 'a', 'g', 'e', '\n'};
+  CHECK(feed_buf(bad_h, sizeof bad_h) && !strncmp(reply, "ERR", 3));
+  r.run(20);  // 110 ms since E: rejected NUL line did not refresh link timer
+  CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+}
+
+static void test_selective_eeprom_writes_on_mode_change() {  // Audit 2026-12-07, GLOVE1-FWA-3
+  Rig r;
+  CHECK(r.c.begin(r.now));
+  for (auto &s : r.bus.servo) s.current_limit = EXEC_CURRENT_CAP_MA;  // only CURRENT_LIMIT differs
+  r.bus.eeprom_writes = 0;
+  r.bus.watchdog_pets = 0;
+  CHECK(r.cmd("E") && r.c.enabled());
+  CHECK(r.bus.eeprom_writes == NUM_JOINTS);  // 13 writes, not 52
+  CHECK(r.bus.watchdog_pets >= NUM_JOINTS);  // watchdog fed per servo during E
+}
+
+static void test_slow_enable_does_not_self_timeout() {  // Audit 2026-12-07, GLOVE1-FWA-2
+  Rig r;
+  CHECK(r.c.begin(r.now));
+  r.bus.live_clock_ms = &r.now;
+  r.bus.write_delay_ms = 2;  // 13 * (~5 writes) * 2 ms = ~130 ms > LINK_TIMEOUT_MS!
+  const uint32_t t_start = r.now;
+  CHECK(r.c.handle("E", t_start, reply, sizeof reply));
+  CHECK(r.now - t_start > LINK_TIMEOUT_MS);  // E genuinely took > 100 ms
+  r.bus.write_delay_ms = 0;
+  // Immediate tick right after slow E must NOT release with reason=link!
+  char prefix[32];
+  snprintf(prefix, sizeof prefix, "S %lu 1 ", (unsigned long)r.now);
+  CHECK(!strncmp(reply, prefix, strlen(prefix)));
+  r.now += 5;
+  r.c.tick(r.now);
+  CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS);
+  // Full LINK_TIMEOUT_MS budget still runs from completion of E.
+  r.run(LINK_TIMEOUT_MS - 10);
+  CHECK(r.c.enabled());
+  r.run(30);
+  CHECK(!r.c.enabled() && !strcmp(r.c.reason(), "link"));
+}
+
+static void test_32bit_unsigned_timestamps_and_bounds() {  // Audit 2026-12-07, GLOVE1-FWA-12
+  Rig r;
+  r.now = 0x80000005u;  // 24.85 days uptime: MSB set in uint32_t
+  CHECK(r.c.begin(r.now) && r.cmd("H"));
+  CHECK(!strncmp(reply, "S 2147483653 ", 13));  // must not print negative on 32-bit or 64-bit
+  // Out-of-range multi-turn encoder position (> 2e7 deg) must format as "nan", not overflow long UB.
+  r.bus.servo[0].position = 250000000;
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("H") && strstr(reply, " nan "));
+  // Large tick dt (e.g. 200 ms after a stall/slow command) must be clamped to <= 50 ms slew step.
+  Rig dt_rig;
+  CHECK(dt_rig.c.begin(dt_rig.now) && dt_rig.cmd("E"));
+  char line[256];
+  dt_rig.all("P", 30.0, line);
+  CHECK(dt_rig.cmd(line));
+  dt_rig.now += 200;
+  CHECK(dt_rig.cmd("H"));     // keep link alive so we test slew dt clamping specifically
+  dt_rig.c.tick(dt_rig.now);  // clamped dt=50 ms -> target = 18.0 deg (unclamped would be 30.0 deg)
+  dt_rig.all("P", 0.0, line);
+  CHECK(dt_rig.cmd(line));
+  dt_rig.run(50);  // 5 * 3.6 deg = 18.0 deg back to 0.0 -> goal current returns to 0 (unclamped would still be > 0)
+  CHECK(dt_rig.c.enabled() && dt_rig.bus.servo[0].goal == 0);
+}
+
+static void test_z_updates_angles_immediately_without_tick() {  // Audit 2026-12-07, GLOVE1-FWA-5
+  Rig r;
+  CHECK(r.c.begin(r.now));
+  r.bus.servo[0].position = glove1::HOME_COUNTS + 100;
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(fabs(r.c.angle(0) - 100.0 * 360.0 / COUNTS_PER_REV) < 1e-6);
+  // Bare Z must update angle_[j] immediately (zero ticks elapsed before H).
+  CHECK(r.cmd("Z") && r.c.angle(0) == 0.0);
+  CHECK(r.cmd("H") && strstr(reply, " 0 0.00 "));
+  // Z <counts> shifting zero back to 2048 must also refresh angle_[j] immediately without a tick.
+  CHECK(r.cmd("Z 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
+  CHECK(fabs(r.c.angle(0) - 100.0 * 360.0 / COUNTS_PER_REV) < 1e-6);
+  CHECK(r.cmd("H") && strstr(reply, " 0 8.79 "));
+  // Bare Z when hub is off (bus down) must fail and preserve zero_[].
+  r.bus.power = false;
+  CHECK(!r.cmd("Z") && !strncmp(reply, "ERR", 3));
+  CHECK(r.cmd("Z ?") && strstr(reply, "OK 2048 2048"));
+}
+
+static void test_range_rule_both_limits_negative_sign_position_mode_and_nan() {  // Audit 2026-12-07, GLOVE1-FWA-10
+  // Verify upper (hi) AND lower (lo) range enforcement across +1 and all four sign==-1 joints (G05, G08, G09, G13),
+  // in BOTH torque (T) and position (P) modes, plus limit(j, NAN, 0.0) == 0.0.
+  const int joints[] = {1, 4, 7, 8, 12};
+  char line[256];
+  for (int j : joints) {
+    CHECK(JOINTS[j].sign == (j == 1 ? 1 : -1));
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    CHECK(r.c.limit(j, NAN, 0.0) == 0.0);
+
+    // 1. Beyond upper limit (hi + 2 deg): positive torque blocked (goal==0), negative torque allowed.
+    const int32_t hi_pos = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].hi + 2.0) * COUNTS_PER_REV / 360.0);
+    r.bus.servo[j].position = hi_pos;
+    r.all("T", 100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[j].goal == 0);
+    r.all("T", -100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[j].goal == JOINTS[j].sign * -100);
+
+    // 2. Beyond lower limit (lo - 2 deg): negative torque blocked (goal==0), positive torque allowed.
+    const int32_t lo_pos = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 2.0) * COUNTS_PER_REV / 360.0);
+    r.bus.servo[j].position = lo_pos;
+    r.all("T", -100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[j].goal == 0);
+    r.all("T", 100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[j].goal == JOINTS[j].sign * 100);
+
+    // 3. Position mode (P): wearer pushes joint past lo while target/rate asks outward -> range rule still zeroes outward push.
+    r.bus.servo[j].position = lo_pos;
+    r.run(CONTROL_PERIOD_MS);  // angle settles at lo - 2 deg, rate -> 0
+    r.all("P", -500.0, line);  // clamped to lo, target starts at lo - 2 -> slews inward (+), test outward via hi+rate:
+    // Actually push joint past hi while P holds hi -> positive velocity towards hi would only ask negative PD;
+    // force target > angle at hi by starting inside hi and moving servo to hi+2 while commanding P = hi (goal == hi),
+    // or verify negative rate at lo+0 -> simpler: at lo - 2, move to lo - 4 (negative rate -> +KD, wait: move FROM lo-4 TO lo-2 -> positive rate -> -KD asks outward negative current at lo - 2 -> MUST be blocked to 0!).
+    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 4.0) * COUNTS_PER_REV / 360.0);
+    r.run(CONTROL_PERIOD_MS);
+    r.all("P", JOINTS[j].lo, line);  // target starts at lo - 4, goal = lo
+    CHECK(r.cmd(line));
+    // Jump servo outward from hi to hi+10 while commanding P = hi -> target <= hi < angle -> PD asks negative (inward), allowed.
+    // Now move servo inward rapidly while still below lo (lo-5 -> lo-1): positive rate makes -KD*rate negative (outward!),
+    // while target is at lo-5 (< angle lo-1) -> KP*(target - angle) is ALSO negative (outward!) -> range rule MUST clamp to 0!
+    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 1.0) * COUNTS_PER_REV / 360.0);
+    r.run(CONTROL_PERIOD_MS);
+    // target was lo - 4 + 3.6 = lo - 0.4 > lo - 1? Make initial lo - 10 so target = lo - 6.4 < angle = lo - 1 -> outward want < 0!
+    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 10.0) * COUNTS_PER_REV / 360.0);
+    r.run(CONTROL_PERIOD_MS);
+    r.all("T", 0.0, line);  // drop to T then back to P so target_ snaps to lo - 10
+    CHECK(r.cmd(line));
+    r.all("P", JOINTS[j].lo, line);
+    CHECK(r.cmd(line));
+    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 1.0) * COUNTS_PER_REV / 360.0);
+    r.run(CONTROL_PERIOD_MS);  // angle = lo - 1 < lo, target = lo - 6.4 < angle, rate > 0 -> want < 0 (outward) -> MUST be 0!
+    CHECK(r.bus.servo[j].goal == 0);
+  }
+}
+
+static void test_partial_enable_write_failures_mode_switch_and_wraparound() {  // Audit 2026-12-07, GLOVE1-FWA-10
+  // 1. Partial enable failure: servos 0..5 enable, servo 6 fails TORQUE_ENABLE=1 -> releases ALL 13!
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    r.bus.fail_enable_at = 6;
+    CHECK(!r.cmd("E") && strstr(reply, "ERR bus") && !r.c.enabled() && r.torque_on() == 0);
+    r.bus.fail_enable_at = -1;
+    CHECK(r.cmd("E") && r.c.enabled() && r.torque_on() == NUM_JOINTS);
+  }
+
+  // 2. write_currents() consecutive failures count towards BUS_ERROR_LIMIT release even when read_state() succeeds.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    r.bus.fail_writes = 10;
+    for (int i = 0; i < 3; i++) {
+      CHECK(r.cmd("H"));
+      r.run(CONTROL_PERIOD_MS);
+    }
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "bus"));
+  }
+
+  // 3. T <-> P mode transitions while enabled: T->P snaps target_ to current angle_; P->T stops PD immediately.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    // Move joint 0 to +10 deg in T mode.
+    const double deg10 = 10.0;
+    r.bus.servo[0].position = glove1::HOME_COUNTS + (int)(deg10 * COUNTS_PER_REV / 360.0 + 0.5);
+    char line[256];
+    r.all("T", 0.0, line);
+    CHECK(r.cmd(line));
+    r.run(20);  // angle_[0] = ~10 deg, rate_[0] = 0
+    // Switch T -> P asking for current angle (10 deg): target_ must snap to ~10 deg so PD asks ~0 mA (not -300 mA!).
+    r.all("P", r.c.angle(0), line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(abs(r.bus.servo[0].goal) <= 2);
+    // Now command P to +15 deg -> PD drives positive; switch P -> T 0.0 -> PD stops immediately (goal == 0)!
+    r.all("P", 15.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[0].goal > 0);
+    r.all("T", 0.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[0].goal == 0);
+  }
+
+  // 4. 32-bit millis() wraparound across 0xFFFFFFFF -> 0x00000000: link timeout still releases within RELEASE_TIME_MS.
+  {
+    Rig r;
+    r.now = 0xFFFFFFC0u;  // 64 ms before wraparound
+    CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+    r.run(LINK_TIMEOUT_MS);  // wraps past 0 to 0x00000024u -> still enabled at 100 ms
+    CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS);
+    r.run(RELEASE_TIME_MS - LINK_TIMEOUT_MS);  // 120 ms -> released with reason=link
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+  }
+}
+
 int main() {
+  test_dxl2_transport_hardening();
+  test_embedded_nul_bytes_are_rejected();
+  test_selective_eeprom_writes_on_mode_change();
+  test_slow_enable_does_not_self_timeout();
+  test_32bit_unsigned_timestamps_and_bounds();
+  test_z_updates_angles_immediately_without_tick();
+  test_range_rule_both_limits_negative_sign_position_mode_and_nan();
+  test_partial_enable_write_failures_mode_switch_and_wraparound();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();
+  test_mid_run_hardware_error_alert_releases_immediately();
   test_a_byte_flood_cannot_starve_the_tick();
   test_enable_reads_the_pose_before_torque_comes_on();
   test_a_missed_read_writes_no_stale_current_and_no_derivative_kick();

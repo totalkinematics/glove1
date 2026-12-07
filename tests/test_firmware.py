@@ -77,12 +77,11 @@ def test_a_control_tick_fits_its_period_on_the_wire():  # Neon review 2026-12-02
     from app.sim import RETURN_DELAY_2US as SIM_DELAY
 
     assert SIM_DELAY == delay
-    # Dynamixel2Arduino's syncRead timeout is per status packet and timed on millis(), so t ms can fire after t - 1.
-    # It must cover the first packet even at the factory delay (the instruction still going out, the delay, the
-    # status), and a dead servo then costs that much of the tick, not the library's default 10 ms.
+    # Per-status-packet sync_read timeout covers the first packet even at the factory delay (instruction
+    # on wire, return delay, status), and a dead servo costs that much of the tick, not 10 ms.
     sketch = (FW / "firmware.ino").read_text()
     timeout = int(re.search(r"DXL_SYNC_READ_TIMEOUT_MS = (\d+);", sketch).group(1))
-    assert "syncRead(&sync_read, DXL_SYNC_READ_TIMEOUT_MS)" in sketch
+    assert "DXL_SYNC_READ_TIMEOUT_MS" in sketch and "sync_read(" in sketch
     assert (timeout - 1) * 1000 > byte_us * (sync_read + status) + 2 * 250 and timeout < P.CONTROL_PERIOD_MS / 2
 
 
@@ -111,13 +110,19 @@ def test_the_board_watchdog_and_the_mode_jumper_are_set_up_safely():  # Neon rev
     mode jumper is sampled several times at boot and execution mode needs every sample low: a glitch keeps worn."""
     sketch = (FW / "firmware.ino").read_text()
     body = sketch[sketch.index("static void watchdog_begin()") : sketch.index("static void watchdog_feed()")]
+    gendiv, genctrl = body.index("GCLK->GENDIV.reg"), body.index("GCLK->GENCTRL.reg")
     clk, config, ctrl = body.index("GCLK->CLKCTRL.reg"), body.index("WDT->CONFIG.reg"), body.index("WDT->CTRL.reg")
+    assert "while (GCLK->STATUS.bit.SYNCBUSY)" in body[gendiv:genctrl]
     assert "while (GCLK->STATUS.bit.SYNCBUSY)" in body[clk:config]
     assert "while (WDT->STATUS.bit.SYNCBUSY)" in body[config:ctrl]
+    eeprom_ms = int(re.search(r"DXL_EEPROM_TIMEOUT_MS = (\d+);", sketch).group(1))
+    assert eeprom_ms >= 40 and "DXL_EEPROM_TIMEOUT_MS" in sketch[sketch.index("bool write(") :]
     m = re.search(r"static bool execution_jumper\(\) \{(.*?)\n\}", sketch, re.S)
     assert m and "digitalRead(MODE_PIN) != LOW" in m.group(1) and "return false" in m.group(1)
     assert int(re.search(r"MODE_SAMPLES = (\d+);", sketch).group(1)) >= 5
     assert "Controller the_controller(bus, execution_jumper())" in sketch
+    # OpenRB-150 onboard DXL power FET stays LOW (external hub power, docs/wiring.md W3) and setup() has no delay(500).
+    assert "digitalWrite(BDPIN_DXL_PWR_EN, LOW)" in sketch and "delay(500)" not in sketch and "dxl.begin" not in sketch
 
 
 def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):
@@ -127,9 +132,6 @@ def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):
     cores = subprocess.run([cli, "core", "list"], capture_output=True, text=True, timeout=120).stdout
     if "OpenRB-150" not in cores:
         pytest.skip("arduino-cli OpenRB-150 board package not installed (README: Firmware)")
-    libs = subprocess.run([cli, "lib", "list"], capture_output=True, text=True, timeout=120).stdout
-    if "Dynamixel2Arduino" not in libs:
-        pytest.skip("arduino-cli library Dynamixel2Arduino not installed (README: Firmware)")
     r = subprocess.run([cli, "compile", "-b", FQBN, "--warnings", "all", "--output-dir", str(tmp_path / "out"), str(FW)],
                        capture_output=True, text=True, timeout=900)  # fmt: skip
     assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-4000:]
