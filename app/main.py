@@ -72,7 +72,6 @@ def main(argv: list[str] | None = None) -> int:
                 ap.error("home needs --home FILE to write")
             if args.arm:  # this arm's present pose; the other arms keep FILE's home, or mid travel
                 start = json.loads(args.home.read_text()) if args.home.exists() else [P.SERVO_COUNTS_PER_REV // 2] * len(P.JOINTS)
-                glove.set_home(start)
                 now = glove.present_counts()
                 counts = glove.set_home([n if name.startswith(args.arm) else s for name, n, s in zip(P.JOINT_NAMES, now, start)])
             else:

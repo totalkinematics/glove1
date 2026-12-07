@@ -683,12 +683,32 @@ static void test_32bit_unsigned_timestamps_and_bounds() {  // Audit 2026-12-07, 
   CHECK(dt_rig.c.enabled() && dt_rig.bus.servo[0].goal == 0);
 }
 
+static void test_z_updates_angles_immediately_without_tick() {  // Audit 2026-12-07, GLOVE1-FWA-5
+  Rig r;
+  CHECK(r.c.begin(r.now));
+  r.bus.servo[0].position = glove1::HOME_COUNTS + 100;
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(fabs(r.c.angle(0) - 100.0 * 360.0 / COUNTS_PER_REV) < 1e-6);
+  // Bare Z must update angle_[j] immediately (zero ticks elapsed before H).
+  CHECK(r.cmd("Z") && r.c.angle(0) == 0.0);
+  CHECK(r.cmd("H") && strstr(reply, " 0 0.00 "));
+  // Z <counts> shifting zero back to 2048 must also refresh angle_[j] immediately without a tick.
+  CHECK(r.cmd("Z 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
+  CHECK(fabs(r.c.angle(0) - 100.0 * 360.0 / COUNTS_PER_REV) < 1e-6);
+  CHECK(r.cmd("H") && strstr(reply, " 0 8.79 "));
+  // Bare Z when hub is off (bus down) must fail and preserve zero_[].
+  r.bus.power = false;
+  CHECK(!r.cmd("Z") && !strncmp(reply, "ERR", 3));
+  CHECK(r.cmd("Z ?") && strstr(reply, "OK 2048 2048"));
+}
+
 int main() {
   test_dxl2_transport_hardening();
   test_embedded_nul_bytes_are_rejected();
   test_selective_eeprom_writes_on_mode_change();
   test_slow_enable_does_not_self_timeout();
   test_32bit_unsigned_timestamps_and_bounds();
+  test_z_updates_angles_immediately_without_tick();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();
   test_mid_run_hardware_error_alert_releases_immediately();

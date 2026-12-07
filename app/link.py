@@ -184,6 +184,8 @@ class GloveClient:
 
     def present_counts(self) -> list[int]:
         """Each servo's present position in counts: the home in use plus the state line's angles."""
+        if self.query().get("bus") != "ok":
+            raise GloveError("servo bus is down (hub switched off?): cannot read present servo counts")
         zero = [int(v) for v in self._ok("Z ?").split()]
         angles = self.heartbeat().angles
         return [z + round(j.sign * a * P.SERVO_COUNTS_PER_REV / 360.0) for z, j, a in zip(zero, P.JOINTS, angles)]

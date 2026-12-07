@@ -94,7 +94,7 @@ Controller::Controller(Bus &bus, bool execution_mode)
       last_read_ms_(0),
       bus_errors_(0) {
   for (int j = 0; j < NUM_JOINTS; j++) {
-    zero_[j] = HOME_COUNTS;
+    zero_[j] = pos_[j] = HOME_COUNTS;
     angle_[j] = rate_[j] = want_ma_[j] = goal_[j] = target_[j] = 0.0;
     measured_ma_[j] = 0;
     off_[j] = false;
@@ -172,6 +172,7 @@ bool Controller::read_angles(double dt) {
   bus_errors_ = 0;
   fresh_ = true;
   for (int j = 0; j < NUM_JOINTS; j++) {
+    pos_[j] = position[j];
     const double deg = JOINTS[j].sign * ((double)position[j] - (double)zero_[j]) * DEG_PER_COUNT;
     rate_[j] = dt > 0.0 ? (deg - angle_[j]) / dt : 0.0;
     angle_[j] = deg;
@@ -180,10 +181,11 @@ bool Controller::read_angles(double dt) {
 }
 
 void Controller::tick(uint32_t now_ms) {
-  const uint32_t raw_dt_ms = now_ms - last_tick_ms_;
-  const double dt = (raw_dt_ms > 50u ? 50u : raw_dt_ms) / 1000.0;  // cap slew dt after a slow command (GLOVE1-FWA-12)
+  int32_t raw_dt_ms = (int32_t)(now_ms - last_tick_ms_);
+  if (raw_dt_ms < 0) raw_dt_ms = 0;
+  const double dt = (raw_dt_ms > 50 ? 50 : raw_dt_ms) / 1000.0;  // cap slew dt after a slow command (GLOVE1-FWA-12)
   last_tick_ms_ = now_ms;
-  if (enabled_ && (uint32_t)(now_ms - last_cmd_ms_) > LINK_TIMEOUT_MS) release("link");
+  if (enabled_ && (int32_t)(now_ms - last_cmd_ms_) > LINK_TIMEOUT_MS) release("link");
 
   // A servo that missed its torque-off is asked again every tick, and nobody is polled until it confirms: the
   // Sync Read would reset its bus watchdog, and with the bus quiet the watchdog stops it if the retries cannot.
@@ -390,20 +392,37 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       int32_t zero[NUM_JOINTS];
       uint32_t raw = 0;
       const bool given = !at_end(args);
+      bool bus_down = false;
       ok = given ? numbers(args, v) : true;
       for (int j = 0; ok && j < NUM_JOINTS; j++) {
         if (given) {
           zero[j] = (int32_t)v[j];
         } else {
-          ok = bus_.read(JOINTS[j].id, ADDR_PRESENT_POSITION, 4, raw);
+          if (!bus_.read(JOINTS[j].id, ADDR_PRESENT_POSITION, 4, raw)) {
+            bus_down = true;
+            ok = false;
+            break;
+          }
           zero[j] = (int32_t)raw;
         }
         ok = ok && zero[j] >= HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS && zero[j] <= HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS;
       }
-      if (ok)
-        for (int j = 0; j < NUM_JOINTS; j++) zero_[j] = zero[j];
-      else
+      if (ok) {
+        for (int j = 0; j < NUM_JOINTS; j++) {
+          zero_[j] = zero[j];
+          if (given) {
+            if (fresh_) angle_[j] = JOINTS[j].sign * ((double)pos_[j] - (double)zero_[j]) * DEG_PER_COUNT;
+          } else {
+            pos_[j] = zero[j];
+            angle_[j] = 0.0;
+          }
+          rate_[j] = 0.0;
+        }
+      } else if (bus_down) {
+        put(p, end, "ERR home: servo bus down");
+      } else {
         put(p, end, "ERR home must be 13 counts within the trim limit of mid travel");
+      }
     }
     if (ok) {
       put(p, end, "OK");

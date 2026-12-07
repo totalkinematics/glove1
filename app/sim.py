@@ -178,7 +178,7 @@ class SimController:
         self.off = [False] * N  # released, but its torque-off not yet confirmed
         self.reason = "boot"
         self.last_cmd_ms = self.last_tick_ms = self.last_read_ms = self.bus_errors = 0
-        self.zero = [HOME_COUNTS] * N
+        self.zero, self.pos = [HOME_COUNTS] * N, [HOME_COUNTS] * N
         self.angle, self.rate, self.want_ma = [0.0] * N, [0.0] * N, [0.0] * N
         self.goal, self.target, self.measured_ma = [0.0] * N, [0.0] * N, [0] * N
 
@@ -249,15 +249,22 @@ class SimController:
         self.bus_errors, self.fresh = 0, True
         position, self.measured_ma = state
         for j, joint in enumerate(P.JOINTS):
+            self.pos[j] = position[j]
             deg = joint.sign * (position[j] - self.zero[j]) * DEG_PER_COUNT
             self.rate[j] = (deg - self.angle[j]) / dt if dt > 0.0 else 0.0
             self.angle[j] = deg
         return True
 
     def tick(self, now_ms: int) -> None:
-        dt = min((now_ms - self.last_tick_ms) & 0xFFFFFFFF, 50) / 1000.0
+        raw_dt = (now_ms - self.last_tick_ms) & 0xFFFFFFFF
+        if raw_dt >= 0x80000000:
+            raw_dt = 0
+        dt = min(raw_dt, 50) / 1000.0
         self.last_tick_ms = now_ms
-        if self.enabled and ((now_ms - self.last_cmd_ms) & 0xFFFFFFFF) > P.LINK_TIMEOUT_MS:
+        age = (now_ms - self.last_cmd_ms) & 0xFFFFFFFF
+        if age >= 0x80000000:
+            age -= 0x100000000
+        if self.enabled and age > P.LINK_TIMEOUT_MS:
             self.release("link")
         pending = False
         for j, joint in enumerate(P.JOINTS):
@@ -377,15 +384,32 @@ class SimController:
             elif not listing:
                 v = None if bare else numbers(args)
                 ok = bare or v is not None
+                bus_down = False
                 zero = []
                 for j, joint in enumerate(P.JOINTS):
                     if not ok:
                         break
-                    raw = int(v[j]) if v is not None else self.bus.read(joint.dxl_id, ADDR["position"])
-                    ok = raw is not None and HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS <= raw <= HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
+                    if v is not None:
+                        raw = int(v[j])
+                    else:
+                        raw = self.bus.read(joint.dxl_id, ADDR["position"])
+                        if raw is None:
+                            bus_down, ok = True, False
+                            break
+                    ok = HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS <= raw <= HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
                     zero.append(raw)
                 if ok:
                     self.zero = zero
+                    for j, joint in enumerate(P.JOINTS):
+                        if v is not None:
+                            if self.fresh:
+                                self.angle[j] = joint.sign * (self.pos[j] - self.zero[j]) * DEG_PER_COUNT
+                        else:
+                            self.pos[j] = zero[j]
+                            self.angle[j] = 0.0
+                        self.rate[j] = 0.0
+                elif bus_down:
+                    reply = "ERR home: servo bus down"
                 else:
                     reply = "ERR home must be 13 counts within the trim limit of mid travel"
             if ok:

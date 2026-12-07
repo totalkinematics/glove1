@@ -116,7 +116,7 @@ class Controller {
   const char *reason_;
   uint32_t last_cmd_ms_, last_tick_ms_, last_read_ms_;  // last_read_ms_: the last tick or E that read every servo
   int bus_errors_;
-  int32_t zero_[NUM_JOINTS];
+  int32_t zero_[NUM_JOINTS], pos_[NUM_JOINTS];
   double angle_[NUM_JOINTS], rate_[NUM_JOINTS];
   double want_ma_[NUM_JOINTS];              // T command
   double goal_[NUM_JOINTS], target_[NUM_JOINTS];  // P command and its slewed target
