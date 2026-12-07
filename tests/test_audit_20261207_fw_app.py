@@ -980,3 +980,32 @@ def test_neon4_recorder_detects_bus_down_on_short_recording_and_final_tail():
         rec2.record(1.3)
 
 
+# --- Council R2 fixes: NEON-3 (re-entrant E zeroing) & CARBON-4 (SimController 32-bit rollover parity) ---
+def test_neon3_sim_reentrant_enable_zeroes_all_currents_before_configure():
+    """SimController.handle('E') must zero all 13 Goal Currents before configure() touches Servo 0."""
+    from app.sim import ADDR, SimBus, SimController
+
+    bus = SimBus()
+    ctrl = SimController(bus)
+    assert ctrl.begin(1000)
+    assert ctrl.handle("E", 1000)[0] and ctrl.enabled
+    assert ctrl.handle("T " + " ".join(["155.0"] * N), 1000)[0]
+    ctrl.tick(1010)
+    assert bus.servo[-1].driving() and abs(bus.servo[-1].goal) == P.WORN_CURRENT_CAP_MA
+
+    seen_goal_at_cfg0: list[int] = []
+    orig_write = bus.write
+
+    def spy_write(dxl_id: int, addr: int, value: int) -> bool:
+        if not seen_goal_at_cfg0 and dxl_id == P.JOINTS[0].dxl_id and addr == ADDR["torque"] and value == 0:
+            seen_goal_at_cfg0.append(bus.servo[-1].goal)
+        return orig_write(dxl_id, addr, value)
+
+    bus.write = spy_write
+    bus.dead = 0
+    ok, _ = ctrl.handle("E", 1010)
+    assert not ok and not ctrl.enabled
+    assert seen_goal_at_cfg0 == [0]
+
+
+

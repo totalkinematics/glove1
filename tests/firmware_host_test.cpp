@@ -366,7 +366,7 @@ static void test_enable_reads_the_pose_before_torque_comes_on() {  // Neon revie
   for (int j = 0; j < NUM_JOINTS; j++) CHECK(fabs(r.c.angle(j) - JOINTS[j].sign * deg) < 1e-9);
   CHECK(!strncmp(reply, "S ", 2) && strstr(reply, " 1 8.79 "));
   CHECK(r.cmd("X"));
-  r.bus.fail_frames = 1;  // the read fails: no torque, and the host is told
+  r.bus.fail_reads = 1;  // the read fails: no torque, and the host is told
   CHECK(!r.cmd("E") && strstr(reply, "ERR bus") && !r.c.enabled() && r.torque_on() == 0);
 }
 
@@ -829,6 +829,38 @@ static void test_partial_enable_write_failures_mode_switch_and_wraparound() {  /
   }
 }
 
+static void test_reentrant_enable_zeroes_all_currents_before_configure() {  // Audit 2026-12-07, NEON-3
+  struct SpyBus : FakeBus {
+    bool saw_first_cfg = false;
+    int16_t servo12_goal_at_cfg0 = 999;
+    bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t size) override {
+      if (!saw_first_cfg && id == JOINTS[0].id && addr == glove1::ADDR_TORQUE_ENABLE && value == 0) {
+        saw_first_cfg = true;
+        servo12_goal_at_cfg0 = servo[NUM_JOINTS - 1].goal;
+      }
+      return FakeBus::write(id, addr, value, size);
+    }
+  };
+  SpyBus bus;
+  glove1::Controller c(bus, false);
+  uint32_t now = 1000;
+  CHECK(c.begin(now));
+  CHECK(c.handle("E", now, reply, sizeof reply) && c.enabled());
+  char line[256] = "T";
+  for (int j = 0; j < NUM_JOINTS; j++) strcat(line, " 155.0");
+  CHECK(c.handle(line, now, reply, sizeof reply));
+  now += CONTROL_PERIOD_MS;
+  bus.advance(CONTROL_PERIOD_MS);
+  c.tick(now);
+  CHECK(bus.servo[NUM_JOINTS - 1].driving() && abs(bus.servo[NUM_JOINTS - 1].goal) == WORN_CURRENT_CAP_MA);
+  // Re-entrant E while enabled: all 13 servos must be zeroed via Sync Write BEFORE configure() touches Servo 0!
+  bus.saw_first_cfg = false;
+  bus.servo12_goal_at_cfg0 = 999;
+  bus.dead = 0;  // Servo 0 unresponsive during re-entrant E
+  CHECK(!c.handle("E", now, reply, sizeof reply) && !c.enabled());
+  CHECK(bus.saw_first_cfg && bus.servo12_goal_at_cfg0 == 0);
+}
+
 int main() {
   test_dxl2_transport_hardening();
   test_embedded_nul_bytes_are_rejected();
@@ -838,6 +870,7 @@ int main() {
   test_z_updates_angles_immediately_without_tick();
   test_range_rule_both_limits_negative_sign_position_mode_and_nan();
   test_partial_enable_write_failures_mode_switch_and_wraparound();
+  test_reentrant_enable_zeroes_all_currents_before_configure();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();
   test_mid_run_hardware_error_alert_releases_immediately();

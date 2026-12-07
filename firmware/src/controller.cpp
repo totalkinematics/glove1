@@ -301,7 +301,10 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
     put(p, end, "OK");
   } else if (cmd == 'E' && at_end(args)) {
     // Every servo again: its power may have come up after the controller's, or a servo been swapped.
+    // Zero all Goal Currents in one broadcast frame first so a re-entrant E while enabled never leaves later servos driving.
+    enabled_ = false;
     fault_ = false;
+    bus_.write_currents(ZERO_MA);
     for (int j = 0; j < NUM_JOINTS; j++) {
       if (configure(JOINTS[j].id))
         off_[j] = false;

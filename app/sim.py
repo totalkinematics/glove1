@@ -161,7 +161,13 @@ class SimBus:
         return [s.position for s in self.servo], [s.goal if s.driving() else 0 for s in self.servo]
 
     def write_currents(self, ma: list[int]) -> bool:
+        had_fail_frame = self.fail_frames > 0
         if not self._frame():
+            # Broadcast Sync Write has no reply: if power is on and only one servo is dead, live servos still receive it.
+            if not had_fail_frame and self.power and self.dead >= 0:
+                for j, (s, v) in enumerate(zip(self.servo, ma)):
+                    if j != self.dead:
+                        self._goal(s, v)
             return False
         for s, v in zip(self.servo, ma):
             self._goal(s, v)
@@ -329,7 +335,8 @@ class SimController:
             self.release("stop")
             reply = "OK"
         elif cmd == "E" and bare:
-            self.fault = False
+            self.enabled, self.fault = False, False
+            self.bus.write_currents([0] * N)
             for j, joint in enumerate(P.JOINTS):
                 if self.configure(joint.dxl_id):
                     self.off[j] = False

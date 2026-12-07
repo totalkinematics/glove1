@@ -153,7 +153,15 @@ struct FakeBus : glove1::Bus {
       frames++;
       return false;
     }
-    if (!frame()) return false;
+    const bool had_fail_frame = fail_frames > 0;
+    if (!frame()) {
+      // Broadcast Sync Write has no reply: if power is on and only one servo is dead, live servos still receive it.
+      if (!had_fail_frame && power && dead >= 0) {
+        for (int j = 0; j < NUM_JOINTS; j++)
+          if (j != dead) goal(servo[j], current_ma[j]);
+      }
+      return false;
+    }
     for (int j = 0; j < NUM_JOINTS; j++) goal(servo[j], current_ma[j]);
     return true;
   }
