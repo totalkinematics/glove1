@@ -122,8 +122,24 @@ def test_hand1_as_built_gives_no_force_feedback_and_the_documents_say_so():
 
 def test_hand1_table_matches_the_hand1_checkout():
     hand1 = hand1_parameters()
-    assert {j.name: (j.code, j.lo, j.hi) for j in hand1.JOINTS} == M.HAND1
+    # Order-sensitive check: P's angles are positional in hand1's joint order (CROSS-07).
+    assert [(j.name, (j.code, j.lo, j.hi)) for j in hand1.JOINTS] == list(M.HAND1.items())
+    assert all(j.home == 0.0 for j in hand1.JOINTS)
     assert hand1.THUMB_IP_RATIO == M.HAND1_THUMB_IP_PER_MCP
-    from app.teleop import HAND1_EST_DEG_PER_S  # how fast hand1's Q estimate follows its target (glove1-code-6 F1)
+    from app.teleop import (
+        HAND1_EST_DEG_PER_S,
+        HAND1_PERIOD_MS,
+        HAND1_RAIL_LOW_PERIODS,
+        HAND1_RAIL_MIN_V,
+        HAND1_SERIAL_BAUD,
+        HAND1_SLEW_DEG_PER_S,
+        HAND1_TIMEOUT_MS,
+    )
 
     assert HAND1_EST_DEG_PER_S == {j.name: round(hand1.SERVO_SPEED_DEG_PER_S[j.servo] / j.ratio, 1) for j in hand1.JOINTS}
+    assert hand1.SLEW_DEG_PER_S == HAND1_SLEW_DEG_PER_S
+    assert hand1.COMMAND_TIMEOUT_MS == HAND1_TIMEOUT_MS
+    assert hand1.CONTROL_PERIOD_MS == HAND1_PERIOD_MS
+    assert hand1.SERIAL_BAUD == HAND1_SERIAL_BAUD
+    assert hand1.RAIL_MIN_V == HAND1_RAIL_MIN_V
+    assert hand1.RAIL_LOW_PERIODS == HAND1_RAIL_LOW_PERIODS

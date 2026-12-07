@@ -460,4 +460,164 @@ def test_fwa13_cli_validates_seconds_hold_and_closes_link_on_check_error(monkeyp
     assert closed == [True]
 
 
+# --- CROSS-07: SimHand1 firmware parity & live cross-repo glove1 <-> tkhand wire contract ---------------
+def test_cross07_simhand1_matches_hand1_firmware_rail_format_and_debounce():
+    """SimHand1 matches tkhand firmware: 3-tick rail debounce (RAIL_LOW_PERIODS=3) and voltage rail error format."""
+    from app.mapping import HAND1_NAMES
+    from app.teleop import HAND1_PERIOD_MS, SimHand1
+
+    now = [0]
+    hand1 = SimHand1(lambda: now[0])
+    assert hand1.request("P " + " ".join(["0"] * len(HAND1_NAMES))).startswith("OK P")
+    assert hand1.request("E") == "OK E"
+    # Rail drop must debounce across 2 ticks (20 ms) and trip on the 3rd tick (30 ms), matching RAIL_LOW_PERIODS = 3.
+    hand1.fail("rail")
+    now[0] += HAND1_PERIOD_MS
+    assert hand1.request("Q").split()[1] == "1"  # tick 1: still enabled
+    now[0] += HAND1_PERIOD_MS
+    assert hand1.request("Q").split()[1] == "1"  # tick 2: still enabled
+    now[0] += HAND1_PERIOD_MS
+    assert hand1.request("Q").split()[1:3] == ["0", "rail"]  # tick 3: tripped
+    # E under rail fault must include the voltage format matching tkhand/firmware/src/controller.cpp.
+    e_reply = hand1.request("E")
+    assert e_reply.startswith("ERR no servo power: rail ") and "needs 4.50 V" in e_reply
+
+
+def _load_tkhand_simulated_hand():
+    """Dynamically load sibling tkhand/hand1's SimulatedHand without polluting glove1's sys.modules['cad']."""
+    import importlib.util
+    import os
+    import sys
+    import types
+    from pathlib import Path
+
+    from tests.test_mapping import find_hand1_repo
+
+    repo = find_hand1_repo(os.environ, Path(__file__).resolve().parents[2])
+    params_path = repo / "cad" / "parameters.py"
+    sim_path = repo / "app" / "sim.py"
+    if not (params_path.exists() and sim_path.exists()):
+        pytest.skip(f"no hand1/tkhand checkout with app/sim.py at {repo}")
+
+    saved = {k: sys.modules.get(k) for k in ("cad", "cad.parameters")}
+    try:
+        spec_p = importlib.util.spec_from_file_location("_tkhand_parameters", params_path)
+        tk_params = importlib.util.module_from_spec(spec_p)
+        sys.modules["_tkhand_parameters"] = tk_params
+        spec_p.loader.exec_module(tk_params)
+
+        fake_cad = types.ModuleType("cad")
+        fake_cad.parameters = tk_params
+        sys.modules["cad"] = fake_cad
+        sys.modules["cad.parameters"] = tk_params
+
+        spec_s = importlib.util.spec_from_file_location("_tkhand_sim", sim_path)
+        tk_sim = importlib.util.module_from_spec(spec_s)
+        sys.modules["_tkhand_sim"] = tk_sim
+        spec_s.loader.exec_module(tk_sim)
+        return tk_sim.SimulatedHand, tk_params
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_cross07_live_bridge_against_tkhand_simulated_hand():
+    """End-to-end wire contract test: glove1 Bridge talking directly to tkhand's real SimulatedHand."""
+    from app.mapping import HAND1_NAMES
+    from app.teleop import Bridge, Hand1
+
+    SimulatedHand, tk_params = _load_tkhand_simulated_hand()
+
+    open_pose: dict[str, float] = {}
+    phase = {"closing": False, "t0": 0.0}
+
+    def operator(t: float) -> dict[str, float]:
+        if not phase["closing"]:
+            return open_pose
+        k = min((t - phase["t0"]) / 1.0, 1.0)
+        return {
+            "index_mcp": 80.0 * k,
+            "index_pip": 70.0 * k,
+            "middle_mcp": 60.0 * k,
+            "ring_mcp": 50.0 * k,
+            "thumb_opp": 30.0 + 30.0 * k,
+        }
+
+    clock, sim_glove, link, glove = _rig(operator)
+
+    class TkHandLink:
+        """Minimal tick-driven wire adapter around tkhand.app.sim.SimulatedHand."""
+
+        def __init__(self) -> None:
+            self.hand = SimulatedHand()
+            self._last_ms = clock() // 1_000_000
+            self.hand.begin(self._last_ms)
+            self.sent: list[str] = []
+
+        def _poll(self) -> None:
+            now = clock() // 1_000_000
+            while self._last_ms + tk_params.CONTROL_PERIOD_MS <= now:
+                self._last_ms += tk_params.CONTROL_PERIOD_MS
+                self.hand.tick(self._last_ms)
+
+        def request(self, line: str) -> str:
+            self._poll()
+            self.sent.append(line.split()[0])
+            return self.hand.handle(line, clock() // 1_000_000)[1]
+
+    tk_link = TkHandLink()
+    bridge = Bridge(glove, Hand1(tk_link))
+
+    # 1 & 2. Startup: L handshake + P + E on open HAND_HOME pose.
+    bridge.start()
+    assert tk_link.sent == ["L", "P", "E"]
+    assert tk_link.hand.enabled and sum(1 for s in sim_glove.bus.servo if s.torque) == N
+
+    # 3. Closed-loop motion for 1.5 s: verify driven joints track with exact signs and zero spurious feedback.
+    phase["closing"] = True
+    phase["t0"] = 0.0
+    for _ in range(150):
+        state, goals, torque = bridge.step()
+        clock.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+    assert goals["index_mcp_flex"] == pytest.approx(80.0, abs=2.5)
+    assert goals["index_pip_flex"] == pytest.approx(70.0, abs=2.5)
+    assert goals["middle_mcp_flex"] == pytest.approx(60.0, abs=2.5)
+    assert goals["pinky_mcp_flex"] == pytest.approx(goals["ring_mcp_flex"], abs=1e-6)
+    assert goals["thumb_cmc_rot"] == pytest.approx(60.0, abs=2.5)
+    # Estimates match targets on all 15 driven joints -> real hand1 gives zero force feedback!
+    idx_mcp = HAND1_NAMES.index("index_mcp_flex")
+    assert tk_link.hand.estimate[idx_mcp] == pytest.approx(80.0, abs=3.0)
+    assert all(abs(v) < 0.005 for v in torque.values())
+
+    # 4. Rail drop debounce (RAIL_LOW_PERIODS = 3 = 30 ms): rides out 20 ms, trips on 3rd tick!
+    tk_link._poll()  # sync tkhand clock to current time before injecting the rail drop
+    tk_link.hand.rail_v = 3.0
+    clock.advance_ms(20)
+    link.poll()
+    bridge.step()  # 2 ticks of low rail: still enabled!
+    clock.advance_ms(10)
+    link.poll()
+    with pytest.raises(RuntimeError, match="rail"):
+        bridge.step()  # 3rd tick: hand1 tripped on rail!
+    bridge.stop()
+    assert sum(1 for s in sim_glove.bus.servo if s.torque) == 0 and not tk_link.hand.enabled
+
+    # 5. E11 post-stop contract: bare E is refused until a fresh P; recovery after rail & open hand succeeds!
+    tk_link.hand.rail_v = tk_params.SERVO_BUS_V
+    assert tk_link.request("E").startswith("ERR send P first")
+    phase["closing"] = False
+    for _ in range(40):  # operator returns to open HAND_HOME
+        clock.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+    bridge.start()
+    assert tk_link.hand.enabled and sum(1 for s in sim_glove.bus.servo if s.torque) == N
+    bridge.stop()
+
+
+
+
 

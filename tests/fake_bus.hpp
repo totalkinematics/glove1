@@ -29,6 +29,8 @@ struct FakeBus : glove1::Bus {
   int eeprom_writes = 0;
   int fail_frames = 0;     // the next read_state / write_currents calls fail
   int fail_reads = 0;      // the next read_state calls fail; writes still land
+  int fail_writes = 0;     // the next write_currents calls fail; read_state still succeeds
+  int fail_enable_at = -1; // index of a servo whose TORQUE_ENABLE=1 write fails during E
   int max_goal = 0;        // largest |Goal Current| the controller ever asked for
   int refused = 0;         // Goal Current writes a servo refused (over its Current Limit)
   int frames = 0;
@@ -73,6 +75,7 @@ struct FakeBus : glove1::Bus {
     s.quiet_ms = 0;
     switch (addr) {
       case glove1::ADDR_TORQUE_ENABLE:
+        if (value == 1 && j == fail_enable_at) return false;
         if (!(value && s.hw_error)) s.torque = value;
         return true;
       case glove1::ADDR_RETURN_DELAY_TIME:
@@ -145,6 +148,11 @@ struct FakeBus : glove1::Bus {
     return true;
   }
   bool write_currents(const int16_t *current_ma) override {
+    if (fail_writes > 0) {
+      fail_writes--;
+      frames++;
+      return false;
+    }
     if (!frame()) return false;
     for (int j = 0; j < NUM_JOINTS; j++) goal(servo[j], current_ma[j]);
     return true;

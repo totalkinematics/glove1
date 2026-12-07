@@ -1,7 +1,7 @@
 """The glove1-to-hand1 joint mapping, written out (docs/decisions.md A1).
 
 hand1 (totalkinematics/hand1) has 18 joints; the glove reads 13 of the operator's. HAND1 repeats hand1's
-joint table (its cad/parameters.py at 16d6330); tests/test_mapping.py checks it against a hand1 checkout
+joint table (its cad/parameters.py at 0ddae41); tests/test_mapping.py checks it against a hand1 checkout
 when one is beside this repo. MAP gives, for each hand1 joint, the operator joints that drive it.
 """
 

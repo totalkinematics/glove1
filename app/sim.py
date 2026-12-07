@@ -246,7 +246,7 @@ class SimController:
         state = self.bus.read_state()
         if state is None:
             return False
-        self.bus_errors, self.fresh = 0, True
+        self.fresh = True
         position, self.measured_ma = state
         for j, joint in enumerate(P.JOINTS):
             self.pos[j] = position[j]
@@ -284,6 +284,8 @@ class SimController:
             if self.bus_errors >= BUS_ERROR_LIMIT and self.enabled:
                 self.release("bus")
         if not self.enabled:
+            if self.fresh:
+                self.bus_errors = 0
             return
         if not self.fresh:  # nothing is driven from an angle this tick did not read
             self.bus.write_currents([0] * N)
@@ -297,7 +299,9 @@ class SimController:
                 want = P.POSITION_KP_MA_PER_DEG * (self.target[j] - self.angle[j]) - P.POSITION_KD_MA_PER_DEG_S * self.rate[j]
             ma = self.limit(j, want, self.angle[j])
             out.append(joint.sign * int(ma + (0.5 if ma >= 0.0 else -0.5)))
-        if not self.bus.write_currents(out):
+        if self.bus.write_currents(out):
+            self.bus_errors = 0
+        else:
             self.bus_errors += 1
             if self.bus_errors >= BUS_ERROR_LIMIT:
                 self.release("bus")
@@ -352,7 +356,7 @@ class SimController:
                     on = on and self.bus.read(joint.dxl_id, ADDR["torque"]) == 1  # acknowledged is not switched on
                 self.position_mode = False
                 if on:
-                    self.enabled, self.reason, state = True, "none", True
+                    self.enabled, self.bus_errors, self.reason, state = True, 0, "none", True
                 else:
                     self.release("bus")
                     ok, reply = False, "ERR bus: a servo did not take the enable"

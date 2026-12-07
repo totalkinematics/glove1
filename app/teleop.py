@@ -25,6 +25,8 @@ from cad import kinematics as K
 from cad import parameters as P
 
 HAND1_SLEW_DEG_PER_S, HAND1_TIMEOUT_MS, HAND1_PERIOD_MS = 360.0, 300, 10  # hand1 rules E3 and E5
+HAND1_SERIAL_BAUD = 115200
+HAND1_RAIL_MIN_V, HAND1_RAIL_NOMINAL_V, HAND1_RAIL_LOW_PERIODS = 4.5, 5.5, 3  # hand1 rule E11
 HAND1_SERIAL_TIMEOUT_S = 0.05  # matches hand1 app/client.py SerialLink (well inside glove1's 100 ms link timeout)
 START_HOME_TOL_DEG = 15.0  # max operator-joint distance from K.HAND_HOME to start teleop without --allow-curled
 # How fast hand1's estimate follows its target, joint degrees per second: servo speed over ratio (tkhand
@@ -97,12 +99,12 @@ class Hand1:
 
 
 class SimHand1:
-    """A stand-in for hand1 that answers the bridge's commands (E, X, P <18 deg>, Q) as hand1's firmware does
-    (tkhand firmware/src/controller.cpp at 7ca5544): goals slew at hand1's rate and the estimate follows them at
-    servo speed; E from off goes straight to the latest pose, unslewed, and after a stop only once a new P has come; P refuses a value that is not a number and
-    changes nothing; only E and P keep the hand on, not Q, whose third field is the ms since the last of them;
-    fail("board") or fail("rail") stops it within one period with that reason (hand1 6fdccd0). An obstacle can hold
-    a joint, which real hand1 cannot sense.
+    """A stand-in for hand1 that answers the bridge's commands (E, X, P <18 deg>, Q, L) as hand1's firmware does
+    (tkhand firmware/src/controller.cpp at 0ddae41): goals slew at hand1's rate and the estimate follows them at
+    servo speed; E from off goes straight to the latest pose, unslewed, and after a stop only once a new P has come;
+    P refuses a value that is not a number and changes nothing; only E and P keep the hand on, not Q, whose third
+    field is the ms since the last of them; fail("board") stops within one period and fail("rail") debounces across
+    HAND1_RAIL_LOW_PERIODS (3) periods. An obstacle can hold a joint, which real hand1 cannot sense.
 
     blocked: hand1 joint -> the angle it cannot pass (an object in the grasp). Use it as a link:
     Hand1(SimHand1(...)). Time comes from the given millisecond clock.
@@ -114,11 +116,19 @@ class SimHand1:
         self.goal = dict.fromkeys(HAND1_NAMES, 0.0)
         self.target, self.estimate = dict(self.goal), dict(self.goal)
         self.limits = dict(HAND1)  # the joint table flashed on this hand: L reports it; a test may make it stale
+        self.homes = dict.fromkeys(HAND1_NAMES, 0.0)  # L home column (tkhand cad/parameters.py: all 0.0)
+        self.rail_v = HAND1_RAIL_NOMINAL_V
+        self._low_rail = 0
         self._last = self._last_cmd = clock_ms()
 
     def fail(self, reason: str | None) -> None:
         """A servo board that stops answering ("board") or a servo rail that drops ("rail"); None clears it."""
         self.fault = reason
+        if reason == "rail":
+            self.rail_v = 0.0
+        else:
+            self.rail_v = HAND1_RAIL_NOMINAL_V
+            self._low_rail = 0
 
     def close(self) -> None:
         """Nothing to free: here so teleop closes a simulated hand1 as it does a serial one."""
@@ -135,14 +145,20 @@ class SimHand1:
             if self._last - self._last_cmd > HAND1_TIMEOUT_MS:
                 self._stop("timeout")
                 continue
-            if self.fault:
-                self._stop(self.fault)
-                continue
+            if self.fault == "rail" or not (self.rail_v >= HAND1_RAIL_MIN_V):
+                self._low_rail += 1
+                if self._low_rail >= HAND1_RAIL_LOW_PERIODS:
+                    self._stop("rail")
+                    continue
+            else:
+                self._low_rail = 0
             step = HAND1_SLEW_DEG_PER_S * HAND1_PERIOD_MS / 1000.0
             for n in HAND1_NAMES:
                 self.target[n] += min(max(self.goal[n] - self.target[n], -step), step)
                 est = HAND1_EST_DEG_PER_S[n] * HAND1_PERIOD_MS / 1000.0  # the estimate follows at servo speed, as hand1's does
                 self.estimate[n] += min(max(min(self.target[n], self.blocked.get(n, 1e9)) - self.estimate[n], -est), est)
+            if self.fault == "board":
+                self._stop("board")
 
     def request(self, line: str) -> str:
         self._run()
@@ -153,15 +169,15 @@ class SimHand1:
                 if self.enabled:
                     self._stop("board")
                 return "ERR board A not answering"
-            if self.fault == "rail":
+            if self.fault == "rail" or not (self.rail_v >= HAND1_RAIL_MIN_V):
                 if self.enabled:
                     self._stop("rail")
-                return "ERR no servo power"
+                return f"ERR no servo power: rail {self.rail_v:.2f} V, needs {HAND1_RAIL_MIN_V:.2f} V"
             if not self.enabled and self.need_pose:
                 return "ERR send P first: after a stop E needs a new pose"
             if not self.enabled:
                 self.target = dict(self.goal)  # straight to the latest pose sent, unslewed, as hand1 does from off; the estimate follows
-            self.enabled, self.reason, self._last_cmd = True, "none", now
+            self.enabled, self._low_rail, self.reason, self._last_cmd = True, 0, "none", now
             return "OK E"
         if cmd == "X":
             self._stop("host")
@@ -182,8 +198,10 @@ class SimHand1:
             self.goal = {n: min(max(v, HAND1[n][1]), HAND1[n][2]) for n, v in zip(HAND1_NAMES, values)}  # as hand1 does
             self.need_pose, self._last_cmd = False, now
             return f"OK P clamped={sum(self.goal[n] != v for n, v in zip(HAND1_NAMES, values))}"
-        if cmd == "L":  # hand1's form; the home column is not modelled here
-            return "L" + ";".join(f" {code} {n} {lo:.2f} {hi:.2f} 0.00" for n, (code, lo, hi) in self.limits.items())
+        if cmd == "L":  # hand1's form: L <code> <name> <lo> <hi> <home>; ...
+            return "L" + ";".join(
+                f" {code} {n} {lo:.2f} {hi:.2f} {self.homes.get(n, 0.0):.2f}" for n, (code, lo, hi) in self.limits.items()
+            )
         if cmd == "Q":  # a query neither drives the hand nor keeps it on (hand1 M16)
             t = " ".join(f"{self.target[n]:.2f}" for n in HAND1_NAMES)
             e = " ".join(f"{self.estimate[n]:.2f}" for n in HAND1_NAMES)

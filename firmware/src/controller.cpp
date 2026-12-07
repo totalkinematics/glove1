@@ -169,7 +169,6 @@ void Controller::release(const char *reason) {
 bool Controller::read_angles(double dt) {
   int32_t position[NUM_JOINTS];
   if (!bus_.read_state(position, measured_ma_)) return false;
-  bus_errors_ = 0;
   fresh_ = true;
   for (int j = 0; j < NUM_JOINTS; j++) {
     pos_[j] = position[j];
@@ -207,7 +206,10 @@ void Controller::tick(uint32_t now_ms) {
   } else if (++bus_errors_ >= BUS_ERROR_LIMIT && enabled_) {
     release("bus");
   }
-  if (!enabled_) return;
+  if (!enabled_) {
+    if (fresh_) bus_errors_ = 0;
+    return;
+  }
   if (!fresh_) {  // nothing is driven from an angle this tick did not read: the range rule needs the real pose
     bus_.write_currents(ZERO_MA);
     return;
@@ -224,7 +226,10 @@ void Controller::tick(uint32_t now_ms) {
     const double ma = limit(j, want, angle_[j]);
     out[j] = (int16_t)(JOINTS[j].sign * (long)(ma + (ma >= 0.0 ? 0.5 : -0.5)));
   }
-  if (!bus_.write_currents(out) && ++bus_errors_ >= BUS_ERROR_LIMIT) release("bus");
+  if (bus_.write_currents(out))
+    bus_errors_ = 0;
+  else if (++bus_errors_ >= BUS_ERROR_LIMIT)
+    release("bus");
 }
 
 void Controller::state_line(uint32_t now_ms, char *reply, size_t cap) const {
@@ -332,6 +337,7 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       position_mode_ = false;
       if (on) {
         enabled_ = true;
+        bus_errors_ = 0;
         reason_ = "none";
         state = true;
       } else {

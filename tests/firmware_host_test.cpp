@@ -281,6 +281,7 @@ static void test_home_capture_and_parsing() {
   CHECK(r.c.begin(r.now));
   r.bus.servo[2].position = glove1::HOME_COUNTS + 100;
   CHECK(r.cmd("Z") && strstr(reply, "OK 2048 2048 2148"));
+  CHECK(r.c.angle(2) == 0.0);  // immediate refresh before next tick (GLOVE1-FWA-5, FWA-10)
   r.run(CONTROL_PERIOD_MS);
   CHECK(r.c.angle(2) == 0.0);
   r.bus.servo[3].position = glove1::HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS + 1;
@@ -702,6 +703,132 @@ static void test_z_updates_angles_immediately_without_tick() {  // Audit 2026-12
   CHECK(r.cmd("Z ?") && strstr(reply, "OK 2048 2048"));
 }
 
+static void test_range_rule_both_limits_negative_sign_position_mode_and_nan() {  // Audit 2026-12-07, GLOVE1-FWA-10
+  // Verify upper (hi) AND lower (lo) range enforcement across +1 and all four sign==-1 joints (G05, G08, G09, G13),
+  // in BOTH torque (T) and position (P) modes, plus limit(j, NAN, 0.0) == 0.0.
+  const int joints[] = {1, 4, 7, 8, 12};
+  char line[256];
+  for (int j : joints) {
+    CHECK(JOINTS[j].sign == (j == 1 ? 1 : -1));
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    CHECK(r.c.limit(j, NAN, 0.0) == 0.0);
+
+    // 1. Beyond upper limit (hi + 2 deg): positive torque blocked (goal==0), negative torque allowed.
+    const int32_t hi_pos = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].hi + 2.0) * COUNTS_PER_REV / 360.0);
+    r.bus.servo[j].position = hi_pos;
+    r.all("T", 100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[j].goal == 0);
+    r.all("T", -100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[j].goal == JOINTS[j].sign * -100);
+
+    // 2. Beyond lower limit (lo - 2 deg): negative torque blocked (goal==0), positive torque allowed.
+    const int32_t lo_pos = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 2.0) * COUNTS_PER_REV / 360.0);
+    r.bus.servo[j].position = lo_pos;
+    r.all("T", -100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[j].goal == 0);
+    r.all("T", 100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[j].goal == JOINTS[j].sign * 100);
+
+    // 3. Position mode (P): wearer pushes joint past lo while target/rate asks outward -> range rule still zeroes outward push.
+    r.bus.servo[j].position = lo_pos;
+    r.run(CONTROL_PERIOD_MS);  // angle settles at lo - 2 deg, rate -> 0
+    r.all("P", -500.0, line);  // clamped to lo, target starts at lo - 2 -> slews inward (+), test outward via hi+rate:
+    // Actually push joint past hi while P holds hi -> positive velocity towards hi would only ask negative PD;
+    // force target > angle at hi by starting inside hi and moving servo to hi+2 while commanding P = hi (goal == hi),
+    // or verify negative rate at lo+0 -> simpler: at lo - 2, move to lo - 4 (negative rate -> +KD, wait: move FROM lo-4 TO lo-2 -> positive rate -> -KD asks outward negative current at lo - 2 -> MUST be blocked to 0!).
+    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 4.0) * COUNTS_PER_REV / 360.0);
+    r.run(CONTROL_PERIOD_MS);
+    r.all("P", JOINTS[j].lo, line);  // target starts at lo - 4, goal = lo
+    CHECK(r.cmd(line));
+    // Jump servo outward from hi to hi+10 while commanding P = hi -> target <= hi < angle -> PD asks negative (inward), allowed.
+    // Now move servo inward rapidly while still below lo (lo-5 -> lo-1): positive rate makes -KD*rate negative (outward!),
+    // while target is at lo-5 (< angle lo-1) -> KP*(target - angle) is ALSO negative (outward!) -> range rule MUST clamp to 0!
+    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 1.0) * COUNTS_PER_REV / 360.0);
+    r.run(CONTROL_PERIOD_MS);
+    // target was lo - 4 + 3.6 = lo - 0.4 > lo - 1? Make initial lo - 10 so target = lo - 6.4 < angle = lo - 1 -> outward want < 0!
+    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 10.0) * COUNTS_PER_REV / 360.0);
+    r.run(CONTROL_PERIOD_MS);
+    r.all("T", 0.0, line);  // drop to T then back to P so target_ snaps to lo - 10
+    CHECK(r.cmd(line));
+    r.all("P", JOINTS[j].lo, line);
+    CHECK(r.cmd(line));
+    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 1.0) * COUNTS_PER_REV / 360.0);
+    r.run(CONTROL_PERIOD_MS);  // angle = lo - 1 < lo, target = lo - 6.4 < angle, rate > 0 -> want < 0 (outward) -> MUST be 0!
+    CHECK(r.bus.servo[j].goal == 0);
+  }
+}
+
+static void test_partial_enable_write_failures_mode_switch_and_wraparound() {  // Audit 2026-12-07, GLOVE1-FWA-10
+  // 1. Partial enable failure: servos 0..5 enable, servo 6 fails TORQUE_ENABLE=1 -> releases ALL 13!
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    r.bus.fail_enable_at = 6;
+    CHECK(!r.cmd("E") && strstr(reply, "ERR bus") && !r.c.enabled() && r.torque_on() == 0);
+    r.bus.fail_enable_at = -1;
+    CHECK(r.cmd("E") && r.c.enabled() && r.torque_on() == NUM_JOINTS);
+  }
+
+  // 2. write_currents() consecutive failures count towards BUS_ERROR_LIMIT release even when read_state() succeeds.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    r.bus.fail_writes = 10;
+    for (int i = 0; i < 3; i++) {
+      CHECK(r.cmd("H"));
+      r.run(CONTROL_PERIOD_MS);
+    }
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "bus"));
+  }
+
+  // 3. T <-> P mode transitions while enabled: T->P snaps target_ to current angle_; P->T stops PD immediately.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E"));
+    // Move joint 0 to +10 deg in T mode.
+    const double deg10 = 10.0;
+    r.bus.servo[0].position = glove1::HOME_COUNTS + (int)(deg10 * COUNTS_PER_REV / 360.0 + 0.5);
+    char line[256];
+    r.all("T", 0.0, line);
+    CHECK(r.cmd(line));
+    r.run(20);  // angle_[0] = ~10 deg, rate_[0] = 0
+    // Switch T -> P asking for current angle (10 deg): target_ must snap to ~10 deg so PD asks ~0 mA (not -300 mA!).
+    r.all("P", r.c.angle(0), line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(abs(r.bus.servo[0].goal) <= 2);
+    // Now command P to +15 deg -> PD drives positive; switch P -> T 0.0 -> PD stops immediately (goal == 0)!
+    r.all("P", 15.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[0].goal > 0);
+    r.all("T", 0.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[0].goal == 0);
+  }
+
+  // 4. 32-bit millis() wraparound across 0xFFFFFFFF -> 0x00000000: link timeout still releases within RELEASE_TIME_MS.
+  {
+    Rig r;
+    r.now = 0xFFFFFFC0u;  // 64 ms before wraparound
+    CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+    r.run(LINK_TIMEOUT_MS);  // wraps past 0 to 0x00000024u -> still enabled at 100 ms
+    CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS);
+    r.run(RELEASE_TIME_MS - LINK_TIMEOUT_MS);  // 120 ms -> released with reason=link
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+  }
+}
+
 int main() {
   test_dxl2_transport_hardening();
   test_embedded_nul_bytes_are_rejected();
@@ -709,6 +836,8 @@ int main() {
   test_slow_enable_does_not_self_timeout();
   test_32bit_unsigned_timestamps_and_bounds();
   test_z_updates_angles_immediately_without_tick();
+  test_range_rule_both_limits_negative_sign_position_mode_and_nan();
+  test_partial_enable_write_failures_mode_switch_and_wraparound();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();
   test_mid_run_hardware_error_alert_releases_immediately();
