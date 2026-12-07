@@ -1138,7 +1138,9 @@ def test_carbon4_sim_matches_firmware_across_32bit_millis_rollover(tmp_path):
         "Q",
     ]
     exe = build(tmp_path, "firmware_replay.cpp")
-    fw_out = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60).stdout.splitlines()
+    fw_run = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60)
+    assert fw_run.returncode == 0 and fw_run.stderr.strip() == "", fw_run.stdout + fw_run.stderr
+    fw_out = fw_run.stdout.splitlines()
 
     # Run Python SimController both with pre-wrapped uint32 timestamps and unbounded monotonic timestamps (> 2**32).
     for wrap_input in (True, False):
@@ -1180,7 +1182,9 @@ def test_opus_r5_1_sim_link_timeout_spans_32bit_millis_wraparound(tmp_path):
         "H",
     ]
     exe = build(tmp_path, "firmware_replay.cpp")
-    fw_out = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60).stdout.splitlines()
+    fw_run = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60)
+    assert fw_run.returncode == 0 and fw_run.stderr.strip() == "", fw_run.stdout + fw_run.stderr
+    fw_out = fw_run.stdout.splitlines()
 
     for wrap_input in (True, False):
         bus = SimBus()
@@ -1817,16 +1821,18 @@ def test_carbon_r5_3_sim_controller_matches_cpp_feed_on_512_byte_line_limit(tmp_
         '  return 0;\n'
         '}\n'
     )
+    from tests.test_firmware import _sanitizer_flags
+
     exe = tmp_path / "feed_parity_probe"
     root = Path(__file__).resolve().parents[1]
     comp = subprocess.run(
-        [CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(FW), "-I", str(root / "tests"),
+        [CXX, "-std=c++17", *_sanitizer_flags(), "-Wall", "-Wextra", "-Werror", "-I", str(FW), "-I", str(root / "tests"),
          str(FW / "src" / "controller.cpp"), str(probe), "-o", str(exe)],
         capture_output=True, text=True, timeout=120,
     )
     assert comp.returncode == 0, comp.stderr
     run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
-    assert run.returncode == 0, run.stderr
+    assert run.returncode == 0 and run.stderr.strip() == "", run.stdout + run.stderr
     cpp_results = dict(row.split("|", 1) for row in run.stdout.splitlines())
     assert py_results == cpp_results
 

@@ -70,7 +70,9 @@ def test_simulator_and_firmware_give_the_same_replies(tmp_path, execution):
     """One script through firmware/src/controller.cpp and through app/sim.py: every reply must match."""
     script = (["# execution"] if execution else []) + replay_script()
     exe = build(tmp_path, "firmware_replay.cpp")
-    firmware = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60).stdout.splitlines()
+    fw_run = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60)
+    assert fw_run.returncode == 0 and fw_run.stderr.strip() == "", fw_run.stdout + fw_run.stderr
+    firmware = fw_run.stdout.splitlines()
     bus = SimBus()
     sim, now, mine = SimController(bus, execution), 0, []
     mine.append("BEGIN ok" if sim.begin(now) else "BEGIN fault")

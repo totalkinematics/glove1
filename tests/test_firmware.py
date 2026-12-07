@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 
 import pytest
@@ -28,19 +29,23 @@ CXX = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
 
 @functools.lru_cache(maxsize=1)
 def _sanitizer_flags() -> tuple[str, ...]:
-    """Enable ASan+UBSan on host C++ builds when the compiler/runtime supports them (OPUS-R5-1)."""
+    """Enable fatal ASan+UBSan on host C++ builds when supported; warn loudly if unavailable (OPUS-R5-1, OPUS-R6-1)."""
     if not CXX:
         return ()
-    flags = ("-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer")
+    flags = ("-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer")
     with tempfile.TemporaryDirectory() as d:
         src = Path(d) / "probe.cpp"
         exe = Path(d) / "probe"
         src.write_text("int main(){return 0;}\n")
         comp = subprocess.run([CXX, "-std=c++17", *flags, str(src), "-o", str(exe)], capture_output=True, timeout=60)
         if comp.returncode != 0:
+            warnings.warn(f"host C++ compiler {CXX!r} does not support ASan+UBSan; running unsanitized", RuntimeWarning, stacklevel=2)
             return ()
         run = subprocess.run([str(exe)], capture_output=True, timeout=60)
-        return flags if run.returncode == 0 else ()
+        if run.returncode != 0:
+            warnings.warn(f"host ASan+UBSan probe failed (rc={run.returncode}); running unsanitized", RuntimeWarning, stacklevel=2)
+            return ()
+        return flags
 
 
 def build(tmp_path: Path, test_source: str) -> Path:
@@ -109,7 +114,7 @@ def test_torque_cap_link_loss_release_and_protocol_on_the_host(tmp_path: Path):
     link loss releases all thirteen joints within RELEASE_TIME_MS, a dead controller trips the servos'
     own watchdog, range rule, position goals, home capture, parsing."""
     run = subprocess.run([str(build(tmp_path, "firmware_host_test.cpp"))], capture_output=True, text=True, timeout=120)
-    assert run.returncode == 0 and run.stdout.strip() == "0 failures", run.stdout
+    assert run.returncode == 0 and run.stdout.strip() == "0 failures" and run.stderr.strip() == "", run.stdout + run.stderr
 
 
 def test_only_one_path_reaches_the_servos():
@@ -209,4 +214,6 @@ def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):
         pytest.skip("arduino-cli OpenRB-150 board package not installed (README: Firmware)")
     r = subprocess.run([cli, "compile", "-b", FQBN, "--warnings", "all", "--output-dir", str(tmp_path / "out"), str(FW)],
                        capture_output=True, text=True, timeout=900)  # fmt: skip
-    assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-4000:]
+    combined = r.stdout + r.stderr
+    assert r.returncode == 0, combined[-4000:]
+    assert "warning:" not in combined.lower(), f"OpenRB-150 build emitted warnings (OPUS-R6-2):\n{combined[-4000:]}"
