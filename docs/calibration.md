@@ -25,10 +25,11 @@ Choose `--size M` or `--size L`: the hand model that turns servo angles into the
 4. Fist: MCP near 90 deg. PIP reads near 100 deg only if the wearer's proximal phalanges match the hand model's to about a millimetre (M: index 43, middle 47, ring 43 mm; L: index 47, middle 52, ring 48 mm, joint to joint): near a fist each millimetre is about 10 deg of PIP (README, Known limits). Try the other size; keep the one that reads nearer, and note how far off the fist reads, because recordings carry that error.
 5. If a finger reads wrong when flat as well, its cap is misplaced: it belongs 5 mm past the PIP crease. If all fingers read wrong the same way, the deck has slid: the abduction servos belong over the knuckles. A PIP that is right flat and wrong only in a fist is the hand model's bone length, not the cap, and moving the cap does not fix it.
 6. Open and close slowly through the whole range and watch each arm. Nothing may touch a finger except its cap (safety S3).
+7. **Before starting `teleop`:** open the hand flat/neutral matching `hand1`'s resting open pose (never start `teleop` with a curled hand — `hand1` jumps unslewed to the first pose on `E`; see `docs/safety.md` S5 and `GLOVE1-FWA-14`).
 
 ## 4. Safety checks (before the first powered wear, and after any firmware change)
 
-These are bench checks, nothing in the glove. Passing them does not clear powered wear: until C24 (the stud tips' 0.4 mm walls) and link 2's bending past its elbow hub are settled (README, What is left), nobody wears the glove with torque on.
+These are bench checks, nothing in the glove. Passing them does not clear powered wear: until all structural blockers — `carriage`'s 2.5 x 3.5 mm neck (188–476 MPa torsion/bending and 1.36 N·m horn roll), `link 1`'s bending (101–165 MPa), `link 2`'s bending (up to 92 MPa), and C24 (the stud tips' 0.4 mm walls) — are settled (`README.md`, What is left), nobody wears the glove with torque on.
 
 ### Torque against current: a gate, on one servo before it is fitted
 
