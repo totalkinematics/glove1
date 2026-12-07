@@ -1075,6 +1075,33 @@ def test_neon5_carbon3_sim_partial_sync_read_upstream_hw_alert_releases_on_tick_
     assert all(s.torque == 0 and s.goal == 0 for s in bus.servo[:-1])
 
 
+# --- Council R3 fixes: OPUS-1 (E pose read upstream 0x80 HW alert parity) ---
+def test_neon5_sim_enable_pose_read_upstream_hw_alert_reports_fault():
+    """If E's pose Sync Read fails with an upstream 0x80 alert, SimController reports fault with firmware parity (OPUS-1)."""
+    from app.sim import SimBus, SimController
 
+    class SpyBus(SimBus):
+        def __init__(self) -> None:
+            super().__init__()
+            self.armed = False
 
+        def read_state(self) -> tuple[list[int], list[int]] | None:
+            if self.armed:
+                self.armed = False
+                self.servo[N - 2].hw_error = 0x01
+                self.dead = N - 1
+            return super().read_state()
+
+    bus = SpyBus()
+    ctrl = SimController(bus)
+    assert ctrl.begin(1000) and not ctrl.fault and not ctrl.enabled
+    bus.armed = True
+    ok, reply = ctrl.handle("E", 1000)
+    assert not bus.armed
+    assert not ok
+    assert not ctrl.enabled
+    assert ctrl.fault
+    assert ctrl.reason == "fault"
+    assert reply == "ERR fault: a servo reports a hardware error"
+    assert all(s.torque == 0 for s in bus.servo)
 

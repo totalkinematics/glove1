@@ -935,6 +935,32 @@ static void test_partial_sync_read_upstream_hw_alert_releases_on_tick_1() {  // 
   for (int j = 0; j < NUM_JOINTS - 1; j++) CHECK(r.bus.servo[j].torque == 0 && r.bus.servo[j].goal == 0);
 }
 
+static void test_enable_pose_read_upstream_hw_alert_reports_fault() {  // Audit 2026-12-07, OPUS-1
+  struct SpyBus : FakeBus {
+    bool armed = false;
+    bool read_state(int32_t *position, int16_t *current_ma) override {
+      if (armed) {
+        armed = false;
+        servo[NUM_JOINTS - 2].hw_error = 0x01;
+        dead = NUM_JOINTS - 1;
+      }
+      return FakeBus::read_state(position, current_ma);
+    }
+  };
+  SpyBus bus;
+  glove1::Controller c(bus, false);
+  uint32_t now = 1000;
+  CHECK(c.begin(now) && !c.fault() && !c.enabled());
+  bus.armed = true;
+  CHECK(!c.handle("E", now, reply, sizeof reply));
+  CHECK(!bus.armed);
+  CHECK(!c.enabled());
+  CHECK(c.fault());
+  CHECK(!strcmp(c.reason(), "fault"));
+  CHECK(!strcmp(reply, "ERR fault: a servo reports a hardware error"));
+  for (int j = 0; j < NUM_JOINTS; j++) CHECK(bus.servo[j].torque == 0);
+}
+
 int main() {
   test_dxl2_transport_hardening();
   test_embedded_nul_bytes_are_rejected();
@@ -946,6 +972,7 @@ int main() {
   test_partial_enable_write_failures_mode_switch_and_wraparound();
   test_reentrant_enable_zeroes_all_currents_before_configure();
   test_partial_sync_read_upstream_hw_alert_releases_on_tick_1();
+  test_enable_pose_read_upstream_hw_alert_reports_fault();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();
   test_mid_run_hardware_error_alert_releases_immediately();
