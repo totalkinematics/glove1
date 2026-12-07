@@ -269,3 +269,195 @@ def test_fwa8_servo_currents_short_circuits_zero_torque_and_handles_boundary(mon
     assert any(abs(v) > 0.0 for v in res[:3])  # one-sided difference succeeded on index arm
 
 
+# --- GLOVE1-FWA-9 & GLOVE1-FWA-13: Recorder, sensors, PolicyRunner, CLI edge cases ----------------------
+def test_fwa9_recorder_refuses_bus_down():
+    """Recorder.record() must refuse to log all-zero episodes when servo bus is down."""
+    from app.recorder import Recorder
+
+    clock, sim, link, glove = _rig(None)
+    sim.bus.power = False
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
+    rec = Recorder(glove, clock=clock, sleep=lambda s: (clock.advance_ms(s * 1000), link.poll()))
+    with pytest.raises(GloveError, match="bus"):
+        rec.record(0.2)
+    assert len(rec.joint) == 0
+
+
+def test_fwa9_vive_tracker_honors_pose_valid_and_closes(monkeypatch):
+    """ViveTracker raises RuntimeError if missing, returns None when occluded, and shuts down OpenVR on close()."""
+    import sys
+    import types
+
+    from app.recorder import Recorder, ViveTracker
+
+    shutdowns = []
+    pose_state = {"connected": True, "valid": False, "mat": [[0.0] * 4 for _ in range(3)]}
+
+    class FakeVR:
+        def __init__(self, has_tracker: bool):
+            self.has_tracker = has_tracker
+
+        def getTrackedDeviceClass(self, idx):
+            return 3 if (self.has_tracker and idx == 2) else 0
+
+        def getDeviceToAbsoluteTrackingPose(self, *_a):
+            p = types.SimpleNamespace(
+                bDeviceIsConnected=pose_state["connected"],
+                bPoseIsValid=pose_state["valid"],
+                mDeviceToAbsoluteTracking=types.SimpleNamespace(m=pose_state["mat"]),
+            )
+            return [p] * 4
+
+    has_tracker = [False]
+    ov = types.SimpleNamespace(
+        VRApplication_Other=0,
+        TrackingUniverseStanding=1,
+        k_unMaxTrackedDeviceCount=4,
+        TrackedDeviceClass_GenericTracker=3,
+        init=lambda _mode: FakeVR(has_tracker[0]),
+        shutdown=lambda: shutdowns.append(True),
+    )
+    monkeypatch.setitem(sys.modules, "openvr", ov)
+
+    # No tracker present -> RuntimeError (not StopIteration) and OpenVR shut down cleanly.
+    with pytest.raises(RuntimeError, match="tracker"):
+        ViveTracker()
+    assert len(shutdowns) == 1
+
+    has_tracker[0] = True
+    tracker = ViveTracker()
+    assert tracker.read() is None  # occluded (bPoseIsValid=False): must NOT return (0,0,0,0,0,0,1)
+    # Recorder skips occluded None poses instead of logging zeros.
+    clock, sim, link, glove = _rig(lambda _t: {})
+    rec = Recorder(glove, tracker=tracker, clock=clock, sleep=lambda s: (clock.advance_ms(max(s, 0.001) * 1000), link.poll()))
+    rec.record(0.05)
+    assert len(rec.poses) == 0
+
+    pose_state["valid"] = True
+    pose_state["mat"] = [[1.0, 0.0, 0.0, 0.1], [0.0, 1.0, 0.0, 0.2], [0.0, 0.0, 1.0, 0.3]]
+    got = tracker.read()
+    assert got is not None and got[:3] == pytest.approx((0.1, 0.2, 0.3))
+    tracker.close()
+    tracker.close()  # idempotent
+    assert len(shutdowns) == 2
+
+
+def test_fwa9_realsense_handles_missing_frame_and_closes(monkeypatch):
+    """RealSenseCamera handles missing color frames without AttributeError and stops pipeline on close()."""
+    import sys
+    import types
+
+    from app.recorder import RealSenseCamera
+
+    stopped = []
+    color_frame = [None]
+    rs = types.SimpleNamespace(
+        stream=types.SimpleNamespace(color=0),
+        format=types.SimpleNamespace(rgb8=0),
+        config=lambda: types.SimpleNamespace(enable_stream=lambda *a: None),
+        pipeline=lambda: types.SimpleNamespace(
+            start=lambda cfg: None,
+            stop=lambda: stopped.append(True),
+            wait_for_frames=lambda: types.SimpleNamespace(get_color_frame=lambda: color_frame[0]),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
+    cam = RealSenseCamera()
+    assert cam.read() is None
+    cam.close()
+    cam.close()  # idempotent
+    assert len(stopped) == 1
+
+
+def test_fwa9_blocking_camera_decoupled_onto_background_thread():
+    """A blocking 30 Hz camera (33 ms/frame) must NOT stall 100 Hz joint logging in Recorder."""
+    import time
+    import numpy as np
+
+    from app.recorder import Recorder
+
+    class SlowCamera:
+        def read(self):
+            time.sleep(0.033)
+            return np.zeros((4, 4, 3), np.uint8)
+
+    sim = SimGlove(lambda _t: {})
+    link = SimLink(sim)
+    glove = GloveClient(link)
+    rec = Recorder(glove, camera=SlowCamera())
+    rec.record(0.25)
+    # Without background thread: 0.25 s / 0.033 s <= ~8 joint samples; decoupled: ~20-25 joint samples!
+    assert len(rec.joint) >= 16, f"joint logging stalled by blocking camera: only {len(rec.joint)} samples"
+    assert len(rec.frames) >= 4
+
+
+def test_fwa13_runner_observe_handles_unreachable_and_replay_validates_inputs(tmp_path):
+    """Runner.observe() tolerates bench Unreachable servo poses; ReplayPolicy rejects non-monotonic or NaN episodes."""
+    import numpy as np
+
+    from app.policy import ReplayPolicy, Runner
+    from cad import kinematics as K
+    from tests.test_cad import firmware_box_samples
+
+    bad_servo = None
+    for s in firmware_box_samples(500, 3):
+        try:
+            K.hand_angles(P.HANDS["M"], s)
+        except K.Unreachable:
+            bad_servo = s
+            break
+    assert bad_servo is not None
+
+    clock, sim, link, glove = _rig(None, execution_mode=True)
+    runner = Runner(glove, type("P", (), {"act": lambda _, obs: [0.0] * N})(), clock=clock, allow_execution=True)
+    state = glove.heartbeat()
+    import dataclasses
+
+    bad_state = dataclasses.replace(state, angles=tuple(bad_servo[n] for n in P.JOINT_NAMES))
+    obs = runner.observe(bad_state, 0.1)
+    assert obs["hand_deg"] is None and obs["servo_deg"].shape == (N,)
+
+    # ReplayPolicy validation: non-monotonic t_joint, 2D t_joint, non-finite servo_deg
+    base = {"t_joint": np.array([0, 10_000_000], np.int64), "servo_deg": np.zeros((2, N)), "joint_names": np.array(P.JOINT_NAMES)}
+    np.savez(tmp_path / "nonmono.npz", **(base | {"t_joint": np.array([20_000_000, 10_000_000], np.int64)}))
+    np.savez(tmp_path / "nan.npz", **(base | {"servo_deg": np.full((2, N), np.nan)}))
+    np.savez(tmp_path / "ndim.npz", **(base | {"t_joint": np.array([[0], [10_000_000]], np.int64)}))
+    for name in ("nonmono", "nan", "ndim"):
+        with pytest.raises(ValueError, match="episode"):
+            ReplayPolicy(tmp_path / f"{name}.npz")
+
+
+def test_fwa13_cli_validates_seconds_hold_and_closes_link_on_check_error(monkeypatch):
+    """CLI rejects --seconds <= 0 and bad hold mA cleanly via ap.error, and closes link even when check() fails."""
+    for argv in (
+        ["teleop", "--sim", "--seconds", "0"],
+        ["hold", "index_pip=100", "--sim", "--seconds", "0"],
+        ["record", "out.npz", "--sim", "--seconds", "-1"],
+        ["run", "ep.npz", "--sim", "--seconds", "nan"],
+        ["hold", "index_pip=abc", "--sim", "--seconds", "0.1"],
+        ["hold", "index_pip=inf", "--sim", "--seconds", "0.1"],
+        ["hold", "index_pip", "--sim", "--seconds", "0.1"],
+    ):
+        with pytest.raises(SystemExit):
+            cli.main(argv)
+
+    closed = []
+
+    class FakePortLink:
+        def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
+            self.inner = SimLink(SimGlove(None, execution_mode=True))
+
+        def request(self, line):
+            return self.inner.request(line)
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(cli, "SerialLink", FakePortLink)
+    with pytest.raises(GloveError, match="execution"):
+        cli.main(["teleop", "--port", "/dev/fake", "--hand1-port", "/dev/h1", "--seconds", "0.1"])
+    assert closed == [True]
+
+
+

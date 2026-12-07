@@ -62,13 +62,30 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("give --port for the controller, or --sim")
     if args.execution and args.command not in ("run", "hold"):
         ap.error("--execution is for run and hold on the bench: the glove is never worn in execution mode (safety S1)")
+    if args.command in ("record", "teleop", "run", "hold") and not (math.isfinite(args.seconds) and args.seconds > 0):
+        ap.error("--seconds must be a positive finite number")
+    if not (math.isfinite(args.gain) and args.gain >= 0):
+        ap.error("--gain must be a non-negative finite number")
+    hold_joint: str | None = None
+    hold_ma: float = 0.0
+    if args.command == "hold":
+        name, sep, ma_raw = (args.target or "").partition("=")
+        if not sep or name not in P.JOINT_NAMES:
+            ap.error(f"hold needs JOINT=mA, JOINT one of {', '.join(P.JOINT_NAMES)}")
+        try:
+            hold_ma = float(ma_raw)
+        except ValueError:
+            ap.error(f"hold current must be a finite number in mA, got {ma_raw!r}")
+        if not math.isfinite(hold_ma):
+            ap.error(f"hold current must be a finite number in mA, got {ma_raw!r}")
+        hold_joint = name
     torque = args.command in ("teleop", "run", "hold")
     operator = None if args.command == "run" else demo_operator  # a policy runs with nothing in the glove
     link = SimLink(SimGlove(operator, args.size, execution_mode=args.execution)) if args.sim else SerialLink(args.port)
-    glove = GloveClient(link)
-    print(glove.version())
-    glove.check(allow_execution=args.execution or not torque)  # info, home and record never enable torque
     try:
+        glove = GloveClient(link)
+        print(glove.version())
+        glove.check(allow_execution=args.execution or not torque)  # info, home and record never enable torque
         if args.command == "home":
             if not args.home:
                 ap.error("home needs --home FILE to write")
@@ -93,12 +110,19 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "record":
             if not args.target:
                 ap.error("record needs an output file")
-            camera = SimCamera(lambda: glove.heartbeat().angles) if args.sim else (RealSenseCamera() if args.camera else None)
-            tracker = SimTracker(time.monotonic_ns) if args.sim else (ViveTracker() if args.tracker else None)
-            recorder = Recorder(glove, camera, tracker, args.size)
-            recorder.record(args.seconds)
-            print(f"{len(recorder.joint)} joint samples, {len(recorder.frames)} frames, {len(recorder.poses)} poses"
-                  f" -> {recorder.save(Path(args.target))}")  # fmt: skip
+            camera = tracker = None
+            try:
+                camera = SimCamera(lambda: glove.heartbeat().angles) if args.sim else (RealSenseCamera() if args.camera else None)
+                tracker = SimTracker(time.monotonic_ns) if args.sim else (ViveTracker() if args.tracker else None)
+                recorder = Recorder(glove, camera, tracker, args.size)
+                recorder.record(args.seconds)
+                print(f"{len(recorder.joint)} joint samples, {len(recorder.frames)} frames, {len(recorder.poses)} poses"
+                      f" -> {recorder.save(Path(args.target))}")  # fmt: skip
+            finally:
+                if camera is not None:
+                    camera.close()
+                if tracker is not None:
+                    tracker.close()
         elif args.command == "teleop":
             if not args.sim and not args.hand1_port:
                 ap.error("teleop needs --hand1-port, or --sim")
@@ -136,10 +160,8 @@ def main(argv: list[str] | None = None) -> int:
             if goals is not None:
                 print("last hand1 goals:", {k: round(v, 1) for k, v in goals.items()})
         elif args.command == "hold":  # one joint's current for the bench checks; the others at zero
-            name, _, ma = (args.target or "").partition("=")
-            if name not in P.JOINT_NAMES:
-                ap.error(f"hold needs JOINT=mA, JOINT one of {', '.join(P.JOINT_NAMES)}")
-            currents = [float(ma) if n == name else 0.0 for n in P.JOINT_NAMES]
+            assert hold_joint is not None
+            currents = [hold_ma if n == hold_joint else 0.0 for n in P.JOINT_NAMES]
             glove.enable()
             state = None
             period = P.CONTROL_PERIOD_MS / 1000.0
@@ -154,12 +176,13 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(max(0.0, next_t - now))
             glove.stop()
             if state is not None:
-                print(f"{name}: {state.currents[P.JOINT_NAMES.index(name)]:.0f} mA measured at the end")
+                print(f"{hold_joint}: {state.currents[P.JOINT_NAMES.index(hold_joint)]:.0f} mA measured at the end")
         elif args.command == "run":
             if not args.target:
                 ap.error("run needs a policy")
             states = Runner(glove, load_policy(args.target), size=args.size, allow_execution=args.execution).run(args.seconds)
-            print(f"{len(states)} steps; final servo angles {[round(a, 1) for a in states[-1].angles]}")
+            final = [round(a, 1) for a in states[-1].angles] if states else []
+            print(f"{len(states)} steps; final servo angles {final}")
     finally:
         link.close()
     return 0

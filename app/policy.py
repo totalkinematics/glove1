@@ -30,8 +30,12 @@ class ReplayPolicy:
             t_joint, servo_deg = np.array(data["t_joint"]), np.array(data["servo_deg"], float)
         if names != list(P.JOINT_NAMES):
             raise ValueError(f"episode {episode} was recorded with another joint table: {names}")
-        if len(t_joint) == 0 or servo_deg.shape != (len(t_joint), len(P.JOINTS)):
+        if t_joint.ndim != 1 or len(t_joint) == 0 or servo_deg.shape != (len(t_joint), len(P.JOINTS)):
             raise ValueError(f"episode {episode} has no joint samples, or servo_deg is {servo_deg.shape}, not (n, {len(P.JOINTS)})")
+        if not np.all(np.isfinite(t_joint)) or (len(t_joint) > 1 and not np.all(np.diff(t_joint) >= 0)):
+            raise ValueError(f"episode {episode} timestamps t_joint must be finite and non-decreasing")
+        if not np.all(np.isfinite(servo_deg)):
+            raise ValueError(f"episode {episode} servo_deg contains non-finite values")
         self.t = (t_joint - t_joint[0]) / 1e9
         self.servo_deg = servo_deg
 
@@ -60,12 +64,17 @@ class Runner:
         self.hand, self.period_ns, self.clock, self.sleep = P.HANDS[size], 1e9 / hz, clock, sleep
 
     def observe(self, state: State, t: float) -> dict:
-        hand = K.hand_angles(self.hand, state.named())
+        try:
+            hand = K.hand_angles(self.hand, state.named())
+            hand_deg = np.array([hand[n] for n in K.HAND_NAMES])
+        except K.Unreachable:
+            hand_deg = None  # bench/execution servo-limit corners need not correspond to an anatomical pose (GLOVE1-FWA-13)
+        pose_raw = self.tracker.read() if self.tracker is not None else None
         return {
-            "t": t, "servo_deg": np.array(state.angles), "hand_deg": np.array([hand[n] for n in K.HAND_NAMES]),
+            "t": t, "servo_deg": np.array(state.angles), "hand_deg": hand_deg,
             "current_ma": np.array(state.currents),
             "frame": self.camera.read() if self.camera is not None else None,
-            "pose": np.array(self.tracker.read()) if self.tracker is not None else None,
+            "pose": np.array(pose_raw) if pose_raw is not None else None,
         }  # fmt: skip
 
     def run(self, seconds: float) -> list[State]:

@@ -13,13 +13,14 @@ neither has been run against hardware yet (README: what is left).
 from __future__ import annotations
 
 import math
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 
-from app.link import GloveClient
+from app.link import GloveClient, GloveError
 from cad import kinematics as K
 from cad import parameters as P
 
@@ -54,6 +55,8 @@ def quaternion(r) -> tuple[float, float, float, float]:
 class SimCamera:
     """A synthetic wrist view: one bar per joint, as long as the joint is flexed. read() -> uint8 [48, 64, 3]."""
 
+    blocking = False
+
     def __init__(self, angles: Callable[[], tuple[float, ...]]) -> None:
         self.angles = angles
 
@@ -63,6 +66,9 @@ class SimCamera:
             length = round(63 * min(max((deg - joint.lo) / (joint.hi - joint.lo), 0.0), 1.0))
             frame[3 * j + 4 : 3 * j + 6, : length + 1] = (40 + 16 * j, 200, 255 - 16 * j)
         return frame
+
+    def close(self) -> None:
+        pass
 
 
 class SimTracker:
@@ -75,9 +81,14 @@ class SimTracker:
         t = self.clock() / 1e9
         return (0.3 + 0.05 * math.cos(t), 0.05 * math.sin(t), 0.2, 0.0, 0.0, math.sin(t / 4), math.cos(t / 4))
 
+    def close(self) -> None:
+        pass
+
 
 class RealSenseCamera:
     """Colour frames from a RealSense (the D405 of bom/excluded.csv). Untested without the camera."""
+
+    blocking = True
 
     def __init__(self, width: int = 640, height: int = 480, fps: int = CAMERA_HZ) -> None:
         import pyrealsense2 as rs
@@ -86,11 +97,24 @@ class RealSenseCamera:
         config.enable_stream(rs.stream.color, width, height, rs.format.rgb8, fps)
         self._pipe.start(config)
 
-    def read(self) -> np.ndarray:
+    def read(self) -> np.ndarray | None:
         # get_data() is a view into a frame librealsense frees once the frameset goes: hold both while copying it out
         frames = self._pipe.wait_for_frames()
         colour = frames.get_color_frame()
+        if not colour:
+            return None
         return np.array(colour.get_data(), copy=True)
+
+    def close(self) -> None:
+        pipe, self._pipe = self._pipe, None
+        if pipe is not None:
+            pipe.stop()
+
+    def __enter__(self) -> RealSenseCamera:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
 
 
 class ViveTracker:
@@ -100,14 +124,34 @@ class ViveTracker:
         import openvr
 
         self._vr, self._openvr = openvr.init(openvr.VRApplication_Other), openvr
-        self._index = next(i for i in range(openvr.k_unMaxTrackedDeviceCount)
-                           if self._vr.getTrackedDeviceClass(i) == openvr.TrackedDeviceClass_GenericTracker)  # fmt: skip
+        index = next((i for i in range(openvr.k_unMaxTrackedDeviceCount)
+                      if self._vr.getTrackedDeviceClass(i) == openvr.TrackedDeviceClass_GenericTracker), None)  # fmt: skip
+        if index is None:
+            self.close()
+            raise RuntimeError("no SteamVR generic tracker found")
+        self._index = index
 
-    def read(self) -> tuple[float, ...]:
+    def read(self) -> tuple[float, ...] | None:
         poses = self._vr.getDeviceToAbsoluteTrackingPose(self._openvr.TrackingUniverseStanding, 0.0,
                                                          self._openvr.k_unMaxTrackedDeviceCount)  # fmt: skip
-        m = np.array(poses[self._index].mDeviceToAbsoluteTracking.m)  # 3 x 4
+        pose = poses[self._index]
+        if not (pose.bDeviceIsConnected and pose.bPoseIsValid):
+            return None
+        m = np.array(pose.mDeviceToAbsoluteTracking.m)  # 3 x 4
+        if not np.all(np.isfinite(m)):
+            return None
         return (*(float(v) for v in m[:, 3]), *quaternion(m[:, :3]))
+
+    def close(self) -> None:
+        if self._vr is not None:
+            self._vr = None
+            self._openvr.shutdown()
+
+    def __enter__(self) -> ViveTracker:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
 
 
 class Recorder:
@@ -128,27 +172,76 @@ class Recorder:
         self.joint.append((s.host_ns, s.glove_ms, s.angles, tuple(hand[n] for n in K.HAND_NAMES), s.currents))
 
     def record(self, seconds: float) -> None:
-        """Run the loop for `seconds` of the clock. Each stream is taken when its next time comes up."""
+        """Run the loop for `seconds` of the clock. Each stream is taken when its next time comes up.
+        Refuses to record when the servo bus is down, skips invalid tracker poses, and decouples blocking
+        real-time camera reads onto a background thread so 100 Hz joint logging never stalls (GLOVE1-FWA-9)."""
+        if self.glove.query().get("bus") != "ok":
+            raise GloveError("servo bus is down (hub switched off?): refusing to record empty joint samples")
         start = self.clock()
+        end_ns = start + seconds * 1e9
+        async_cam = self.camera is not None and getattr(self.camera, "blocking", True) and self.clock is time.monotonic_ns
         # only the streams that are there: an absent one left due at start, and the loop slept for zero, spinning
         period = {"joint": 1e9 / JOINT_HZ}
-        if self.camera is not None:
+        if self.camera is not None and not async_cam:
             period["camera"] = 1e9 / CAMERA_HZ
         if self.tracker is not None:
             period["tracker"] = 1e9 / TRACKER_HZ
         due = dict.fromkeys(period, start)
-        while (now := self.clock()) - start < seconds * 1e9:
-            for stream in due:
-                if now < due[stream]:
-                    continue
-                if stream == "joint":
-                    self.sample_joints()
-                elif stream == "camera":
-                    self.frames.append((self.clock(), self.camera.read()))
-                else:
-                    self.poses.append((self.clock(), self.tracker.read()))
-                due[stream] = max(due[stream] + period[stream], now)  # a slow read is no burst of catch-up samples
-            self.sleep(max(0.0, (min(due.values()) - self.clock()) / 1e9))
+
+        cam_stop = threading.Event()
+        cam_frames: list[tuple[int, np.ndarray]] = []
+        cam_err: list[BaseException] = []
+        cam_thread: threading.Thread | None = None
+        if async_cam:
+            cam_period_s = 1.0 / CAMERA_HZ
+
+            def _cam_worker() -> None:
+                try:
+                    while not cam_stop.is_set() and self.clock() < end_ns:
+                        t_frame = time.monotonic()
+                        frame = self.camera.read()
+                        ts = self.clock()
+                        if frame is not None and ts <= end_ns:
+                            cam_frames.append((ts, frame))
+                        wait_s = cam_period_s - (time.monotonic() - t_frame)
+                        if wait_s > 0.0:
+                            cam_stop.wait(wait_s)
+                except BaseException as exc:
+                    cam_err.append(exc)
+
+            cam_thread = threading.Thread(target=_cam_worker, daemon=True)
+            cam_thread.start()
+
+        joint_samples = 0
+        try:
+            while (now := self.clock()) < end_ns:
+                if cam_err:
+                    raise cam_err[0]
+                for stream in due:
+                    if now < due[stream]:
+                        continue
+                    if stream == "joint":
+                        self.sample_joints()
+                        joint_samples += 1
+                        if joint_samples % JOINT_HZ == 0 and self.glove.query().get("bus") != "ok":
+                            raise GloveError("servo bus went down during recording")
+                    elif stream == "camera":
+                        frame = self.camera.read()
+                        if frame is not None:
+                            self.frames.append((self.clock(), frame))
+                    else:
+                        pose = self.tracker.read()
+                        if pose is not None:
+                            self.poses.append((self.clock(), pose))
+                    due[stream] = max(due[stream] + period[stream], now)  # a slow read is no burst of catch-up samples
+                self.sleep(max(0.0, (min(due.values()) - self.clock()) / 1e9))
+        finally:
+            if cam_thread is not None:
+                cam_stop.set()
+                cam_thread.join(timeout=2.0)
+                self.frames.extend(cam_frames)
+        if cam_err:
+            raise cam_err[0]
 
     def save(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
