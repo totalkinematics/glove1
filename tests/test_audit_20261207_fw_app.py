@@ -110,10 +110,12 @@ def test_fwa6_torque_and_position_reject_non_finite_and_wrong_length():
 def test_fwa6_state_and_query_reject_nan_and_malformed_replies():
     """Malformed/nan replies in _state(), query(), and check() must raise GloveError, not raw ValueError/KeyError."""
     bad_states = [
-        "S 100 1 " + " ".join(["nan"] + ["0.00"] * (N - 1)) + " " + " ".join(["0"] * N),
-        "S 100 1 " + " ".join(["inf"] + ["0.00"] * (N - 1)) + " " + " ".join(["0"] * N),
-        "S 100 2 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
-        "S not_an_int 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
+        "S 100 1 1 " + " ".join(["nan"] + ["0.00"] * (N - 1)) + " " + " ".join(["0"] * N),
+        "S 100 1 1 " + " ".join(["inf"] + ["0.00"] * (N - 1)) + " " + " ".join(["0"] * N),
+        "S 100 2 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
+        "S 100 1 2 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
+        "S 100 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),  # missing fresh token
+        "S not_an_int 1 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
     ]
     for reply in bad_states:
         with pytest.raises(GloveError):
@@ -150,7 +152,7 @@ def test_fwa3_serial_link_uses_extended_timeout_for_enable_and_restores_default(
 
         def readline(self):
             seen_timeouts.append(self.timeout)
-            return ("S 10 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N) + "\n").encode()
+            return ("S 10 1 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N) + "\n").encode()
 
         def close(self):
             pass
@@ -1547,7 +1549,7 @@ def test_carbon_r5_1_serial_link_skips_replytx_blank_crlf_and_handles_timeout_an
     with pytest.raises(LinkError, match="dirty-TX flush"):
         link.request("X")
     # Second recovery flush drains a stale prior reply before the poison ERR, and skips a late second poison ERR before OK X!
-    link._port.replies = [b"S 100 1 " + b"0.00 " * 13 + b"0 " * 12 + b"0\r\n", b"ERR bad byte in line\r\n", b"ERR bad byte in line\r\n", b"OK X\r\n"]
+    link._port.replies = [b"S 100 1 1 " + b"0.00 " * 13 + b"0 " * 12 + b"0\r\n", b"ERR bad byte in line\r\n", b"ERR bad byte in line\r\n", b"OK X\r\n"]
     assert link.request("X") == "OK X"
 
     # 4. Unplugged port failing self._port.timeout restore in finally: must NOT mask KeyboardInterrupt!
@@ -2263,6 +2265,48 @@ def test_opus_r7_1_openrb_warning_gate_is_hermetic_against_build_cache(tmp_path)
     combined3 = r3.stdout + r3.stderr
     assert r3.returncode == 0, combined3[-2000:]
     assert "unused_probe_variable" in combined3 and "warning:" in combined3.lower(), f"run 3 missed warning:\n{combined3[-2000:]}"
+
+
+# --- Council R7 fixes: OPUS-R7-2 (S-line fresh flag & immediate Recorder abort on sub-second bus outages) ---
+def test_opus_r7_2_recorder_aborts_immediately_on_subsecond_servo_bus_outage():
+    """A 0.5 s servo-bus outage strictly between once-a-second boundaries (e.g. 0.3-0.8 s or 1.2-1.95 s)
+    must surface fresh=0 on the S state line and cause Recorder to raise GloveError immediately instead
+    of silently storing frozen joint angles."""
+    from app.recorder import Recorder
+
+    for outage_start, outage_end in ((0.3, 0.8), (1.2, 1.95), (0.45, 0.47)):
+        clock, sim, link, glove = _rig(cli.demo_operator)
+        start_ns = clock()
+
+        def sleep_with_outage(s: float, lo: float = outage_start, hi: float = outage_end) -> None:
+            clock.advance_ms(max(s, 0.001) * 1000)
+            elapsed_s = (clock() - start_ns) / 1e9
+            sim.bus.power = not (lo <= elapsed_s < hi)
+            link.poll()
+
+        rec = Recorder(glove, clock=clock, sleep=sleep_with_outage)
+        with pytest.raises(GloveError, match="bus|stale"):
+            rec.record(2.0)
+        # Must abort at the start of the outage without storing any samples during the outage window.
+        assert all((r[0] - start_ns) / 1e9 < outage_start + 0.015 for r in rec.joint)
+
+    # Direct SimController & GloveClient S-line fresh flag parity across bus-down and recovery.
+    clock2, sim2, link2, glove2 = _rig(cli.demo_operator)
+    s_ok = glove2.heartbeat()
+    assert s_ok.fresh is True
+    sim2.bus.power = False
+    clock2.advance_ms(P.CONTROL_PERIOD_MS)
+    link2.poll()
+    s_stale = glove2.heartbeat()
+    assert s_stale.fresh is False
+    rec_direct = Recorder(glove2, clock=clock2, sleep=lambda s: (clock2.advance_ms(max(s, 0.001) * 1000), link2.poll()))
+    with pytest.raises(GloveError, match="bus|stale"):
+        rec_direct.sample_joints()
+    assert rec_direct.joint == []
+    sim2.bus.power = True
+    clock2.advance_ms(P.CONTROL_PERIOD_MS)
+    link2.poll()
+    assert glove2.heartbeat().fresh is True
 
 
 

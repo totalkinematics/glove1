@@ -61,7 +61,8 @@ def replay_script() -> list[str]:
         lines.append(f"@ {int(rng.choice([10, 10, 20, 50]))}")
         if i % 17 == 0:
             lines += ["Q", "bogus", "T 1 2", "H now", f"@ {int(rng.choice([90, 110, 250]))}", "H", "Q", "E"]
-    lines += ["X", "Z 2048 2048 2148 " + " ".join(["2048"] * 10), "Z 1 2 3", "Z ?", "E", "P " + " ".join(["500"] * N), "@ 400", "Q"]
+    lines += ["X", "~ 0", "@ 30", "H", "Q", "~ 1", "@ 20", "H", "Q",
+              "Z 2048 2048 2148 " + " ".join(["2048"] * 10), "Z 1 2 3", "Z ?", "E", "P " + " ".join(["500"] * N), "@ 400", "Q"]
     return lines
 
 
@@ -87,6 +88,8 @@ def test_simulator_and_firmware_give_the_same_replies(tmp_path, execution):
         elif line.startswith("!"):
             j, counts = (int(v) for v in line[1:].split())
             bus.servo[j].position = counts
+        elif line.startswith("~"):
+            bus.power = int(line[1:]) != 0
         else:
             mine.append(sim.handle(line, now)[1])
     assert len(firmware) == len(mine) > 150
@@ -102,7 +105,7 @@ def test_client_reads_the_glove_and_checks_it_matches_this_checkout():
     rig.sleep(1.0)
     state = rig.glove.heartbeat()
     want = K.servo_angles(P.HANDS["M"], closing_hand(1.0))
-    assert not state.enabled and state.glove_ms == rig.ms()
+    assert not state.enabled and state.fresh and state.glove_ms == rig.ms()
     assert max(abs(state.named()[n] - want[n]) for n in P.JOINT_NAMES) < 1.5  # the sim lags the hand a little
     back = K.hand_angles(P.HANDS["M"], state.named())
     assert back["index_mcp"] == pytest.approx(40.0, abs=2.0) and back["ring_mcp"] == pytest.approx(0.0, abs=0.5)

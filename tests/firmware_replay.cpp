@@ -1,7 +1,7 @@
 // Replays a command script through the controller core and prints every reply, for comparison with the
 // Python simulator (tests/test_app.py). Script lines: "@ <ms>" runs that long, ticking every control
-// period; "! <joint index> <counts>" moves a servo; "# execution" as the first line fits the mode jumper;
-// anything else is a command.
+// period; "! <joint index> <counts>" moves a servo; "~ <0|1>" toggles bus power; "# execution" as the
+// first line fits the mode jumper; anything else is a command.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +33,8 @@ int main() {
     } else if (line[0] == '!') {
       int j = 0, counts = 0;
       if (sscanf(line + 1, "%d %d", &j, &counts) == 2 && j >= 0 && j < NUM_JOINTS) bus.servo[j].position = counts;
+    } else if (line[0] == '~') {
+      bus.power = atoi(line + 1) != 0;
     } else {
       c->handle(line, now, reply, sizeof reply);
       printf("%s\n", reply);

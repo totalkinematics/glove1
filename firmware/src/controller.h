@@ -20,7 +20,7 @@
 //                     state read took
 //   L                 joint limits
 //   Z                 take the present pose as home (disabled only); Z <13 x counts> sets it; Z ? lists it
-// T, P, H and E answer with the state line:  S <ms> <enabled> <13 x deg> <13 x mA measured>
+// T, P, H and E answer with the state line:  S <ms> <enabled> <fresh> <13 x deg> <13 x mA measured>
 // Anything else answers "OK ..." or "ERR ...". Only an accepted command counts against the link timeout.
 #pragma once
 

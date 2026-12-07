@@ -190,6 +190,8 @@ class Recorder:
 
     def sample_joints(self) -> None:
         s = self.glove.heartbeat()  # also keeps the link alive: recording never drives the joints
+        if not s.fresh:
+            raise GloveError("servo bus went down during recording (stale joint sample)")
         hand = K.hand_angles(P.HANDS[self.size], s.named())
         self.joint.append((s.host_ns, s.glove_ms, s.angles, tuple(hand[n] for n in K.HAND_NAMES), s.currents))
 
@@ -240,7 +242,6 @@ class Recorder:
             self._cam_thread = cam_thread
             cam_thread.start()
 
-        joint_samples = 0
         cam_hung = False
         try:
             while (now := self.clock()) < end_ns:
@@ -253,9 +254,6 @@ class Recorder:
                         continue
                     if stream == "joint":
                         self.sample_joints()
-                        joint_samples += 1
-                        if joint_samples % JOINT_HZ == 0 and self.glove.query().get("bus") != "ok":
-                            raise GloveError("servo bus went down during recording")
                     elif stream == "camera":
                         frame = self.camera.read()
                         if frame is not None:
@@ -266,8 +264,8 @@ class Recorder:
                             self.poses.append((self.clock(), pose))
                     due[stream] = max(due[stream] + period[stream], now)  # a slow read is no burst of catch-up samples
                 self.sleep(max(0.0, (min(due.values()) - self.clock()) / 1e9))
-            # Check bus status on < 1.0 s episodes and any final < 1.0 s tail not yet checked at a JOINT_HZ boundary.
-            if (joint_samples == 0 or joint_samples % JOINT_HZ != 0) and self.glove.query().get("bus") != "ok":
+            # Final tail check catches a bus drop during the last sleep after the final joint sample.
+            if self.glove.query().get("bus") != "ok":
                 raise GloveError("servo bus went down during recording")
         finally:
             if cam_thread is not None:

@@ -331,7 +331,7 @@ class SimController:
     def _state_line(self, now_ms: int) -> str:
         angles = " ".join(fixed2(a) for a in self.angle)
         currents = " ".join(str(j.sign * m) for j, m in zip(P.JOINTS, self.measured_ma))
-        return f"S {now_ms & 0xFFFFFFFF} {1 if self.enabled else 0} {angles} {currents}"
+        return f"S {now_ms & 0xFFFFFFFF} {1 if self.enabled else 0} {1 if self.fresh else 0} {angles} {currents}"
 
     def handle(self, line: str, now_ms: int) -> tuple[bool, str]:
         now_ms &= 0xFFFFFFFF

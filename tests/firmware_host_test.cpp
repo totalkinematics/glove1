@@ -381,7 +381,7 @@ static void test_enable_reads_the_pose_before_torque_comes_on() {  // Neon revie
   CHECK(r.cmd("E") && r.c.enabled());
   const double deg = 100 * 360.0 / COUNTS_PER_REV;  // 8.79
   for (int j = 0; j < NUM_JOINTS; j++) CHECK(fabs(r.c.angle(j) - JOINTS[j].sign * deg) < 1e-9);
-  CHECK(!strncmp(reply, "S ", 2) && strstr(reply, " 1 8.79 "));
+  CHECK(!strncmp(reply, "S ", 2) && strstr(reply, " 1 1 8.79 "));
   CHECK(r.cmd("X"));
   r.bus.fail_reads = 1;  // the read fails: no torque, and the host is told
   CHECK(!r.cmd("E") && strstr(reply, "ERR bus") && !r.c.enabled() && r.torque_on() == 0);
@@ -1079,11 +1079,11 @@ static void test_z_updates_angles_immediately_without_tick() {  // Audit 2026-12
   CHECK(fabs(r.c.angle(0) - 100.0 * 360.0 / COUNTS_PER_REV) < 1e-6);
   // Bare Z must update angle_[j] immediately (zero ticks elapsed before H).
   CHECK(r.cmd("Z") && r.c.angle(0) == 0.0);
-  CHECK(r.cmd("H") && strstr(reply, " 0 0.00 "));
+  CHECK(r.cmd("H") && strstr(reply, " 0 1 0.00 "));
   // Z <counts> shifting zero back to 2048 must also refresh angle_[j] immediately without a tick.
   CHECK(r.cmd("Z 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
   CHECK(fabs(r.c.angle(0) - 100.0 * 360.0 / COUNTS_PER_REV) < 1e-6);
-  CHECK(r.cmd("H") && strstr(reply, " 0 8.79 "));
+  CHECK(r.cmd("H") && strstr(reply, " 0 1 8.79 "));
   // Bare Z when hub is off (bus down) must fail and preserve zero_[].
   r.bus.power = false;
   CHECK(!r.cmd("Z") && !strncmp(reply, "ERR", 3));
@@ -1665,6 +1665,39 @@ static void test_overrun_ticks_yield_usb_window_and_preserve_stall_timeout() {  
   }
 }
 
+static void test_state_line_surfaces_fresh_flag_on_bus_outage_and_recovery() {  // Council R7, OPUS-R7-2
+  Rig r;
+  CHECK(r.c.begin(r.now));
+  // 1. Disabled, healthy bus: S <ms> 0 1 ...
+  CHECK(r.cmd("H") && !strncmp(reply, "S 1000 0 1 ", 11));
+
+  // 2. Disabled, 500 ms servo-bus outage: every tick during outage reports fresh=0 on S line!
+  r.bus.power = false;
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("H") && !strncmp(reply, "S 1010 0 0 ", 11));
+  r.run(490);
+  CHECK(r.cmd("H") && !strncmp(reply, "S 1500 0 0 ", 11));
+
+  // 3. Bus recovers: next tick refreshes fresh=1 on S line.
+  r.bus.power = true;
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("H") && !strncmp(reply, "S 1510 0 1 ", 11));
+
+  // 4. Enabled, 1 missed read: S reports enabled=1 fresh=0; recovery tick restores enabled=1 fresh=1.
+  CHECK(r.cmd("E") && !strncmp(reply, "S 1510 1 1 ", 11));
+  r.bus.fail_reads = 1;
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("H") && !strncmp(reply, "S 1520 1 0 ", 11));
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("H") && !strncmp(reply, "S 1530 1 1 ", 11));
+
+  // 5. Unconfirmed release clears fresh=0 immediately on S line.
+  r.bus.deaf = 0;
+  r.bus.deaf_writes = 2;
+  CHECK(r.cmd("X"));
+  CHECK(r.cmd("H") && !strncmp(reply, "S 1530 0 0 ", 11));
+}
+
 static void test_late_command_past_link_timeout_cannot_suppress_release() {  // Council R6, NEON-R6-2
   char line[256];
 
@@ -1787,6 +1820,7 @@ int main() {
   test_failed_read_and_unconfirmed_release_clear_fresh_immediately();
   test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing();
   test_overrun_ticks_yield_usb_window_and_preserve_stall_timeout();
+  test_state_line_surfaces_fresh_flag_on_bus_outage_and_recovery();
   test_late_command_past_link_timeout_cannot_suppress_release();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();

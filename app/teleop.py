@@ -249,6 +249,8 @@ class Bridge:
         self.cap_ma = float(status["cap_ma"])
         # Read operator pose while both hands are still unpowered (GLOVE1-FWA-7, CROSS-03).
         state = self.glove.heartbeat()
+        if not state.fresh:
+            raise GloveError("the glove's servo bus is down (hub switched off?): cannot read starting pose")
         operator = K.hand_angles(self.hand, state.named())
         if not self.allow_curled:
             curled = [n for n in K.HAND_NAMES if abs(operator[n] - K.HAND_HOME[n]) > self.start_tol_deg]

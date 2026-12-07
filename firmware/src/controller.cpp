@@ -252,6 +252,7 @@ void Controller::state_line(uint32_t now_ms, char *reply, size_t cap) const {
   put(p, end, "S ");
   put_uint(p, end, (unsigned long)now_ms);
   put(p, end, enabled_ ? " 1" : " 0");
+  put(p, end, fresh_ ? " 1" : " 0");
   for (int j = 0; j < NUM_JOINTS; j++) {
     put(p, end, " ");
     put_fixed2(p, end, angle_[j]);

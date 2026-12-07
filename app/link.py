@@ -217,6 +217,7 @@ class State:
     enabled: bool
     angles: tuple[float, ...]  # servo angles, degrees from home, joint order
     currents: tuple[float, ...]  # measured, mA, joint sign
+    fresh: bool = True  # the controller's last tick or E read every servo
 
     def named(self) -> dict[str, float]:
         return dict(zip(P.JOINT_NAMES, self.angles))
@@ -242,16 +243,16 @@ class GloveClient:
         reply = self._request(line, timeout_s=timeout_s)
         t1 = self.clock()
         tokens = reply.split()
-        if len(tokens) != 3 + 2 * N or tokens[0] != "S" or tokens[2] not in ("0", "1"):
+        if len(tokens) != 4 + 2 * N or tokens[0] != "S" or tokens[2] not in ("0", "1") or tokens[3] not in ("0", "1"):
             raise GloveError(f"{line[:1]}: {reply}")
         try:
             glove_ms = int(tokens[1])
-            values = [float(t) for t in tokens[3:]]
+            values = [float(t) for t in tokens[4:]]
         except ValueError:
             raise GloveError(f"{line[:1]}: {reply}") from None
         if not all(math.isfinite(v) for v in values):
             raise GloveError(f"{line[:1]}: non-finite state value in {reply}")
-        return State((t0 + t1) // 2, glove_ms, tokens[2] == "1", tuple(values[:N]), tuple(values[N:]))
+        return State((t0 + t1) // 2, glove_ms, tokens[2] == "1", tuple(values[:N]), tuple(values[N:]), fresh=tokens[3] == "1")
 
     def version(self) -> str:
         return self._ok("V")
@@ -355,7 +356,10 @@ class GloveClient:
         if self.query().get("bus") != "ok":
             raise GloveError("servo bus is down (hub switched off?): cannot read present servo counts")
         zero = self._parse_counts(self._ok("Z ?"))
-        angles = self.heartbeat().angles
+        state = self.heartbeat()
+        if not state.fresh:
+            raise GloveError("servo bus is down (hub switched off?): cannot read present servo counts")
+        angles = state.angles
         return [z + round(j.sign * a * P.SERVO_COUNTS_PER_REV / 360.0) for z, j, a in zip(zero, P.JOINTS, angles)]
 
     def set_home(self, counts=None) -> list[int]:
