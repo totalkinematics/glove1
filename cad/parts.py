@@ -329,7 +329,7 @@ def thumb_ip(size: str) -> dict[str, float]:
     thumb's +X side (the side that faces the fingers in opposition); the linkage is on the back."""
     hand = P.HANDS[size]
     r, lp = hand.radii["thumb"][1], hand.lengths["thumb"][1]
-    y = r + P.SADDLE_PAD + P.CAP_WALL + P.THUMB_BED_GAP + S.w / 2
+    y = r + P.SADDLE_PAD + P.CAP_WALL + P.THUMB_CROWN_GAP + P.THUMB_BED_GAP + S.w / 2
     z = P.THUMB_IP_SERVO_Z
     line = math.degrees(math.atan2(0.0 - y, lp - z))  # heading of servo axis -> IP axis
     face = r - S.d - S.horn_t
@@ -348,22 +348,28 @@ def thumb_saddle(size: str) -> cq.Workplane:
     ball_x = K.thumb_ball_x(P.HANDS[size])  # the ball link stands off the back of the thumb; the fin is beside it
     fin_x = ball_x + P.BALL_LINK_D / 2 + 0.5
     edge = top * math.cos(math.asin(r / top))  # y of the cap's side edges
-    out = out.union(box(fin_x, -r + 1.0, edge - 3.0, edge, z0, z1))  # web from the cap's back edge to the fin
-    out = out.union(bar((edge - 1.5, (z0 + z1) / 2), (by, bz), 6.0, fin_x, r0=3.0, r1=3.5))
-    out = out.cut(cyl_x(P.M2_TAP / 2, fin_x - 1, fin_x + T + 1, by, bz))
     body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)  # long end towards the thumb tip
     bed_y = g["y"] - S.w / 2
+    bed_bot = bed_y - P.THUMB_BED_GAP  # top + THUMB_CROWN_GAP: 2.0 mm dorsal crown strap tunnel & >= 2.5 mm over tip tab
     bx0, bx1 = r - S.d, r
-    bed = box(bx0 - 1.0, bx1, bed_y - P.THUMB_BED_GAP, bed_y, z0, body[1] + 4.5)
-    # Post stays inside X=[-4.0, +4.0], strictly clear of both cap strap slots and both longitudinal tie channels.
-    post = box(-4.0, 4.0, top - 2.0, bed_y - P.THUMB_BED_GAP + 0.1, z0, z1)
-    out = out.union(bed).union(post)
+    # Anchor both the ball-fin web/posts and the IP-bed bridge posts strictly on the cap's solid 2 mm end rings
+    # (z=[z0, z0+2] and [z1-2, z1]), keeping the full 10 mm dorsal crown strap corridor [z0+2, z1-2] 100% open and
+    # keeping >= MIN_WALL horizontal steps to both underside tie channels (X=[-3.5, +3.5] central posts).
+    for za, zb in ((z0, z0 + 2.0), (z1 - 2.0, z1)):
+        out = out.union(box(fin_x, -r + 1.0, edge - 3.0, edge, za, zb))
+        out = out.union(box(fin_x, fin_x + T, edge - 3.0, bed_bot + 0.1, za, zb))
+        out = out.union(box(-3.5, 3.5, top - 2.0, bed_bot + 0.1, za, zb))
+    out = out.union(bar((edge + 2.5, z0 + 1.0), (by, bz), 5.0, fin_x, r0=2.0, r1=3.5))
+    out = out.union(bar((edge + 2.5, z1 - 1.0), (by, bz), 5.0, fin_x, r0=2.0, r1=3.5))
+    out = out.cut(cyl_x(P.M2_TAP / 2, fin_x - 1, fin_x + T + 1, by, bz))
+    bed = box(min(bx0 - 1.0, fin_x), bx1, bed_bot, bed_y, z0, body[1] + 4.5)
+    out = out.union(bed)
     # Longitudinal YZ-plane cable-tie slots strictly outside servo_thumb_ip Z=[10.5, 44.5], inboard of the -X horn
-    # and flush inside +X=r, with 1.3 mm underside channels so ties sit flush inside bed (clear of thumb_ip_link at ip=0).
-    for x_lo, x_hi in ((bx0 + 3.5, bx0 + 8.5), (bx1 - 5.2, bx1 - 1.2)):
-        out = out.cut(box(x_lo, x_hi, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, body[0] - 2.9, body[0] - 0.3))
-        out = out.cut(box(x_lo, x_hi, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, body[1] + 0.3, body[1] + 2.9))
-        out = out.cut(box(x_lo, x_hi, bed_y - P.THUMB_BED_GAP - 0.1, bed_y - P.THUMB_BED_GAP + 1.3, body[0] - 0.4, body[1] + 0.4))
+    # and flush inside +X=r, with 1.3 mm underside channels (leaving >= MIN_WALL to central/fin posts and roof).
+    for x_lo, x_hi in ((bx0 + 4.0, bx0 + 8.5), (bx1 - 5.2, bx1 - 1.2)):
+        out = out.cut(box(x_lo, x_hi, bed_bot - 1, bed_y + 1, body[0] - 2.9, body[0] - 0.3))
+        out = out.cut(box(x_lo, x_hi, bed_bot - 1, bed_y + 1, body[1] + 0.3, body[1] + 2.9))
+        out = out.cut(box(x_lo, x_hi, bed_bot - 0.1, bed_bot + 1.3, body[0] - 0.4, body[1] + 0.4))
     return out.cut(cyl_z(r + P.SADDLE_PAD, -20.0, body[1] + 10.0))
 
 

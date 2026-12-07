@@ -116,6 +116,12 @@ def test_all_saddle_and_tip_strap_slots_are_100pct_open_across_z_slices(size):
                     continue
                 break
         assert blocked_t == 0, f"thumb_saddle_{size} {lbl} strap slot has {blocked_t}/41 blocked Z-slices"
+    # OPUS-3: thumb_saddle must leave the exact same 3D dorsal crown strap corridor 100% open as finger saddles
+    crown_strap_t = parts.cyl_z(r_out_t + 1.5, z0_t + 2.05, z1_t - 2.05).cut(
+        parts.cyl_z(r_out_t + 0.05, z0_t + 2.0, z1_t - 2.0)
+    )
+    vol_crown_t = ts.intersect(crown_strap_t).val().Volume()
+    assert vol_crown_t < 1e-6, f"thumb_saddle_{size} blocks dorsal crown strap corridor ({vol_crown_t:.3f} mm^3)"
 
     # 3. Thumb IP tip link strap slot
     rd = hand.radii["thumb"][2]
@@ -128,15 +134,19 @@ def test_all_saddle_and_tip_strap_slots_are_100pct_open_across_z_slices(size):
 
 @pytest.mark.parametrize("size", P.SIZES)
 def test_scene_bore_and_own_digit_adjacent_phalanx_clear(size):
-    """GLOVE1-CAD-2: Scene catches bore intrusions and strapped parts clear adjacent phalanges of their own digit."""
+    """GLOVE1-CAD-2 / NEON-R2-2: Scene catches bore intrusions and strapped parts clear adjacent phalanges and
+    thumb_ip_link across the full firmware limit box down to thumb_ip = -3.0 deg (lo = -13 deg)."""
     scene = check.Scene(size)
     assert scene.bore_intrusions() == []
     for f in P.FINGERS:
         for pip in (0.0, 25.0, 50.0, 75.0, 100.0):
             assert scene.self_digit_clashes({f"{f}_pip": pip}) == [], (size, f, pip)
+    j_ip = next(j for j in P.JOINTS if j.name == "thumb_ip")
+    ip_min = K.HAND_HOME["thumb_ip"] + j_ip.lo
     for mcp in (0.0, 30.0, 60.0):
-        for ip in (0.0, 40.0, 80.0):
+        for ip in (ip_min, 0.0, 40.0, 80.0):
             assert scene.self_digit_clashes({"thumb_mcp": mcp, "thumb_ip": ip}) == [], (size, mcp, ip)
+            assert scene.clashes({"thumb_mcp": mcp, "thumb_ip": ip}) == [], (size, mcp, ip)
 
 
 def test_bore_intrusions_catches_distal_proximal_and_chordal_intrusions():
@@ -390,16 +400,19 @@ def test_thumb_carriage_riser_stop_lip_and_3d_cable_ties_clear_horn_and_link1():
 
 @pytest.mark.parametrize("size", P.SIZES)
 def test_thumb_saddle_and_ip_link_slots_walls_and_3d_ties_clear_all_parts(size):
-    """GLOVE1-CAD-8 / NEON-2 / CARBON-1 / WN-2,4 / NEON-5: thumb_saddle tie slots lie strictly outside servo_thumb_ip's
-    flat footprint with >= MIN_WALL walls and 0.0 mm^3 intersection with part, servo, horn, crank_ip, swept thumb_ip_link, or bore."""
+    """GLOVE1-CAD-8 / NEON-R2-2 / OPUS-3: thumb_saddle keeps >= MIN_WALL everywhere (including underside post-to-channel
+    steps), opens a 2 mm dorsal crown strap tunnel, routes ties strictly outside servo_thumb_ip's footprint with a clear
+    +Y top locking head, and clears thumb_ip_link AND its 1.5 mm strap across the full firmware limit box down to ip=-3 deg."""
     S = P.XL330
     hand = P.HANDS[size]
     r = hand.radii["thumb"][1]
     lp = hand.lengths["thumb"][1]
     g = parts.thumb_ip(size)
     bed_y = g["y"] - S.w / 2
+    bed_bot = bed_y - P.THUMB_BED_GAP
     bx0, bx1 = r - S.d, r
     body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)
+    z0_t, z1_t = P.THUMB_SADDLE_START, P.THUMB_SADDLE_START + P.THUMB_SADDLE_LEN
     ts = parts.thumb_saddle(size)
     tip = parts.thumb_ip_link(size)
     crank = parts.crank(P.THUMB_IP_CRANK, tip_d=P.PIN_BORE)
@@ -408,45 +421,70 @@ def test_thumb_saddle_and_ip_link_slots_walls_and_3d_ties_clear_all_parts(size):
     horn_ip = parts.cyl_x(S.horn_d / 2, g["face"], bx0, g["y"], g["z"])
     bore = parts.cyl_z(r + P.SADDLE_PAD, -20.0, 60.0)
 
-    for x_lo, x_hi in ((bx0 + 3.5, bx0 + 8.5), (bx1 - 5.2, bx1 - 1.2)):
+    # Firmware lower limit on thumb_ip (lo = -13.0 -> hand ip = 10.0 - 13.0 = -3.0 deg)
+    j_ip = next(j for j in P.JOINTS if j.name == "thumb_ip")
+    ip_min = K.HAND_HOME["thumb_ip"] + j_ip.lo
+    assert ip_min == pytest.approx(-3.0, abs=1e-6)
+    rd = hand.radii["thumb"][2]
+    tz0, tz1 = P.THUMB_TIP_TAB_Z
+    top = rd + P.SADDLE_PAD
+    tip_strap = parts.box(g["crank_x"], rd, top + 2.5, top + 4.0, tz0 + 1.0, tz1 - 1.0)
+
+    # NEON-R2-2: thumb_saddle itself must clear thumb_ip_link AND its 1.5 mm Velcro strap across [ip_min, 80 deg]
+    for ip in (ip_min, -2.0, 0.0, 2.0, 40.0, 80.0):
+        moved_tip = tip.rotate((0, 0, 0), (1, 0, 0), ip).translate((0, 0, lp))
+        moved_strap = tip_strap.rotate((0, 0, 0), (1, 0, 0), ip).translate((0, 0, lp))
+        vol_tip = ts.intersect(moved_tip).val().Volume()
+        vol_strap = ts.intersect(moved_strap).val().Volume()
+        assert vol_tip < 1e-6, f"thumb_saddle_{size} clashes with thumb_ip_link at ip={ip} deg ({vol_tip:.3f} mm^3)"
+        assert vol_strap < 1e-6, f"thumb_saddle_{size} crushes thumb_ip_link 1.5 mm strap at ip={ip} deg ({vol_strap:.3f} mm^3)"
+
+    # NEON-R2-2: underside step between cap/fin posts and both recessed tie channels >= MIN_WALL (no 0.80 mm thin step)
+    step_pos = parts.box(bx1 - 5.2 - P.MIN_WALL, bx1 - 5.2, bed_bot - 1.0, bed_bot - 0.1, z0_t + 0.1, z1_t - 0.1)
+    assert ts.intersect(step_pos).val().Volume() < 1e-6, (size, "+X underside step < MIN_WALL")
+    step_neg = parts.box(bx0 + 4.0 - P.MIN_WALL, bx0 + 4.0, bed_bot - 1.0, bed_bot - 0.1, z0_t + 0.1, z1_t - 0.1)
+    assert ts.intersect(step_neg).val().Volume() < 1e-6, (size, "-X underside step < MIN_WALL")
+
+    for x_lo, x_hi in ((bx0 + 4.0, bx0 + 8.5), (bx1 - 5.2, bx1 - 1.2)):
         xc = (x_lo + x_hi) / 2
         # Outer -Z and +Z walls >= MIN_WALL beyond slots (outside servo footprint Z=[body[0], body[1]])
-        w_neg = parts.box(x_lo + 0.2, x_hi - 0.2, bed_y - P.THUMB_BED_GAP + 0.1, bed_y - 0.1, body[0] - 2.9 - P.MIN_WALL, body[0] - 2.9)
-        w_pos = parts.box(x_lo + 0.2, x_hi - 0.2, bed_y - P.THUMB_BED_GAP + 0.1, bed_y - 0.1, body[1] + 2.9, body[1] + 2.9 + P.MIN_WALL)
+        w_neg = parts.box(x_lo + 0.2, x_hi - 0.2, bed_bot + 0.1, bed_y - 0.1, body[0] - 2.9 - P.MIN_WALL, body[0] - 2.9)
+        w_pos = parts.box(x_lo + 0.2, x_hi - 0.2, bed_bot + 0.1, bed_y - 0.1, body[1] + 2.9, body[1] + 2.9 + P.MIN_WALL)
         assert ts.intersect(w_neg).val().Volume() == pytest.approx(w_neg.val().Volume(), rel=1e-2), (size, xc, "-Z")
         assert ts.intersect(w_pos).val().Volume() == pytest.approx(w_pos.val().Volume(), rel=1e-2), (size, xc, "+Z")
         # Bed roof above recessed underside tie channel >= MIN_WALL
         roof = parts.box(x_lo + 0.2, x_hi - 0.2, bed_y - P.MIN_WALL, bed_y, body[0] + 1.0, body[1] - 1.0)
         assert ts.intersect(roof).val().Volume() == pytest.approx(roof.val().Volume(), rel=1e-2), (size, xc, "roof")
 
-        # Full 3D 2.5 x 1.2 mm longitudinal tie band seated cleanly in the recessed underside channel
-        y_bot0, y_bot1 = bed_y - P.THUMB_BED_GAP + 0.05, bed_y - P.THUMB_BED_GAP + 1.25
+        # Full 3D 2.5 x 1.2 mm longitudinal tie band seated cleanly in the recessed underside channel + top locking head
+        y_bot0, y_bot1 = bed_bot + 0.05, bed_bot + 1.25
         y_top0, y_top1 = bed_y + S.w, bed_y + S.w + 1.2
         z_neg0, z_neg1 = body[0] - 1.8, body[0] - 0.6
         z_pos0, z_pos1 = body[1] + 0.6, body[1] + 1.8
+        z_mid = (body[0] + body[1]) / 2
         tie = (
             parts.box(xc - 1.25, xc + 1.25, y_bot0, y_bot1, z_neg0, z_pos1)
             .union(parts.box(xc - 1.25, xc + 1.25, y_top0, y_top1, z_neg0, z_pos1))
             .union(parts.box(xc - 1.25, xc + 1.25, y_bot0, y_top1, z_neg0, z_neg1))
             .union(parts.box(xc - 1.25, xc + 1.25, y_bot0, y_top1, z_pos0, z_pos1))
+            .union(parts.box(xc - 2.5, xc + 2.5, bed_y + S.w, bed_y + S.w + 4.5, z_mid - 3.0, z_mid + 3.0))
         )
         assert tie.intersect(ts).val().Volume() < 1e-6, (size, xc, "thumb_saddle")
         assert tie.intersect(servo_ip).val().Volume() < 1e-6, (size, xc, "servo_thumb_ip")
         assert tie.intersect(horn_ip).val().Volume() < 1e-6, (size, xc, "horn_ip")
         assert tie.intersect(bore).val().Volume() < 1e-6, (size, xc, "bore")
-        for ip in (0.0, 40.0, 80.0):
+        for ip in (ip_min, 0.0, 40.0, 80.0):
             moved_tip = tip.rotate((0, 0, 0), (1, 0, 0), ip).translate((0, 0, lp))
+            moved_strap = tip_strap.rotate((0, 0, 0), (1, 0, 0), ip).translate((0, 0, lp))
             assert tie.intersect(moved_tip).val().Volume() < 1e-6, (size, xc, "tip_link", ip)
+            assert tie.intersect(moved_strap).val().Volume() < 1e-6, (size, xc, "tip_strap", ip)
             moved_crank = crank.rotate((0, 0, 0), (0, 0, 1), 180.0).rotate((0, 0, 0), (1, 0, 0), -(g["crank0"] - ip)).translate((g["face"], g["y"], g["z"]))
             assert tie.intersect(moved_crank).val().Volume() < 1e-6, (size, xc, "crank_ip", ip)
 
     # Outer +X wall of thumb_saddle bed >= MIN_WALL
-    w_bed_x = parts.box(bx1 - P.MIN_WALL, bx1, bed_y - P.THUMB_BED_GAP + 0.1, bed_y - 0.1, body[0] - 2.5, body[1] + 2.5)
+    w_bed_x = parts.box(bx1 - P.MIN_WALL, bx1, bed_bot + 0.1, bed_y - 0.1, body[0] - 2.5, body[1] + 2.5)
     assert ts.intersect(w_bed_x).val().Volume() == pytest.approx(w_bed_x.val().Volume(), rel=1e-2), (size, "bed +X")
 
-    rd = hand.radii["thumb"][2]
-    tz0, tz1 = P.THUMB_TIP_TAB_Z
-    top = rd + P.SADDLE_PAD
     # Outer +X wall of strap tab >= MIN_WALL
     w_x = parts.box(rd - P.MIN_WALL, rd, top + 0.1, top + 2.4, tz0 + 1.5, tz1 - 1.5)
     assert tip.intersect(w_x).val().Volume() == pytest.approx(w_x.val().Volume(), rel=1e-2), (size, "tip +X")

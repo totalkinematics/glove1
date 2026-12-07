@@ -105,7 +105,7 @@ Each thumb part goes on its horn with the arm at the thumb's home pose (`docs/ca
 
 ## 7. Wear
 
-1. Thread a 20 mm strap through each pair of deck slots (wrist, palm) and two through the cuff. Thread 10 mm one-wrap through each cap, the thumb saddle and the tip link.
+1. Thread a 20 mm strap through each pair of deck slots (wrist, palm) and two through the cuff. Thread 10 mm one-wrap through each finger cap's slots and over its dorsal crown, through the thumb saddle's cap slots and across its 2 mm dorsal crown tunnel under the IP servo bed, and through the tip link's slot.
 2. Mount the OpenRB-150 controller on `cuff`'s four M2 bosses with M2x6 screws and the U2D2 Power Hub on `cuff`'s four M3 insert bosses with M3x6 screws. Wire as `docs/wiring.md`.
 3. Put the deck on the back of the hand with the abduction servos over the knuckles. Strap the wrist, then the palm (the strap comes up through the thumb web). Strap the cuff on the forearm.
 4. Strap each cap on the middle phalanx, 5 mm past the PIP crease, fin towards the knuckle. Snap each arm's ball link onto its cap. Do the same for the thumb saddle on the proximal phalanx and the tip link over the thumb tip.

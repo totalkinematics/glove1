@@ -226,6 +226,7 @@ THUMB_SADDLE_START, THUMB_SADDLE_LEN = 6.0, 14.0
 # The IP servo lies on the outer side of the proximal phalanx; a parallelogram (crank, coupler, tip
 # link) on the back of the thumb carries its angle to the IP joint one to one (decisions M8).
 THUMB_BED_GAP = 2.5  # bed plate between the cradle and the IP servo
+THUMB_CROWN_GAP = 2.0  # dorsal strap tunnel above the thumb cap crown (keeps 10 mm strap corridor open & clears thumb_ip_link to ip=-3 deg)
 THUMB_IP_SERVO_Z = 20.0  # IP servo axis along the proximal phalanx, from the MCP
 THUMB_IP_CRANK = 10.0  # crank = tip-link arm
 THUMB_IP_LEAD_DEG = 130.0  # crank leads the servo-to-IP line by this at ip = 0 (50 at full flexion)
