@@ -203,6 +203,9 @@ void Controller::tick(uint32_t now_ms) {
       fault_ = true;
       release("fault");
     }
+  } else if (bus_.hw_alert() && enabled_) {  // Upstream servo set 0x80 before a downstream servo timed out
+    fault_ = true;
+    release("fault");
   } else if (++bus_errors_ >= BUS_ERROR_LIMIT && enabled_) {
     release("bus");
   }
@@ -316,9 +319,16 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       ok = false;
       put(p, end, "ERR fault: a servo did not confirm its setup or reports a hardware error");
     } else if (!read_angles(0.0)) {  // the pose the goals start from, and the one E answers with, is read now
-      release("bus");
-      ok = false;
-      put(p, end, "ERR bus: the servos' angles could not be read");
+      if (bus_.hw_alert()) {
+        fault_ = true;
+        release("fault");
+        ok = false;
+        put(p, end, "ERR fault: a servo reports a hardware error");
+      } else {
+        release("bus");
+        ok = false;
+        put(p, end, "ERR bus: the servos' angles could not be read");
+      }
     } else if (bus_.hw_alert()) {
       fault_ = true;
       release("fault");

@@ -155,7 +155,11 @@ class SimBus:
         if self.fail_reads > 0:
             self.fail_reads -= 1
             return None
+        had_fail_frame = self.fail_frames > 0
         if not self._frame():
+            # Upstream servos 0..dead-1 answered before servo `dead` timed out in the Sync Read frame.
+            if not had_fail_frame and self.power and self.dead > 0:
+                self.hw_alert = any(s.hw_error != 0 for s in self.servo[: self.dead])
             return None
         self.hw_alert = any(s.hw_error != 0 for s in self.servo)
         return [s.position for s in self.servo], [s.goal if s.driving() else 0 for s in self.servo]
@@ -287,6 +291,9 @@ class SimController:
             if self.bus.hw_alert and self.enabled:
                 self.fault = True
                 self.release("fault")
+        elif self.bus.hw_alert and self.enabled:
+            self.fault = True
+            self.release("fault")
         else:
             self.bus_errors += 1
             if self.bus_errors >= BUS_ERROR_LIMIT and self.enabled:
@@ -349,8 +356,13 @@ class SimController:
                 self.release("fault")
                 ok, reply = False, "ERR fault: a servo did not confirm its setup or reports a hardware error"
             elif not self._read_angles(0.0):  # the pose the goals start from, and the one E answers with
-                self.release("bus")
-                ok, reply = False, "ERR bus: the servos' angles could not be read"
+                if self.bus.hw_alert:
+                    self.fault = True
+                    self.release("fault")
+                    ok, reply = False, "ERR fault: a servo reports a hardware error"
+                else:
+                    self.release("bus")
+                    ok, reply = False, "ERR bus: the servos' angles could not be read"
             elif self.bus.hw_alert:
                 self.fault = True
                 self.release("fault")

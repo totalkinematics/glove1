@@ -139,7 +139,16 @@ struct FakeBus : glove1::Bus {
       frames++;
       return false;
     }
-    if (!frame()) return false;
+    const bool had_fail_frame = fail_frames > 0;
+    if (!frame()) {
+      // Upstream servos 0..dead-1 answered before servo `dead` timed out in the Sync Read frame.
+      if (!had_fail_frame && power && dead > 0) {
+        for (int j = 0; j < dead && j < NUM_JOINTS; j++) {
+          if (servo[j].hw_error != 0) hw_alert_ = true;
+        }
+      }
+      return false;
+    }
     for (int j = 0; j < NUM_JOINTS; j++) {
       if (servo[j].hw_error != 0) hw_alert_ = true;
       position[j] = servo[j].position;

@@ -1054,5 +1054,27 @@ def test_carbon4_sim_matches_firmware_across_32bit_millis_rollover(tmp_path):
         assert any(line.startswith("S 4 1 ") for line in py_out)
 
 
+# --- Council R2 fixes: NEON-5 & CARBON-3 (partial Sync Read upstream 0x80 HW alert parity in SimController) ---
+def test_neon5_carbon3_sim_partial_sync_read_upstream_hw_alert_releases_on_tick_1():
+    """Upstream servo hw_error + downstream servo dropout in one Sync Read must release SimController on tick 1 as fault."""
+    from app.sim import SimBus, SimController
+
+    bus = SimBus()
+    ctrl = SimController(bus)
+    assert ctrl.begin(1000)
+    assert ctrl.handle("E", 1000)[0] and ctrl.enabled
+    assert ctrl.handle("T " + " ".join(["100.0"] * N), 1000)[0]
+    ctrl.tick(1010)
+    assert ctrl.enabled and all(s.torque == 1 for s in bus.servo)
+
+    # Upstream servo 11 sets hw_error while downstream servo 12 drops out: tick 1 must immediately release as fault!
+    bus.servo[N - 2].hw_error = 0x01
+    bus.dead = N - 1
+    ctrl.tick(1020)
+    assert not ctrl.enabled and ctrl.fault and ctrl.reason == "fault"
+    assert all(s.torque == 0 and s.goal == 0 for s in bus.servo[:-1])
+
+
+
 
 

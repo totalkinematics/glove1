@@ -606,6 +606,68 @@ static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
   uart.clear_rx();
   uart.arm_reply(p1, n_err);
   CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
+
+  // 7. H0 timeout (0 RX bytes) must still set need_idle_wait_ so a late status packet cannot collide (NEON-5).
+  uart.clear_rx();
+  CHECK(proto.sync_write(glove1::ADDR_GOAL_CURRENT, 2, ids, zeros, 2));  // clears idle_wait_pending()
+  CHECK(!proto.idle_wait_pending());
+  CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 3));  // times out in H0
+  CHECK(proto.idle_wait_pending());
+
+  // 8. Illegal unstuffed FF FF FD <non-0xFD> or trailing FF FF FD must be rejected even with valid CRC (CARBON-3).
+  auto make_raw_status = [](uint8_t id, uint8_t err, const uint8_t *raw_params, size_t raw_len, uint8_t *out) {
+    out[0] = 0xFF;
+    out[1] = 0xFF;
+    out[2] = 0xFD;
+    out[3] = 0x00;
+    out[4] = id;
+    const uint16_t field_len = (uint16_t)(raw_len + 4);  // inst(1) + err(1) + raw_params + crc(2)
+    out[5] = (uint8_t)(field_len & 0xFFu);
+    out[6] = (uint8_t)(field_len >> 8);
+    out[7] = dxl2::INST_STATUS;
+    out[8] = err;
+    for (size_t i = 0; i < raw_len; i++) out[9 + i] = raw_params[i];
+    size_t n = 9 + raw_len;
+    uint16_t crc = 0;
+    for (size_t i = 0; i < n; i++) crc = dxl2::crc16_update(crc, out[i]);
+    out[n++] = (uint8_t)(crc & 0xFFu);
+    out[n++] = (uint8_t)(crc >> 8);
+    return n;
+  };
+  {
+    uint8_t raw_pkt[32];
+    const uint8_t illegal_mid[4] = {0xFF, 0xFF, 0xFD, 0x07};
+    const size_t rn1 = make_raw_status(3, 0x00, illegal_mid, sizeof illegal_mid, raw_pkt);
+    uart.clear_rx();
+    uart.arm_reply(raw_pkt, rn1);
+    CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 5));
+    CHECK(proto.idle_wait_pending());
+
+    const uint8_t illegal_end[3] = {0xFF, 0xFF, 0xFD};
+    const size_t rn2 = make_raw_status(3, 0x00, illegal_end, sizeof illegal_end, raw_pkt);
+    uart.clear_rx();
+    uart.push_rx(raw_pkt, rn2);
+    CHECK(!proto.rx_status(3, dummy, 3, 5000, &err));
+    CHECK(proto.idle_wait_pending());
+
+    // Control: properly stuffed FF FF FD FD (3-byte payload FF FF FD) is accepted.
+    const size_t rn3 = make_status_packet(3, 0x00, illegal_end, sizeof illegal_end, raw_pkt, sizeof raw_pkt);
+    uart.clear_rx();
+    uart.push_rx(raw_pkt, rn3);
+    CHECK(proto.rx_status(3, dummy, 3, 5000, &err));
+    CHECK(dummy[0] == 0xFF && dummy[1] == 0xFF && dummy[2] == 0xFD);
+  }
+
+  // 9. Partial sync_read preserves upstream servo's 0x80 HW alert when downstream servo times out (NEON-5, CARBON-3).
+  {
+    const size_t n_alert = make_status_packet(1, 0x80, blk, 10, p1, sizeof p1);  // servo 1 sets 0x80; servo 2 silent
+    uart.clear_rx();
+    uart.arm_reply(p1, n_alert);
+    alert = false;
+    CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
+    CHECK(alert);
+    CHECK(proto.idle_wait_pending());
+  }
 }
 
 static void test_embedded_nul_bytes_are_rejected() {  // Audit 2026-12-07, GLOVE1-FWA-4
@@ -861,6 +923,23 @@ static void test_reentrant_enable_zeroes_all_currents_before_configure() {  // A
   CHECK(bus.saw_first_cfg && bus.servo12_goal_at_cfg0 == 0);
 }
 
+static void test_partial_sync_read_upstream_hw_alert_releases_on_tick_1() {  // Audit 2026-12-07, NEON-5, CARBON-3
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+  char line[256];
+  r.all("T", 100.0, line);
+  CHECK(r.cmd(line));
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS);
+  // Upstream servo 11 flags hardware error (0x80) while end-of-chain servo 12 browns out in the same Sync Read:
+  // controller must release immediately on tick 1 with reason="fault" (not wait 3 ticks for reason="bus").
+  r.bus.servo[NUM_JOINTS - 2].hw_error = 0x01;
+  r.bus.dead = NUM_JOINTS - 1;
+  r.run(CONTROL_PERIOD_MS);  // ONLY 1 tick!
+  CHECK(!r.c.enabled() && r.c.fault() && !strcmp(r.c.reason(), "fault"));
+  for (int j = 0; j < NUM_JOINTS - 1; j++) CHECK(r.bus.servo[j].torque == 0 && r.bus.servo[j].goal == 0);
+}
+
 int main() {
   test_dxl2_transport_hardening();
   test_embedded_nul_bytes_are_rejected();
@@ -871,6 +950,7 @@ int main() {
   test_range_rule_both_limits_negative_sign_position_mode_and_nan();
   test_partial_enable_write_failures_mode_switch_and_wraparound();
   test_reentrant_enable_zeroes_all_currents_before_configure();
+  test_partial_sync_read_upstream_hw_alert_releases_on_tick_1();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();
   test_mid_run_hardware_error_alert_releases_immediately();
