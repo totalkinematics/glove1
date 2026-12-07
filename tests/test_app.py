@@ -262,7 +262,7 @@ def test_realsense_frame_is_copied_out_of_the_librealsense_buffer(monkeypatch): 
     buffer = np.arange(12, dtype=np.uint8).reshape(2, 2, 3)
     rs = types.SimpleNamespace(stream=types.SimpleNamespace(color=0), format=types.SimpleNamespace(rgb8=0))
     frame = types.SimpleNamespace(get_color_frame=lambda: types.SimpleNamespace(get_data=lambda: buffer))
-    rs.pipeline = lambda: types.SimpleNamespace(start=lambda config: None, wait_for_frames=lambda: frame)
+    rs.pipeline = lambda: types.SimpleNamespace(start=lambda config: None, wait_for_frames=lambda timeout_ms=5000: frame)
     rs.config = lambda: types.SimpleNamespace(enable_stream=lambda *a: None)
     monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
     from app.recorder import RealSenseCamera

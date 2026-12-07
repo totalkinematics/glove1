@@ -25,6 +25,8 @@ from cad import kinematics as K
 from cad import parameters as P
 
 JOINT_HZ, CAMERA_HZ, TRACKER_HZ = 100, 30, 100
+CAMERA_TIMEOUT_MS = 200  # bounded wait_for_frames timeout (6x 30 Hz period, << CAMERA_JOIN_TIMEOUT_S)
+CAMERA_JOIN_TIMEOUT_S = 2.0
 
 
 def quaternion(r) -> tuple[float, float, float, float]:
@@ -90,16 +92,21 @@ class RealSenseCamera:
 
     blocking = True
 
-    def __init__(self, width: int = 640, height: int = 480, fps: int = CAMERA_HZ) -> None:
+    def __init__(self, width: int = 640, height: int = 480, fps: int = CAMERA_HZ,
+                 timeout_ms: int = CAMERA_TIMEOUT_MS) -> None:  # fmt: skip
         import pyrealsense2 as rs
 
+        self._timeout_ms = timeout_ms
         self._pipe, config = rs.pipeline(), rs.config()
         config.enable_stream(rs.stream.color, width, height, rs.format.rgb8, fps)
         self._pipe.start(config)
 
     def read(self) -> np.ndarray | None:
-        # get_data() is a view into a frame librealsense frees once the frameset goes: hold both while copying it out
-        frames = self._pipe.wait_for_frames()
+        pipe = self._pipe
+        if pipe is None:
+            return None
+        # Bounded timeout prevents 5 s librealsense stalls on disconnect; hold frameset while copying buffer out.
+        frames = pipe.wait_for_frames(self._timeout_ms)
         colour = frames.get_color_frame()
         if not colour:
             return None
@@ -161,7 +168,12 @@ class Recorder:
                  clock: Callable[[], int] = time.monotonic_ns, sleep: Callable[[float], None] = time.sleep) -> None:  # fmt: skip
         self.glove, self.camera, self.tracker, self.size = glove, camera, tracker, size
         self.clock, self.sleep = clock, sleep
+        self._cam_thread: threading.Thread | None = None
         self.reset()
+
+    @property
+    def camera_thread_alive(self) -> bool:
+        return self._cam_thread is not None and self._cam_thread.is_alive()
 
     def reset(self) -> None:
         self.joint, self.frames, self.poses = [], [], []
@@ -175,6 +187,8 @@ class Recorder:
         """Run the loop for `seconds` of the clock. Each stream is taken when its next time comes up.
         Refuses to record when the servo bus is down, skips invalid tracker poses, and decouples blocking
         real-time camera reads onto a background thread so 100 Hz joint logging never stalls (GLOVE1-FWA-9)."""
+        if self.camera_thread_alive:
+            raise RuntimeError("previous camera reader thread is still running")
         if self.glove.query().get("bus") != "ok":
             raise GloveError("servo bus is down (hub switched off?): refusing to record empty joint samples")
         start = self.clock()
@@ -189,6 +203,7 @@ class Recorder:
         due = dict.fromkeys(period, start)
 
         cam_stop = threading.Event()
+        cam_lock = threading.Lock()
         cam_frames: list[tuple[int, np.ndarray]] = []
         cam_err: list[BaseException] = []
         cam_thread: threading.Thread | None = None
@@ -202,21 +217,27 @@ class Recorder:
                         frame = self.camera.read()
                         ts = self.clock()
                         if frame is not None and ts <= end_ns:
-                            cam_frames.append((ts, frame))
+                            with cam_lock:
+                                cam_frames.append((ts, frame))
                         wait_s = cam_period_s - (time.monotonic() - t_frame)
                         if wait_s > 0.0:
                             cam_stop.wait(wait_s)
                 except BaseException as exc:
-                    cam_err.append(exc)
+                    with cam_lock:
+                        cam_err.append(exc)
 
             cam_thread = threading.Thread(target=_cam_worker, daemon=True)
+            self._cam_thread = cam_thread
             cam_thread.start()
 
         joint_samples = 0
+        cam_hung = False
         try:
             while (now := self.clock()) < end_ns:
-                if cam_err:
-                    raise cam_err[0]
+                with cam_lock:
+                    err = cam_err[0] if cam_err else None
+                if err is not None:
+                    raise err
                 for stream in due:
                     if now < due[stream]:
                         continue
@@ -235,23 +256,39 @@ class Recorder:
                             self.poses.append((self.clock(), pose))
                     due[stream] = max(due[stream] + period[stream], now)  # a slow read is no burst of catch-up samples
                 self.sleep(max(0.0, (min(due.values()) - self.clock()) / 1e9))
+            # Check bus status on < 1.0 s episodes and any final < 1.0 s tail not yet checked at a JOINT_HZ boundary.
+            if (joint_samples == 0 or joint_samples % JOINT_HZ != 0) and self.glove.query().get("bus") != "ok":
+                raise GloveError("servo bus went down during recording")
         finally:
             if cam_thread is not None:
                 cam_stop.set()
-                cam_thread.join(timeout=2.0)
-                self.frames.extend(cam_frames)
-        if cam_err:
-            raise cam_err[0]
+                cam_thread.join(timeout=CAMERA_JOIN_TIMEOUT_S)
+                if cam_thread.is_alive():
+                    cam_hung = True
+                else:
+                    self._cam_thread = None
+                    with cam_lock:
+                        self.frames.extend(cam_frames)
+        with cam_lock:
+            err = cam_err[0] if cam_err else None
+        if err is not None:
+            raise err
+        if cam_hung:
+            raise RuntimeError("camera reader thread did not stop cleanly")
 
     def save(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
+        servo_deg = np.array([r[2] for r in self.joint], float) if self.joint else np.empty((0, len(P.JOINTS)), float)
+        hand_deg = np.array([r[3] for r in self.joint], float) if self.joint else np.empty((0, len(K.HAND_NAMES)), float)
+        current_ma = np.array([r[4] for r in self.joint], float) if self.joint else np.empty((0, len(P.JOINTS)), float)
+        frames = np.array([f[1] for f in self.frames], np.uint8) if self.frames else np.empty((0, 0, 0, 3), np.uint8)
+        pose = np.array([p[1] for p in self.poses], float) if self.poses else np.empty((0, 7), float)
         np.savez_compressed(
             path,
             t_joint=np.array([r[0] for r in self.joint], np.int64), glove_ms=np.array([r[1] for r in self.joint], np.int64),
-            servo_deg=np.array([r[2] for r in self.joint]), hand_deg=np.array([r[3] for r in self.joint]),
-            current_ma=np.array([r[4] for r in self.joint]),
-            t_camera=np.array([f[0] for f in self.frames], np.int64), frames=np.array([f[1] for f in self.frames], np.uint8),
-            t_tracker=np.array([p[0] for p in self.poses], np.int64), pose=np.array([p[1] for p in self.poses]),
+            servo_deg=servo_deg, hand_deg=hand_deg, current_ma=current_ma,
+            t_camera=np.array([f[0] for f in self.frames], np.int64), frames=frames,
+            t_tracker=np.array([p[0] for p in self.poses], np.int64), pose=pose,
             joint_names=np.array(P.JOINT_NAMES), hand_names=np.array(K.HAND_NAMES), size=np.array(self.size),
             rates=np.array([JOINT_HZ, CAMERA_HZ, TRACKER_HZ]),
         )  # fmt: skip

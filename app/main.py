@@ -110,7 +110,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "record":
             if not args.target:
                 ap.error("record needs an output file")
-            camera = tracker = None
+            camera = tracker = recorder = None
+            rec_err: BaseException | None = None
             try:
                 camera = SimCamera(lambda: glove.heartbeat().angles) if args.sim else (RealSenseCamera() if args.camera else None)
                 tracker = SimTracker(time.monotonic_ns) if args.sim else (ViveTracker() if args.tracker else None)
@@ -118,11 +119,25 @@ def main(argv: list[str] | None = None) -> int:
                 recorder.record(args.seconds)
                 print(f"{len(recorder.joint)} joint samples, {len(recorder.frames)} frames, {len(recorder.poses)} poses"
                       f" -> {recorder.save(Path(args.target))}")  # fmt: skip
+            except BaseException as exc:
+                rec_err = exc
+                raise
             finally:
-                if camera is not None:
-                    camera.close()
+                close_err: BaseException | None = None
+                # Confirm the background camera thread has exited before closing the pipeline (no concurrent pipe.stop()).
+                if camera is not None and not (recorder is not None and recorder.camera_thread_alive):
+                    try:
+                        camera.close()
+                    except BaseException as exc:
+                        close_err = exc
                 if tracker is not None:
-                    tracker.close()
+                    try:
+                        tracker.close()
+                    except BaseException as exc:
+                        if close_err is None:
+                            close_err = exc
+                if rec_err is None and close_err is not None:
+                    raise close_err
         elif args.command == "teleop":
             if not args.sim and not args.hand1_port:
                 ap.error("teleop needs --hand1-port, or --sim")
