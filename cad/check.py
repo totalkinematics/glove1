@@ -48,11 +48,6 @@ THUMB_RIDERS = ("thumb_saddle", "servo_thumb_ip", "thumb_ip_crank", "thumb_ip_co
 STRAPPED = ("saddle", "thumb_saddle", "thumb_ip_link")
 
 
-# How far a crank reaches past the capsule round its arm: the horn boss's rim edges, horn_d across and CRANK_T
-# thick, against the arm's LINK_W (Neon re-check 2026-12-02, glove1-hardware-3 F4: the near test used the arm alone).
-CRANK_BOSS_MM = math.hypot(P.XL330.horn_d / 2, P.CRANK_T / 2) - P.LINK_W / 2
-
-
 def strapped(name: str) -> bool:
     """True for a glove part strapped to the skin of a digit."""
     return name in STRAPPED or name.split("_", 1)[-1] in STRAPPED
@@ -120,6 +115,37 @@ def _servo() -> trimesh.Trimesh:
     return trimesh.util.concatenate([_box(A.SERVO_BOX), horn])
 
 
+def _circumscribed_ball(radius: float, subdivisions: int = 2) -> trimesh.Trimesh:
+    """Icosphere scaled so its inscribed sphere has `radius` (faces never under-report a sphere collision)."""
+    ball = trimesh.creation.icosphere(subdivisions=subdivisions, radius=1.0)
+    inradius = float(np.min(np.abs(np.einsum("ij,ij->i", ball.triangles_center, ball.face_normals))))
+    ball.apply_scale(radius / inradius)
+    return ball
+
+
+def _min_xy_distance_to_origin(mesh: trimesh.Trimesh) -> float:
+    """Exact minimum 2D distance from any triangle of `mesh` (projected onto XY) to the Z axis (0, 0)."""
+    tris = mesh.triangles[:, :, :2]  # (N, 3, 2)
+    a, b, c = tris[:, 0, :], tris[:, 1, :], tris[:, 2, :]
+    # 1. Check if (0, 0) lies inside any projected triangle via 2D signed cross products
+    c0 = (b[:, 0] - a[:, 0]) * (-a[:, 1]) - (b[:, 1] - a[:, 1]) * (-a[:, 0])
+    c1 = (c[:, 0] - b[:, 0]) * (-b[:, 1]) - (c[:, 1] - b[:, 1]) * (-b[:, 0])
+    c2 = (a[:, 0] - c[:, 0]) * (-c[:, 1]) - (a[:, 1] - c[:, 1]) * (-c[:, 0])
+    area = np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]))
+    inside = (area > 1e-12) & (((c0 >= 0.0) & (c1 >= 0.0) & (c2 >= 0.0)) | ((c0 <= 0.0) & (c1 <= 0.0) & (c2 <= 0.0)))
+    if np.any(inside):
+        return 0.0
+    # 2. Otherwise closest point lies on one of the three edges
+    best_sq = math.inf
+    for p, q in ((a, b), (b, c), (c, a)):
+        d = q - p
+        dd = np.einsum("ij,ij->i", d, d)
+        t = np.where(dd > 1e-12, np.clip(-np.einsum("ij,ij->i", p, d) / np.where(dd > 1e-12, dd, 1.0), 0.0, 1.0), 0.0)
+        closest = p + t[:, None] * d
+        best_sq = min(best_sq, float(np.min(np.einsum("ij,ij->i", closest, closest))))
+    return math.sqrt(best_sq)
+
+
 def _capsule(p0: np.ndarray, p1: np.ndarray, r: float) -> trimesh.Trimesh:
     axis = p1 - p0
     length = float(np.linalg.norm(axis))
@@ -169,7 +195,7 @@ class Scene:
         for i in self.instances:
             self.manager.add_object(i.name, self.meshes[i.name])
         self.palm = _box(A.palm_box(size))
-        self.ball = trimesh.creation.icosphere(subdivisions=2, radius=P.BALL_LINK_D / 2)
+        self.ball = _circumscribed_ball(P.BALL_LINK_D / 2)
         self.rider_of = {}  # glove part -> the digit it rides on
         for i in self.instances:
             if i.name in THUMB_RIDERS and strapped(i.name):
@@ -215,16 +241,37 @@ class Scene:
         _, names = self.manager.in_collision_internal(return_names=True)
         hits = {tuple(sorted(p)) for p in names if self.link[p[0]] != self.link[p[1]] and not joined(*p)}
         rods = trimesh.collision.CollisionManager()
-        for name, (p0, p1) in A.rods(self.size, q).items():
+        rod_ends = A.rods(self.size, q)
+        rod_caps = {}
+        for name, (p0, p1) in rod_ends.items():
             # the rod between its two ball links, and each ball link's body (a sphere of BALL_LINK_D on its ball),
             # which sits on the crank or the arm it is snapped to
-            rods.add_object(name, _capsule(*rod_capsule(p0, p1)))
+            rod_caps[name] = rod_capsule(p0, p1)
+            rods.add_object(name, _capsule(*rod_caps[name]))
             for end, p in (("crank", p0), ("arm", p1)):
                 rods.add_object(f"{name}_{end}", self.ball, K.trans(*p))
         _, names = self.manager.in_collision_other(rods, return_names=True)
         hits |= {tuple(sorted(p)) for p in names if not rod_joined(*p)}
-        _, names = rods.in_collision_internal(return_names=True)
-        hits |= {tuple(sorted(p)) for p in names if rod_of(p[0]) != rod_of(p[1])}
+        # Exact analytical rod-rod, rod-ball, and ball-ball checks between distinct pushrods (zero polygon error:
+        # catches any true < 0 penetration without inscribed blind spots or circumscribed vertex overshoot on tangent balls).
+        r_ball = P.BALL_LINK_D / 2
+        rnames = sorted(rod_ends)
+        for i, a in enumerate(rnames):
+            pa0, pa1 = rod_ends[a]
+            for b in rnames[i + 1:]:
+                pb0, pb1 = rod_ends[b]
+                if segment_gap(rod_caps[a], rod_caps[b]) < -1e-9:
+                    hits.add(tuple(sorted((a, b))))
+                for ea, pa in (("crank", pa0), ("arm", pa1)):
+                    if point_gap(pa, rod_caps[b]) - r_ball < -1e-9:
+                        hits.add(tuple(sorted((f"{a}_{ea}", b))))
+                for eb, pb in (("crank", pb0), ("arm", pb1)):
+                    if point_gap(pb, rod_caps[a]) - r_ball < -1e-9:
+                        hits.add(tuple(sorted((a, f"{b}_{eb}"))))
+                for ea, pa in (("crank", pa0), ("arm", pa1)):
+                    for eb, pb in (("crank", pb0), ("arm", pb1)):
+                        if float(np.linalg.norm(pa - pb)) - 2 * r_ball < -1e-9:
+                            hits.add(tuple(sorted((f"{a}_{ea}", f"{b}_{eb}"))))
         sballs = trimesh.collision.CollisionManager()
         for arm, pos in self.saddle_balls(q).items():
             sballs.add_object(f"{arm}_saddle_ball", self.ball, K.trans(*pos))
@@ -373,24 +420,18 @@ class Scene:
         return out
 
     def bore_intrusions(self, tol: float = 0.05) -> list[tuple[str, float]]:
-        """(part, intrusion in mm) wherever a strapped part protrudes inside its phalanx's foam-lined bore."""
+        """(part, intrusion in mm) wherever a strapped part protrudes inside its phalanx's foam-lined bore
+        over its full Z extent, measured by exact 2D triangle-to-Z-axis distance (Audit 2026-12-07, CARBON-2)."""
         hand = P.HANDS[self.size]
         bores = {
-            **{f"{f}_saddle": (hand.radii["index"][1] + P.SADDLE_PAD, hand.lengths[f][1]) for f in P.FINGERS},
-            "thumb_saddle": (hand.radii["thumb"][1] + P.SADDLE_PAD, hand.lengths["thumb"][1]),
-            "thumb_ip_link": (hand.radii["thumb"][2] + P.SADDLE_PAD, hand.lengths["thumb"][2]),
+            **{f"{f}_saddle": hand.radii["index"][1] + P.SADDLE_PAD for f in P.FINGERS},
+            "thumb_saddle": hand.radii["thumb"][1] + P.SADDLE_PAD,
+            "thumb_ip_link": hand.radii["thumb"][2] + P.SADDLE_PAD,
         }
         out = []
-        for name, (r_in, length) in bores.items():
-            mesh = self.meshes[name]
-            cyl = trimesh.creation.cylinder(radius=r_in - tol, height=length + 20.0, sections=48)
-            cyl.apply_translation((0.0, 0.0, (length - 20.0) / 2.0))
-            mgr = trimesh.collision.CollisionManager()
-            mgr.add_object(name, mesh)
-            if mgr.in_collision_single(cyl):
-                verts = mesh.vertices
-                in_z = verts[(verts[:, 2] >= -10.0) & (verts[:, 2] <= length + 10.0)]
-                min_r = float(np.hypot(in_z[:, 0], in_z[:, 1]).min()) if len(in_z) else 0.0
+        for name, r_in in bores.items():
+            min_r = _min_xy_distance_to_origin(self.meshes[name])
+            if min_r < r_in - tol:
                 out.append((name, round(r_in - min_r, 2)))
         return out
 

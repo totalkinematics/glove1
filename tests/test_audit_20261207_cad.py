@@ -139,6 +139,38 @@ def test_scene_bore_and_own_digit_adjacent_phalanx_clear(size):
             assert scene.self_digit_clashes({"thumb_mcp": mcp, "thumb_ip": ip}) == [], (size, mcp, ip)
 
 
+def test_bore_intrusions_catches_distal_proximal_and_chordal_intrusions():
+    """Council R1 CARBON-2: bore_intrusions() must cover the full mesh Z extent (not [-20, length])
+    and compute exact 2D triangle-to-Z-axis intrusion depth (catching chordal bars with vertices outside r_in)."""
+    import trimesh
+
+    scene = check.Scene("M")
+    orig = scene.meshes["thumb_saddle"]
+    r_in = P.HANDS["M"].radii["thumb"][1] + P.SADDLE_PAD  # 11.0 mm
+
+    cases = [
+        ("distal_z34_42", check._box(((-2.0, 2.0), (r_in - 3.5, r_in - 0.5), (34.0, 42.0))), 3.5),
+        ("proximal_z_neg18_neg12", check._box(((-2.0, 2.0), (r_in - 2.0, r_in + 1.0), (-18.0, -12.0))), 2.0),
+        # Chordal bar: all 4 corners lie at r = hypot(10, r_in-1.5) = 13.79 > 11.0, midpoint at r = r_in - 1.5
+        ("chordal_bar", check._box(((-10.0, 10.0), (r_in - 1.5, r_in + 0.5), (8.0, 12.0))), 1.5),
+    ]
+    try:
+        for label, intruder, expected_depth in cases:
+            scene.meshes["thumb_saddle"] = trimesh.util.concatenate([orig, intruder])
+            found = dict(scene.bore_intrusions())
+            assert "thumb_saddle" in found, f"bore_intrusions() missed {label}"
+            assert found["thumb_saddle"] == pytest.approx(expected_depth, abs=0.1), (label, found["thumb_saddle"], expected_depth)
+    finally:
+        scene.meshes["thumb_saddle"] = orig
+
+
+def test_scene_ball_is_circumscribed_not_inscribed():
+    """Council R1 NEON-4: Scene.ball must circumscribe ØBALL_LINK_D so faces never under-report collisions."""
+    scene = check.Scene("M")
+    inradius = float(np.min(np.abs(np.einsum("ij,ij->i", scene.ball.triangles_center, scene.ball.face_normals))))
+    assert inradius >= P.BALL_LINK_D / 2 - 1e-6, f"Scene.ball is inscribed (inradius={inradius:.4f} < {P.BALL_LINK_D / 2})"
+
+
 # --- GLOVE1-CAD-3: crank_ip 3.15 mm dowel bore & thumb_ip_link coupler gap ---
 def test_crank_ip_and_all_running_dowel_joints_clear_pin():
     """GLOVE1-CAD-3: crank_ip and every running dowel pivot clear a PIN_D (3.0 mm) dowel with PIN_BORE (3.15 mm)."""
@@ -509,12 +541,13 @@ def test_assembly_doc_has_fastener_lengths_and_all_25_print_orientations():
         )
 
 
-# --- GLOVE1-CAD-14: Dead code removed and Scene clash/pinch/gap coverage expanded ---
+# --- GLOVE1-CAD-14 + Council R1 NEON-6: Dead code removed and Scene clash/pinch/gap coverage expanded ---
 def test_dead_code_removed_from_cad():
-    """GLOVE1-CAD-14: unused cradle(), SADDLE_WALL, SADDLE_ARC_DEG, dead del fx, and unused guess removed."""
+    """GLOVE1-CAD-14 / NEON-6: unused cradle(), SADDLE_WALL, SADDLE_ARC_DEG, CRANK_BOSS_MM, dead del fx, and unused guess removed."""
     assert not hasattr(parts, "cradle")
     assert not hasattr(P, "SADDLE_WALL")
     assert not hasattr(P, "SADDLE_ARC_DEG")
+    assert not hasattr(check, "CRANK_BOSS_MM")
     assert "del fx, foot_y" not in (ROOT / "cad" / "parts.py").read_text()
     assert "for row, key, guess in" not in (ROOT / "cad" / "kinematics.py").read_text()
 
