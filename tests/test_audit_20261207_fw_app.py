@@ -269,6 +269,31 @@ def test_fwa8_servo_currents_short_circuits_zero_torque_and_handles_boundary(mon
     assert any(abs(v) > 0.0 for v in res[:3])  # one-sided difference succeeded on index arm
 
 
+def test_opus_r5_1_mapping_singularity_guard_zeroes_singular_arm_only():
+    """At a reachable near-singular index pose (cond > _MAX_ARM_COND), servo_currents() must zero the
+    singular arm instead of amplifying torque into millions of mA, while keeping healthy arms finite and non-zero."""
+    import math
+
+    import numpy as np
+
+    from app import mapping as M
+    from cad import kinematics as K
+
+    hand = P.HANDS["M"]
+    servo_pose = dict.fromkeys(P.JOINT_NAMES, 0.0)
+    servo_pose["index_abd"], servo_pose["index_mcp"], servo_pose["index_pip"] = -5.41, 17.67, -3.47
+    q = K.hand_angles(hand, servo_pose)
+    j_mat = K.jacobian(hand, q)
+    assert np.linalg.cond(j_mat[:3, :3]) > M._MAX_ARM_COND
+    assert np.linalg.cond(j_mat[9:13, 9:13]) < M._MAX_ARM_COND
+
+    tau = {**dict.fromkeys(K.HAND_NAMES, 0.0), "index_mcp": 0.02, "thumb_mcp": 0.02}
+    res = M.servo_currents(hand, q, tau)
+    assert len(res) == N and all(math.isfinite(v) for v in res)
+    assert res[:3] == [0.0, 0.0, 0.0]  # near-singular index arm zeroed by cond guard (OPUS-R5-1, PM14)
+    assert any(abs(v) > 1.0 for v in res[9:13])  # healthy thumb arm still receives non-zero feedback
+
+
 # --- GLOVE1-FWA-9 & GLOVE1-FWA-13: Recorder, sensors, PolicyRunner, CLI edge cases ----------------------
 def test_fwa9_recorder_refuses_bus_down():
     """Recorder.record() must refuse to log all-zero episodes when servo bus is down."""
@@ -1135,6 +1160,44 @@ def test_carbon4_sim_matches_firmware_across_32bit_millis_rollover(tmp_path):
         assert py_out == fw_out
         assert any("age_ms=10 " in line for line in py_out)
         assert any(line.startswith("S 4 1 ") for line in py_out)
+
+
+def test_opus_r5_1_sim_link_timeout_spans_32bit_millis_wraparound(tmp_path):
+    """When the last command lands BEFORE 0xFFFFFFFF and LINK_TIMEOUT_MS expires AFTER wraparound,
+    SimController must release with reason=link matching C++ replay byte-for-byte (OPUS-R5-1, PM9c)."""
+    import subprocess
+
+    from app.sim import SimBus, SimController
+    from tests.test_firmware import build
+
+    start_ms = 0xFFFFFFA0  # 4294967200: 96 ms before 32-bit wraparound
+    script = [
+        f"# start {start_ms}",
+        "E",
+        "P " + " ".join(["0.0"] * N),
+        "@ 150",  # 96 ms before wrap + 54 ms after wrap: age_ms=150 > 100 must release on link timeout
+        "Q",
+        "H",
+    ]
+    exe = build(tmp_path, "firmware_replay.cpp")
+    fw_out = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60).stdout.splitlines()
+
+    for wrap_input in (True, False):
+        bus = SimBus()
+        sim = SimController(bus)
+        now = start_ms
+        py_out = ["BEGIN ok" if sim.begin(now) else "BEGIN fault"]
+        for line in script[1:]:
+            if line.startswith("@"):
+                for _ in range(0, int(line[1:]), P.CONTROL_PERIOD_MS):
+                    now = (now + P.CONTROL_PERIOD_MS) & 0xFFFFFFFF if wrap_input else now + P.CONTROL_PERIOD_MS
+                    bus.advance(P.CONTROL_PERIOD_MS)
+                    sim.tick(now)
+            else:
+                py_out.append(sim.handle(line, now)[1])
+        assert py_out == fw_out
+        assert any("en=0 reason=link " in line and "age_ms=150 " in line for line in py_out)
+        assert any(line.startswith("S 54 0 ") for line in py_out)
 
 
 # --- Council R2 fixes: NEON-5 & CARBON-3 (partial Sync Read upstream 0x80 HW alert parity in SimController) ---

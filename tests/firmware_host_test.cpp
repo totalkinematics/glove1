@@ -543,15 +543,25 @@ static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
   for (uint8_t b : ping_pkt) crc = dxl2::crc16_update(crc, b);
   CHECK(crc == 0x4E19u);
 
-  // 2. Stale RX bytes are drained before every transaction, and wrong-ID replies are rejected.
+  // 2. Stale RX bytes are drained before every transaction (even same-ID when !idle_wait_pending),
+  //    and late wrong-ID replies arriving after TX are rejected (OPUS-R5-1, M12).
   FakeClock clk;
   FakeUart uart;
   uart.clk = &clk;
   dxl2::Transport<FakeUart, FakeClock> proto(uart, clk);
 
-  uint8_t stale[32], reply_ok[32];
+  uint8_t stale[32], stale_same[32], reply_ok[32];
+  // S1: Queue a valid SAME-ID stale ack (servo 6, err=0, 0 params) BEFORE writing servo 6 while idle_wait_pending()
+  // is false and servo 6 is silent. Only prepare_bus()'s pre-TX drain can reject this (deleting it accepts the stale ack!).
+  const size_t stale_same_n = make_status_packet(6, 0x00, nullptr, 0, stale_same, sizeof stale_same);
+  CHECK(!proto.idle_wait_pending());
+  uart.clear_rx();
+  uart.push_rx(stale_same, stale_same_n);
+  CHECK(!proto.write_reg(6, glove1::ADDR_TORQUE_ENABLE, 0, 1, 5));
+
   const size_t stale_n = make_status_packet(5, 0x00, nullptr, 0, stale, sizeof stale);
   // Queue a stale reply from servo 5 BEFORE writing to servo 6 -> prepare_bus() drains it, write times out (rejected).
+  uart.clear_rx();
   uart.push_rx(stale, stale_n);
   CHECK(!proto.write_reg(6, glove1::ADDR_TORQUE_ENABLE, 0, 1, 5));
 
@@ -587,13 +597,16 @@ static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
   CHECK(read_val == 0xFDFDFFFFu);
 
   // 5. Aborted Sync Read triggers half-duplex turnaround idle wait before next sync_write(ZERO_MA).
+  //    Arm BOTH servo 1 (corrupted CRC) and servo 2 (valid) so ONLY the CRC check rejects (OPUS-R5-1, M15).
   const uint8_t ids[2] = {1, 2};
-  uint8_t bad_crc[32], late_id2[32], blk[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  uint8_t bad_crc[32], late_id2[32], bad_and_good[64], blk[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
   const size_t b1 = make_status_packet(1, 0x00, blk, 10, bad_crc, sizeof bad_crc);
   bad_crc[b1 - 1] ^= 0xFF;  // corrupt CRC on servo 1
   const size_t b2 = make_status_packet(2, 0x00, blk, 10, late_id2, sizeof late_id2);
+  memcpy(bad_and_good, bad_crc, b1);
+  memcpy(bad_and_good + b1, late_id2, b2);
   uart.clear_rx();
-  uart.arm_reply(bad_crc, b1);
+  uart.arm_reply(bad_and_good, b1 + b2);
   uint8_t out_buf[20];
   bool alert = false;
   CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
@@ -608,6 +621,19 @@ static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
   CHECK(uart.tx_at_us >= before_tx + 100 + dxl2::BUS_IDLE_US);
   CHECK(uart.available() == 0);  // late_id2 was drained before TX
 
+  // S3: Single read_reg with bit-flipped payload (2048 -> 3072) and stale original CRC -> rejected (OPUS-R5-1, M15).
+  {
+    const uint8_t pos2048[4] = {0x00, 0x08, 0x00, 0x00};
+    uint8_t flipped[32];
+    const size_t fn = make_status_packet(3, 0x00, pos2048, sizeof pos2048, flipped, sizeof flipped);
+    flipped[10] ^= 0x04;  // flip bit in payload byte 1 (2048 -> 3072) without updating CRC
+    uart.clear_rx();
+    uart.arm_reply(flipped, fn);
+    read_val = 0;
+    CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 5));
+    CHECK(proto.idle_wait_pending());
+  }
+
   // 6. Sync Read flags Hardware Error Alert (0x80) and rejects protocol errors (0x01..0x7F).
   uint8_t p1[32], p2[32], both[64];
   const size_t n1 = make_status_packet(1, 0x00, blk, 10, p1, sizeof p1);
@@ -620,11 +646,44 @@ static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
   CHECK(proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
   CHECK(alert);
 
-  // Protocol error (e.g., 0x04 Data Range, 0 param bytes) must fail sync_read!
-  const size_t n_err = make_status_packet(1, 0x04, nullptr, 0, p1, sizeof p1);
+  // Protocol error (e.g., 0x04 Data Range) with FULL 10-byte payload + valid servo 2 reply must fail sync_read
+  // purely via (rx_err & ERR_PROTO_MASK) != 0 (OPUS-R5-1, M14).
+  const size_t n_err_full = make_status_packet(1, 0x04, blk, 10, p1, sizeof p1);
+  const size_t n2_clean = make_status_packet(2, 0x00, blk, 10, p2, sizeof p2);
+  memcpy(both, p1, n_err_full);
+  memcpy(both + n_err_full, p2, n2_clean);
   uart.clear_rx();
-  uart.arm_reply(p1, n_err);
+  uart.arm_reply(both, n_err_full + n2_clean);
   CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
+
+  // S2: Single write_reg answered with err=0x07 (Access Error) and 0 params (exact expected_len=0) -> rejected (OPUS-R5-1, M14).
+  {
+    uint8_t err07[32];
+    const size_t en = make_status_packet(6, 0x07, nullptr, 0, err07, sizeof err07);
+    uart.clear_rx();
+    uart.arm_reply(err07, en);
+    CHECK(!proto.write_reg(6, glove1::ADDR_OPERATING_MODE, 0, 1, 5));
+    CHECK(proto.idle_wait_pending());
+  }
+
+  // S4: Over-long status packet (expected_len + 2 = 6 params for a 4-byte read) must be rejected without
+  // overflowing the 4-byte stack buffer (caught by ASan on read_reg AND by canary check on rx_status) (OPUS-R5-1, M21).
+  {
+    const uint8_t overlong_payload[6] = {0x11, 0x22, 0x33, 0x44, 0xDE, 0xAD};
+    uint8_t overlong_pkt[32];
+    const size_t on = make_status_packet(3, 0x00, overlong_payload, sizeof overlong_payload, overlong_pkt, sizeof overlong_pkt);
+    uart.clear_rx();
+    uart.arm_reply(overlong_pkt, on);
+    read_val = 0;
+    CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 5));
+    CHECK(proto.idle_wait_pending());
+
+    uint8_t guarded[8] = {0, 0, 0, 0, 0xA5, 0x5A, 0xC3, 0x3C};
+    uart.clear_rx();
+    uart.push_rx(overlong_pkt, on);
+    CHECK(!proto.rx_status(3, guarded, 4, 5000, &err));
+    CHECK(guarded[4] == 0xA5 && guarded[5] == 0x5A && guarded[6] == 0xC3 && guarded[7] == 0x3C);
+  }
 
   // 7. H0 timeout (0 RX bytes) must still set need_idle_wait_ so a late status packet cannot collide (NEON-5).
   uart.clear_rx();

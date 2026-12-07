@@ -8,10 +8,12 @@ whose tool is missing is skipped with the reason, never passed.
 
 from __future__ import annotations
 
+import functools
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -24,13 +26,30 @@ FQBN = "OpenRB-150:samd:OpenRB-150"
 CXX = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
 
 
+@functools.lru_cache(maxsize=1)
+def _sanitizer_flags() -> tuple[str, ...]:
+    """Enable ASan+UBSan on host C++ builds when the compiler/runtime supports them (OPUS-R5-1)."""
+    if not CXX:
+        return ()
+    flags = ("-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer")
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "probe.cpp"
+        exe = Path(d) / "probe"
+        src.write_text("int main(){return 0;}\n")
+        comp = subprocess.run([CXX, "-std=c++17", *flags, str(src), "-o", str(exe)], capture_output=True, timeout=60)
+        if comp.returncode != 0:
+            return ()
+        run = subprocess.run([str(exe)], capture_output=True, timeout=60)
+        return flags if run.returncode == 0 else ()
+
+
 def build(tmp_path: Path, test_source: str) -> Path:
     if not CXX:
         pytest.skip("no host C++ compiler")
     exe = tmp_path / Path(test_source).stem
     r = subprocess.run(
-        [CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(FW), str(FW / "src" / "controller.cpp"),
-         str(ROOT / "tests" / test_source), "-o", str(exe)],
+        [CXX, "-std=c++17", *_sanitizer_flags(), "-Wall", "-Wextra", "-Werror", "-I", str(FW),
+         str(FW / "src" / "controller.cpp"), str(ROOT / "tests" / test_source), "-o", str(exe)],
         capture_output=True, text=True, timeout=300,
     )  # fmt: skip
     assert r.returncode == 0, r.stderr
