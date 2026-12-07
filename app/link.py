@@ -8,6 +8,7 @@ stamps everything with (decisions A2).
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,6 +17,8 @@ from app.sim import SimGlove
 from cad import parameters as P
 
 N = len(P.JOINTS)
+# E configures all 13 servos and may commit XL330 EEPROM writes on first bring-up or mode switch (GLOVE1-FWA-3).
+ENABLE_TIMEOUT_S = 2.0
 
 
 class LinkError(RuntimeError):
@@ -54,7 +57,7 @@ class SimLink:
             self._last_ms += P.CONTROL_PERIOD_MS
             self.sim.tick(self._last_ms)
 
-    def request(self, line: str) -> str:
+    def request(self, line: str, timeout_s: float | None = None) -> str:
         self.poll()
         if not self.connected:
             raise LinkError("link down")
@@ -77,6 +80,7 @@ class SerialLink:
         except ImportError:
             posix = ()
         self._serial_error = (serial.SerialException, OSError, *posix)  # SerialTimeoutException (a blocked write) is one
+        self._timeout_s = timeout_s
         try:  # a write that cannot go out times out as a read does, rather than block the caller's release
             self._port = serial.Serial(port, baud, timeout=timeout_s, write_timeout=timeout_s)
         except self._serial_error as e:
@@ -85,11 +89,18 @@ class SerialLink:
     def poll(self) -> None:
         pass
 
-    def request(self, line: str) -> str:
+    def request(self, line: str, timeout_s: float | None = None) -> str:
         try:
             self._port.reset_input_buffer()
             self._port.write((line + "\n").encode())
-            raw = self._port.readline()
+            if timeout_s is None:
+                raw = self._port.readline()
+            else:
+                self._port.timeout = timeout_s
+                try:
+                    raw = self._port.readline()
+                finally:
+                    self._port.timeout = self._timeout_s
         except self._serial_error as e:  # unplugged, or a write that timed out
             raise LinkError(f"{line[:1]!r}: {e}") from e
         if not raw:
@@ -121,51 +132,93 @@ class GloveClient:
     def __init__(self, link, clock: Callable[[], int] = time.monotonic_ns) -> None:
         self.link, self.clock = link, clock
 
+    def _request(self, line: str, timeout_s: float | None = None) -> str:
+        if timeout_s is not None and isinstance(self.link, SerialLink):
+            return self.link.request(line, timeout_s=timeout_s)
+        return self.link.request(line)
+
     def _ok(self, line: str) -> str:
-        reply = self.link.request(line)
+        reply = self._request(line)
         if not reply.startswith("OK"):
             raise GloveError(f"{line[:1]}: {reply}")
         return reply[2:].strip()
 
-    def _state(self, line: str) -> State:
+    def _state(self, line: str, timeout_s: float | None = None) -> State:
         t0 = self.clock()
-        reply = self.link.request(line)
+        reply = self._request(line, timeout_s=timeout_s)
         t1 = self.clock()
         tokens = reply.split()
-        if len(tokens) != 3 + 2 * N or tokens[0] != "S":
+        if len(tokens) != 3 + 2 * N or tokens[0] != "S" or tokens[2] not in ("0", "1"):
             raise GloveError(f"{line[:1]}: {reply}")
-        values = [float(t) for t in tokens[3:]]
-        return State((t0 + t1) // 2, int(tokens[1]), tokens[2] == "1", tuple(values[:N]), tuple(values[N:]))
+        try:
+            glove_ms = int(tokens[1])
+            values = [float(t) for t in tokens[3:]]
+        except ValueError:
+            raise GloveError(f"{line[:1]}: {reply}") from None
+        if not all(math.isfinite(v) for v in values):
+            raise GloveError(f"{line[:1]}: non-finite state value in {reply}")
+        return State((t0 + t1) // 2, glove_ms, tokens[2] == "1", tuple(values[:N]), tuple(values[N:]))
 
     def version(self) -> str:
         return self._ok("V")
 
     def query(self) -> dict[str, str]:
-        return dict(item.split("=", 1) for item in self._ok("Q").split())
+        body = self._ok("Q")
+        out: dict[str, str] = {}
+        for item in body.split():
+            if "=" not in item:
+                raise GloveError(f"Q: malformed field {item!r} in {body!r}")
+            key, val = item.split("=", 1)
+            if not key or key in out:
+                raise GloveError(f"Q: invalid or duplicate field {item!r} in {body!r}")
+            out[key] = val
+        if not out:
+            raise GloveError("Q: empty reply")
+        return out
 
     def limits(self) -> dict[str, tuple[float, float]]:
-        out = {}
-        for item in self._ok("L").split():
-            name, span = item.split("=")
-            out[name] = tuple(float(v) for v in span.split(":"))
+        body = self._ok("L")
+        out: dict[str, tuple[float, float]] = {}
+        for item in body.split():
+            if "=" not in item:
+                raise GloveError(f"L: malformed item {item!r}")
+            name, span = item.split("=", 1)
+            parts = span.split(":")
+            if not name or name in out or len(parts) != 2:
+                raise GloveError(f"L: invalid or duplicate limit {item!r}")
+            try:
+                lo, hi = float(parts[0]), float(parts[1])
+            except ValueError:
+                raise GloveError(f"L: non-numeric limit {item!r}") from None
+            if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+                raise GloveError(f"L: invalid limit bounds {item!r}")
+            out[name] = (lo, hi)
         return out
 
     def check(self, allow_execution: bool = False) -> None:
         """Refuse to run against a controller whose joint table or cap differs from this checkout's, and, unless
         allow_execution, one in execution mode: its cap is for the bench with nothing in the glove (safety S1)."""
-        want = {j.name: (j.lo, j.hi) for j in P.JOINTS}
-        if self.limits() != want:
-            raise GloveError("the controller's joint limits differ from cad/parameters.py: reflash it")
-        mode = self.query()
-        if mode["mode"] != "worn" and not (allow_execution and mode["mode"] == "execution"):
-            raise GloveError(f"the controller is in {mode['mode']} mode (cap {mode['cap_ma']} mA), not worn: take the "
+        want = [(j.name, (j.lo, j.hi)) for j in P.JOINTS]
+        if list(self.limits().items()) != want:
+            raise GloveError("the controller's joint limits or joint order differ from cad/parameters.py: reflash it")
+        status = self.query()
+        mode_name = status.get("mode")
+        cap_raw = status.get("cap_ma")
+        if mode_name not in ("worn", "execution") or cap_raw is None:
+            raise GloveError(f"Q: missing or invalid mode/cap_ma in {status!r}")
+        try:
+            got_cap = int(cap_raw)
+        except ValueError:
+            raise GloveError(f"Q: invalid cap_ma {cap_raw!r}") from None
+        if mode_name != "worn" and not (allow_execution and mode_name == "execution"):
+            raise GloveError(f"the controller is in {mode_name} mode (cap {cap_raw} mA), not worn: take the "
                              "jumper off D2 and reset it; only a bench run with nothing in the glove asks for execution mode")  # fmt: skip
-        cap = P.EXEC_CURRENT_CAP_MA if mode["mode"] == "execution" else P.WORN_CURRENT_CAP_MA
-        if int(mode["cap_ma"]) != cap:
-            raise GloveError(f"the controller's cap {mode['cap_ma']} mA is not this checkout's {cap} mA")
+        cap = P.EXEC_CURRENT_CAP_MA if mode_name == "execution" else P.WORN_CURRENT_CAP_MA
+        if got_cap != cap:
+            raise GloveError(f"the controller's cap {cap_raw} mA is not this checkout's {cap} mA")
 
     def enable(self) -> State:
-        return self._state("E")
+        return self._state("E", timeout_s=ENABLE_TIMEOUT_S)
 
     def stop(self) -> None:
         self._ok("X")
@@ -173,23 +226,46 @@ class GloveClient:
     def heartbeat(self) -> State:
         return self._state("H")
 
+    def _finite_vector(self, values, what: str) -> list[float]:
+        try:
+            vec = [float(v) for v in values]
+        except (TypeError, ValueError):
+            raise GloveError(f"{what} must be {N} finite numbers") from None
+        if len(vec) != N or not all(math.isfinite(v) for v in vec):
+            raise GloveError(f"{what} must be {N} finite numbers")
+        return vec
+
     def torque(self, ma) -> State:
         """Ask for joint currents (mA, joint sign). The controller clamps them to its cap; the clip here only
         keeps a wild request inside what the protocol can carry."""
-        return self._state("T " + " ".join(f"{min(max(v, -9999.0), 9999.0):.1f}" for v in ma))
+        vec = self._finite_vector(ma, "torque")
+        return self._state("T " + " ".join(f"{min(max(v, -9999.0), 9999.0):.1f}" for v in vec))
 
     def position(self, deg) -> State:
         """Ask for servo-angle goals (degrees from home). The controller clamps them to the joint limits."""
-        return self._state("P " + " ".join(f"{v:.2f}" for v in deg))
+        vec = self._finite_vector(deg, "position")
+        return self._state("P " + " ".join(f"{v:.2f}" for v in vec))
+
+    def _parse_counts(self, body: str) -> list[int]:
+        try:
+            counts = [int(v) for v in body.split()]
+        except ValueError:
+            raise GloveError(f"Z: malformed counts {body!r}") from None
+        if len(counts) != N:
+            raise GloveError(f"Z: expected {N} counts, got {len(counts)}")
+        return counts
 
     def present_counts(self) -> list[int]:
         """Each servo's present position in counts: the home in use plus the state line's angles."""
         if self.query().get("bus") != "ok":
             raise GloveError("servo bus is down (hub switched off?): cannot read present servo counts")
-        zero = [int(v) for v in self._ok("Z ?").split()]
+        zero = self._parse_counts(self._ok("Z ?"))
         angles = self.heartbeat().angles
         return [z + round(j.sign * a * P.SERVO_COUNTS_PER_REV / 360.0) for z, j, a in zip(zero, P.JOINTS, angles)]
 
     def set_home(self, counts=None) -> list[int]:
         """Take the present pose as home, or restore saved counts (docs/calibration.md)."""
-        return [int(v) for v in self._ok("Z" if counts is None else "Z " + " ".join(str(int(c)) for c in counts)).split()]
+        if counts is None:
+            return self._parse_counts(self._ok("Z"))
+        vec = self._finite_vector(counts, "home counts")
+        return self._parse_counts(self._ok("Z " + " ".join(str(int(c)) for c in vec)))

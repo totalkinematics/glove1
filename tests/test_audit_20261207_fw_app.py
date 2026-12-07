@@ -64,3 +64,103 @@ def test_fwa5_info_with_home_file_reflects_home_immediately(tmp_path, capsys, mo
     out = capsys.readouterr().out
     # With zero=2148 and servo[0]=2148, index_abd should read 0 deg, not 9 deg!
     assert "'index_abd': 0" in out
+
+
+# --- GLOVE1-FWA-6 & GLOVE1-FWA-3 (host): GloveClient validation and SerialLink E timeout ----------------
+class _CannedLink:
+    def __init__(self, replies: dict[str, str]):
+        self.replies = replies
+
+    def request(self, line: str) -> str:
+        cmd = line.split()[0]
+        return self.replies[cmd]
+
+
+def test_fwa6_check_rejects_reordered_and_duplicate_limits():
+    """GloveClient.check() must verify exact joint order; limits() must reject duplicates and malformed spans."""
+    reversed_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in reversed(P.JOINTS))
+    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0"
+    client = GloveClient(_CannedLink({"L": reversed_l, "Q": good_q}))
+    with pytest.raises(GloveError, match="limits|order"):
+        client.check()
+
+    dup_l = "OK index_abd=-16.00:19.00 index_abd=-16.00:19.00"
+    with pytest.raises(GloveError):
+        GloveClient(_CannedLink({"L": dup_l})).limits()
+
+    for bad_l in ("OK index_abd=-16.00:nan", "OK index_abd=bad", "OK index_abd=1:2:3", "OK index_abd=10.0:5.0"):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"L": bad_l})).limits()
+
+
+def test_fwa6_torque_and_position_reject_non_finite_and_wrong_length():
+    """±inf/nan or wrong-length torque/position vectors must raise GloveError without driving servos."""
+    clock, sim, link, glove = _rig(None)
+    glove.enable()
+    for bad in ([float("inf")] * N, [float("-inf")] * N, [float("nan")] * N, [0.0] * (N - 1)):
+        with pytest.raises(GloveError):
+            glove.torque(bad)
+        with pytest.raises(GloveError):
+            glove.position(bad)
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
+    assert sim.bus.max_goal == 0
+
+
+def test_fwa6_state_and_query_reject_nan_and_malformed_replies():
+    """Malformed/nan replies in _state(), query(), and check() must raise GloveError, not raw ValueError/KeyError."""
+    bad_states = [
+        "S 100 1 " + " ".join(["nan"] + ["0.00"] * (N - 1)) + " " + " ".join(["0"] * N),
+        "S 100 1 " + " ".join(["inf"] + ["0.00"] * (N - 1)) + " " + " ".join(["0"] * N),
+        "S 100 2 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
+        "S not_an_int 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
+    ]
+    for reply in bad_states:
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"H": reply})).heartbeat()
+
+    # Stray V reply to Q (missing '=') must raise GloveError, not raw ValueError.
+    with pytest.raises(GloveError):
+        GloveClient(_CannedLink({"Q": "OK glove1 0.1.0 XL330-M077-T worn cap_ma=155"})).query()
+
+    good_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS)
+    for bad_q in ("OK en=0 reason=boot", "OK mode=worn cap_ma=oops"):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"L": good_l, "Q": bad_q})).check()
+
+
+def test_fwa3_serial_link_uses_extended_timeout_for_enable_and_restores_default(monkeypatch):
+    """GloveClient.enable() must pass an extended timeout (>= 1.5 s) on SerialLink for XL330 EEPROM writes."""
+    import serial
+
+    from app.link import SerialLink
+
+    seen_timeouts: list[float] = []
+
+    class FakePort:
+        def __init__(self, port, baud, timeout=None, write_timeout=None):
+            self.timeout = timeout
+            self.write_timeout = write_timeout
+
+        def reset_input_buffer(self):
+            pass
+
+        def write(self, data):
+            return len(data)
+
+        def readline(self):
+            seen_timeouts.append(self.timeout)
+            return ("S 10 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N) + "\n").encode()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(serial, "Serial", FakePort)
+    link = SerialLink("/dev/fake", timeout_s=0.5)
+    glove = GloveClient(link)
+    glove.enable()
+    assert seen_timeouts == [pytest.approx(2.0)] or (len(seen_timeouts) == 1 and seen_timeouts[0] >= 1.5)
+    assert link._port.timeout == pytest.approx(0.5)  # restored after E
+    glove.heartbeat()
+    assert seen_timeouts[-1] == pytest.approx(0.5)
+
