@@ -294,16 +294,24 @@ def thumb_link1() -> cq.Workplane:
     x0 = P.THUMB_LINK1_X - T / 2
     a = P.THUMB_LINK1
     z0, z1 = a - (S.h - S.shaft_from_end), a + S.shaft_from_end
-    out = bar((0, 0), (0, z0), 9.0, x0, r0=S.horn_d / 2 + 1, r1=4.5)
-    out = out.union(box(x0, x0 + T, -S.w / 2 - 2.5, S.w / 2 + 2.5, z0 - 2.5, z1 + 2.5))
     bx0 = P.THUMB_T3_FACE_X + S.horn_t  # elbow servo body starts here
-    # Servo frame + closed Y-through cable-tie tunnels outside -Z/+Z end walls (3 mm Z bridge, zero supports):
-    # ties form flat planar loops strictly at X >= bx0 + 1.75 (4.75 mm clear of thumb_link2 and 1.75 mm clear of horn).
-    wall = box(x0 + T, bx0 + 7.5, -S.w / 2 - 2.5, S.w / 2 + 2.5, z0 - 7.0, z1 + 7.0)
+    y_outer = S.w / 2 + 4.3  # 14.3 mm: leaves 1.5 mm >= MIN_WALL outer rails past the +-Y through-X tie slots
+    y_slot_in, y_slot_out = S.w / 2 + 0.3, S.w / 2 + 2.8
+    slot_z_half = 1.8  # 3.6 mm Z-width for 2.5 mm cable ties (3.6 mm horizontal bridge on -X print bed, zero supports)
+    out = bar((0, 0), (0, z0), 9.0, x0, r0=S.horn_d / 2 + 1, r1=4.5)
+    out = out.union(box(x0, x0 + T, -y_outer, y_outer, z0 - 2.5, z1 + 2.5))
+    # Frame walls share the exact YZ footprint of the -X base plate (zero unsupported overhangs when printed flat on -X).
+    wall = box(x0 + T, bx0 + 7.5, -y_outer, y_outer, z0 - 2.5, z1 + 2.5)
     wall = wall.cut(box(x0, bx0 + 8.5, -S.w / 2 - 0.3, S.w / 2 + 0.3, z0 - 0.3, z1 + 0.3))
-    wall = wall.cut(box(bx0 + 1.75, bx0 + 4.25, -S.w / 2 - 3.5, S.w / 2 + 3.5, z0 - 5.5, z0 - 2.5))
-    wall = wall.cut(box(bx0 + 1.75, bx0 + 4.25, -S.w / 2 - 3.5, S.w / 2 + 3.5, z1 + 2.5, z1 + 5.5))
     out = out.union(wall)
+    # Two planar XY cable-tie paths strictly inside servo_thumb_elbow Z=[41.5, 75.5] and clear of the elbow horn cutout:
+    # 1.3 mm deep recessed -X channels (leaving 1.2 mm = MIN_WALL ceiling and >= 0.5 mm axial clearance to thumb_link2)
+    # feeding full-height through-X slots inside the 1.5 mm +-Y outer retaining rails (0 deg off-end slip angle).
+    for zc in (44.5, 53.5):
+        out = out.cut(box(x0 - 0.1, x0 + 1.3, -y_slot_out, y_slot_out, zc - slot_z_half, zc + slot_z_half))
+        for sy in (1, -1):
+            ya, yb = sorted((sy * y_slot_in, sy * y_slot_out))
+            out = out.cut(box(x0 - 0.1, bx0 + 8.5, ya, yb, zc - slot_z_half, zc + slot_z_half))
     out = out.cut(cyl_x(S.horn_d / 2 + 0.7, -5, 10, 0, a))  # the elbow horn passes through the plate
     return horn_holes_x(out)
 

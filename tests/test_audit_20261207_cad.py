@@ -271,16 +271,21 @@ def test_bom_cable_ties_cover_thumb_servo_wrap_perimeters():
 
 
 def test_thumb_link1_clears_thumb_link2_and_planar_cable_ties_clear_all_parts():
-    """GLOVE1-CAD-8 / CARBON-1: thumb_link1 leaves >= 0.4 mm axial gap to thumb_link2 and routes two
-    planar Y-tunnel cable ties strictly at X >= bx0 + 1.75 with 0.0 mm^3 overlap with part, servo, horn, or thumb_link2."""
+    """GLOVE1-CAD-8 / NEON-R2-1: thumb_link1 prints flat on -X with zero unsupported wall overhangs,
+    routes two planar XY cable-tie channels strictly inside servo_thumb_elbow's Z span [z0, z1] (0 deg off-end slip)
+    with >= MIN_WALL walls, and leaves >= 0.4 mm axial gap to thumb_link2 with 0.0 mm^3 tie/head interference."""
     import cadquery as cq
 
     S = P.XL330
-    link1_x_min = P.THUMB_LINK1_X - P.PLATE_LINK_T / 2
-    link2_x_max = P.PLATE_LINK_T / 2
-    assert link1_x_min - link2_x_max >= 0.4, f"thumb_link1/link2 axial gap {link1_x_min - link2_x_max:.2f} mm < 0.4"
+    T = P.PLATE_LINK_T
+    x0 = P.THUMB_LINK1_X - T / 2
+    link2_x_max = T / 2
+    assert x0 - link2_x_max >= 0.4, f"thumb_link1/link2 axial gap {x0 - link2_x_max:.2f} mm < 0.4"
 
     solid = parts.thumb_link1()
+    sval = solid.val()
+    assert len(solid.solids().vals()) == 1, "thumb_link1 must be a single solid"
+
     bx0 = P.THUMB_T3_FACE_X + S.horn_t
     a = P.THUMB_LINK1
     z0, z1 = a - (S.h - S.shaft_from_end), a + S.shaft_from_end
@@ -288,30 +293,49 @@ def test_thumb_link1_clears_thumb_link2_and_planar_cable_ties_clear_all_parts():
     horn_el = parts.cyl_x(S.horn_d / 2, P.THUMB_T3_FACE_X, bx0, 0.0, a)
     tl2 = parts.thumb_link2()
 
-    # Check outer Z walls (>= MIN_WALL) and +X bridge roof above each Y-tunnel
-    for z_out0, z_out1, z_tun, z_rear in (
-        (z0 - 7.0, z0 - 5.5, z0 - 4.0, z0 + 4.0),
-        (z1 + 5.5, z1 + 7.0, z1 + 4.0, z1 - 4.0),
-    ):
-        outer_wall = parts.box(bx0 + 1.8, bx0 + 7.4, -S.w / 2, S.w / 2, z_out0 + 0.05, z_out1 - 0.05)
-        assert solid.intersect(outer_wall).val().Volume() == pytest.approx(outer_wall.val().Volume(), rel=1e-2)
-        roof = parts.box(bx0 + 4.3, bx0 + 4.3 + P.MIN_WALL, -S.w / 2, S.w / 2, z_tun - 1.2, z_tun + 1.2)
-        assert solid.intersect(roof).val().Volume() == pytest.approx(roof.val().Volume(), rel=1e-2)
+    # 1. Zero unsupported floating 90-deg overhangs in documented -X print orientation (X = x0 on build plate):
+    # every solid point above the base plate (X > x0 + T) must sit directly over build-plate material at X = x0 + 0.1.
+    bb = sval.BoundingBox()
+    ys = np.linspace(bb.ymin + 0.15, bb.ymax - 0.15, 65)
+    zs = np.linspace(bb.zmin + 0.15, bb.zmax - 0.15, 110)
+    ungrounded = 0
+    for yv in ys:
+        for zv in zs:
+            if sval.isInside(cq.Vector(x0 + T + 0.5, float(yv), float(zv)), 1e-4):
+                if not sval.isInside(cq.Vector(x0 + 0.1, float(yv), float(zv)), 1e-4):
+                    ungrounded += 1
+    assert ungrounded == 0, f"thumb_link1 has {ungrounded} unsupported wall overhang sample points above -X bed"
 
-        # Full 3D planar 2.5 x 1.2 mm tie band through Y-tunnel and over servo rear face
-        t_tun = parts.box(bx0 + 2.25, bx0 + 3.45, -S.w / 2 - 3.7, S.w / 2 + 3.7, z_tun - 1.25, z_tun + 1.25)
-        t_rear = parts.box(bx0 + S.d, bx0 + S.d + 1.2, -S.w / 2 - 3.7, S.w / 2 + 3.7, z_rear - 1.25, z_rear + 1.25)
-        pts = [(bx0 + 2.25, z_tun - 1.25), (bx0 + S.d + 1.2, z_rear - 1.25),
-               (bx0 + S.d + 1.2, z_rear + 1.25), (bx0 + 2.25, z_tun + 1.25)]
-        t_s1 = cq.Workplane("ZX").polyline([(z, x) for x, z in pts]).close().extrude(1.2).translate((0, S.w / 2 + 2.5, 0))
-        t_s2 = cq.Workplane("ZX").polyline([(z, x) for x, z in pts]).close().extrude(1.2).translate((0, -S.w / 2 - 3.7, 0))
-        tie = t_tun.union(t_rear).union(t_s1).union(t_s2)
-        assert tie.intersect(solid).val().Volume() < 1e-6, f"thumb_link1 tie blocked at z={z_tun}"
-        assert tie.intersect(servo_el).val().Volume() < 1e-6, f"thumb_link1 tie hits elbow servo at z={z_tun}"
-        assert tie.intersect(horn_el).val().Volume() < 1e-6, f"thumb_link1 tie hits elbow horn at z={z_tun}"
+    # 2. Both planar XY tie channels sit strictly inside servo_thumb_elbow Z=[z0, z1] (and clear of horn cutout)
+    z_ties = (44.5, 53.5)
+    horn_cut_z0 = a - (S.horn_d / 2 + 0.7)
+    for zc in z_ties:
+        assert z0 + 1.0 <= zc - 1.8 and zc + 1.8 <= horn_cut_z0 - P.MIN_WALL, (zc, z0, horn_cut_z0)
+        # Base ceiling above 1.3 mm recessed -X channel >= MIN_WALL
+        ceiling = parts.box(x0 + 1.35, x0 + T - 0.05, -S.w / 2, S.w / 2, zc - 1.5, zc + 1.5)
+        assert solid.intersect(ceiling).val().Volume() == pytest.approx(ceiling.val().Volume(), rel=1e-2), zc
+        # Outer +-Y retaining rails >= MIN_WALL full height X=[x0, bx0 + 7.5]
+        for sy in (1, -1):
+            ya, yb = sorted((sy * (S.w / 2 + 2.85), sy * (S.w / 2 + 2.85 + P.MIN_WALL)))
+            rail = parts.box(x0 + 0.1, bx0 + 7.4, ya, yb, zc - 1.7, zc + 1.7)
+            assert solid.intersect(rail).val().Volume() == pytest.approx(rail.val().Volume(), rel=1e-2), (zc, sy)
+
+        # Full 3D planar XY 2.5 x 1.2 mm tie band strictly inside Z=[z0, z1], recessed inside X >= x0 + 0.05
+        tie = (
+            parts.box(x0 + 0.05, x0 + 1.25, -S.w / 2 - 1.55, S.w / 2 + 1.55, zc - 1.25, zc + 1.25)
+            .union(parts.box(bx0 + S.d, bx0 + S.d + 1.2, -S.w / 2 - 1.55, S.w / 2 + 1.55, zc - 1.25, zc + 1.25))
+            .union(parts.box(x0 + 0.05, bx0 + S.d + 1.2, S.w / 2 + 0.35, S.w / 2 + 1.55, zc - 1.25, zc + 1.25))
+            .union(parts.box(x0 + 0.05, bx0 + S.d + 1.2, -S.w / 2 - 1.55, -S.w / 2 - 0.35, zc - 1.25, zc + 1.25))
+        )
+        # Locking head (4.5 x 5.0 x 6.0 mm) on documented +X outer rear servo face
+        head = parts.box(bx0 + S.d, bx0 + S.d + 4.5, -2.5, 2.5, zc - 3.0, zc + 3.0)
+        tie_and_head = tie.union(head)
+        assert tie_and_head.intersect(solid).val().Volume() < 1e-6, f"thumb_link1 tie blocked at z={zc}"
+        assert tie_and_head.intersect(servo_el).val().Volume() < 1e-6, f"thumb_link1 tie hits elbow servo at z={zc}"
+        assert tie_and_head.intersect(horn_el).val().Volume() < 1e-6, f"thumb_link1 tie hits elbow horn at z={zc}"
         for deg in (-20.0, 0.0, 30.0, 67.0):
             moved = tl2.rotate((0, 0, 0), (1, 0, 0), -deg).translate((0, 0, a))
-            assert tie.intersect(moved).val().Volume() < 1e-6, (z_tun, deg)
+            assert tie_and_head.intersect(moved).val().Volume() < 1e-6, (zc, deg)
 
 
 def test_thumb_carriage_riser_stop_lip_and_3d_cable_ties_clear_horn_and_link1():

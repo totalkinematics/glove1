@@ -31,7 +31,7 @@ PETG, 0.4 mm nozzle, 0.2 mm layers, four perimeters. Flat plates (links, idlers,
 | `link1`, `idler`, `coupler`, `link2`, `thumb_link2` | PETG | Flat (`-X` or `+X` face) on bed | None | Continuous XY perimeters along bending span |
 | `crank_b`, `crank_c`, `crank_ip` | PETG | Flat (`-X` face) on bed | None | Round bore walls and strong crank arm |
 | `thumb_carriage` | PETG | Base underside (`-Y`) flat on bed, lips up | None | Flat horn seat; clean stop lips and tie slots |
-| `thumb_link1` | PETG | Flat (`-X` face) on bed, servo frame walls and end tie tunnels up | None | Continuous XY perimeters along arm; 3 mm Z-span tunnel bridges need no support |
+| `thumb_link1` | PETG | Flat (`-X` face) on bed, servo frame walls and side tie slots up | None | Continuous XY perimeters along arm; zero wall overhangs; 3.6 mm Z-span recessed channel bridges need no support |
 | `saddle_M`, `saddle_L`, `thumb_saddle_M`, `thumb_saddle_L` | PETG | Finger/thumb axis (`+Z`) vertical | Minimal under fin if needed | Clean circular bore and vertical strap/tie slots |
 | `thumb_ip_link_M`, `thumb_ip_link_L`, `thumb_ip_coupler_M`, `thumb_ip_coupler_L` | PETG | Flat (`-X` face) on bed | None | Continuous XY perimeters through pin boss and strap tab |
 | `cuff` | PETG | Underside (`-Y`) flat on bed, board bosses up | None | Smooth closed face against forearm |
