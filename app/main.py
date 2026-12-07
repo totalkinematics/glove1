@@ -125,8 +125,10 @@ def main(argv: list[str] | None = None) -> int:
             camera = tracker = recorder = None
             rec_err: BaseException | None = None
             try:
-                camera = SimCamera(lambda: glove.heartbeat().angles) if args.sim else (RealSenseCamera() if args.camera else None)
-                tracker = SimTracker(time.monotonic_ns) if args.sim else (ViveTracker() if args.tracker else None)
+                if args.camera:
+                    camera = SimCamera(lambda: glove.heartbeat().angles) if args.sim else RealSenseCamera()
+                if args.tracker:
+                    tracker = SimTracker(time.monotonic_ns) if args.sim else ViveTracker()
                 recorder = Recorder(glove, camera, tracker, args.size)
                 recorder.record(args.seconds)
                 print(f"{len(recorder.joint)} joint samples, {len(recorder.frames)} frames, {len(recorder.poses)} poses"

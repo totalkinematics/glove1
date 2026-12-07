@@ -41,7 +41,7 @@ Without hardware, `--sim` runs every mode against the simulated glove:
 
 ```
 uv run python -m app.main info --sim
-uv run python -m app.main record demo.npz --sim --seconds 5
+uv run python -m app.main record demo.npz --sim --camera --tracker --seconds 5
 uv run python -m app.main teleop --sim --seconds 5
 uv run python -m app.main run demo.npz --sim --seconds 5
 ```

@@ -2309,6 +2309,39 @@ def test_opus_r7_2_recorder_aborts_immediately_on_subsecond_servo_bus_outage():
     assert glove2.heartbeat().fresh is True
 
 
+# --- Council R7 fixes: OPUS-R7-3 (record --sim honors --camera and --tracker flags like run) -----------
+def test_opus_r7_3_record_sim_honors_camera_and_tracker_flags(tmp_path):
+    """record --sim must honor --camera and --tracker exactly as run --sim and the CLI help specify:
+    no flags -> joint-only (0 frames, 0 poses); --camera -> frames only; --tracker -> poses only;
+    --camera --tracker -> both."""
+    import numpy as np
+
+    joints_only = tmp_path / "joints.npz"
+    assert cli.main(["record", str(joints_only), "--sim", "--seconds", "0.2"]) == 0
+    with np.load(joints_only) as d:
+        assert len(d["t_joint"]) > 0
+        assert d["frames"].shape == (0, 0, 0, 3) and len(d["t_camera"]) == 0
+        assert d["pose"].shape == (0, 7) and len(d["t_tracker"]) == 0
+
+    cam_only = tmp_path / "cam.npz"
+    assert cli.main(["record", str(cam_only), "--sim", "--camera", "--seconds", "0.2"]) == 0
+    with np.load(cam_only) as d:
+        assert len(d["t_camera"]) > 0 and d["frames"].shape[1:] == (48, 64, 3)
+        assert d["pose"].shape == (0, 7) and len(d["t_tracker"]) == 0
+
+    trk_only = tmp_path / "trk.npz"
+    assert cli.main(["record", str(trk_only), "--sim", "--tracker", "--seconds", "0.2"]) == 0
+    with np.load(trk_only) as d:
+        assert d["frames"].shape == (0, 0, 0, 3) and len(d["t_camera"]) == 0
+        assert len(d["t_tracker"]) > 0 and d["pose"].shape[1:] == (7,)
+
+    both = tmp_path / "both.npz"
+    assert cli.main(["record", str(both), "--sim", "--camera", "--tracker", "--seconds", "0.2"]) == 0
+    with np.load(both) as d:
+        assert len(d["t_camera"]) > 0 and d["frames"].shape[1:] == (48, 64, 3)
+        assert len(d["t_tracker"]) > 0 and d["pose"].shape[1:] == (7,)
+
+
 
 
 
