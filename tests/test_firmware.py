@@ -209,10 +209,18 @@ def test_docs_match_custom_dxl2_transport():  # Council R5, NEON-R5-1, OPUS-R5-2
     }
     assert readme_libs == sketch_libs, f"README libs {readme_libs} != sketch #includes {sketch_libs}"
 
-    # Bench bring-up checklist in README.md must explicitly list dxl2.h's concrete hardware unknowns.
+    # Bench bring-up checklist in README.md must explicitly list dxl2.h's and UsbTxSink's concrete hardware unknowns.
     bench = readme[readme.index("Needs hardware:") : readme.index("Needs a vendor:")].lower()
-    for needle in ("firmware/src/dxl2.h", "turnaround", "bus_idle_us", "echo", "status return level", "baud", "eeprom", "50 ms", "read_us", "watchdog"):
+    for needle in (
+        "firmware/src/dxl2.h", "turnaround", "bus_idle_us", "echo", "status return level", "baud",
+        "eeprom", "50 ms", "read_us", "watchdog", "usbtxsink", "firmware/src/serial_tx.hpp", "bk1rdy", "ep3",
+    ):
         assert needle in bench, f"missing {needle!r} from README Needs hardware checklist"
+
+    # Calibration section 4 bench table must cover the non-blocking USB TX gate ("Host stops reading").
+    cal = (ROOT / "docs" / "calibration.md").read_text().lower()
+    for needle in ("host stops reading", "bk1rdy", "usbtxsink"):
+        assert needle in cal, f"missing {needle!r} from docs/calibration.md bench checks"
 
     # Decision E1 must document the transport replacement and its bench verification items.
     e1 = next(line for line in decisions.splitlines() if line.startswith("| E1 |")).lower()
