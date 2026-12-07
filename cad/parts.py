@@ -127,13 +127,23 @@ def deck() -> cq.Workplane:
     lx, lz = P.STRAP_SLOT
     for x, z in (*P.WRIST_SLOTS, *P.PALM_SLOTS):
         out = out.cut(box(x - lz / 2, x + lz / 2, y0 - 1, y1 + P.RIM_H + 1, z - lx / 2, z + lx / 2))
+    def _cbore_with_bridges(solid: cq.Workplane, cx: float, cz: float, d_clear: float, d_cbore: float) -> cq.Workplane:
+        """Cut underside counterbore, 2-layer sequential FDM bridges (0.2 + 0.2 mm), and through-bore."""
+        y_cb = y0 + P.DECK_CBORE_DEPTH
+        lh = P.DECK_BRIDGE_LAYER
+        solid = solid.cut(cyl_y(d_clear / 2, y0 - 1, y1 + 1, cx, cz))
+        solid = solid.cut(cyl_y(d_cbore / 2, y0 - 1, y_cb, cx, cz))
+        slot1 = box(cx - d_cbore / 2, cx + d_cbore / 2, y_cb, y_cb + lh, cz - d_clear / 2, cz + d_clear / 2).intersect(
+            cyl_y(d_cbore / 2, y_cb - 0.1, y_cb + lh + 0.1, cx, cz)
+        )
+        slot2 = box(cx - d_clear / 2, cx + d_clear / 2, y_cb + lh, y_cb + 2 * lh, cz - d_clear / 2, cz + d_clear / 2)
+        return solid.cut(slot1).cut(slot2)
+
     for x, z in P.COVER_POSTS:
-        out = out.cut(cyl_y(P.M3_CLEAR / 2, y0 - 1, y1 + 1, x, z))
-        out = out.cut(cyl_y(P.M3_CBORE_D / 2, y0 - 1, y0 + P.DECK_CBORE_DEPTH, x, z))
+        out = _cbore_with_bridges(out, x, z, P.M3_CLEAR, P.M3_CBORE_D)
     for side in (1, -1):
         cx, cz = side * sum(P.CLAMP_LEG_X) / 2, sum(P.CLAMP_Z) / 2
-        out = out.cut(cyl_y(P.M2_CLEAR / 2, y0 - 1, y1 + 1, cx, cz))
-        out = out.cut(cyl_y(P.M2_CBORE_D / 2, y0 - 1, y0 + P.DECK_CBORE_DEPTH, cx, cz))
+        out = _cbore_with_bridges(out, cx, cz, P.M2_CLEAR, P.M2_CBORE_D)
     return out
 
 
@@ -166,9 +176,10 @@ def rack_cover() -> cq.Workplane:
         px0, px1 = (x1 - 9, x1 - 2) if (f, row) == ("middle", "B") else (x0 + 5, x1 - 5)  # clear of the rod that flies over
         out = out.union(box(px0, px1, servo_top + 0.3, y0, z - 6, z + 6))
     cz = (z0 + z1) / 2
-    out = out.union(box(-10, 10, y1, y1 + 3.5, cz - P.TRACKER_PIN_OFFSET - 6, cz + 10))  # tracker boss
-    out = out.cut(cyl_y(P.TRACKER_SCREW_D / 2, y0 - 1, y1 + 5, 0, cz))  # 1/4-20 screw from below
-    out = out.cut(cyl_y(P.TRACKER_PIN_D / 2, y1 + 0.5, y1 + 5, 0, cz - P.TRACKER_PIN_OFFSET))  # locating pin
+    boss_top = y1 + P.TRACKER_BOSS_H
+    out = out.union(box(-10, 10, y1, boss_top, cz - P.TRACKER_PIN_OFFSET - 6, cz + 10))  # tracker boss
+    out = out.union(cyl_y(P.TRACKER_PIN_D / 2, boss_top, boss_top + P.TRACKER_PIN_H, 0, cz - P.TRACKER_PIN_OFFSET))  # integral locating pin
+    out = out.cut(cyl_y(P.TRACKER_SCREW_D / 2, y0 - 1, boss_top + 1, 0, cz))  # 1/4-20 x 3/8 in screw from below
     tab = box(-16, 16, y1, y1 + 16, z1 - 3, z1)  # camera tab on the front edge
     for side in (1, -1):
         tab = tab.cut(cyl_z(P.M3_CLEAR / 2, z1 - 4, z1 + 1, side * P.CAMERA_BOLT_SPACING / 2, y1 + 10))
@@ -198,6 +209,8 @@ def link1() -> cq.Workplane:
     out = bar((0, 0), (0, P.LINK1), P.LINK_W, x0, r0=P.HUB_R, r1=P.HUB_R)
     tip = polar(P.ARM_B, P.ARM_PHASE_B_DEG)
     out = out.union(bar((0, 0), tip, P.LINK_W, x0, r0=P.HUB_R, r1=3.5))
+    # +X stud boss raises total tapped depth to 5.0 mm so a standard 4-5 mm M2 ball-stud shank never protrudes past -X into coupler
+    out = out.union(cyl_x(3.5, x0 + T, x0 + T + P.STUD_BOSS_T, *tip))
     out = pin(pin(out, 0, 0), 0, P.LINK1)
     return pin(out, *tip, d=P.M2_TAP)
 
@@ -207,6 +220,8 @@ def idler() -> cq.Workplane:
     x0 = P.IDLER_X - T / 2
     tip, mid = polar(P.ARM_C, P.ARM_PHASE_C_DEG), polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG)
     out = bar((0, 0), tip, P.LINK_W, x0, r0=P.HUB_R, r1=3.5).union(bar((0, 0), mid, P.LINK_W, x0, r0=P.HUB_R, r1=3.5))
+    # +X inboard stud boss raises total tapped depth to 5.0 mm (clearing link1 by 1.0 mm) while keeping -X face flat on bed
+    out = out.union(cyl_x(3.5, x0 + T, x0 + T + P.STUD_BOSS_T, *tip))
     return pin(pin(pin(out, 0, 0), *mid), *tip, d=P.M2_TAP)
 
 
@@ -243,7 +258,7 @@ def saddle(size: str) -> cq.Workplane:
     z0, z1 = P.SADDLE_START, P.SADDLE_START + P.SADDLE_LEN
     out = cap(r, z0, z1)
     by, bz = polar(P.SADDLE_RHO, P.SADDLE_ETA_DEG)
-    fx = P.BALL_LINK_D / 2 + 0.5  # the fin stands beside the ball link
+    fx = P.BALL_STANDOFF  # inner fin face sits BALL_STANDOFF from the ball centre (same stud SKU as cranks/arms)
     foot_y = math.sqrt(r_out**2 - (fx + T) ** 2) - 0.8
     # Anchor the fin on the cap's two solid 2 mm end rings (z=[z0,z0+2] and [z1-2,z1]) and bridge above the +X
     # strap slot + dorsal crown strap corridor so both 10 mm strap slots stay 100% open across all Z-slices.
@@ -346,7 +361,7 @@ def thumb_saddle(size: str) -> cq.Workplane:
     by, bz = polar(P.THUMB_RHO, P.THUMB_ETA_DEG)
     top = r + P.SADDLE_PAD + P.CAP_WALL
     ball_x = K.thumb_ball_x(P.HANDS[size])  # the ball link stands off the back of the thumb; the fin is beside it
-    fin_x = ball_x + P.BALL_LINK_D / 2 + 0.5
+    fin_x = ball_x + P.BALL_STANDOFF  # inner fin face sits BALL_STANDOFF from the ball centre (same stud SKU)
     edge = top * math.cos(math.asin(r / top))  # y of the cap's side edges
     body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)  # long end towards the thumb tip
     bed_y = g["y"] - S.w / 2

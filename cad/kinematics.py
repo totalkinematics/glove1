@@ -218,7 +218,7 @@ def _driven_ball(arm: Arm, row: str, radius: float, arm_x: float, yaw: float, an
 def _rod(finger: str, row: str, home_angles: tuple[float, float, float]) -> Rod:
     x_h, s = rack_slot(finger, row)
     radius, arm_r = (P.CRANK_B, P.ARM_B) if row == "B" else (P.CRANK_C, P.ARM_C)
-    arm_x = P.ARM_X if row == "B" else -P.ARM_X
+    arm_x = P.ARM_X_B if row == "B" else P.ARM_X_C
     shaft = np.array([x_h + s * (P.CRANK_T + P.BALL_STANDOFF), P.RACK_SHAFT_Y, P.ROW_Z[row]])
     yaw, alpha, beta = home_angles
     home = _arm_angle(row, alpha, beta)

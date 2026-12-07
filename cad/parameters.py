@@ -152,9 +152,10 @@ THUMB_PLANE0_DEG = -20.0  # heading of the thumb plane at opp = 0, from +X towar
 
 # --- Deck: the plate on the back of the hand (decisions M4, M6) ----------------------------
 PLATE_Y, PLATE_T = 15.0, 3.0  # underside height above the MCP axis (3 mm of padding on a medium hand); thickness
-PLATE_X, PLATE_Z = (-68.5, 70.0), (-90.5, 3.0)  # ulnar edge 5 mm past ulnar strap slots; rear edge 4.5 mm past cover posts for counterbores
+PLATE_X, PLATE_Z = (-68.5, 70.0), (-90.5, 3.75)  # ulnar edge 5 mm past ulnar strap slots; rear edge 4.5 mm past cover posts; front edge flush with middle-abd pocket rim
 PLATE_CORNER_R = 5.0
 DECK_CBORE_DEPTH = 1.5  # underside counterbore depth (leaves 1.5 mm >= MIN_WALL seat; keeps M2/M3 heads inside 3 mm foam)
+DECK_BRIDGE_LAYER = 0.2  # 0.2 mm print layer height for two-stage sequential bridges above deck's -Y counterbores
 M2_CBORE_D, M3_CBORE_D = 4.4, 6.0  # ISO 4762 M2 (3.8 mm) and M3 (5.5 mm) socket-head counterbore diameters
 PAD_T = 3.0  # self-adhesive foam under the plate
 LANE_X = {"index": 22.0, "middle": 0.0, "ring": -22.0}  # abduction axes on the deck
@@ -168,7 +169,7 @@ PALM_SLOTS = ((38.0, -11.0), (-63.5, -18.0))  # palm strap: up through the thumb
 
 # --- Finger arm: carriage, link 1, idler, coupler, link 2 (decisions M5) ---------------------
 CARRIAGE_T = 2.5  # plate on the abduction horn
-CARRIAGE_PLATE_Z = (-6.0, 7.0)  # extent about the abduction axis
+CARRIAGE_PLATE_Z = (-6.8, 7.0)  # extent about the abduction axis (>= MIN_WALL & full Ø5 mm DIN 125 washer seat behind rear M2 holes)
 CARRIAGE_HALF_W = 9.5
 MAST_BOSS_R = 4.5
 MAST_TOP, MAST_DEEP_Y, MAST_DEEP_Z = 2.0, 38.0, 11.0  # mast: this far above the shoulder axis; deep web ahead of the servo
@@ -180,14 +181,16 @@ LINK_W = 7.0  # link width in its plane
 HUB_R = 4.5
 PLATE_LINK_T = 2.5  # every arm part is a flat plate this thick
 LINK1_X, IDLER_X, COUPLER_X, LINK2_X = 3.0, -3.0, 0.0, 0.0  # lateral plane of each plate; the mast is at 0
-ARM_X = 7.0  # ball centres: link 1's drive arm at +ARM_X, the idler's at -ARM_X
 CRANK_B, CRANK_C = 13.0, 20.0  # rack crank radius (MCP row, PIP row)
-ARM_B, ARM_C = 10.0, 15.5  # driven arm radius on the shoulder axle: shorter, so yaw never runs a rod out of reach
-CRANK_T, BALL_STANDOFF = 3.0, 3.0  # crank thickness; ball centre beyond the crank face
-ARM_PHASE_B_DEG = 103.0  # link 1's drive arm leads link 1 by this, so it stays near upright
+ARM_B, ARM_C = 9.0, 19.5  # driven arm radii: shorter than cranks and vertically separated so adjacent driven balls stay >= ROD_CLEARANCE apart
+CRANK_T, BALL_STANDOFF = 3.0, 3.0  # crank thickness; consistent ball-centre standoff across all 16 ball studs (cranks, link1, idler, saddles)
+STUD_BOSS_T, BALL_STUD_SHANK_MAX = 2.5, 5.0  # +X stud boss on link1 (outboard) and idler (inboard): 5.0 mm tapped depth so 4-5 mm M2 shanks never protrude
+ARM_X_B = LINK1_X + PLATE_LINK_T / 2 + STUD_BOSS_T + BALL_STANDOFF  # 9.75: link 1 outer boss face + BALL_STANDOFF
+ARM_X_C = -(abs(IDLER_X) + PLATE_LINK_T / 2 + BALL_STANDOFF)  # -7.25: idler outer face - BALL_STANDOFF (its stud boss grows inboard +X)
+ARM_PHASE_B_DEG = 102.0  # link 1's drive arm leads link 1 by this, keeping it near upright and clear of crank_b at full radial spread
 # The idler's drive arm leads link 2 by this. The back row's rod flies over the front row's crank and its ball
-# link in the same plane; this phase and the 20 mm crank keep it ROD_CLEARANCE above them over the whole range
-# (Neon review 2026-12-02, C23: at 208 deg and 19 mm it passed through the front ball link at home).
+# link in the same plane; this phase, the 19.5 mm driven arm and the 20 mm crank keep both intra-finger and
+# adjacent-finger shoulder-axle driven balls >= ROD_CLEARANCE apart over the whole range (NEON-R3-1).
 ARM_PHASE_C_DEG = 228.0
 COUPLER_ARM = 14.0  # coupler pin radius on the idler arm = link 2's arm (parallelogram along link 1)
 COUPLER_PHASE_DEG = 194.5  # the coupler arms stay 33 to 145 deg off link 1 over the whole range: clear of the dead points
@@ -204,7 +207,9 @@ COVER_POST = 6.0  # square post
 COVER_X, COVER_Z = (-67.0, 68.0), (-89.0, -39.0)
 ADAPTER_X = (-66.0, 66.0)  # execution-mode arm adapter under the deck
 CLAMP_Z, CLAMP_LEG_X = (-32.5, -23.0), (34.5, 40.5)  # the bar that holds the three abduction servos down, its legs 0.25 mm inside the deck's rims  # (x, z), M3
-TRACKER_SCREW_D, TRACKER_PIN_D, TRACKER_PIN_OFFSET = 6.6, 4.2, 14.0  # 1/4-20 clearance, locating pin
+TRACKER_BOSS_H = 3.5  # tracker boss above rack_cover roof (6.0 mm stack -> 3.53 mm 1/4-20 x 3/8 in protrusion <= ISO 1222 4.5 mm)
+TRACKER_SCREW_D, TRACKER_SCREW_LEN_MM = 6.6, 9.525  # 1/4-20 clearance; 3/8 in button-head screw length
+TRACKER_PIN_D, TRACKER_PIN_H, TRACKER_PIN_OFFSET = 3.8, 3.5, 14.0  # integral anti-rotation locating pin for VIVE Tracker 3.0 / ISO 1222 Fig 5 Ø4.2 mm socket
 
 # --- Saddles (decisions M7) ----------------------------------------------------------------
 SADDLE_RHO, SADDLE_ETA_DEG = 24.0, 120.0  # ball centre from the PIP axis, in the middle phalanx frame
@@ -270,16 +275,12 @@ def _finger(n0: int, f: str, abd: tuple, mcp: tuple, pip: tuple) -> list[Joint]:
 # outwards; tests/test_cad.py recomputes the image from cad/kinematics.py and checks them.
 LIMIT_MARGIN_DEG = 3.0
 JOINTS: list[Joint] = [
-    *_finger(1, "index", (-16.0, 19.0), (-50.0, 40.0), (-13.0, 46.0)),
-    *_finger(4, "middle", (-13.0, 13.0), (-58.0, 37.0), (-13.0, 45.0)),
-    *_finger(7, "ring", (-19.0, 16.0), (-54.0, 37.0), (-12.0, 49.0)),
+    *_finger(1, "index", (-16.0, 19.0), (-45.0, 40.0), (-15.0, 57.0)),
+    *_finger(4, "middle", (-13.0, 13.0), (-52.0, 36.0), (-15.0, 56.0)),
+    *_finger(7, "ring", (-19.0, 16.0), (-49.0, 37.0), (-14.0, 61.0)),
     Joint("G10", "thumb_yaw", 10, -29.0, 17.0, 1),
     Joint("G11", "thumb_shoulder", 11, -31.0, 30.0, 1),
     Joint("G12", "thumb_elbow", 12, -20.0, 67.0, 1),
     Joint("G13", "thumb_ip", 13, -13.0, 73.0, -1),  # its crank turns against the IP joint (cad/assembly.py)
 ]
 JOINT_NAMES = tuple(j.name for j in JOINTS)
-
-
-def rad(deg: float) -> float:
-    return math.radians(deg)
