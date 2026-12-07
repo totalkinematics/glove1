@@ -745,11 +745,12 @@ def test_assembly_doc_has_fastener_lengths_and_all_25_print_orientations():
 
 # --- GLOVE1-CAD-14 + Council R1 NEON-6: Dead code removed and Scene clash/pinch/gap coverage expanded ---
 def test_dead_code_removed_from_cad():
-    """GLOVE1-CAD-14 / NEON-6: unused cradle(), SADDLE_WALL, SADDLE_ARC_DEG, CRANK_BOSS_MM, dead del fx, and unused guess removed."""
+    """GLOVE1-CAD-14 / NEON-6 / OPUS-5: unused cradle(), SADDLE_WALL, SADDLE_ARC_DEG, CRANK_BOSS_MM, rod_of, dead del fx, and unused guess removed."""
     assert not hasattr(parts, "cradle")
     assert not hasattr(P, "SADDLE_WALL")
     assert not hasattr(P, "SADDLE_ARC_DEG")
     assert not hasattr(check, "CRANK_BOSS_MM")
+    assert not hasattr(check, "rod_of")
     assert "del fx, foot_y" not in (ROOT / "cad" / "parts.py").read_text()
     assert "for row, key, guess in" not in (ROOT / "cad" / "kinematics.py").read_text()
 
@@ -821,12 +822,12 @@ def test_carriage_neck_and_link1_stay_below_petg_strength_at_worn_cap():
     strict=True,
     raises=AssertionError,
     reason="owner's decision (Audit 2026-12-07, GLOVE1-CAD-4): rack X spacing puts index_B/middle_B and "
-    "middle_C/ring_C Ø7 mm ball links 7.000 mm apart (0.00 mm clearance in curl/fist) and ring_B 0.50-0.55 mm from middle_mcp",
+    "middle_C/ring_C Ø7 mm ball links 7.000 mm apart (0.00 mm clearance in curl/fist) and ring_B 0.50 mm from middle_mcp",
 )
 @pytest.mark.parametrize("size", P.SIZES)
 def test_inter_finger_ball_links_and_servos_keep_rod_clearance(size):
-    """GLOVE1-CAD-4 / NEON-4: all inter-finger pushrods, ball links, and adjacent rack servos keep >= ROD_CLEARANCE (1.0 mm)
-    across home, flex, spread, hyperextended, and antagonistic poses."""
+    """GLOVE1-CAD-4 / NEON-4 / OPUS-4: all inter-finger pushrods, ball links, and adjacent rack servos keep >= ROD_CLEARANCE (1.0 mm)
+    across feasible home, flex, spread, hyperextended, fanned ring radial hyper, and antagonistic poses."""
     scene = check.Scene(size)
     flex = lambda mcp, pip: {f"{f}_{j}": v for f in P.FINGERS for j, v in (("mcp", mcp), ("pip", pip))}  # noqa: E731
     poses = (
@@ -835,15 +836,41 @@ def test_inter_finger_ball_links_and_servos_keep_rod_clearance(size):
         ("fist", flex(90, 100)),
         ("spread", {"index_abd": 15, "ring_abd": -15}),
         ("hyperextended", flex(-10, 0)),
-        ("ring_radial_hyper", {"ring_abd": 15.0, "ring_mcp": -10.0, "ring_pip": 50.0}),
+        ("ring_radial_hyper", {"index_abd": 12.0, "middle_abd": 10.0, "ring_abd": 12.0, "ring_mcp": -10.0, "ring_pip": 50.0}),
         ("antagonistic", {"index_mcp": 90, "index_pip": 100, "middle_mcp": -10, "middle_pip": 0, "ring_mcp": 90, "ring_pip": 100}),
     )
     worst = (math.inf, None, None)
     for name, q in poses:
+        assert scene.feasible(q), f"CAD-4 pose {name} is not feasible on size {size}"
         for pair, gap in scene.inter_finger_rod_gaps(q).items():
             if gap < worst[0]:
                 worst = (gap, name, pair)
     assert worst[0] >= P.ROD_CLEARANCE, f"worst inter-finger clearance {worst[0]:.2f} mm at {worst[1]}: {worst[2]}"
+
+
+def test_ring_b_clearance_docs_match_live_reachable_scene_measurement():
+    """OPUS-4: README.md, docs/assembly.md, and docs/decisions.md must state the exact live CAD-measured reachable
+    clearance between ring_B crank ball and servo_middle_mcp (0.50 mm, not stale 0.55 mm)."""
+    import re
+    from tests.test_clash import in_firmware_limits
+
+    q_worst = {"index_abd": 12.0, "middle_abd": 10.0, "ring_abd": 12.0, "ring_mcp": -10.0, "ring_pip": 50.0}
+    measured: dict[str, float] = {}
+    for size in P.SIZES:
+        scene = check.Scene(size)
+        assert scene.feasible(q_worst), f"pose not feasible on {size}"
+        assert in_firmware_limits(size, q_worst), f"pose outside firmware limits on {size}"
+        measured[size] = scene.inter_finger_rod_gaps(q_worst)[("ring_rod_B_crank", "servo_middle_mcp")]
+        assert measured[size] == pytest.approx(0.50, abs=0.005), (size, measured[size])
+
+    target_gap = min(measured.values())
+    pat = re.compile(r"`ring_B` clears `servo_middle_mcp`(?:'s rear case)? by (\d+\.\d+) mm")
+    for rel in ("README.md", "docs/assembly.md", "docs/decisions.md"):
+        text = (ROOT / rel).read_text()
+        m = pat.search(text)
+        assert m, f"{rel} missing ring_B <-> servo_middle_mcp clearance note"
+        doc_val = float(m.group(1))
+        assert doc_val == pytest.approx(target_gap, abs=0.01), (rel, doc_val, target_gap)
 
 
 def _blocked_servo_rear_pockets() -> list[tuple[str, float]]:

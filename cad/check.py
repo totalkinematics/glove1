@@ -156,11 +156,6 @@ def _capsule(p0: np.ndarray, p1: np.ndarray, r: float) -> trimesh.Trimesh:
     return m
 
 
-def rod_of(body: str) -> str:
-    """The pushrod a rod or ball-link body belongs to: index_rod_B_crank -> index_rod_B."""
-    return body[: body.index("_rod_") + 6]
-
-
 def rod_joined(part: str, body: str) -> bool:
     """True if a pushrod body (rod or ball link) is meant to touch this part: a ball link and its crank or arm."""
     f, _, rest = body.partition("_rod_")
