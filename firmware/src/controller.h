@@ -62,6 +62,8 @@ class Bus {
   // One frame each, every control tick, for all joints in order.
   virtual bool read_state(int32_t *position, int16_t *current_ma) = 0;
   virtual bool write_currents(const int16_t *current_ma) = 0;
+  // True if any servo's status packet in the last read_state() carried Protocol 2.0 Hardware Error Alert (0x80).
+  virtual bool hw_alert() const { return false; }
   // Microseconds the last read_state() took, for the bench; 0 where nothing measures it.
   virtual uint32_t read_us() const { return 0; }
 };

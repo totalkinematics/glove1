@@ -32,6 +32,7 @@ struct FakeBus : glove1::Bus {
   int max_goal = 0;        // largest |Goal Current| the controller ever asked for
   int refused = 0;         // Goal Current writes a servo refused (over its Current Limit)
   int frames = 0;
+  bool hw_alert_ = false;
 
   int find(uint8_t id) const {
     for (int j = 0; j < NUM_JOINTS; j++)
@@ -120,7 +121,9 @@ struct FakeBus : glove1::Bus {
     for (auto &s : servo) s.quiet_ms = 0;
     return dead < 0;
   }
+  bool hw_alert() const override { return hw_alert_; }
   bool read_state(int32_t *position, int16_t *current_ma) override {
+    hw_alert_ = false;
     if (fail_reads > 0) {
       fail_reads--;
       frames++;
@@ -128,6 +131,7 @@ struct FakeBus : glove1::Bus {
     }
     if (!frame()) return false;
     for (int j = 0; j < NUM_JOINTS; j++) {
+      if (servo[j].hw_error != 0) hw_alert_ = true;
       position[j] = servo[j].position;
       current_ma[j] = servo[j].driving() ? servo[j].goal : 0;
     }

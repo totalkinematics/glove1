@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../firmware/src/dxl2.h"
 #include "fake_bus.hpp"
 
 using glove1::Controller;
@@ -403,9 +404,214 @@ static void test_a_servo_in_hardware_shutdown_blocks_enable() {  // Neon review 
   CHECK(r.cmd("E") && r.c.enabled() && r.torque_on() == NUM_JOINTS);
 }
 
+static void test_mid_run_hardware_error_alert_releases_immediately() {  // Audit 2026-12-07, GLOVE1-FWA-1
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+  char line[256];
+  r.all("T", 100.0, line);
+  CHECK(r.cmd(line));
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS && r.bus.servo[3].goal == 100);
+  r.bus.servo[3].hw_error = 0x20;  // overload / thermal / undervoltage alert mid-run
+  r.run(CONTROL_PERIOD_MS);        // ONE tick: must release immediately, not wait 3 ticks
+  CHECK(!r.c.enabled() && r.c.fault() && !strcmp(r.c.reason(), "fault") && r.torque_on() == 0);
+  for (auto &s : r.bus.servo) CHECK(s.goal == 0);
+}
+
+// --- Protocol 2.0 transport tests (Audit 2026-12-07, GLOVE1-FWA-1) -------------------------------------
+struct FakeClock {
+  uint32_t us = 0;
+  uint32_t step_us = 10;
+  uint32_t micros() {
+    us += step_us;
+    return us;
+  }
+};
+
+struct FakeUart {
+  uint8_t rx[1024];
+  size_t rx_head = 0, rx_tail = 0;
+  uint8_t tx[256];
+  size_t tx_len = 0;
+  uint32_t tx_at_us = 0;
+  FakeClock *clk = nullptr;
+  // Optional delayed bytes delivered only once clk->us >= deliver_at_us.
+  uint8_t delayed[128];
+  size_t delayed_len = 0;
+  uint32_t deliver_at_us = 0;
+  // Optional reply armed to arrive after the next write() completes.
+  uint8_t on_tx[128];
+  size_t on_tx_len = 0;
+  uint32_t on_tx_delay_us = 50;
+
+  void push_rx(const uint8_t *data, size_t n) {
+    for (size_t i = 0; i < n && rx_tail < sizeof rx; i++) rx[rx_tail++] = data[i];
+  }
+  void clear_rx() { rx_head = rx_tail = 0; }
+  void arm_reply(const uint8_t *data, size_t n, uint32_t delay_us = 50) {
+    on_tx_len = n < sizeof on_tx ? n : sizeof on_tx;
+    memcpy(on_tx, data, on_tx_len);
+    on_tx_delay_us = delay_us;
+  }
+  void pump_delayed() {
+    if (delayed_len && clk && clk->us >= deliver_at_us) {
+      push_rx(delayed, delayed_len);
+      delayed_len = 0;
+    }
+  }
+  int available() {
+    pump_delayed();
+    return (int)(rx_tail - rx_head);
+  }
+  int read() {
+    pump_delayed();
+    return rx_head < rx_tail ? rx[rx_head++] : -1;
+  }
+  size_t write(const uint8_t *data, size_t n) {
+    tx_len = n < sizeof tx ? n : sizeof tx;
+    memcpy(tx, data, tx_len);
+    if (clk) tx_at_us = clk->us;
+    if (on_tx_len && clk) {
+      memcpy(delayed, on_tx, on_tx_len);
+      delayed_len = on_tx_len;
+      deliver_at_us = clk->us + on_tx_delay_us;
+      on_tx_len = 0;
+    }
+    return n;
+  }
+  void flush() {}
+};
+
+static size_t make_status_packet(uint8_t id, uint8_t err, const uint8_t *params, size_t param_len, uint8_t *out,
+                                 size_t cap) {
+  // Build status packet: FF FF FD 00 ID LEN_L LEN_H 0x55 ERR [stuffed params] CRC_L CRC_H.
+  if (cap < 11) return 0;
+  out[0] = 0xFF;
+  out[1] = 0xFF;
+  out[2] = 0xFD;
+  out[3] = 0x00;
+  out[4] = id;
+  out[7] = dxl2::INST_STATUS;
+  out[8] = err;
+  size_t n = 9;
+  uint8_t prev2 = dxl2::INST_STATUS, prev1 = err;
+  for (size_t i = 0; i < param_len; i++) {
+    out[n++] = params[i];
+    if (prev2 == 0xFF && prev1 == 0xFF && params[i] == 0xFD) {
+      out[n++] = 0xFD;
+      prev2 = 0xFD;
+      prev1 = 0xFD;
+    } else {
+      prev2 = prev1;
+      prev1 = params[i];
+    }
+  }
+  const uint16_t field_len = (uint16_t)((n - 7) + 2);
+  out[5] = (uint8_t)(field_len & 0xFFu);
+  out[6] = (uint8_t)(field_len >> 8);
+  uint16_t crc = 0;
+  for (size_t i = 0; i < n; i++) crc = dxl2::crc16_update(crc, out[i]);
+  out[n++] = (uint8_t)(crc & 0xFFu);
+  out[n++] = (uint8_t)(crc >> 8);
+  return n;
+}
+
+static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
+  // 1. Reference CRC-16 check against ROBOTIS Protocol 2.0 PING example (ID=1 -> CRC 0x19 0x4E).
+  const uint8_t ping_pkt[] = {0xFF, 0xFF, 0xFD, 0x00, 0x01, 0x03, 0x00, 0x01};
+  uint16_t crc = 0;
+  for (uint8_t b : ping_pkt) crc = dxl2::crc16_update(crc, b);
+  CHECK(crc == 0x4E19u);
+
+  // 2. Stale RX bytes are drained before every transaction, and wrong-ID replies are rejected.
+  FakeClock clk;
+  FakeUart uart;
+  uart.clk = &clk;
+  dxl2::Transport<FakeUart, FakeClock> proto(uart, clk);
+
+  uint8_t stale[32], reply_ok[32];
+  const size_t stale_n = make_status_packet(5, 0x00, nullptr, 0, stale, sizeof stale);
+  // Queue a stale reply from servo 5 BEFORE writing to servo 6 -> prepare_bus() drains it, write times out (rejected).
+  uart.push_rx(stale, stale_n);
+  CHECK(!proto.write_reg(6, glove1::ADDR_TORQUE_ENABLE, 0, 1, 5));
+
+  // Late wrong-ID packet arriving AFTER transmit (from servo 5 while writing servo 6) -> rejected!
+  uart.clear_rx();
+  uart.arm_reply(stale, stale_n);
+  CHECK(!proto.write_reg(6, glove1::ADDR_TORQUE_ENABLE, 0, 1, 5));
+  CHECK(proto.idle_wait_pending());
+
+  // 3. Mid-packet timeout leaves zero retained parser state; subsequent write(TORQUE_ENABLE=0) still succeeds.
+  uart.clear_rx();
+  const uint8_t truncated[] = {0xFF, 0xFF, 0xFD, 0x00, 0x06, 0x0E, 0x00, 0x55, 0x00, 0xAA, 0xBB};
+  memcpy(uart.delayed, truncated, sizeof truncated);
+  uart.delayed_len = sizeof truncated;
+  uart.deliver_at_us = clk.us + 50;
+  uint8_t dummy[10];
+  uint8_t err = 0;
+  CHECK(!proto.rx_status(6, dummy, sizeof dummy, 500, &err));
+  const size_t ok_n = make_status_packet(6, 0x80, nullptr, 0, reply_ok, sizeof reply_ok);  // 0x80 HW alert still acks torque-off
+  uart.clear_rx();
+  uart.arm_reply(reply_ok, ok_n);
+  CHECK(proto.write_reg(6, glove1::ADDR_TORQUE_ENABLE, 0, 1, 5));
+
+  // 4. Byte stuffing/unstuffing round-trip on payload containing FF FF FD FD.
+  const uint8_t tricky[4] = {0xFF, 0xFF, 0xFD, 0xFD};
+  uint8_t stuffed_pkt[32];
+  const size_t sn = make_status_packet(3, 0x00, tricky, sizeof tricky, stuffed_pkt, sizeof stuffed_pkt);
+  CHECK(sn == 11 + 4 + 1);  // 1 stuffed 0xFD byte added
+  uart.clear_rx();
+  uart.arm_reply(stuffed_pkt, sn);
+  uint32_t read_val = 0;
+  CHECK(proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 5));
+  CHECK(read_val == 0xFDFDFFFFu);
+
+  // 5. Aborted Sync Read triggers half-duplex turnaround idle wait before next sync_write(ZERO_MA).
+  const uint8_t ids[2] = {1, 2};
+  uint8_t bad_crc[32], late_id2[32], blk[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  const size_t b1 = make_status_packet(1, 0x00, blk, 10, bad_crc, sizeof bad_crc);
+  bad_crc[b1 - 1] ^= 0xFF;  // corrupt CRC on servo 1
+  const size_t b2 = make_status_packet(2, 0x00, blk, 10, late_id2, sizeof late_id2);
+  uart.clear_rx();
+  uart.arm_reply(bad_crc, b1);
+  uint8_t out_buf[20];
+  bool alert = false;
+  CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
+  CHECK(proto.idle_wait_pending());
+  // Servo 2's in-flight reply arrives 100 us later; sync_write must wait until bus is idle >= BUS_IDLE_US before TX!
+  const uint32_t before_tx = clk.us;
+  memcpy(uart.delayed, late_id2, b2);
+  uart.delayed_len = b2;
+  uart.deliver_at_us = before_tx + 100;
+  const uint8_t zeros[4] = {};
+  CHECK(proto.sync_write(glove1::ADDR_GOAL_CURRENT, 2, ids, zeros, 2));
+  CHECK(uart.tx_at_us >= before_tx + 100 + dxl2::BUS_IDLE_US);
+  CHECK(uart.available() == 0);  // late_id2 was drained before TX
+
+  // 6. Sync Read flags Hardware Error Alert (0x80) and rejects protocol errors (0x01..0x7F).
+  uint8_t p1[32], p2[32], both[64];
+  const size_t n1 = make_status_packet(1, 0x00, blk, 10, p1, sizeof p1);
+  const size_t n2 = make_status_packet(2, 0x80, blk, 10, p2, sizeof p2);  // HW error alert on servo 2
+  memcpy(both, p1, n1);
+  memcpy(both + n1, p2, n2);
+  uart.clear_rx();
+  uart.arm_reply(both, n1 + n2);
+  alert = false;
+  CHECK(proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
+  CHECK(alert);
+
+  // Protocol error (e.g., 0x04 Data Range, 0 param bytes) must fail sync_read!
+  const size_t n_err = make_status_packet(1, 0x04, nullptr, 0, p1, sizeof p1);
+  uart.clear_rx();
+  uart.arm_reply(p1, n_err);
+  CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
+}
+
 int main() {
+  test_dxl2_transport_hardening();
   test_begin_configures_every_servo();
   test_a_servo_in_hardware_shutdown_blocks_enable();
+  test_mid_run_hardware_error_alert_releases_immediately();
   test_a_byte_flood_cannot_starve_the_tick();
   test_enable_reads_the_pose_before_torque_comes_on();
   test_a_missed_read_writes_no_stale_current_and_no_derivative_kick();

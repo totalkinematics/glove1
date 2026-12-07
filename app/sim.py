@@ -69,6 +69,7 @@ class SimBus:
         self.fail_reads = 0  # the next read_state calls fail; writes still land (tests/fake_bus.hpp)
         self.max_goal = 0
         self.refused = 0
+        self.hw_alert = False
 
     def _find(self, dxl_id: int) -> int:
         for j, joint in enumerate(P.JOINTS):
@@ -148,11 +149,13 @@ class SimBus:
         return 0  # nothing measures it here, as in tests/fake_bus.hpp
 
     def read_state(self) -> tuple[list[int], list[int]] | None:
+        self.hw_alert = False
         if self.fail_reads > 0:
             self.fail_reads -= 1
             return None
         if not self._frame():
             return None
+        self.hw_alert = any(s.hw_error != 0 for s in self.servo)
         return [s.position for s in self.servo], [s.goal if s.driving() else 0 for s in self.servo]
 
     def write_currents(self, ma: list[int]) -> bool:
@@ -258,6 +261,9 @@ class SimController:
             return
         if self._read_angles((now_ms - self.last_read_ms) / 1000.0):  # rate over the time since the last good read
             self.last_read_ms = now_ms
+            if self.bus.hw_alert and self.enabled:
+                self.fault = True
+                self.release("fault")
         else:
             self.bus_errors += 1
             if self.bus_errors >= BUS_ERROR_LIMIT and self.enabled:
@@ -314,6 +320,10 @@ class SimController:
             elif not self._read_angles(0.0):  # the pose the goals start from, and the one E answers with
                 self.release("bus")
                 ok, reply = False, "ERR bus: the servos' angles could not be read"
+            elif self.bus.hw_alert:
+                self.fault = True
+                self.release("fault")
+                ok, reply = False, "ERR fault: a servo reports a hardware error"
             else:
                 self.last_read_ms = now_ms
                 on = True
