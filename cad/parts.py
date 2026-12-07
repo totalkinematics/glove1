@@ -365,7 +365,7 @@ def thumb_saddle(size: str) -> cq.Workplane:
     edge = top * math.cos(math.asin(r / top))  # y of the cap's side edges
     body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)  # long end towards the thumb tip
     bed_y = g["y"] - S.w / 2
-    bed_bot = bed_y - P.THUMB_BED_GAP  # top + THUMB_CROWN_GAP: 2.0 mm dorsal crown strap tunnel & >= 2.5 mm over tip tab
+    bed_bot = bed_y - P.THUMB_BED_GAP  # top + THUMB_CROWN_GAP: 4.0 mm dorsal crown tunnel; >= 1.90 mm to tip link & >= 0.58 mm to 3.0 mm tip-strap overlap at ip=-3 deg
     bx0, bx1 = r - S.d, r
     # Anchor both the ball-fin web/posts and the IP-bed bridge posts strictly on the cap's solid 2 mm end rings
     # (z=[z0, z0+2] and [z1-2, z1]), keeping the full 10 mm dorsal crown strap corridor [z0+2, z1-2] 100% open and
