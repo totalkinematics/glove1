@@ -164,3 +164,108 @@ def test_fwa3_serial_link_uses_extended_timeout_for_enable_and_restores_default(
     glove.heartbeat()
     assert seen_timeouts[-1] == pytest.approx(0.5)
 
+
+# --- GLOVE1-FWA-7, GLOVE1-FWA-8, GLOVE1-FWA-14, CROSS-03: teleop startup safety & Jacobian --------------
+def test_cross03_bridge_start_refuses_curled_hand_accepts_hand_home_and_allows_override():
+    """Bridge.start() refuses a curled hand by default, accepts HAND_HOME (non-zero thumb), and supports allow_curled."""
+    from app.teleop import Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+
+    curled_pose = {"index_mcp": 65.0, "index_pip": 60.0, "middle_mcp": 60.0}
+    clock, sim, link, glove = _rig(lambda _t: curled_pose)
+    # Advance sim so servos settle at the curled pose before start().
+    for _ in range(30):
+        clock.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+    hand1 = SimHand1(lambda: clock() // 1_000_000)
+    bridge = Bridge(glove, Hand1(hand1))
+    with pytest.raises(RuntimeError, match="index_mcp"):
+        bridge.start()
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0
+    assert not hand1.enabled
+
+    # Explicit opt-in allows curled start.
+    Bridge(glove, Hand1(hand1), allow_curled=True).start()
+    assert sum(1 for s in sim.bus.servo if s.torque) == N and hand1.enabled
+    Bridge(glove, Hand1(hand1)).stop()
+
+    # Open hand at HAND_HOME (including thumb_opp=30, thumb_abd=20, thumb_mcp=10, thumb_ip=10) must be accepted!
+    clock2, sim2, link2, glove2 = _rig(lambda _t: K.HAND_HOME)
+    clock2.advance_ms(P.CONTROL_PERIOD_MS)
+    link2.poll()
+    hand1_open = SimHand1(lambda: clock2() // 1_000_000)
+    b2 = Bridge(glove2, Hand1(hand1_open))
+    b2.start()
+    assert sum(1 for s in sim2.bus.servo if s.torque) == N and hand1_open.enabled
+    b2.stop()
+
+
+def test_fwa7_bridge_start_enables_hand1_first_and_rolls_back_on_failure():
+    """hand1 failure during Bridge.start() must leave worn glove off; glove failure must roll back hand1."""
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    # Case 1: hand1 rail fault -> glove is never left energized.
+    clock, sim, link, glove = _rig(lambda _t: {})
+    hand1 = SimHand1(lambda: clock() // 1_000_000)
+    hand1.fail("rail")
+    with pytest.raises(RuntimeError, match="servo power|rail"):
+        Bridge(glove, Hand1(hand1)).start()
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0
+    assert not sim.controller.enabled and not hand1.enabled
+
+    # Case 2: hand1 enables, then glove fails E -> hand1 is stopped by rollback!
+    hand1.fail(None)
+    sim.bus.dead = 2  # servo 2 missing -> glove E fails with ERR fault
+    with pytest.raises(GloveError):
+        Bridge(glove, Hand1(hand1)).start()
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0
+    assert not hand1.enabled
+
+
+def test_fwa7_cross03_main_teleop_preserves_startup_error_and_uses_hand1_50ms_timeout(monkeypatch):
+    """main.py teleop opens hand1 with 50 ms timeout (matching tkhand) and never masks primary startup/loop errors."""
+    from app.link import LinkError
+
+    opened: dict[str, dict] = {}
+    closed: list[str] = []
+
+    class FakeSerial:
+        def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
+            opened[port] = {"baud": baud, "timeout_s": timeout_s}
+            self.port = port
+            self.inner = SimLink(SimGlove(cli.demo_operator)) if port == "glove" else None
+
+        def request(self, line):
+            if self.port == "hand1":
+                raise LinkError(f"no reply to {line[:1]!r}")
+            return self.inner.request(line)
+
+        def close(self):
+            closed.append(self.port)
+
+    monkeypatch.setattr(cli, "SerialLink", FakeSerial)
+    with pytest.raises(LinkError, match="no reply to 'L'"):
+        cli.main(["teleop", "--port", "glove", "--hand1-port", "hand1", "--seconds", "0.1"])
+    assert opened["hand1"]["timeout_s"] == pytest.approx(0.05)
+    assert sorted(closed) == ["glove", "hand1"]
+
+
+def test_fwa8_servo_currents_short_circuits_zero_torque_and_handles_boundary(monkeypatch):
+    """servo_currents() must skip K.jacobian() when torque is all zeros and handle boundary Unreachable cleanly."""
+    from app import mapping as M
+    from cad import kinematics as K
+
+    def boom(*_a, **_kw):
+        raise AssertionError("K.jacobian should not be called for zero torque")
+
+    monkeypatch.setattr(K, "jacobian", boom)
+    zero = dict.fromkeys(K.HAND_NAMES, 0.0)
+    assert M.servo_currents(P.HANDS["M"], K.HAND_HOME, zero) == [0.0] * N
+
+    # Non-zero torque when central-difference K.jacobian raises Unreachable on one side: must fall back cleanly.
+    monkeypatch.setattr(K, "jacobian", lambda *_a, **_kw: (_ for _ in ()).throw(K.Unreachable("boundary")))
+    res = M.servo_currents(P.HANDS["M"], K.HAND_HOME, {**zero, "index_mcp": -0.02})
+    assert len(res) == N and all(isinstance(v, float) for v in res)
+    assert any(abs(v) > 0.0 for v in res[:3])  # one-sided difference succeeded on index arm
+
+

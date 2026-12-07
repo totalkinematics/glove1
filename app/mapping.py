@@ -58,11 +58,66 @@ def feedback_torques(hand1_load: Mapping[str, float], gain: float) -> dict[str, 
     return dict(zip(K.HAND_NAMES, (-gain * (FEEDBACK.T @ load)).tolist()))
 
 
+_ARM_BLOCKS = (slice(0, 3), slice(3, 6), slice(6, 9), slice(9, 13))  # 4 mechanically independent arms
+_MAX_ARM_COND = 1e3  # above this an arm's linkage is near-singular: zero its feedback instead of amplifying noise
+
+
+def _fallback_jacobian(hand: P.Hand, operator: Mapping[str, float], step: float = 0.05) -> np.ndarray:
+    """Column-wise central/one-sided Jacobian fallback when q +/- step touches a kinematic boundary."""
+    q = K.full(operator)
+    base = K.servo_angles(hand, q)
+    cols = []
+    for name in K.HAND_NAMES:
+        hi = lo = None
+        try:
+            hi = K.servo_angles(hand, {**q, name: q[name] + step})
+        except K.Unreachable:
+            pass
+        try:
+            lo = K.servo_angles(hand, {**q, name: q[name] - step})
+        except K.Unreachable:
+            pass
+        if hi is not None and lo is not None:
+            cols.append([(hi[j] - lo[j]) / (2.0 * step) for j in P.JOINT_NAMES])
+        elif hi is not None:
+            cols.append([(hi[j] - base[j]) / step for j in P.JOINT_NAMES])
+        elif lo is not None:
+            cols.append([(base[j] - lo[j]) / step for j in P.JOINT_NAMES])
+        else:
+            cols.append([0.0] * len(P.JOINT_NAMES))
+    return np.array(cols).T
+
+
 def servo_currents(hand: P.Hand, operator: Mapping[str, float], torque: Mapping[str, float]) -> list[float]:
     """Operator joint torques (N.m) -> the 13 servo currents (mA, joint order) that produce them at this pose.
 
     Virtual work through the linkage: torque on the hand = J^T (servo torque), J = d servo / d hand.
+    Short-circuits immediately to zeros when requested torques are all zero (GLOVE1-FWA-8).
     """
-    j = K.jacobian(hand, operator)
-    servo_nm = np.linalg.solve(j.T, np.array([torque[o] for o in K.HAND_NAMES]))
+    want = np.array([float(torque.get(o, 0.0)) for o in K.HAND_NAMES])
+    if not np.all(np.isfinite(want)):
+        raise ValueError("requested joint torques must be finite")
+    if not np.any(want):
+        return [0.0] * len(P.JOINTS)
+    try:
+        j = K.jacobian(hand, operator)
+    except K.Unreachable:
+        try:
+            j = _fallback_jacobian(hand, operator)
+        except K.Unreachable:
+            return [0.0] * len(P.JOINTS)
+    servo_nm = np.zeros(len(P.JOINTS))
+    for blk in _ARM_BLOCKS:
+        tau_arm = want[blk]
+        if not np.any(tau_arm):
+            continue
+        j_arm = j[blk, blk]
+        try:
+            if not np.isfinite(np.linalg.cond(j_arm)) or np.linalg.cond(j_arm) > _MAX_ARM_COND:
+                continue
+            sol = np.linalg.solve(j_arm.T, tau_arm)
+        except np.linalg.LinAlgError:
+            continue
+        if np.all(np.isfinite(sol)):
+            servo_nm[blk] = sol
     return [P.servo_current_ma(float(nm)) for nm in servo_nm]

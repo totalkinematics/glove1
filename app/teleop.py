@@ -19,12 +19,14 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 
-from app.link import GloveClient, State
+from app.link import GloveClient, GloveError, State
 from app.mapping import HAND1, HAND1_NAMES, feedback_torques, servo_currents, to_hand1
 from cad import kinematics as K
 from cad import parameters as P
 
 HAND1_SLEW_DEG_PER_S, HAND1_TIMEOUT_MS, HAND1_PERIOD_MS = 360.0, 300, 10  # hand1 rules E3 and E5
+HAND1_SERIAL_TIMEOUT_S = 0.05  # matches hand1 app/client.py SerialLink (well inside glove1's 100 ms link timeout)
+START_HOME_TOL_DEG = 15.0  # max operator-joint distance from K.HAND_HOME to start teleop without --allow-curled
 # How fast hand1's estimate follows its target, joint degrees per second: servo speed over ratio (tkhand
 # firmware/src/controller.cpp tick(), cad/parameters.py); tests/test_mapping.py holds it to a hand1 checkout.
 HAND1_EST_DEG_PER_S = {"index_mcp_abd": 763.9, "index_mcp_flex": 1010.6, "index_pip_flex": 1103.5, "middle_mcp_abd": 734.7, "middle_mcp_flex": 963.2, "middle_pip_flex": 1053.8, "ring_mcp_abd": 763.9, "ring_mcp_flex": 1008.5, "ring_pip_flex": 1102.3, "pinky_mcp_abd": 908.1, "pinky_mcp_flex": 1173.4, "pinky_pip_flex": 1284.6, "thumb_cmc_rot": 458.3, "thumb_cmc_abd": 824.3, "thumb_mcp_flex": 908.3, "wrist_pitch": 205.6, "wrist_yaw": 114.1, "forearm_roll": 364.9}
@@ -192,10 +194,28 @@ class SimHand1:
 class Bridge:
     """One operator, one glove, one hand1."""
 
-    def __init__(self, glove: GloveClient, hand1: Hand1, size: str = "M", feedback_gain: float = 1.0) -> None:
+    def __init__(self, glove: GloveClient, hand1: Hand1, size: str = "M", feedback_gain: float = 1.0,
+                 allow_curled: bool = False, start_tol_deg: float = START_HOME_TOL_DEG) -> None:  # fmt: skip
         self.glove, self.hand1, self.hand, self.gain = glove, hand1, P.HANDS[size], feedback_gain
+        self.allow_curled, self.start_tol_deg = allow_curled, start_tol_deg
         self.currents = [0.0] * len(P.JOINTS)
         self.cap_ma = float(P.WORN_CURRENT_CAP_MA)
+        self._glove_enabled = False
+        self._hand1_enabled = False
+
+    def _rollback(self) -> None:
+        if self._glove_enabled:
+            self._glove_enabled = False
+            try:
+                self.glove.stop()
+            except Exception:
+                pass
+        if self._hand1_enabled:
+            self._hand1_enabled = False
+            try:
+                self.hand1.stop()
+            except Exception:
+                pass
 
     def start(self) -> None:
         self.glove.check()  # teleop is worn: an execution-mode controller (D2 jumper left on) is refused here
@@ -205,10 +225,32 @@ class Bridge:
             wrong = sorted(n for n in set(flashed) | set(HAND1) if flashed.get(n) != HAND1.get(n)) or ["the joint order"]
             raise RuntimeError(f"hand1's flashed limits differ from app/mapping.py HAND1 on {', '.join(wrong)}: "
                                "reflash hand1 or update the table")  # fmt: skip
-        self.cap_ma = float(self.glove.query()["cap_ma"])
-        state = self.glove.enable()
-        self.hand1.command(to_hand1(K.hand_angles(self.hand, state.named())))  # E sends hand1 to its last pose: make that this one
-        self.hand1.enable()
+        status = self.glove.query()
+        if status.get("bus") != "ok":
+            raise GloveError("the glove's servo bus is down (hub switched off?): cannot read starting pose")
+        self.cap_ma = float(status["cap_ma"])
+        # Read operator pose while both hands are still unpowered (GLOVE1-FWA-7, CROSS-03).
+        state = self.glove.heartbeat()
+        operator = K.hand_angles(self.hand, state.named())
+        if not self.allow_curled:
+            curled = [n for n in K.HAND_NAMES if abs(operator[n] - K.HAND_HOME[n]) > self.start_tol_deg]
+            if curled:
+                raise RuntimeError(
+                    f"open your hand before starting teleop ({', '.join(curled)} more than {self.start_tol_deg:g} deg "
+                    "from open home; pass --allow-curled to start curled anyway)"
+                )
+        self._glove_enabled = False
+        self._hand1_enabled = False
+        try:
+            # Verify and enable hand1 BEFORE energizing the worn glove, rolling back on any failure (GLOVE1-FWA-7).
+            self.hand1.command(to_hand1(operator))  # E sends hand1 to its last pose: make that this one
+            self.hand1.enable()
+            self._hand1_enabled = True
+            self.glove.enable()
+            self._glove_enabled = True
+        except BaseException:
+            self._rollback()
+            raise
 
     def step(self) -> tuple[State, dict[str, float], dict[str, float]]:
         """One cycle. Returns the glove state, the goals sent to hand1 and the torque asked on the operator."""
@@ -228,7 +270,19 @@ class Bridge:
 
     def stop(self) -> None:
         """The glove on the wearer's hand first: a hung hand1 link would hold its release for a whole serial timeout."""
+        glove_err: BaseException | None = None
         try:
             self.glove.stop()
+        except BaseException as exc:
+            glove_err = exc
         finally:
+            self._glove_enabled = False
+        try:
             self.hand1.stop()
+        except BaseException:
+            if glove_err is None:
+                raise
+        finally:
+            self._hand1_enabled = False
+        if glove_err is not None:
+            raise glove_err

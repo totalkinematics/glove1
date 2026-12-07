@@ -424,8 +424,9 @@ def test_teleop_closes_both_serial_links(monkeypatch):  # Neon review 2026-12-02
     closed = []
 
     class FakeSerial:
-        def __init__(self, port, baud=P.USB_BAUD):
+        def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
             self.port = port
+            self.timeout_s = timeout_s
             self.inner = (SimLink(SimGlove(cli.demo_operator)) if port == "glove"
                           else SimHand1(lambda: time.monotonic_ns() // 1_000_000))  # fmt: skip
 
