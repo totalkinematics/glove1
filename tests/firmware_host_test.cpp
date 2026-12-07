@@ -800,23 +800,7 @@ static void test_range_rule_both_limits_negative_sign_position_mode_and_nan() { 
     r.run(CONTROL_PERIOD_MS);
     CHECK(r.bus.servo[j].goal == JOINTS[j].sign * 100);
 
-    // 3. Position mode (P): wearer pushes joint past lo while target/rate asks outward -> range rule still zeroes outward push.
-    r.bus.servo[j].position = lo_pos;
-    r.run(CONTROL_PERIOD_MS);  // angle settles at lo - 2 deg, rate -> 0
-    r.all("P", -500.0, line);  // clamped to lo, target starts at lo - 2 -> slews inward (+), test outward via hi+rate:
-    // Actually push joint past hi while P holds hi -> positive velocity towards hi would only ask negative PD;
-    // force target > angle at hi by starting inside hi and moving servo to hi+2 while commanding P = hi (goal == hi),
-    // or verify negative rate at lo+0 -> simpler: at lo - 2, move to lo - 4 (negative rate -> +KD, wait: move FROM lo-4 TO lo-2 -> positive rate -> -KD asks outward negative current at lo - 2 -> MUST be blocked to 0!).
-    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 4.0) * COUNTS_PER_REV / 360.0);
-    r.run(CONTROL_PERIOD_MS);
-    r.all("P", JOINTS[j].lo, line);  // target starts at lo - 4, goal = lo
-    CHECK(r.cmd(line));
-    // Jump servo outward from hi to hi+10 while commanding P = hi -> target <= hi < angle -> PD asks negative (inward), allowed.
-    // Now move servo inward rapidly while still below lo (lo-5 -> lo-1): positive rate makes -KD*rate negative (outward!),
-    // while target is at lo-5 (< angle lo-1) -> KP*(target - angle) is ALSO negative (outward!) -> range rule MUST clamp to 0!
-    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 1.0) * COUNTS_PER_REV / 360.0);
-    r.run(CONTROL_PERIOD_MS);
-    // target was lo - 4 + 3.6 = lo - 0.4 > lo - 1? Make initial lo - 10 so target = lo - 6.4 < angle = lo - 1 -> outward want < 0!
+    // 3. Position mode (P) past lo: target = lo - 6.4 < angle = lo - 1, rate > 0 -> outward want < 0 -> blocked to 0.
     r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 10.0) * COUNTS_PER_REV / 360.0);
     r.run(CONTROL_PERIOD_MS);
     r.all("T", 0.0, line);  // drop to T then back to P so target_ snaps to lo - 10
@@ -824,8 +808,19 @@ static void test_range_rule_both_limits_negative_sign_position_mode_and_nan() { 
     r.all("P", JOINTS[j].lo, line);
     CHECK(r.cmd(line));
     r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].lo - 1.0) * COUNTS_PER_REV / 360.0);
-    r.run(CONTROL_PERIOD_MS);  // angle = lo - 1 < lo, target = lo - 6.4 < angle, rate > 0 -> want < 0 (outward) -> MUST be 0!
-    CHECK(r.bus.servo[j].goal == 0);
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.c.angle(j) <= JOINTS[j].lo && r.bus.servo[j].goal == 0);
+
+    // 4. Position mode (P) past hi: target = hi + 6.4 > angle = hi + 1, rate < 0 -> outward want > 0 -> blocked to 0.
+    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].hi + 10.0) * COUNTS_PER_REV / 360.0);
+    r.run(CONTROL_PERIOD_MS);
+    r.all("T", 0.0, line);  // drop to T then back to P so target_ snaps to hi + 10
+    CHECK(r.cmd(line));
+    r.all("P", JOINTS[j].hi, line);
+    CHECK(r.cmd(line));
+    r.bus.servo[j].position = glove1::HOME_COUNTS + JOINTS[j].sign * (int)((JOINTS[j].hi + 1.0) * COUNTS_PER_REV / 360.0);
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.c.angle(j) >= JOINTS[j].hi && r.bus.servo[j].goal == 0);
   }
 }
 
