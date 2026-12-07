@@ -27,10 +27,17 @@ def test_strapped_parts_do_not_intrude_into_foam_bore(size):
     bore_finger = parts.cyl_z(r_finger + P.SADDLE_PAD, -20.0, P.SADDLE_START + P.SADDLE_LEN + 5.0)
     assert parts.saddle(size).intersect(bore_finger).val().Volume() < 1e-6, f"saddle_{size} intrudes into foam bore"
 
-    r_thumb = hand.radii["thumb"][0]
-    bore_thumb = parts.cyl_z(r_thumb + P.SADDLE_PAD, -20.0, P.THUMB_SADDLE_START + P.THUMB_SADDLE_LEN + 20.0)
-    assert parts.thumb_saddle(size).intersect(bore_thumb).val().Volume() < 1e-6, (
+    r_thumb = hand.radii["thumb"][1]
+    r_in_thumb = r_thumb + P.SADDLE_PAD
+    bore_thumb = parts.cyl_z(r_in_thumb, -20.0, P.THUMB_SADDLE_START + P.THUMB_SADDLE_LEN + 35.0)
+    ts = parts.thumb_saddle(size)
+    assert ts.intersect(bore_thumb).val().Volume() < 1e-6, (
         f"thumb_saddle_{size} intrudes into foam bore"
+    )
+    # Council R1 NEON-5: thumb_saddle must match thumb_proximal radius (10/11 mm) + 1 mm foam, not metacarpal (11/12 mm)
+    crown_probe = parts.box(-1.5, 1.5, r_in_thumb + 0.1, r_in_thumb + 0.8, P.THUMB_SADDLE_START + 2.0, P.THUMB_SADDLE_START + P.THUMB_SADDLE_LEN - 2.0)
+    assert ts.intersect(crown_probe).val().Volume() == pytest.approx(crown_probe.val().Volume(), rel=1e-2), (
+        f"thumb_saddle_{size} inner bore oversized (expected r_in={r_in_thumb} mm for thumb_proximal + 1 mm foam)"
     )
 
     r_distal = hand.radii["thumb"][2]
@@ -81,7 +88,36 @@ def test_all_saddle_and_tip_strap_slots_are_100pct_open_across_z_slices(size):
     )
     assert sad.intersect(crown_strap).val().Volume() < 1e-6, f"saddle_{size} fin blocks dorsal crown strap"
 
-    # 2. Thumb IP tip link strap slot
+    # 2. Thumb saddle cap strap slots (both -X and +X, 41 Z-slices + 3D prism)
+    r_t = hand.radii["thumb"][1]
+    r_in_t = r_t + P.SADDLE_PAD
+    r_out_t = r_in_t + P.CAP_WALL
+    half_t = math.degrees(math.asin(r_t / r_out_t))
+    z0_t, z1_t = P.THUMB_SADDLE_START, P.THUMB_SADDLE_START + P.THUMB_SADDLE_LEN
+    ts = parts.thumb_saddle(size)
+    ts_solid = ts.val()
+    for side, lbl in ((1, "-X"), (-1, "+X")):
+        ang = math.radians(side * (half_t - 14.0))
+        strap = parts.box(-0.95, 0.95, r_in_t - 0.5, r_out_t + 1.5, z0_t + 2.02, z1_t - 2.02).rotate(
+            (0, 0, 0), (0, 0, 1), side * (half_t - 14.0)
+        )
+        vol = ts.intersect(strap).val().Volume()
+        assert vol < 1e-6, f"thumb_saddle_{size} {lbl} strap slot blocked ({vol:.3f} mm^3)"
+        blocked_t = 0
+        for zv in np.linspace(z0_t + 2.05, z1_t - 2.05, 41):
+            for u in np.linspace(-0.92, 0.92, 7):
+                for rv in np.linspace(r_in_t, r_out_t + 1.5, 7):
+                    px = u * math.cos(ang) - rv * math.sin(ang)
+                    py = u * math.sin(ang) + rv * math.cos(ang)
+                    if ts_solid.isInside(cq.Vector(px, py, float(zv)), 1e-4):
+                        blocked_t += 1
+                        break
+                else:
+                    continue
+                break
+        assert blocked_t == 0, f"thumb_saddle_{size} {lbl} strap slot has {blocked_t}/41 blocked Z-slices"
+
+    # 3. Thumb IP tip link strap slot
     rd = hand.radii["thumb"][2]
     tz0, tz1 = P.THUMB_TIP_TAB_Z
     top_d = rd + P.SADDLE_PAD
@@ -172,87 +208,189 @@ def test_assembly_doc_resolves_execution_foam_and_m3x10_screw_stack():
     assert "M3x10" in text
 
 
-# --- GLOVE1-CAD-8: Thumb servo cable-tie retention, axial clearance, and tie-slot walls ---
+# --- GLOVE1-CAD-8 + Council R1 NEON-2 / CARBON-1 / WN-3,4: Thumb cable-tie 3D non-interference & walls ---
 def test_bom_cable_ties_cover_thumb_servo_wrap_perimeters():
-    """GLOVE1-CAD-8: BOM cable ties must exceed the largest thumb-servo wrap perimeter by >= 25 mm."""
+    """GLOVE1-CAD-8 / NEON-4: BOM cable ties must exceed every thumb-servo wrap perimeter (derived from P) by >= 25 mm."""
     import re
     from bom import total as T
 
+    S = P.XL330
     tie_line = next(line for line in T.load() if re.search(r"cable ties", line.part, re.I))
     m = re.search(r"(\d+)\s*mm", tie_line.part.split("x")[-1])
     assert m, tie_line.part
     tie_len_mm = int(m.group(1))
-    # Rectangular wrap perimeters: thumb_carriage + shoulder (~106.2), thumb_link1 + elbow (~109.0), thumb_saddle + IP (~97.0)
-    max_perimeter_mm = 110.0
-    assert tie_len_mm >= max_perimeter_mm + 25.0, (tie_len_mm, max_perimeter_mm)
+    # Derive actual wrap perimeters from parameters (no hardcoded constant):
+    # 1. thumb_carriage longitudinal YZ wrap around servo_thumb_shoulder + 1.8 mm stop lips + 0.3 mm clearance
+    sy = P.THUMB_SHOULDER[1]
+    tc_z_span = S.h + 2 * (0.3 + 1.8)
+    p_thumb_carriage = 2.0 * (tc_z_span + (sy + S.w / 2))
+    # 2. thumb_link1 tilted planar wrap through Y-tunnels (X=6.0..8.5, Z=z0-4.0 / z1+4.0) over servo rear face
+    bx0_el = P.THUMB_T3_FACE_X + S.horn_t
+    p_thumb_link1 = (S.w + 5.0) + S.w + 2.0 * math.hypot((bx0_el + S.d) - (bx0_el + 1.75), 8.0)
+    # 3. thumb_saddle longitudinal YZ wrap (recessed flush in 1.3 mm underside bed channel)
+    p_thumb_saddle = 2.0 * ((S.h + 1.2) + (S.w + P.THUMB_BED_GAP - 1.3 + 1.2))
+    max_perimeter_mm = max(p_thumb_carriage, p_thumb_link1, p_thumb_saddle)
+    assert tie_len_mm >= max_perimeter_mm + 25.0, (
+        tie_len_mm,
+        round(p_thumb_carriage, 1),
+        round(p_thumb_link1, 1),
+        round(p_thumb_saddle, 1),
+    )
 
 
-def test_thumb_link1_clears_thumb_link2_and_has_cable_tie_lugs():
-    """GLOVE1-CAD-8: thumb_link1 must leave >= 0.4 mm axial gap to thumb_link2 and have tie-lug slots on +X."""
+def test_thumb_link1_clears_thumb_link2_and_planar_cable_ties_clear_all_parts():
+    """GLOVE1-CAD-8 / CARBON-1: thumb_link1 leaves >= 0.4 mm axial gap to thumb_link2 and routes two
+    planar Y-tunnel cable ties strictly at X >= bx0 + 1.75 with 0.0 mm^3 overlap with part, servo, horn, or thumb_link2."""
+    import cadquery as cq
+
+    S = P.XL330
     link1_x_min = P.THUMB_LINK1_X - P.PLATE_LINK_T / 2
     link2_x_max = P.PLATE_LINK_T / 2
     assert link1_x_min - link2_x_max >= 0.4, f"thumb_link1/link2 axial gap {link1_x_min - link2_x_max:.2f} mm < 0.4"
 
-    # Verify thumb_link1 has tie lugs extending past the servo frame wall with open Z-through slots on +X
     solid = parts.thumb_link1()
-    bb = solid.val().BoundingBox()
-    assert bb.ylen > P.XL330.w + 5.0 + 4.0, f"thumb_link1 missing outer tie lugs (ylen={bb.ylen:.2f})"
-    bx0 = P.THUMB_T3_FACE_X + P.XL330.horn_t
-    z0 = P.THUMB_LINK1 - (P.XL330.h - P.XL330.shaft_from_end)
-    z1 = P.THUMB_LINK1 + P.XL330.shaft_from_end
-    for sy in (1, -1):
-        for zc in (z0 + 5.0, z1 - 5.0):
-            y_lo, y_hi = sorted((sy * (P.XL330.w / 2 + 2.6), sy * (P.XL330.w / 2 + 4.9)))
-            slot_probe = parts.box(bx0 + 3.1, bx0 + 5.9, y_lo, y_hi, zc - 2.4, zc + 2.4)
-            assert solid.intersect(slot_probe).val().Volume() < 1e-6, (sy, zc)
-            # Outer wall beyond slot (>= MIN_WALL = 1.2 mm) must be solid
-            wall_lo, wall_hi = sorted((sy * (P.XL330.w / 2 + 5.0), sy * (P.XL330.w / 2 + 5.0 + P.MIN_WALL)))
-            wall_probe = parts.box(bx0 + 3.1, bx0 + 5.9, wall_lo, wall_hi, zc - 2.4, zc + 2.4)
-            assert solid.intersect(wall_probe).val().Volume() == pytest.approx(wall_probe.val().Volume(), rel=1e-2)
+    bx0 = P.THUMB_T3_FACE_X + S.horn_t
+    a = P.THUMB_LINK1
+    z0, z1 = a - (S.h - S.shaft_from_end), a + S.shaft_from_end
+    servo_el = parts.box(bx0, bx0 + S.d, -S.w / 2, S.w / 2, z0, z1)
+    horn_el = parts.cyl_x(S.horn_d / 2, P.THUMB_T3_FACE_X, bx0, 0.0, a)
+    tl2 = parts.thumb_link2()
+
+    # Check outer Z walls (>= MIN_WALL) and +X bridge roof above each Y-tunnel
+    for z_out0, z_out1, z_tun, z_rear in (
+        (z0 - 7.0, z0 - 5.5, z0 - 4.0, z0 + 4.0),
+        (z1 + 5.5, z1 + 7.0, z1 + 4.0, z1 - 4.0),
+    ):
+        outer_wall = parts.box(bx0 + 1.8, bx0 + 7.4, -S.w / 2, S.w / 2, z_out0 + 0.05, z_out1 - 0.05)
+        assert solid.intersect(outer_wall).val().Volume() == pytest.approx(outer_wall.val().Volume(), rel=1e-2)
+        roof = parts.box(bx0 + 4.3, bx0 + 4.3 + P.MIN_WALL, -S.w / 2, S.w / 2, z_tun - 1.2, z_tun + 1.2)
+        assert solid.intersect(roof).val().Volume() == pytest.approx(roof.val().Volume(), rel=1e-2)
+
+        # Full 3D planar 2.5 x 1.2 mm tie band through Y-tunnel and over servo rear face
+        t_tun = parts.box(bx0 + 2.25, bx0 + 3.45, -S.w / 2 - 3.7, S.w / 2 + 3.7, z_tun - 1.25, z_tun + 1.25)
+        t_rear = parts.box(bx0 + S.d, bx0 + S.d + 1.2, -S.w / 2 - 3.7, S.w / 2 + 3.7, z_rear - 1.25, z_rear + 1.25)
+        pts = [(bx0 + 2.25, z_tun - 1.25), (bx0 + S.d + 1.2, z_rear - 1.25),
+               (bx0 + S.d + 1.2, z_rear + 1.25), (bx0 + 2.25, z_tun + 1.25)]
+        t_s1 = cq.Workplane("ZX").polyline([(z, x) for x, z in pts]).close().extrude(1.2).translate((0, S.w / 2 + 2.5, 0))
+        t_s2 = cq.Workplane("ZX").polyline([(z, x) for x, z in pts]).close().extrude(1.2).translate((0, -S.w / 2 - 3.7, 0))
+        tie = t_tun.union(t_rear).union(t_s1).union(t_s2)
+        assert tie.intersect(solid).val().Volume() < 1e-6, f"thumb_link1 tie blocked at z={z_tun}"
+        assert tie.intersect(servo_el).val().Volume() < 1e-6, f"thumb_link1 tie hits elbow servo at z={z_tun}"
+        assert tie.intersect(horn_el).val().Volume() < 1e-6, f"thumb_link1 tie hits elbow horn at z={z_tun}"
+        for deg in (-20.0, 0.0, 30.0, 67.0):
+            moved = tl2.rotate((0, 0, 0), (1, 0, 0), -deg).translate((0, 0, a))
+            assert tie.intersect(moved).val().Volume() < 1e-6, (z_tun, deg)
 
 
-def test_thumb_carriage_riser_stop_lip_and_tie_slot_walls():
-    """GLOVE1-CAD-8: thumb_carriage riser meets servo bottom (no 0.5 mm gap), has a -Z lip, and tie wall >= MIN_WALL."""
+def test_thumb_carriage_riser_stop_lip_and_3d_cable_ties_clear_horn_and_link1():
+    """GLOVE1-CAD-8 / NEON-2 / CARBON-1 / WN-3: thumb_carriage has flush riser, -Z/+Z stop lips, >= MIN_WALL
+    outer slot walls, and 3D longitudinal tie bands have 0.0 mm^3 intersection with part, servo, horns, or swept thumb_link1."""
     S = P.XL330
     solid = parts.thumb_carriage()
+    tl1 = parts.thumb_link1()
     sy, sz = P.THUMB_SHOULDER[1], P.THUMB_SHOULDER[0]
     x0, x1 = P.THUMB_T2_FACE_X + S.horn_t, P.THUMB_T2_FACE_X + S.horn_t + S.d
     z0, z1 = sz - (S.h - S.shaft_from_end), sz + S.shaft_from_end
     servo_y0 = sy - S.w / 2
+    lip_t = 1.8
+
     # Riser reaches right up to servo_y0 (y = 4.0) with no 0.5 mm floating gap
     riser_top = parts.box(x0 + 2, x1 - 2, servo_y0 - 0.5, servo_y0, z0 + 6, z1 - 6)
     assert solid.intersect(riser_top).val().Volume() == pytest.approx(riser_top.val().Volume(), rel=1e-2)
-    # -Z stop lip exists above servo_y0
-    neg_z_lip = parts.box(x0 + 2, x1 - 2, servo_y0, servo_y0 + 2.0, z0 - 2.4, z0 - 0.4)
+    # -Z and +Z stop lips exist above servo_y0
+    neg_z_lip = parts.box(x0 + 2, x1 - 2, servo_y0, servo_y0 + 2.0, z0 - 0.3 - lip_t + 0.1, z0 - 0.4)
     assert solid.intersect(neg_z_lip).val().Volume() == pytest.approx(neg_z_lip.val().Volume(), rel=1e-2)
-    # Wall between tie slots and riser (x0 - MIN_WALL .. x0) is solid PETG
-    for z in (z0 + 13, z1 - 8):
-        wall_probe = parts.box(x0 - P.MIN_WALL, x0, 0.2, P.THUMB_BED_T - 0.2, z - 2.0, z + 2.0)
-        assert solid.intersect(wall_probe).val().Volume() == pytest.approx(wall_probe.val().Volume(), rel=1e-2)
+    pos_z_lip = parts.box(x0 + 2, x1 - 2, servo_y0, servo_y0 + 2.0, z1 + 0.4, z1 + 0.3 + lip_t - 0.1)
+    assert solid.intersect(pos_z_lip).val().Volume() == pytest.approx(pos_z_lip.val().Volume(), rel=1e-2)
+
+    servo_sh = parts.box(x0, x1, servo_y0, sy + S.w / 2, z0, z1)
+    horn_sh = parts.cyl_x(S.horn_d / 2, P.THUMB_T2_FACE_X, x0, sy, sz)
+    horn_yaw = parts.cyl_y(S.horn_d / 2, -S.horn_t, 0.0, 0.0, 0.0)
+    z_neg_lip = z0 - 0.3 - lip_t
+    z_pos_lip = z1 + 0.3 + lip_t
+
+    for xc in (14.5, 26.5):
+        # Outer -Z and +Z walls beyond tie slots >= MIN_WALL
+        w_neg = parts.box(xc - 2.0, xc + 2.0, 0.2, P.THUMB_BED_T - 0.2, z_neg_lip - 2.4 - P.MIN_WALL, z_neg_lip - 2.4)
+        w_pos = parts.box(xc - 2.0, xc + 2.0, 0.2, P.THUMB_BED_T - 0.2, z_pos_lip + 2.4, z_pos_lip + 2.4 + P.MIN_WALL)
+        assert solid.intersect(w_neg).val().Volume() == pytest.approx(w_neg.val().Volume(), rel=1e-2), xc
+        assert solid.intersect(w_pos).val().Volume() == pytest.approx(w_pos.val().Volume(), rel=1e-2), xc
+
+        # Full 3D 2.5 x 1.2 mm longitudinal YZ-plane tie loop
+        tie = (
+            parts.box(xc - 1.25, xc + 1.25, -1.2, 0.0, z_neg_lip - 1.2, z_pos_lip + 1.2)
+            .union(parts.box(xc - 1.25, xc + 1.25, sy + S.w / 2, sy + S.w / 2 + 1.2, z_neg_lip - 1.2, z_pos_lip + 1.2))
+            .union(parts.box(xc - 1.25, xc + 1.25, -1.2, sy + S.w / 2 + 1.2, z_neg_lip - 1.2, z_neg_lip))
+            .union(parts.box(xc - 1.25, xc + 1.25, -1.2, sy + S.w / 2 + 1.2, z_pos_lip, z_pos_lip + 1.2))
+        )
+        assert tie.intersect(solid).val().Volume() < 1e-6, f"thumb_carriage tie xc={xc} hits part"
+        assert tie.intersect(servo_sh).val().Volume() < 1e-6, f"thumb_carriage tie xc={xc} hits shoulder servo"
+        assert tie.intersect(horn_sh).val().Volume() < 1e-6, f"thumb_carriage tie xc={xc} hits shoulder horn"
+        assert tie.intersect(horn_yaw).val().Volume() < 1e-6, f"thumb_carriage tie xc={xc} hits yaw horn"
+        for deg in (-45.0, 0.0, 30.0, 60.0, 90.0):
+            moved = tl1.rotate((0, 0, 0), (1, 0, 0), -deg).translate((0, sy, sz))
+            assert tie.intersect(moved).val().Volume() < 1e-6, (xc, deg)
 
 
 @pytest.mark.parametrize("size", P.SIZES)
-def test_thumb_saddle_and_ip_link_slot_walls_meet_min_wall(size):
-    """GLOVE1-CAD-8: thumb_saddle tie-slot walls and thumb_ip_link strap-slot walls must be >= MIN_WALL (1.2 mm)."""
+def test_thumb_saddle_and_ip_link_slots_walls_and_3d_ties_clear_all_parts(size):
+    """GLOVE1-CAD-8 / NEON-2 / CARBON-1 / WN-2,4 / NEON-5: thumb_saddle tie slots lie strictly outside servo_thumb_ip's
+    flat footprint with >= MIN_WALL walls and 0.0 mm^3 intersection with part, servo, horn, crank_ip, swept thumb_ip_link, or bore."""
     S = P.XL330
-    r = P.HANDS[size].radii["thumb"][0]
+    hand = P.HANDS[size]
+    r = hand.radii["thumb"][1]
+    lp = hand.lengths["thumb"][1]
     g = parts.thumb_ip(size)
     bed_y = g["y"] - S.w / 2
     bx0, bx1 = r - S.d, r
     body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)
     ts = parts.thumb_saddle(size)
-    for z in (body[0] + 5, body[1] - 6):
-        # Solid >= MIN_WALL strip on the outer -X edge of the bed
-        w_neg = parts.box(bx0 - 1.0, bx0 - 1.0 + P.MIN_WALL, bed_y - P.THUMB_BED_GAP + 0.1, bed_y - 0.1, z - 2.0, z + 2.0)
-        assert ts.intersect(w_neg).val().Volume() == pytest.approx(w_neg.val().Volume(), rel=1e-2), (size, z, "-X")
-        # Solid >= MIN_WALL strip on the outer +X edge of the bed (flush at bx1 = r)
-        w_pos = parts.box(bx1 - P.MIN_WALL, bx1, bed_y - P.THUMB_BED_GAP + 0.1, bed_y - 0.1, z - 2.0, z + 2.0)
-        assert ts.intersect(w_pos).val().Volume() == pytest.approx(w_pos.val().Volume(), rel=1e-2), (size, z, "+X")
+    tip = parts.thumb_ip_link(size)
+    crank = parts.crank(P.THUMB_IP_CRANK, tip_d=P.PIN_BORE)
 
-    rd = P.HANDS[size].radii["thumb"][2]
+    servo_ip = parts.box(bx0, bx1, bed_y, bed_y + S.w, body[0], body[1])
+    horn_ip = parts.cyl_x(S.horn_d / 2, g["face"], bx0, g["y"], g["z"])
+    bore = parts.cyl_z(r + P.SADDLE_PAD, -20.0, 60.0)
+
+    for x_lo, x_hi in ((bx0 + 3.5, bx0 + 8.5), (bx1 - 5.2, bx1 - 1.2)):
+        xc = (x_lo + x_hi) / 2
+        # Outer -Z and +Z walls >= MIN_WALL beyond slots (outside servo footprint Z=[body[0], body[1]])
+        w_neg = parts.box(x_lo + 0.2, x_hi - 0.2, bed_y - P.THUMB_BED_GAP + 0.1, bed_y - 0.1, body[0] - 2.9 - P.MIN_WALL, body[0] - 2.9)
+        w_pos = parts.box(x_lo + 0.2, x_hi - 0.2, bed_y - P.THUMB_BED_GAP + 0.1, bed_y - 0.1, body[1] + 2.9, body[1] + 2.9 + P.MIN_WALL)
+        assert ts.intersect(w_neg).val().Volume() == pytest.approx(w_neg.val().Volume(), rel=1e-2), (size, xc, "-Z")
+        assert ts.intersect(w_pos).val().Volume() == pytest.approx(w_pos.val().Volume(), rel=1e-2), (size, xc, "+Z")
+        # Bed roof above recessed underside tie channel >= MIN_WALL
+        roof = parts.box(x_lo + 0.2, x_hi - 0.2, bed_y - P.MIN_WALL, bed_y, body[0] + 1.0, body[1] - 1.0)
+        assert ts.intersect(roof).val().Volume() == pytest.approx(roof.val().Volume(), rel=1e-2), (size, xc, "roof")
+
+        # Full 3D 2.5 x 1.2 mm longitudinal tie band seated cleanly in the recessed underside channel
+        y_bot0, y_bot1 = bed_y - P.THUMB_BED_GAP + 0.05, bed_y - P.THUMB_BED_GAP + 1.25
+        y_top0, y_top1 = bed_y + S.w, bed_y + S.w + 1.2
+        z_neg0, z_neg1 = body[0] - 1.8, body[0] - 0.6
+        z_pos0, z_pos1 = body[1] + 0.6, body[1] + 1.8
+        tie = (
+            parts.box(xc - 1.25, xc + 1.25, y_bot0, y_bot1, z_neg0, z_pos1)
+            .union(parts.box(xc - 1.25, xc + 1.25, y_top0, y_top1, z_neg0, z_pos1))
+            .union(parts.box(xc - 1.25, xc + 1.25, y_bot0, y_top1, z_neg0, z_neg1))
+            .union(parts.box(xc - 1.25, xc + 1.25, y_bot0, y_top1, z_pos0, z_pos1))
+        )
+        assert tie.intersect(ts).val().Volume() < 1e-6, (size, xc, "thumb_saddle")
+        assert tie.intersect(servo_ip).val().Volume() < 1e-6, (size, xc, "servo_thumb_ip")
+        assert tie.intersect(horn_ip).val().Volume() < 1e-6, (size, xc, "horn_ip")
+        assert tie.intersect(bore).val().Volume() < 1e-6, (size, xc, "bore")
+        for ip in (0.0, 40.0, 80.0):
+            moved_tip = tip.rotate((0, 0, 0), (1, 0, 0), ip).translate((0, 0, lp))
+            assert tie.intersect(moved_tip).val().Volume() < 1e-6, (size, xc, "tip_link", ip)
+            moved_crank = crank.rotate((0, 0, 0), (0, 0, 1), 180.0).rotate((0, 0, 0), (1, 0, 0), -(g["crank0"] - ip)).translate((g["face"], g["y"], g["z"]))
+            assert tie.intersect(moved_crank).val().Volume() < 1e-6, (size, xc, "crank_ip", ip)
+
+    # Outer +X wall of thumb_saddle bed >= MIN_WALL
+    w_bed_x = parts.box(bx1 - P.MIN_WALL, bx1, bed_y - P.THUMB_BED_GAP + 0.1, bed_y - 0.1, body[0] - 2.5, body[1] + 2.5)
+    assert ts.intersect(w_bed_x).val().Volume() == pytest.approx(w_bed_x.val().Volume(), rel=1e-2), (size, "bed +X")
+
+    rd = hand.radii["thumb"][2]
     tz0, tz1 = P.THUMB_TIP_TAB_Z
     top = rd + P.SADDLE_PAD
-    tip = parts.thumb_ip_link(size)
     # Outer +X wall of strap tab >= MIN_WALL
     w_x = parts.box(rd - P.MIN_WALL, rd, top + 0.1, top + 2.4, tz0 + 1.5, tz1 - 1.5)
     assert tip.intersect(w_x).val().Volume() == pytest.approx(w_x.val().Volume(), rel=1e-2), (size, "tip +X")

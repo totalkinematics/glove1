@@ -377,7 +377,7 @@ class Scene:
         hand = P.HANDS[self.size]
         bores = {
             **{f"{f}_saddle": (hand.radii["index"][1] + P.SADDLE_PAD, hand.lengths[f][1]) for f in P.FINGERS},
-            "thumb_saddle": (hand.radii["thumb"][0] + P.SADDLE_PAD, hand.lengths["thumb"][1]),
+            "thumb_saddle": (hand.radii["thumb"][1] + P.SADDLE_PAD, hand.lengths["thumb"][1]),
             "thumb_ip_link": (hand.radii["thumb"][2] + P.SADDLE_PAD, hand.lengths["thumb"][2]),
         }
         out = []

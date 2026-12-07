@@ -270,14 +270,18 @@ def thumb_carriage() -> cq.Workplane:
     x0, x1 = P.THUMB_T2_FACE_X + S.horn_t, P.THUMB_T2_FACE_X + S.horn_t + S.d  # shoulder servo body
     z0, z1 = sz - (S.h - S.shaft_from_end), sz + S.shaft_from_end
     t = P.THUMB_BED_T
-    out = box(-S.horn_d / 2 - 1, x1 + 2.5, 0, t, -S.horn_d / 2 - 1, z1 + 2.5)
+    lip_t = 1.8  # >= 1.5 * MIN_WALL stop lips
+    z_neg_lip, z_pos_lip = z0 - 0.3 - lip_t, z1 + 0.3 + lip_t
+    out = box(-S.horn_d / 2 - 1, x1 + 2.5, 0, t, -S.horn_d / 2 - 1, z_pos_lip + 2.4 + 1.6)
     servo_y0 = sy - S.w / 2
-    out = out.union(box(x0 - 0.3, x1 + 2.5, t, servo_y0 + 4.0, z1 + 0.3, z1 + 2.5))  # +Z stop lip
-    out = out.union(box(x0 - 0.3, x1 + 2.5, t, servo_y0 + 4.0, z0 - 2.5, z0 - 0.3))  # -Z stop lip
-    out = out.union(box(x1 + 0.3, x1 + 2.5, t, servo_y0 + 6.0, z0 - 2.5, z1 + 2.5))  # rear wall
+    out = out.union(box(x0 - 0.3, x1 + 2.5, t, servo_y0 + 4.0, z1 + 0.3, z_pos_lip))  # +Z stop lip
+    out = out.union(box(x0 - 0.3, x1 + 2.5, t, servo_y0 + 4.0, z_neg_lip, z0 - 0.3))  # -Z stop lip
+    out = out.union(box(x1 + 0.3, x1 + 2.5, t, servo_y0 + 6.0, z_neg_lip, z_pos_lip))  # rear wall
     out = out.union(box(x0, x1, t, servo_y0, z0 + 4, z1 - 4))  # riser flush under the servo body
-    for z in (z0 + 13, z1 - 8):  # cable-tie slots >= MIN_WALL from riser, clear of horn screws
-        out = out.cut(box(x0 - 3.9, x0 - 1.3, -1, t + 1, z - 2.5, z + 2.5))
+    # Longitudinal YZ-plane cable-tie slots strictly behind the shoulder horn (x >= 12 > 7.25) and clear of yaw horn (r=8)
+    for xc in (14.5, 26.5):
+        out = out.cut(box(xc - 2.5, xc + 2.5, -1, t + 1, z_neg_lip - 2.4, z_neg_lip))
+        out = out.cut(box(xc - 2.5, xc + 2.5, -1, t + 1, z_pos_lip, z_pos_lip + 2.4))
     out = out.cut(cyl_y(P.M2_CLEAR / 2 + 0.6, -1, t + 1))
     for k in range(4):
         z, x = polar(S.horn_pcd / 2, 45 + 90 * k)
@@ -293,16 +297,13 @@ def thumb_link1() -> cq.Workplane:
     out = bar((0, 0), (0, z0), 9.0, x0, r0=S.horn_d / 2 + 1, r1=4.5)
     out = out.union(box(x0, x0 + T, -S.w / 2 - 2.5, S.w / 2 + 2.5, z0 - 2.5, z1 + 2.5))
     bx0 = P.THUMB_T3_FACE_X + S.horn_t  # elbow servo body starts here
-    wall = box(x0 + T, bx0 + 7.5, -S.w / 2 - 2.5, S.w / 2 + 2.5, z0 - 2.5, z1 + 2.5)
-    out = out.union(wall.cut(box(x0, bx0 + 8.5, -S.w / 2 - 0.3, S.w / 2 + 0.3, z0 - 0.3, z1 + 0.3)))
-    # Outer cable-tie lugs on +Y/-Y walls: ties route strictly at x >= bx0 + 3.0, clear of thumb_link2 (x <= 1.25).
-    for sy in (1, -1):
-        y_in, y_out = sorted((sy * (S.w / 2 + 2.5), sy * (S.w / 2 + 2.5 + 4.0)))
-        slot_y0, slot_y1 = sorted((sy * (S.w / 2 + 2.5), sy * (S.w / 2 + 2.5 + 2.5)))
-        for zc in (z0 + 5.0, z1 - 5.0):
-            lug = box(x0, bx0 + 7.5, y_in, y_out, zc - 2.5, zc + 2.5)
-            slot = box(bx0 + 3.0, bx0 + 6.0, slot_y0, slot_y1, zc - 3.5, zc + 3.5)
-            out = out.union(lug).cut(slot)
+    # Servo frame + closed Y-through cable-tie tunnels outside -Z/+Z end walls (3 mm Z bridge, zero supports):
+    # ties form flat planar loops strictly at X >= bx0 + 1.75 (4.75 mm clear of thumb_link2 and 1.75 mm clear of horn).
+    wall = box(x0 + T, bx0 + 7.5, -S.w / 2 - 2.5, S.w / 2 + 2.5, z0 - 7.0, z1 + 7.0)
+    wall = wall.cut(box(x0, bx0 + 8.5, -S.w / 2 - 0.3, S.w / 2 + 0.3, z0 - 0.3, z1 + 0.3))
+    wall = wall.cut(box(bx0 + 1.75, bx0 + 4.25, -S.w / 2 - 3.5, S.w / 2 + 3.5, z0 - 5.5, z0 - 2.5))
+    wall = wall.cut(box(bx0 + 1.75, bx0 + 4.25, -S.w / 2 - 3.5, S.w / 2 + 3.5, z1 + 2.5, z1 + 5.5))
+    out = out.union(wall)
     out = out.cut(cyl_x(S.horn_d / 2 + 0.7, -5, 10, 0, a))  # the elbow horn passes through the plate
     return horn_holes_x(out)
 
@@ -319,7 +320,7 @@ def thumb_ip(size: str) -> dict[str, float]:
     the crank angle at ip = 0 and the coupler's length and heading. The servo body is flush with the
     thumb's +X side (the side that faces the fingers in opposition); the linkage is on the back."""
     hand = P.HANDS[size]
-    r, lp = hand.radii["thumb"][0], hand.lengths["thumb"][1]
+    r, lp = hand.radii["thumb"][1], hand.lengths["thumb"][1]
     y = r + P.SADDLE_PAD + P.CAP_WALL + P.THUMB_BED_GAP + S.w / 2
     z = P.THUMB_IP_SERVO_Z
     line = math.degrees(math.atan2(0.0 - y, lp - z))  # heading of servo axis -> IP axis
@@ -330,7 +331,7 @@ def thumb_ip(size: str) -> dict[str, float]:
 
 def thumb_saddle(size: str) -> cq.Workplane:
     """Strapped to the thumb's proximal phalanx: ball fin, and a bed for the IP servo on the outer side."""
-    r = P.HANDS[size].radii["thumb"][0]
+    r = P.HANDS[size].radii["thumb"][1]
     g = thumb_ip(size)
     z0, z1 = P.THUMB_SADDLE_START, P.THUMB_SADDLE_START + P.THUMB_SADDLE_LEN
     out = cap(r, z0, z1)
@@ -345,13 +346,17 @@ def thumb_saddle(size: str) -> cq.Workplane:
     body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)  # long end towards the thumb tip
     bed_y = g["y"] - S.w / 2
     bx0, bx1 = r - S.d, r
-    bed = box(bx0 - 1.0, bx1, bed_y - P.THUMB_BED_GAP, bed_y, z0, body[1])
-    post = box(-6, 5.0, top - 2.0, bed_y - P.THUMB_BED_GAP + 0.1, z0, z1)
+    bed = box(bx0 - 1.0, bx1, bed_y - P.THUMB_BED_GAP, bed_y, z0, body[1] + 4.5)
+    # Post stays inside X=[-4.0, +4.0], strictly clear of both cap strap slots and both longitudinal tie channels.
+    post = box(-4.0, 4.0, top - 2.0, bed_y - P.THUMB_BED_GAP + 0.1, z0, z1)
     out = out.union(bed).union(post)
-    for z in (body[0] + 5, body[1] - 6):  # cable-tie slots with >= MIN_WALL outer walls on both sides
-        out = out.cut(box(bx0 + 0.4, bx0 + 3.0, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, z - 2.5, z + 2.5))
-        out = out.cut(box(bx1 - 3.9, bx1 - 1.3, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, z - 2.5, z + 2.5))
-    return out.cut(cyl_z(r + P.SADDLE_PAD, -20.0, body[1] + 5.0))
+    # Longitudinal YZ-plane cable-tie slots strictly outside servo_thumb_ip Z=[10.5, 44.5], inboard of the -X horn
+    # and flush inside +X=r, with 1.3 mm underside channels so ties sit flush inside bed (clear of thumb_ip_link at ip=0).
+    for x_lo, x_hi in ((bx0 + 3.5, bx0 + 8.5), (bx1 - 5.2, bx1 - 1.2)):
+        out = out.cut(box(x_lo, x_hi, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, body[0] - 2.9, body[0] - 0.3))
+        out = out.cut(box(x_lo, x_hi, bed_y - P.THUMB_BED_GAP - 1, bed_y + 1, body[1] + 0.3, body[1] + 2.9))
+        out = out.cut(box(x_lo, x_hi, bed_y - P.THUMB_BED_GAP - 0.1, bed_y - P.THUMB_BED_GAP + 1.3, body[0] - 0.4, body[1] + 0.4))
+    return out.cut(cyl_z(r + P.SADDLE_PAD, -20.0, body[1] + 10.0))
 
 
 def thumb_ip_coupler(size: str) -> cq.Workplane:
