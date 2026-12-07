@@ -371,25 +371,62 @@ def test_fwa9_realsense_handles_missing_frame_and_closes(monkeypatch):
 
 
 def test_fwa9_blocking_camera_decoupled_onto_background_thread():
-    """A blocking 30 Hz camera (33 ms/frame) must NOT stall 100 Hz joint logging in Recorder."""
+    """A blocking camera read() runs on a background thread and must NOT stall joint sampling in Recorder."""
+    import threading
     import time
     import numpy as np
 
     from app.recorder import Recorder
 
-    class SlowCamera:
+    main_tid = threading.get_ident()
+    cam_tids: list[int] = []
+    cam_in_read = threading.Event()
+    cam_release = threading.Event()
+    cam_returned = threading.Event()
+    joints_while_cam_blocked = 0
+
+    class BlockingCamera:
         def read(self):
-            time.sleep(0.033)
+            cam_tids.append(threading.get_ident())
+            if not cam_release.is_set():
+                cam_in_read.set()
+                cam_release.wait(timeout=2.0)
+            cam_returned.set()
             return np.zeros((4, 4, 3), np.uint8)
 
     sim = SimGlove(lambda _t: {})
-    link = SimLink(sim)
-    glove = GloveClient(link)
-    rec = Recorder(glove, camera=SlowCamera())
-    rec.record(0.25)
-    # Without background thread: 0.25 s / 0.033 s <= ~8 joint samples; decoupled: ~20-25 joint samples!
-    assert len(rec.joint) >= 16, f"joint logging stalled by blocking camera: only {len(rec.joint)} samples"
-    assert len(rec.frames) >= 4
+    glove = GloveClient(SimLink(sim))
+
+    def adaptive_sleep(dt: float):
+        if cam_release.is_set():
+            time.sleep(dt)
+
+    rec = Recorder(glove, camera=BlockingCamera(), sleep=adaptive_sleep)
+    orig_sample = rec.sample_joints
+    calls = 0
+
+    def tracked_sample():
+        nonlocal calls, joints_while_cam_blocked
+        calls += 1
+        orig_sample()
+        if calls == 1:
+            assert cam_in_read.wait(timeout=2.0), "blocking camera thread never entered read() concurrently"
+        if cam_in_read.is_set() and not cam_release.is_set():
+            joints_while_cam_blocked += 1
+            if joints_while_cam_blocked >= 3:
+                cam_release.set()
+                assert cam_returned.wait(timeout=2.0), "blocking camera thread never returned frame after release"
+
+    rec.sample_joints = tracked_sample
+    try:
+        rec.record(0.25)
+    finally:
+        cam_release.set()
+    assert cam_tids and all(tid != main_tid for tid in cam_tids), "blocking camera must run off the joint loop thread"
+    assert joints_while_cam_blocked >= 3, (
+        f"joint sampling stalled while camera.read() was blocked (only {joints_while_cam_blocked} concurrent samples)"
+    )
+    assert len(rec.frames) >= 1
 
 
 def test_fwa13_runner_observe_handles_unreachable_and_replay_validates_inputs(tmp_path):
@@ -791,24 +828,31 @@ def test_neon2_carbon2_realsense_uses_bounded_timeout_and_guards_closed_pipe(mon
     cam.close()
     assert cam.read() is None and len(stops) == 1
 
-    # If startup warmup fails in __init__, pipe.stop() must still be called and the error propagated.
-    fail_stops: list[int] = []
+    # If startup warmup fails in __init__ (including KeyboardInterrupt or failing stop()), pipe.stop() must be called
+    # and the primary error must propagate unmasked (OPUS-R3-2: c4 & c5).
+    for exc_cls, stop_raises in [(RuntimeError, False), (KeyboardInterrupt, False), (RuntimeError, True)]:
+        fail_stops: list[int] = []
 
-    def fail_wait(timeout_ms: int = 5000):
-        raise RuntimeError(f"Frame didn't arrive within {timeout_ms}")
+        def fail_wait(timeout_ms: int = 5000, _exc_cls=exc_cls):
+            raise _exc_cls(f"Frame didn't arrive within {timeout_ms}")
 
-    rs_fail = types.SimpleNamespace(
-        stream=types.SimpleNamespace(color=0),
-        format=types.SimpleNamespace(rgb8=0),
-        config=lambda: types.SimpleNamespace(enable_stream=lambda *a: None),
-        pipeline=lambda: types.SimpleNamespace(
-            start=lambda cfg: None, stop=lambda: fail_stops.append(1), wait_for_frames=fail_wait
-        ),
-    )
-    monkeypatch.setitem(sys.modules, "pyrealsense2", rs_fail)
-    with pytest.raises(RuntimeError, match="Frame didn't arrive within 5000"):
-        RealSenseCamera()
-    assert fail_stops == [1]
+        def fail_stop(_stop_raises=stop_raises, _stops=fail_stops):
+            _stops.append(1)
+            if _stop_raises:
+                raise OSError("usb disconnected during stop")
+
+        rs_fail = types.SimpleNamespace(
+            stream=types.SimpleNamespace(color=0),
+            format=types.SimpleNamespace(rgb8=0),
+            config=lambda: types.SimpleNamespace(enable_stream=lambda *a: None),
+            pipeline=lambda: types.SimpleNamespace(
+                start=lambda cfg: None, stop=fail_stop, wait_for_frames=fail_wait
+            ),
+        )
+        monkeypatch.setitem(sys.modules, "pyrealsense2", rs_fail)
+        with pytest.raises(exc_cls, match="Frame didn't arrive within 5000"):
+            RealSenseCamera()
+        assert fail_stops == [1]
 
 
 def test_neon2_carbon2_recorder_raises_on_hung_camera_and_avoids_concurrent_close(monkeypatch, tmp_path):
