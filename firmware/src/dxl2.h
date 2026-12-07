@@ -29,6 +29,8 @@ enum : uint8_t {
 // (bounded by BUS_DRAIN_MAX_US, covering up to 12 remaining 21-byte status packets at 1 Mbps).
 const uint32_t BUS_IDLE_US = 300;
 const uint32_t BUS_DRAIN_MAX_US = 3000;
+// Bounded RX byte budget per rx_status() call so a continuous garbage/echo stream can never hang past timeout.
+const size_t MAX_RX_SCAN_BYTES = 1024;
 
 // DYNAMIXEL Protocol 2.0 CRC-16 (polynomial 0x8005, MSB-first, init 0x0000).
 inline uint16_t crc16_update(uint16_t crc, uint8_t b) {
@@ -101,24 +103,31 @@ class Transport {
   }
 
   // Receive and validate one Status Packet from `expected_id` carrying exactly `expected_len`
-  // unstuffed parameter bytes. Rejects wrong ID, bad CRC, protocol errors (err & 0x7F != 0),
-  // wrong instruction, or wrong payload length. Writes the status error byte (including bit 0x80
-  // Hardware Error Alert) into `*err_out` if non-null. Zero retained state across calls.
+  // unstuffed parameter bytes. Skips leading noise and echoed/non-status frames (inst != 0x55) within
+  // the deadline and MAX_RX_SCAN_BYTES budget. Rejects wrong ID, bad CRC, protocol errors (err & 0x7F != 0),
+  // or wrong payload length. Writes the status error byte (including bit 0x80 Hardware Error Alert) into
+  // `*err_out` if non-null. Zero retained state across calls.
   bool rx_status(uint8_t expected_id, uint8_t *out_buf, size_t expected_len, uint32_t timeout_us,
                  uint8_t *err_out = nullptr) {
-    enum State { H0, H1, H2, H3, ID, LEN_L, LEN_H, INST, ERR, PARAM, CRC_L, CRC_H };
+    if (err_out) *err_out = 0;
+    enum State { H0, H1, H2, H3, ID, LEN_L, LEN_H, INST, SKIP, ERR, PARAM, CRC_L, CRC_H };
     State st = H0;
-    uint16_t crc = 0, pkt_len = 0, raw_rem = 0, rx_crc = 0;
+    uint16_t crc = 0, pkt_len = 0, raw_rem = 0, skip_rem = 0, rx_crc = 0;
     uint8_t rx_id = 0, rx_inst = 0, rx_err = 0;
     uint8_t prev2 = 0, prev1 = 0;
     bool expect_stuff = false;
     size_t out_len = 0;
+    size_t bytes_read = 0;
 
     const uint32_t t0 = clock_.micros();
     while ((uint32_t)(clock_.micros() - t0) < timeout_us) {
       if (port_.available() <= 0) continue;
       const int c = port_.read();
       if (c < 0) continue;
+      if (++bytes_read > MAX_RX_SCAN_BYTES) {
+        need_idle_wait_ = true;
+        return false;
+      }
       const uint8_t b = (uint8_t)c;
 
       switch (st) {
@@ -157,21 +166,31 @@ class Transport {
         case LEN_H:
           pkt_len |= (uint16_t)b << 8;
           crc = crc16_update(crc, b);
-          if (pkt_len < 4 || pkt_len > 256) {
+          if (pkt_len < 3 || pkt_len > 256) {
             need_idle_wait_ = true;
             return false;
           }
-          raw_rem = (uint16_t)(pkt_len - 4);
           st = INST;
           break;
         case INST:
           rx_inst = b;
           crc = crc16_update(crc, b);
           if (rx_inst != INST_STATUS) {
+            // Skip echoed TX or foreign instruction frames by wire length (params + stuffing + 2-byte CRC)
+            // so FF FF FD 00 inside a skipped frame cannot form a false header (OPUS-R5-3).
+            skip_rem = (uint16_t)(pkt_len - 1);
+            st = SKIP;
+            break;
+          }
+          if (pkt_len < 4) {
             need_idle_wait_ = true;
             return false;
           }
+          raw_rem = (uint16_t)(pkt_len - 4);
           st = ERR;
+          break;
+        case SKIP:
+          if (--skip_rem == 0) st = H0;
           break;
         case ERR:
           rx_err = b;

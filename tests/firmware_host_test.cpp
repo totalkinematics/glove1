@@ -460,6 +460,8 @@ struct FakeUart {
   uint8_t on_tx[128];
   size_t on_tx_len = 0;
   uint32_t on_tx_delay_us = 50;
+  // Half-duplex TX->RX echo simulation (OPUS-R5-3).
+  bool echo = false;
 
   void push_rx(const uint8_t *data, size_t n) {
     for (size_t i = 0; i < n && rx_tail < sizeof rx; i++) rx[rx_tail++] = data[i];
@@ -487,6 +489,7 @@ struct FakeUart {
   size_t write(const uint8_t *data, size_t n) {
     tx_len = n < sizeof tx ? n : sizeof tx;
     memcpy(tx, data, tx_len);
+    if (echo) push_rx(data, n);
     if (clk) tx_at_us = clk->us;
     if (on_tx_len && clk) {
       memcpy(delayed, on_tx, on_tx_len);
@@ -683,6 +686,122 @@ static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
     CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 3, &alert));
     CHECK(alert);
     CHECK(proto.idle_wait_pending());
+  }
+}
+
+static void test_dxl2_skips_echoed_and_non_status_frames() {  // Council R5, OPUS-R5-3
+  FakeClock clk;
+  FakeUart uart;
+  uart.clk = &clk;
+  uart.echo = true;
+  dxl2::Transport<FakeUart, FakeClock> proto(uart, clk);
+
+  // 1. Echoed TX frame followed by valid Status Packet: write_reg (including stuffed TX bytes), read_reg, sync_read.
+  uint8_t reply_ok[32];
+  const size_t ok_n = make_status_packet(6, 0x00, nullptr, 0, reply_ok, sizeof reply_ok);
+  uart.clear_rx();
+  uart.arm_reply(reply_ok, ok_n);
+  CHECK(proto.write_reg(6, glove1::ADDR_TORQUE_ENABLE, 0, 1, 5));
+
+  // Stuffed echoed TX payload (0xFDFDFFFF produces FF FF FD FD in TX) followed by valid Status Packet.
+  uart.clear_rx();
+  uart.arm_reply(reply_ok, ok_n);
+  CHECK(proto.write_reg(6, glove1::ADDR_PRESENT_POSITION, 0xFDFDFFFFu, 4, 5));
+
+  const uint8_t pos_bytes[4] = {0x00, 0x08, 0x00, 0x00};  // 2048
+  uint8_t pos_pkt[32];
+  const size_t pos_n = make_status_packet(3, 0x00, pos_bytes, sizeof pos_bytes, pos_pkt, sizeof pos_pkt);
+  uart.clear_rx();
+  uart.arm_reply(pos_pkt, pos_n);
+  uint32_t val = 0;
+  CHECK(proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, val, 5));
+  CHECK(val == 2048u);
+
+  const uint8_t ids[2] = {1, 2};
+  const uint8_t blk1[10] = {10, 0, 0, 0, 0, 0, 0x00, 0x08, 0x00, 0x00};
+  const uint8_t blk2[10] = {20, 0, 0, 0, 0, 0, 0x01, 0x08, 0x00, 0x00};
+  uint8_t p1[32], p2[32], both[64];
+  const size_t n1 = make_status_packet(1, 0x00, blk1, sizeof blk1, p1, sizeof p1);
+  const size_t n2 = make_status_packet(2, 0x00, blk2, sizeof blk2, p2, sizeof p2);
+  memcpy(both, p1, n1);
+  memcpy(both + n1, p2, n2);
+  uart.clear_rx();
+  uart.arm_reply(both, n1 + n2);
+  uint8_t out_buf[20] = {};
+  bool alert = false;
+  CHECK(proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 5, &alert));
+  CHECK(!alert && out_buf[0] == 10 && out_buf[10] == 20);
+
+  // 2. Echoed TX frame ONLY (servo silent) -> times out and sets idle_wait_pending().
+  uart.clear_rx();
+  CHECK(!proto.write_reg(6, glove1::ADDR_TORQUE_ENABLE, 0, 1, 5));
+  CHECK(proto.idle_wait_pending());
+
+  // 3. Foreign non-status frames (3-byte PING + body containing false FF FF FD 00) + leading garbage + valid status.
+  uart.echo = false;
+  uint8_t stream[128];
+  size_t sn = 0;
+  // Leading noise including partial header sequences
+  const uint8_t noise[] = {0xAA, 0xFF, 0xFF, 0x01, 0xFF, 0xFF, 0xFD, 0x01, 0xFF, 0xFF, 0xFD, 0xFF, 0x55};
+  memcpy(stream + sn, noise, sizeof noise);
+  sn += sizeof noise;
+  // 3-byte-length PING instruction packet (pkt_len == 3: INST(0x01) + CRC(2))
+  const uint8_t ping[] = {0xFF, 0xFF, 0xFD, 0x00, 0x01, 0x03, 0x00, 0x01, 0x19, 0x4E};
+  memcpy(stream + sn, ping, sizeof ping);
+  sn += sizeof ping;
+  // Synthetic non-status frame (INST=0x03) whose payload+CRC embeds literal FF FF FD 00 (must be skipped by length, not H0!)
+  const uint8_t false_hdr_non_status[] = {0xFF, 0xFF, 0xFD, 0x00, 0x02, 0x07, 0x00, 0x03,
+                                          0xFF, 0xFF, 0xFD, 0x00, 0x12, 0x34};
+  memcpy(stream + sn, false_hdr_non_status, sizeof false_hdr_non_status);
+  sn += sizeof false_hdr_non_status;
+  // Followed immediately by valid status for servo 3
+  memcpy(stream + sn, pos_pkt, pos_n);
+  sn += pos_n;
+
+  uart.clear_rx();
+  uart.arm_reply(stream, sn);
+  val = 0;
+  CHECK(proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, val, 5));
+  CHECK(val == 2048u);
+
+  // 4. Bounded byte scan: continuous garbage stream (and repeating non-status frames) terminates cleanly even with a
+  // frozen clock (step_us = 0) instead of looping forever.
+  struct FloodUart {
+    size_t reads = 0;
+    const uint8_t *pattern = nullptr;
+    size_t pat_len = 0;
+    int available() { return 1; }
+    int read() {
+      const uint8_t b = pattern ? pattern[reads % pat_len] : 0xAA;
+      reads++;
+      return b;
+    }
+    size_t write(const uint8_t *, size_t n) { return n; }
+    void flush() {}
+  };
+  {
+    FakeClock frozen_clk;
+    frozen_clk.step_us = 0;
+    FloodUart flood;
+    dxl2::Transport<FloodUart, FakeClock> flood_proto(flood, frozen_clk);
+    uint8_t dummy[4] = {};
+    uint8_t err = 0;
+    CHECK(!flood_proto.rx_status(3, dummy, 4, 5000, &err));
+    CHECK(flood_proto.idle_wait_pending());
+    CHECK(flood.reads > 0 && flood.reads <= 2048);
+  }
+  {
+    FakeClock frozen_clk;
+    frozen_clk.step_us = 0;
+    FloodUart flood;
+    flood.pattern = ping;
+    flood.pat_len = sizeof ping;
+    dxl2::Transport<FloodUart, FakeClock> flood_proto(flood, frozen_clk);
+    uint8_t dummy[4] = {};
+    uint8_t err = 0;
+    CHECK(!flood_proto.rx_status(3, dummy, 4, 5000, &err));
+    CHECK(flood_proto.idle_wait_pending());
+    CHECK(flood.reads > 0 && flood.reads <= 2048);
   }
 }
 
@@ -1027,6 +1146,7 @@ static void test_failed_read_and_unconfirmed_release_clear_fresh_immediately() {
 
 int main() {
   test_dxl2_transport_hardening();
+  test_dxl2_skips_echoed_and_non_status_frames();
   test_embedded_nul_bytes_are_rejected();
   test_selective_eeprom_writes_on_mode_change();
   test_slow_enable_does_not_self_timeout();
