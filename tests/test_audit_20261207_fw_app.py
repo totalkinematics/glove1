@@ -1264,3 +1264,236 @@ def test_opus2_recorder_refuses_reentry_while_previous_camera_thread_alive(monke
     assert len(created_threads) == 2
 
 
+# --- Council R5 fixes: CARBON-R5-1 (SerialLink short/partial write dirty-TX flush & ReplyTx blank CR/LF) ---
+def test_carbon_r5_1_serial_link_flushes_dirty_tx_before_stop_on_glove_and_hand1(monkeypatch):
+    """A partial write timeout or KeyboardInterrupt on glove1 or hand1 must poison the partial firmware line with
+    b'\\x00\\n' so the immediate emergency stop() ('X\\n') lands on a clean line instead of concatenating."""
+    import serial
+
+    from app.link import LinkError, SerialLink
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    clock, sim_glove, _, _ = _rig(lambda _t: {})
+    sim_hand1 = SimHand1(lambda: clock() // 1_000_000)
+
+    class WirePort:
+        """Models USB wire byte stream into glove1 Controller::feed or hand1 LineReader + ReplyTx."""
+
+        def __init__(self, kind: str) -> None:
+            self.kind = kind
+            self.timeout = 0.5
+            self.write_timeout = 0.5
+            self.rx_line = bytearray()
+            self.rx_bad_byte = False
+            self.rx_overlong = False
+            self.tx_queue: list[bytes] = []
+            self.writes: list[bytes] = []
+            self.out_resets = 0
+            self.inject_mode: str | None = None  # "timeout_partial" | "short_write" | "kbint_partial"
+            self.inject_prefix_len = 12
+            self.prepend_blank_once = False
+
+        def reset_input_buffer(self) -> None:
+            self.tx_queue.clear()
+
+        def reset_output_buffer(self) -> None:
+            self.out_resets += 1
+
+        def _feed_wire_bytes(self, data: bytes) -> None:
+            for b in data:
+                if b == ord("\n"):
+                    if self.rx_overlong:
+                        reply = "ERR line too long"
+                    elif self.rx_bad_byte:
+                        reply = "ERR bad byte in line"
+                    else:
+                        line = self.rx_line.decode("ascii", "replace")
+                        if self.kind == "glove":
+                            reply = sim_glove.handle(line, clock() // 1_000_000)
+                        else:
+                            reply = sim_hand1.request(line)
+                    self.rx_line.clear()
+                    self.rx_bad_byte = False
+                    self.rx_overlong = False
+                    if self.prepend_blank_once:
+                        self.prepend_blank_once = False
+                        self.tx_queue.append(b"\r\n")
+                    self.tx_queue.append((reply + "\r\n").encode("ascii"))
+                elif b == 0:
+                    self.rx_bad_byte = True
+                elif len(self.rx_line) < 511:
+                    self.rx_line.append(b)
+                else:
+                    self.rx_overlong = True
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(bytes(data))
+            mode = self.inject_mode
+            if mode is not None:
+                self.inject_mode = None
+                cut = min(self.inject_prefix_len, max(1, len(data) - 1))
+                self._feed_wire_bytes(data[:cut])
+                if mode == "timeout_partial":
+                    raise serial.SerialTimeoutException("Write timeout")
+                if mode == "short_write":
+                    return cut
+                if mode == "kbint_partial":
+                    raise KeyboardInterrupt("Ctrl-C mid-write")
+            self._feed_wire_bytes(data)
+            return len(data)
+
+        def readline(self) -> bytes:
+            return self.tx_queue.pop(0) if self.tx_queue else b""
+
+        def close(self) -> None:
+            pass
+
+    ports = {"/dev/glove": WirePort("glove"), "/dev/hand1": WirePort("hand1")}
+    monkeypatch.setattr(serial, "Serial", lambda port, baud, timeout=None, write_timeout=None: ports[port])
+
+    glove_link = SerialLink("/dev/glove", timeout_s=0.5)
+    hand1_link = SerialLink("/dev/hand1", timeout_s=0.05)
+    bridge = Bridge(GloveClient(glove_link, clock), Hand1(hand1_link))
+
+    # Case 1: Partial write timeout on glove.torque() -> immediate bridge.stop() must flush with \x00\n and stop BOTH!
+    bridge.start()
+    bridge.step()
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    sim_glove.tick(clock() // 1_000_000)
+    assert sim_glove.controller.enabled and sim_hand1.enabled
+
+    ports["/dev/glove"].inject_mode = "timeout_partial"
+    with pytest.raises(LinkError, match="Write timeout"):
+        bridge.glove.torque([100.0] * N)
+    assert ports["/dev/glove"].out_resets == 1
+    assert sim_glove.controller.enabled  # still driving before stop()
+    bridge.stop()
+    assert not sim_glove.controller.enabled and sum(1 for s in sim_glove.bus.servo if s.torque) == 0
+    assert not sim_hand1.enabled
+    assert b"\x00\n" in ports["/dev/glove"].writes
+
+    # Case 2: Partial write timeout on hand1.command() + ReplyTx blank CR/LF -> immediate bridge.stop() stops BOTH!
+    bridge.start()
+    ports["/dev/hand1"].inject_mode = "timeout_partial"
+    ports["/dev/hand1"].prepend_blank_once = True  # ReplyTx recovery CR/LF right before poison ERR
+    with pytest.raises(LinkError, match="Write timeout"):
+        bridge.hand1.command(dict.fromkeys(sim_hand1.goal, 0.0))
+    assert ports["/dev/hand1"].out_resets == 1
+    assert sim_hand1.enabled
+    bridge.stop()
+    assert not sim_glove.controller.enabled and not sim_hand1.enabled
+    assert b"\x00\n" in ports["/dev/hand1"].writes
+
+    # Case 3: Short write return (< len(data)) raises LinkError, marks dirty TX, and next stop() poisons & succeeds.
+    bridge.start()
+    ports["/dev/glove"].inject_mode = "short_write"
+    with pytest.raises(LinkError, match="short serial write"):
+        bridge.glove.torque([50.0] * N)
+    assert ports["/dev/glove"].out_resets == 2
+    bridge.stop()
+    assert not sim_glove.controller.enabled and not sim_hand1.enabled
+
+    # Case 4: KeyboardInterrupt mid-write leaves dirty TX armed, resets output buffer, and immediate stop() succeeds.
+    bridge.start()
+    ports["/dev/glove"].inject_mode = "kbint_partial"
+    with pytest.raises(KeyboardInterrupt):
+        bridge.glove.torque([50.0] * N)
+    assert ports["/dev/glove"].out_resets == 3
+    bridge.stop()
+    assert not sim_glove.controller.enabled and not sim_hand1.enabled
+
+
+def test_carbon_r5_1_serial_link_skips_replytx_blank_crlf_and_handles_timeout_and_owed_poison(monkeypatch):
+    """SerialLink skips leading blank CR/LF framing lines (hand1 ReplyTx) within remaining budget, fails on EOF/cut-short,
+    recovers owed late poison ERR replies, and never masks KeyboardInterrupt when restoring timeout on unplugged port."""
+    import serial
+
+    from app.link import LinkError, SerialLink
+
+    class ScriptedPort:
+        def __init__(self, port, baud, timeout=None, write_timeout=None) -> None:
+            self._timeout = timeout
+            self.write_timeout = write_timeout
+            self.seen_timeouts: list[float] = []
+            self.replies: list[bytes] = []
+            self.writes: list[bytes] = []
+            self.fail_timeout_set = False
+            self.kbint_on_read = False
+            self.return_zero_write = False
+
+        @property
+        def timeout(self):
+            return self._timeout
+
+        @timeout.setter
+        def timeout(self, val):
+            if self.fail_timeout_set:
+                raise serial.SerialException("port unplugged during restore")
+            self._timeout = val
+            self.seen_timeouts.append(val)
+
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def reset_output_buffer(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(bytes(data))
+            if self.return_zero_write:
+                self.return_zero_write = False
+                return 0
+            return len(data)
+
+        def readline(self) -> bytes:
+            if self.kbint_on_read:
+                self.kbint_on_read = False
+                raise KeyboardInterrupt("Ctrl-C during readline")
+            return self.replies.pop(0) if self.replies else b""
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(serial, "Serial", ScriptedPort)
+    link = SerialLink("/dev/hand1", timeout_s=0.2)
+
+    # 1. Leading blank CR/LF from hand1 ReplyTx is skipped and real reply returned; default timeout restored.
+    link._port.replies = [b"\r\n", b"\r\n", b"OK P clamped=0\r\n"]
+    assert link.request("P 0") == "OK P clamped=0"
+    assert link._port.timeout == pytest.approx(0.2)
+    assert all(t > 0.0 for t in link._port.seen_timeouts)
+
+    # 2. Blank CR/LF followed by EOF (timeout) still raises LinkError; blank + cut-short raises cut short.
+    link._port.replies = [b"\r\n", b""]
+    with pytest.raises(LinkError, match="no reply"):
+        link.request("P 0")
+    link._port.replies = [b"\r\n", b"OK P clam"]
+    with pytest.raises(LinkError, match="cut short"):
+        link.request("P 0")
+
+    # 3. Zero-byte short write raises LinkError and marks _dirty_tx; owed poison ERR from a timed-out flush is skipped.
+    link._port.return_zero_write = True
+    with pytest.raises(LinkError, match="short serial write"):
+        link.request("H")
+    # First recovery flush times out (no reply to \x00\n) -> leaves _dirty_tx=True and _owed_poison_errs>=1.
+    link._port.replies = [b""]
+    with pytest.raises(LinkError, match="dirty-TX flush"):
+        link.request("X")
+    # Second recovery flush drains a stale prior reply before the poison ERR, and skips a late second poison ERR before OK X!
+    link._port.replies = [b"S 100 1 " + b"0.00 " * 13 + b"0 " * 12 + b"0\r\n", b"ERR bad byte in line\r\n", b"ERR bad byte in line\r\n", b"OK X\r\n"]
+    assert link.request("X") == "OK X"
+
+    # 4. Unplugged port failing self._port.timeout restore in finally: must NOT mask KeyboardInterrupt!
+    link._port.kbint_on_read = True
+    link._port.replies = []
+    # Trigger timeout change via explicit timeout_s so finally: attempts to restore self._port.timeout.
+    orig_read = link._port.readline
+
+    def kbint_then_unplug():
+        link._port.fail_timeout_set = True
+        return orig_read()
+
+    link._port.readline = kbint_then_unplug
+    with pytest.raises(KeyboardInterrupt, match="Ctrl-C during readline"):
+        link.request("E", timeout_s=2.0)
+

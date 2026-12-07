@@ -19,6 +19,11 @@ from cad import parameters as P
 N = len(P.JOINTS)
 # E configures all 13 servos and may commit XL330 EEPROM writes on first bring-up or mode switch (GLOVE1-FWA-3).
 ENABLE_TIMEOUT_S = 2.0
+_POISON_ERR_PREFIXES = (b"ERR bad byte in line", b"ERR line too long")
+
+
+def _is_poison_err(raw: bytes) -> bool:
+    return raw.startswith(_POISON_ERR_PREFIXES)
 
 
 class LinkError(RuntimeError):
@@ -70,6 +75,9 @@ class SimLink:
 class SerialLink:
     """USB serial link to the controller."""
 
+    _dirty_tx: bool = False
+    _owed_poison_errs: int = 0
+
     def __init__(self, port: str, baud: int = P.USB_BAUD, timeout_s: float = 0.5) -> None:  # E configures 13 servos
         import serial  # pyserial
 
@@ -81,6 +89,8 @@ class SerialLink:
             posix = ()
         self._serial_error = (serial.SerialException, OSError, *posix)  # SerialTimeoutException (a blocked write) is one
         self._timeout_s = timeout_s
+        self._dirty_tx = False
+        self._owed_poison_errs = 0
         try:  # a write that cannot go out times out as a read does, rather than block the caller's release
             self._port = serial.Serial(port, baud, timeout=timeout_s, write_timeout=timeout_s)
         except self._serial_error as e:
@@ -89,20 +99,94 @@ class SerialLink:
     def poll(self) -> None:
         pass
 
+    def _reset_output_buffer(self) -> None:
+        reset_out = getattr(self._port, "reset_output_buffer", None)
+        if reset_out is not None:
+            try:
+                reset_out()
+            except self._serial_error:
+                pass
+
+    def _write_all(self, data: bytes) -> None:
+        written = self._port.write(data)
+        if written is not None and written < len(data):
+            raise OSError(f"short serial write ({written}/{len(data)})")
+
+    def _readline_nonempty(self, timeout_s: float | None = None, *, skip_poison_err: bool = False) -> bytes:
+        """Read one newline-terminated non-empty reply line within the deadline, skipping any
+        blank CR/LF framing lines (e.g. hand1 ReplyTx recovery separator) and, when requested,
+        any late owed poison ERR replies. Only mutates port.timeout when needed."""
+        budget = self._timeout_s if timeout_s is None else timeout_s
+        deadline = time.monotonic() + budget
+        prev = getattr(self._port, "timeout", self._timeout_s)
+        timeout_changed = False
+        try:
+            if timeout_s is not None and timeout_s != prev:
+                timeout_changed = True
+                self._port.timeout = timeout_s
+            for _ in range(64):
+                raw = self._port.readline()
+                if not raw.endswith(b"\n"):
+                    return raw
+                if raw.strip(b"\r\n"):
+                    if skip_poison_err and self._owed_poison_errs > 0 and _is_poison_err(raw):
+                        self._owed_poison_errs -= 1
+                    else:
+                        return raw
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return b""
+                timeout_changed = True
+                self._port.timeout = remaining
+            return b""
+        finally:
+            if timeout_changed:
+                try:
+                    self._port.timeout = prev
+                except self._serial_error:
+                    pass
+
+    def _flush_dirty_tx(self) -> None:
+        """Poison and discard any partial line left in glove1's Controller::feed or hand1's LineReader
+        after a failed/short/interrupted write using b'\\x00\\n' (never bare b'\\n', which could run a
+        valid prefix), then drain until its guaranteed ERR reply arrives within timeout_s."""
+        self._port.reset_input_buffer()
+        self._owed_poison_errs = min(self._owed_poison_errs + 1, 64)
+        self._write_all(b"\x00\n")
+        deadline = time.monotonic() + self._timeout_s
+        wait: float | None = None
+        for _ in range(64):
+            raw = self._readline_nonempty(wait)
+            if not raw.endswith(b"\n") or not raw.strip(b"\r\n"):
+                break
+            if _is_poison_err(raw):
+                self._owed_poison_errs = max(0, self._owed_poison_errs - 1)
+                self._port.reset_input_buffer()
+                self._dirty_tx = False
+                return
+            wait = deadline - time.monotonic()
+            if wait <= 0.0:
+                break
+        self._reset_output_buffer()
+        raise LinkError("no reply to dirty-TX flush")
+
     def request(self, line: str, timeout_s: float | None = None) -> str:
         try:
+            if self._dirty_tx:
+                self._flush_dirty_tx()
             self._port.reset_input_buffer()
-            self._port.write((line + "\n").encode())
-            if timeout_s is None:
-                raw = self._port.readline()
-            else:
-                self._port.timeout = timeout_s
-                try:
-                    raw = self._port.readline()
-                finally:
-                    self._port.timeout = self._timeout_s
-        except self._serial_error as e:  # unplugged, or a write that timed out
+            self._dirty_tx = True
+            self._write_all((line + "\n").encode())
+            self._dirty_tx = False
+            raw = self._readline_nonempty(timeout_s, skip_poison_err=self._owed_poison_errs > 0)
+        except self._serial_error as e:  # unplugged, short write, or a write that timed out
+            self._dirty_tx = True
+            self._reset_output_buffer()
             raise LinkError(f"{line[:1]!r}: {e}") from e
+        except BaseException:
+            self._dirty_tx = True
+            self._reset_output_buffer()
+            raise
         if not raw:
             raise LinkError(f"no reply to {line[:1]!r}")
         if not raw.endswith(b"\n"):  # the read timed out mid-line: part of a reply is not a reply
@@ -110,6 +194,7 @@ class SerialLink:
         reply = raw.decode(errors="replace").strip()
         if not reply:
             raise LinkError(f"no reply to {line[:1]!r}")
+        self._owed_poison_errs = 0  # FIFO wire: a real reply to `line` means all earlier poison ERRs are gone
         return reply
 
     def close(self) -> None:
