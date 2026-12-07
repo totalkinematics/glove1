@@ -4,7 +4,7 @@
   uv run python -m app.main home     --home FILE [--arm ARM] [--sim | --port PORT]     (docs/calibration.md)
   uv run python -m app.main record   OUT.npz --seconds 10 [--sim | --port PORT] [--camera] [--tracker]
   uv run python -m app.main teleop   --hand1-port PORT [--sim | --port PORT] [--gain 1.0] [--seconds 60]
-  uv run python -m app.main run      POLICY --seconds 10 [--execution] [--sim | --port PORT]
+  uv run python -m app.main run      POLICY --seconds 10 [--execution] [--sim | --port PORT] [--camera] [--tracker]
   uv run python -m app.main hold     JOINT=mA --seconds 10 [--execution] [--sim | --port PORT]   (docs/calibration.md section 4)
 
 --execution lets run and hold use a controller with the D2 jumper fitted (318 mA cap), on the bench with nothing in
@@ -53,8 +53,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gain", type=float, default=1.0, help="teleop: operator N.m per hand1 N.m")
     ap.add_argument("--allow-curled", action="store_true",
                     help="teleop: allow starting with the hand curled away from open home (hand1 snaps unslewed on E)")  # fmt: skip
-    ap.add_argument("--camera", action="store_true", help="record the RealSense wrist camera")
-    ap.add_argument("--tracker", action="store_true", help="record the VIVE wrist tracker")
+    ap.add_argument("--camera", action="store_true", help="record, run: attach the RealSense wrist camera (SimCamera with --sim)")
+    ap.add_argument("--tracker", action="store_true", help="record, run: attach the VIVE wrist tracker (SimTracker with --sim)")
     ap.add_argument("--execution", action="store_true",
                     help="run, hold: accept a controller in execution mode (D2 jumper; bench only, nothing in the glove)")  # fmt: skip
     args = ap.parse_args(argv)
@@ -62,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("give --port for the controller, or --sim")
     if args.execution and args.command not in ("run", "hold"):
         ap.error("--execution is for run and hold on the bench: the glove is never worn in execution mode (safety S1)")
+    if (args.camera or args.tracker) and args.command not in ("record", "run"):
+        ap.error("--camera and --tracker are only used by record and run")
     if args.command in ("record", "teleop", "run", "hold") and not (math.isfinite(args.seconds) and args.seconds > 0):
         ap.error("--seconds must be a positive finite number")
     if not (math.isfinite(args.gain) and args.gain >= 0):
@@ -201,7 +203,35 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "run":
             if not args.target:
                 ap.error("run needs a policy")
-            states = Runner(glove, load_policy(args.target), size=args.size, allow_execution=args.execution).run(args.seconds)
+            policy = load_policy(args.target)
+            camera = tracker = runner = None
+            run_err: BaseException | None = None
+            try:
+                if args.camera:
+                    camera = SimCamera(lambda: glove.heartbeat().angles) if args.sim else RealSenseCamera()
+                if args.tracker:
+                    tracker = SimTracker(time.monotonic_ns) if args.sim else ViveTracker()
+                runner = Runner(glove, policy, camera=camera, tracker=tracker, size=args.size, allow_execution=args.execution)
+                states = runner.run(args.seconds)
+            except BaseException as exc:
+                run_err = exc
+                raise
+            finally:
+                close_err: BaseException | None = None
+                # Confirm the background camera thread has exited before closing the pipeline (no concurrent pipe.stop()).
+                if camera is not None and not (runner is not None and runner.camera_thread_alive):
+                    try:
+                        camera.close()
+                    except BaseException as exc:
+                        close_err = exc
+                if tracker is not None:
+                    try:
+                        tracker.close()
+                    except BaseException as exc:
+                        if close_err is None:
+                            close_err = exc
+                if run_err is None and close_err is not None:
+                    raise close_err
             final = [round(a, 1) for a in states[-1].angles] if states else []
             print(f"{len(states)} steps; final servo angles {final}")
     finally:

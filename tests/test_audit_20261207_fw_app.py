@@ -1950,6 +1950,268 @@ def test_carbon_r6_1_info_handles_unreachable_bench_pose_without_crashing(capsys
         assert "unreachable" in out.lower()
 
 
+# --- Council R6 fixes: CARBON-R6-2 (Runner async camera decoupling & main.py run --camera/--tracker) ---
+def test_carbon_r6_2_runner_decouples_blocking_camera_without_tripping_link_timeout(monkeypatch):
+    """A blocking 150 ms camera.read() (> LINK_TIMEOUT_MS = 100 ms) must run off the 50 Hz control thread
+    so Runner never stalls or trips link-loss release; camera errors propagate and hung threads stop the glove first."""
+    import threading
+    import time
+
+    import numpy as np
+
+    import app.policy as policy_mod
+    from app.policy import Runner
+
+    # 1. Slow blocking camera (>150 ms first frame) must NOT stall 50 Hz loop or trip LINK_TIMEOUT_MS.
+    main_tid = threading.get_ident()
+    cam_tids: list[int] = []
+    cam_in_read = threading.Event()
+    cam_release = threading.Event()
+    seen_frame1 = threading.Event()
+    got_frame2 = threading.Event()
+    frame_seq = [0]
+    steps_while_blocked = [0]
+    block_start = [0.0]
+    block_elapsed = [0.0]
+    seen_frame_vals: list[int | None] = []
+
+    class SlowBlockingCamera:
+        blocking = True
+
+        def read(self):
+            cam_tids.append(threading.get_ident())
+            if frame_seq[0] == 0:
+                block_start[0] = time.monotonic()
+                cam_in_read.set()
+                cam_release.wait(timeout=2.0)
+                block_elapsed[0] = time.monotonic() - block_start[0]
+            elif frame_seq[0] == 1:
+                seen_frame1.wait(timeout=2.0)
+            frame_seq[0] += 1
+            val = frame_seq[0]
+            if val >= 2:
+                got_frame2.set()
+            return np.full((4, 4, 3), val, np.uint8)
+
+    sim = SimGlove(operator=None, execution_mode=True)
+    glove = GloveClient(SimLink(sim))
+
+    class InspectPolicy:
+        def act(self, obs):
+            frame = obs["frame"]
+            val = None if frame is None else int(frame[0, 0, 0])
+            seen_frame_vals.append(val)
+            if val == 1:
+                seen_frame1.set()
+            if not cam_release.is_set():
+                if not cam_in_read.is_set():
+                    assert cam_in_read.wait(timeout=2.0), "blocking camera thread never started"
+                steps_while_blocked[0] += 1
+                # Hold the camera blocked for > 150 ms (> LINK_TIMEOUT_MS = 100 ms) and >= 8 control ticks!
+                if steps_while_blocked[0] >= 8 and (time.monotonic() - block_start[0]) >= 0.15:
+                    cam_release.set()
+            return [0.0] * N
+
+    runner = Runner(glove, InspectPolicy(), camera=SlowBlockingCamera(), hz=50.0, allow_execution=True)
+    try:
+        states = runner.run(0.4)
+    finally:
+        cam_release.set()
+        seen_frame1.set()
+    assert len(states) >= 12
+    assert cam_tids and all(tid != main_tid for tid in cam_tids), "blocking camera must run off the control thread"
+    assert steps_while_blocked[0] >= 8 and block_elapsed[0] >= 0.15
+    assert got_frame2.is_set()
+    assert 1 in seen_frame_vals and any(v is not None and v >= 2 for v in seen_frame_vals)
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0 and sim.controller.reason == "stop"
+    assert not runner.camera_thread_alive
+
+    # 2. Camera error on background thread propagates cleanly and releases all 13 joints.
+    sim_err = SimGlove(operator=None, execution_mode=True)
+    glove_err = GloveClient(SimLink(sim_err))
+
+    class FailingCamera:
+        blocking = True
+
+        def read(self):
+            raise RuntimeError("realsense disconnected")
+
+    runner_err = Runner(
+        glove_err,
+        type("P", (), {"act": lambda _, obs: [0.0] * N})(),
+        camera=FailingCamera(),
+        hz=50.0,
+        allow_execution=True,
+    )
+    with pytest.raises(RuntimeError, match="realsense disconnected"):
+        runner_err.run(0.3)
+    assert sum(1 for s in sim_err.bus.servo if s.torque) == 0
+    assert not runner_err.camera_thread_alive
+
+    # 3. Hung camera thread: glove.stop() runs BEFORE join timeout, camera_thread_alive stays True, re-entry refused.
+    monkeypatch.setattr(policy_mod, "CAMERA_JOIN_TIMEOUT_S", 0.05)
+    hung_release = threading.Event()
+    hung_entered = threading.Event()
+    sim_hung = SimGlove(operator=None, execution_mode=True)
+    glove_hung = GloveClient(SimLink(sim_hung))
+    stop_at = [0.0]
+    orig_stop = glove_hung.stop
+
+    def tracked_stop():
+        stop_at[0] = time.monotonic()
+        return orig_stop()
+
+    glove_hung.stop = tracked_stop
+
+    class HungCamera:
+        blocking = True
+
+        def read(self):
+            hung_entered.set()
+            hung_release.wait(timeout=2.0)
+            return None
+
+    runner_hung = Runner(
+        glove_hung,
+        type("P", (), {"act": lambda _, obs: [0.0] * N})(),
+        camera=HungCamera(),
+        hz=50.0,
+        allow_execution=True,
+    )
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="camera reader thread did not stop cleanly"):
+            runner_hung.run(0.06)
+        done_t = time.monotonic()
+        assert hung_entered.is_set()
+        assert runner_hung.camera_thread_alive
+        assert sum(1 for s in sim_hung.bus.servo if s.torque) == 0
+        # stop() must happen BEFORE the 50 ms join timeout!
+        assert stop_at[0] > t0 and (done_t - stop_at[0]) >= 0.04
+        with pytest.raises(RuntimeError, match="still running"):
+            runner_hung.run(0.05)
+    finally:
+        hung_release.set()
+        if runner_hung._cam_thread is not None:
+            runner_hung._cam_thread.join(timeout=1.0)
+
+
+def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_unused_flags(monkeypatch):
+    """app.main run must wire --camera and --tracker into Runner with safe try/finally cleanup (including
+    skipping concurrent camera.close() if the reader thread hung), and reject --camera/--tracker on other commands."""
+    import threading
+
+    import numpy as np
+
+    import app.policy as policy_mod
+
+    # 1. --port with --camera --tracker opens both, passes them to Runner, and closes both cleanly.
+    events: list[str] = []
+    observed: list[tuple[bool, bool]] = []
+
+    class FakePort:
+        def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
+            self.inner = SimLink(SimGlove(None, execution_mode=True))
+
+        def request(self, line, timeout_s=None):
+            return self.inner.request(line, timeout_s=timeout_s)
+
+        def close(self):
+            events.append("link.close")
+
+    class FakeCam:
+        blocking = True
+
+        def __init__(self):
+            events.append("cam.open")
+
+        def read(self):
+            return np.ones((4, 4, 3), np.uint8)
+
+        def close(self):
+            events.append("cam.close")
+
+    class FakeTrk:
+        def __init__(self):
+            events.append("trk.open")
+
+        def read(self):
+            return (0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 1.0)
+
+        def close(self):
+            events.append("trk.close")
+
+    class SpyPolicy:
+        def act(self, obs):
+            observed.append((obs["frame"] is not None, obs["pose"] is not None))
+            return [0.0] * N
+
+    monkeypatch.setattr(cli, "SerialLink", FakePort)
+    monkeypatch.setattr(cli, "RealSenseCamera", FakeCam)
+    monkeypatch.setattr(cli, "ViveTracker", FakeTrk)
+    monkeypatch.setattr(cli, "load_policy", lambda _spec: SpyPolicy())
+
+    assert cli.main(["run", "fake:policy", "--port", "p", "--execution", "--camera", "--tracker", "--seconds", "0.12"]) == 0
+    assert "cam.open" in events and "trk.open" in events
+    assert "cam.close" in events and "trk.close" in events and "link.close" in events
+    assert any(has_frame and has_pose for has_frame, has_pose in observed)
+
+    # 2. If ViveTracker init fails after RealSenseCamera opened, camera.close() still runs and tracker error propagates.
+    events.clear()
+
+    class BrokenTrk:
+        def __init__(self):
+            raise RuntimeError("no tracker attached")
+
+    monkeypatch.setattr(cli, "ViveTracker", BrokenTrk)
+    with pytest.raises(RuntimeError, match="no tracker attached"):
+        cli.main(["run", "fake:policy", "--port", "p", "--execution", "--camera", "--tracker", "--seconds", "0.1"])
+    assert events == ["cam.open", "cam.close", "link.close"]
+
+    # 3. If camera reader thread hangs past join timeout, main.py skips concurrent camera.close() but still closes tracker & link.
+    events.clear()
+    monkeypatch.setattr(policy_mod, "CAMERA_JOIN_TIMEOUT_S", 0.05)
+    hung_release = threading.Event()
+
+    class HungFakeCam(FakeCam):
+        def read(self):
+            hung_release.wait(timeout=2.0)
+            return None
+
+    monkeypatch.setattr(cli, "RealSenseCamera", HungFakeCam)
+    monkeypatch.setattr(cli, "ViveTracker", FakeTrk)
+    try:
+        with pytest.raises(RuntimeError, match="camera reader thread did not stop cleanly"):
+            cli.main(["run", "fake:policy", "--port", "p", "--execution", "--camera", "--tracker", "--seconds", "0.06"])
+    finally:
+        hung_release.set()
+    assert "cam.close" not in events
+    assert "trk.close" in events and "link.close" in events
+
+    # 4. --sim --camera --tracker wires SimCamera and SimTracker so policy observes frame + pose.
+    sim_obs: list[tuple[tuple | None, tuple | None]] = []
+
+    class SimSpyPolicy:
+        def act(self, obs):
+            sim_obs.append((None if obs["frame"] is None else obs["frame"].shape, None if obs["pose"] is None else obs["pose"].shape))
+            return [0.0] * N
+
+    monkeypatch.setattr(cli, "load_policy", lambda _spec: SimSpyPolicy())
+    assert cli.main(["run", "fake:policy", "--sim", "--execution", "--camera", "--tracker", "--seconds", "0.1"]) == 0
+    assert sim_obs and all(f_shape == (48, 64, 3) and p_shape == (7,) for f_shape, p_shape in sim_obs)
+
+    # 5. Commands that do not use --camera / --tracker reject them cleanly instead of silently ignoring.
+    for argv in (
+        ["info", "--sim", "--camera"],
+        ["info", "--sim", "--tracker"],
+        ["teleop", "--sim", "--camera", "--seconds", "0.1"],
+        ["hold", "index_pip=50", "--sim", "--tracker", "--seconds", "0.1"],
+    ):
+        with pytest.raises(SystemExit):
+            cli.main(argv)
+
+
+
 
 
 

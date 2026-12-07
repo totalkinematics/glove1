@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import math
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -17,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from app.link import GloveClient, State
+from app.recorder import CAMERA_HZ, CAMERA_JOIN_TIMEOUT_S
 from cad import kinematics as K
 from cad import parameters as P
 
@@ -62,6 +64,14 @@ class Runner:
         self.glove, self.policy, self.camera, self.tracker = glove, policy, camera, tracker
         self.allow_execution = allow_execution
         self.hand, self.period_ns, self.clock, self.sleep = P.HANDS[size], 1e9 / hz, clock, sleep
+        self._cam_thread: threading.Thread | None = None
+        self._cam_lock = threading.Lock()
+        self._latest_frame: np.ndarray | None = None
+        self._async_cam = False
+
+    @property
+    def camera_thread_alive(self) -> bool:
+        return self._cam_thread is not None and self._cam_thread.is_alive()
 
     def observe(self, state: State, t: float) -> dict:
         try:
@@ -70,33 +80,99 @@ class Runner:
         except K.Unreachable:
             hand_deg = None  # bench/execution servo-limit corners need not correspond to an anatomical pose (GLOVE1-FWA-13)
         pose_raw = self.tracker.read() if self.tracker is not None else None
+        if self._async_cam:
+            with self._cam_lock:
+                frame = self._latest_frame
+        else:
+            frame = self.camera.read() if self.camera is not None else None
         return {
             "t": t, "servo_deg": np.array(state.angles), "hand_deg": hand_deg,
             "current_ma": np.array(state.currents),
-            "frame": self.camera.read() if self.camera is not None else None,
+            "frame": frame,
             "pose": np.array(pose_raw) if pose_raw is not None else None,
         }  # fmt: skip
 
     def run(self, seconds: float) -> list[State]:
-        """Run the policy for `seconds`, then release the joints. Returns the states seen."""
+        """Run the policy for `seconds`, then release the joints. Returns the states seen.
+        Decouples blocking real-time camera reads onto a background thread so 50 Hz position commands never
+        stall or trip the controller's 100 ms link timeout (Council R6, CARBON-R6-2)."""
+        if self.camera_thread_alive:
+            raise RuntimeError("previous camera reader thread is still running")
         self.glove.check(allow_execution=self.allow_execution)
         states: list[State] = []
+        async_cam = self.camera is not None and getattr(self.camera, "blocking", True) and self.clock is time.monotonic_ns
+        cam_stop = threading.Event()
+        cam_err: list[BaseException] = []
+        cam_thread: threading.Thread | None = None
+        cam_hung = False
+        run_err: BaseException | None = None
         try:
             state = self.glove.enable()
             start = self.clock()
-            while (now := self.clock()) - start < seconds * 1e9:
+            end_ns = start + seconds * 1e9
+            if async_cam:
+                cam_period_s = 1.0 / CAMERA_HZ
+                with self._cam_lock:
+                    self._latest_frame = None
+                self._async_cam = True
+
+                def _cam_worker() -> None:
+                    try:
+                        while not cam_stop.is_set() and self.clock() < end_ns:
+                            t_frame = time.monotonic()
+                            frame = self.camera.read()
+                            if frame is not None and not cam_stop.is_set():
+                                with self._cam_lock:
+                                    self._latest_frame = frame
+                            wait_s = cam_period_s - (time.monotonic() - t_frame)
+                            if wait_s > 0.0:
+                                cam_stop.wait(wait_s)
+                    except BaseException as exc:
+                        with self._cam_lock:
+                            cam_err.append(exc)
+
+                cam_thread = threading.Thread(target=_cam_worker, daemon=True)
+                self._cam_thread = cam_thread
+                cam_thread.start()
+
+            while (now := self.clock()) < end_ns:
+                if async_cam:
+                    with self._cam_lock:
+                        err = cam_err[0] if cam_err else None
+                    if err is not None:
+                        raise err
                 action = np.asarray(self.policy.act(self.observe(state, (now - start) / 1e9)), float)
                 if action.shape != (len(P.JOINTS),) or not np.all(np.isfinite(action)):
                     raise ValueError("a policy must return 13 finite servo angles")
                 state = self.glove.position(action)
                 states.append(state)
                 self.sleep(max(0.0, (now + self.period_ns - self.clock()) / 1e9))
-        except BaseException:
+        except BaseException as exc:
+            run_err = exc
+            cam_stop.set()
             try:
                 self.glove.stop()
             except Exception:
                 pass
             raise
         else:
+            cam_stop.set()
             self.glove.stop()
+        finally:
+            cam_stop.set()
+            if cam_thread is not None:
+                cam_thread.join(timeout=CAMERA_JOIN_TIMEOUT_S)
+                if cam_thread.is_alive():
+                    cam_hung = True
+                else:
+                    self._cam_thread = None
+            self._async_cam = False
+            with self._cam_lock:
+                self._latest_frame = None
+                err = cam_err[0] if cam_err else None
+        if run_err is None:
+            if err is not None:
+                raise err
+            if cam_hung:
+                raise RuntimeError("camera reader thread did not stop cleanly")
         return states
