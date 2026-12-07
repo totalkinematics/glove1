@@ -805,6 +805,132 @@ static void test_dxl2_skips_echoed_and_non_status_frames() {  // Council R5, OPU
   }
 }
 
+static void test_dxl2_preserves_hw_alert_with_protocol_error() {  // Council R5, OPUS-R5-4
+  FakeClock clk;
+  FakeUart uart;
+  uart.clk = &clk;
+  dxl2::Transport<FakeUart, FakeClock> proto(uart, clk);
+
+  const uint8_t ids[2] = {1, 2};
+  const uint8_t pos_bytes[4] = {0x00, 0x08, 0x00, 0x00};
+  const uint8_t blk[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  uint8_t pkt[32], p1[32], p2[32], both[64];
+  uint8_t out_buf[20] = {};
+
+  // Test every protocol error code combined with Hardware Error Alert (0x81..0x87).
+  for (uint8_t code = 1; code <= 7; code++) {
+    const uint8_t err_code = (uint8_t)(dxl2::ERR_ALERT_BIT | code);
+
+    // 1. Single write_reg with err = 0x81..0x87 (0 params): fails AND propagates err_out with 0x80 set.
+    const size_t wn = make_status_packet(6, err_code, nullptr, 0, pkt, sizeof pkt);
+    uart.clear_rx();
+    uart.arm_reply(pkt, wn);
+    uint8_t got_err = 0;
+    CHECK(!proto.write_reg(6, glove1::ADDR_OPERATING_MODE, 0, 1, 5, &got_err));
+    CHECK(got_err == err_code && (got_err & dxl2::ERR_ALERT_BIT) != 0);
+    CHECK(proto.idle_wait_pending());
+
+    // 2a. Single read_reg with err = 0x81..0x87 and 0 params (typical DXL error status): fails AND sets 0x80.
+    const size_t rn0 = make_status_packet(3, err_code, nullptr, 0, pkt, sizeof pkt);
+    uart.clear_rx();
+    uart.arm_reply(pkt, rn0);
+    uint32_t val = 99;
+    got_err = 0;
+    CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, val, 5, &got_err));
+    CHECK(got_err == err_code && (got_err & dxl2::ERR_ALERT_BIT) != 0);
+
+    // 2b. Single read_reg with err = 0x81..0x87 and full 4-byte payload: fails AND sets 0x80.
+    const size_t rn4 = make_status_packet(3, err_code, pos_bytes, sizeof pos_bytes, pkt, sizeof pkt);
+    uart.clear_rx();
+    uart.arm_reply(pkt, rn4);
+    got_err = 0;
+    CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, val, 5, &got_err));
+    CHECK(got_err == err_code && (got_err & dxl2::ERR_ALERT_BIT) != 0);
+
+    // 3a. Sync Read: servo 1 replies with err = 0x81..0x87 (0 params): fails AND sets any_hw_alert = true.
+    const size_t sn0 = make_status_packet(1, err_code, nullptr, 0, p1, sizeof p1);
+    const size_t sn2 = make_status_packet(2, 0x00, blk, sizeof blk, p2, sizeof p2);
+    memcpy(both, p1, sn0);
+    memcpy(both + sn0, p2, sn2);
+    uart.clear_rx();
+    uart.arm_reply(both, sn0 + sn2);
+    bool alert = false;
+    CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 5, &alert));
+    CHECK(alert);
+    CHECK(proto.idle_wait_pending());
+
+    // 3b. Sync Read: servo 1 ok, servo 2 replies with err = 0x81..0x87 (10 params): fails AND sets any_hw_alert = true.
+    const size_t sn1_ok = make_status_packet(1, 0x00, blk, sizeof blk, p1, sizeof p1);
+    const size_t sn2_err = make_status_packet(2, err_code, blk, sizeof blk, p2, sizeof p2);
+    memcpy(both, p1, sn1_ok);
+    memcpy(both + sn1_ok, p2, sn2_err);
+    uart.clear_rx();
+    uart.arm_reply(both, sn1_ok + sn2_err);
+    alert = false;
+    CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out_buf, 5, &alert));
+    CHECK(alert);
+    CHECK(proto.idle_wait_pending());
+  }
+
+  // 4. Negative controls: bad CRC or wrong ID with err = 0x87 must NOT report alert or trust rx_err.
+  {
+    const size_t bad_n = make_status_packet(3, 0x87, nullptr, 0, pkt, sizeof pkt);
+    pkt[bad_n - 1] ^= 0xFF;  // corrupt CRC
+    uart.clear_rx();
+    uart.arm_reply(pkt, bad_n);
+    uint32_t val = 0;
+    uint8_t got_err = 0xFF;
+    CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, val, 5, &got_err));
+    CHECK(got_err == 0);
+
+    const size_t wrong_id_n = make_status_packet(5, 0x87, nullptr, 0, pkt, sizeof pkt);
+    uart.clear_rx();
+    uart.arm_reply(pkt, wrong_id_n);
+    got_err = 0xFF;
+    CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, val, 5, &got_err));
+    CHECK(got_err == 0);
+  }
+
+  // 5. End-to-end Controller + dxl2::Transport: status err = 0x87 in tick() Sync Read trips "fault" on tick 1!
+  {
+    struct DxlSyncReadBus : FakeBus {
+      FakeClock clk;
+      FakeUart uart;
+      dxl2::Transport<FakeUart, FakeClock> proto;
+      bool inject_err87 = false;
+      bool wire_alert = false;
+      DxlSyncReadBus() : proto(uart, clk) { uart.clk = &clk; }
+      bool read_state(int32_t *position, int16_t *current_ma) override {
+        if (!inject_err87) {
+          wire_alert = false;
+          return FakeBus::read_state(position, current_ma);
+        }
+        uint8_t ids_all[NUM_JOINTS];
+        for (int j = 0; j < NUM_JOINTS; j++) ids_all[j] = JOINTS[j].id;
+        uint8_t pkt_err[32];
+        const size_t en = make_status_packet(JOINTS[0].id, 0x87, nullptr, 0, pkt_err, sizeof pkt_err);
+        uart.clear_rx();
+        uart.arm_reply(pkt_err, en);
+        uint8_t raw[NUM_JOINTS * 10] = {};
+        const bool ok = proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids_all, NUM_JOINTS, raw, 3, &wire_alert);
+        CHECK(!ok);
+        return false;
+      }
+      bool hw_alert() const override { return wire_alert || FakeBus::hw_alert(); }
+    };
+    DxlSyncReadBus bus;
+    glove1::Controller c(bus, false);
+    uint32_t now = 1000;
+    CHECK(c.begin(now) && c.handle("E", now, reply, sizeof reply) && c.enabled());
+    bus.inject_err87 = true;
+    now += CONTROL_PERIOD_MS;
+    bus.advance(CONTROL_PERIOD_MS);
+    c.tick(now);  // First tick only! Must release immediately with reason="fault" (not wait 3 ticks for "bus").
+    CHECK(!c.enabled() && c.fault() && !strcmp(c.reason(), "fault"));
+    for (auto &s : bus.servo) CHECK(s.torque == 0 && s.goal == 0);
+  }
+}
+
 static void test_embedded_nul_bytes_are_rejected() {  // Audit 2026-12-07, GLOVE1-FWA-4
   Rig r;
   CHECK(r.c.begin(r.now));
@@ -1147,6 +1273,7 @@ static void test_failed_read_and_unconfirmed_release_clear_fresh_immediately() {
 int main() {
   test_dxl2_transport_hardening();
   test_dxl2_skips_echoed_and_non_status_frames();
+  test_dxl2_preserves_hw_alert_with_protocol_error();
   test_embedded_nul_bytes_are_rejected();
   test_selective_eeprom_writes_on_mode_change();
   test_slow_enable_does_not_self_timeout();

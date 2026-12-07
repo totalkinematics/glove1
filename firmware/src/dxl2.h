@@ -230,12 +230,17 @@ class Transport {
           break;
         case CRC_H:
           rx_crc |= (uint16_t)b << 8;
-          if (expect_stuff || rx_crc != crc || rx_id != expected_id || out_len != expected_len ||
-              (rx_err & ERR_PROTO_MASK) != 0) {
+          if (expect_stuff || rx_crc != crc || rx_id != expected_id) {
             need_idle_wait_ = true;
             return false;
           }
+          // CRC and responder ID are verified: record rx_err (including bit 0x80 Hardware Error Alert)
+          // BEFORE rejecting on protocol error or payload-length mismatch (OPUS-R5-4).
           if (err_out) *err_out = rx_err;
+          if (out_len != expected_len || (rx_err & ERR_PROTO_MASK) != 0) {
+            need_idle_wait_ = true;
+            return false;
+          }
           return true;
       }
     }
@@ -243,7 +248,9 @@ class Transport {
     return false;
   }
 
-  bool write_reg(uint8_t id, uint16_t addr, uint32_t value, uint8_t size, uint32_t timeout_ms) {
+  bool write_reg(uint8_t id, uint16_t addr, uint32_t value, uint8_t size, uint32_t timeout_ms,
+                 uint8_t *err_out = nullptr) {
+    if (err_out) *err_out = 0;
     if (size == 0 || size > 4) return false;
     uint8_t params[6];
     params[0] = (uint8_t)(addr & 0xFFu);
@@ -255,12 +262,13 @@ class Transport {
     prepare_bus();
     port_.write(tx, n);
     port_.flush();
-    uint8_t err = 0;
-    return rx_status(id, nullptr, 0, timeout_ms * 1000UL, &err);
+    return rx_status(id, nullptr, 0, timeout_ms * 1000UL, err_out);
   }
 
-  bool read_reg(uint8_t id, uint16_t addr, uint8_t size, uint32_t &value, uint32_t timeout_ms) {
+  bool read_reg(uint8_t id, uint16_t addr, uint8_t size, uint32_t &value, uint32_t timeout_ms,
+                uint8_t *err_out = nullptr) {
     value = 0;
+    if (err_out) *err_out = 0;
     if (size == 0 || size > 4) return false;
     uint8_t params[4] = {
         (uint8_t)(addr & 0xFFu),
@@ -275,8 +283,7 @@ class Transport {
     port_.write(tx, n);
     port_.flush();
     uint8_t raw[4] = {};
-    uint8_t err = 0;
-    if (!rx_status(id, raw, size, timeout_ms * 1000UL, &err)) return false;
+    if (!rx_status(id, raw, size, timeout_ms * 1000UL, err_out)) return false;
     uint32_t v = 0;
     for (uint8_t i = 0; i < size; i++) v |= ((uint32_t)raw[i]) << (8 * i);
     value = v;
@@ -305,12 +312,13 @@ class Transport {
     bool alert = false;
     for (uint8_t j = 0; j < count; j++) {
       uint8_t err = 0;
-      if (!rx_status(ids[j], out + (size_t)j * block_len, block_len, per_packet_timeout_ms * 1000UL, &err)) {
+      const bool ok = rx_status(ids[j], out + (size_t)j * block_len, block_len, per_packet_timeout_ms * 1000UL, &err);
+      if ((err & ERR_ALERT_BIT) != 0) alert = true;
+      if (!ok) {
         need_idle_wait_ = true;  // remaining servos in the ID list may still be transmitting
-        if (any_hw_alert) *any_hw_alert = alert;  // preserve upstream 0x80 HW alert across partial Sync Read
+        if (any_hw_alert) *any_hw_alert = alert;  // preserve 0x80 HW alert across failed/partial Sync Read (OPUS-R5-4)
         return false;
       }
-      if ((err & ERR_ALERT_BIT) != 0) alert = true;
     }
     if (any_hw_alert) *any_hw_alert = alert;
     return true;
