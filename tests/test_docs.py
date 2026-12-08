@@ -199,3 +199,40 @@ def test_carbon_r8_3_usb_to_dynamixel_dependency_and_cli_synopsis_parity():  # C
     teleop_line = next(line for line in doc.splitlines() if "app.main teleop" in line)
     assert "[--allow-curled]" in teleop_line
 
+
+def test_query_fields_match_between_controller_wiring_and_link():  # Council R14, CARBON-R14-4
+    """firmware/src/controller.h, firmware/src/controller.cpp, docs/wiring.md, and app/link.py:_QUERY_REQUIRED_KEYS
+    must name the exact same Q status fields (including bus_err) in order."""
+    from app.link import _QUERY_REQUIRED_KEYS
+
+    # 1. docs/wiring.md Q table row example reply.
+    wiring_q = next(line for line in DOCS["wiring"].splitlines() if line.startswith("| `Q` |"))
+    m_reply = re.search(r"`(OK [^`]+)`", wiring_q)
+    assert m_reply is not None, f"docs/wiring.md Q row missing OK reply example: {wiring_q!r}"
+    wiring_keys = [tok.split("=", 1)[0] for tok in m_reply.group(1).split()[1:]]
+    assert len(wiring_keys) == len(set(wiring_keys)), f"duplicate Q fields in docs/wiring.md: {wiring_keys}"
+    assert set(wiring_keys) == set(_QUERY_REQUIRED_KEYS), (
+        f"docs/wiring.md Q fields {wiring_keys} != app/link.py _QUERY_REQUIRED_KEYS {sorted(_QUERY_REQUIRED_KEYS)}"
+    )
+    assert "bus_err" in wiring_keys
+
+    # 2. firmware/src/controller.h Q protocol comment block (between `//   Q` and `//   L`).
+    hdr = (ROOT / "firmware" / "src" / "controller.h").read_text()
+    m_hdr = re.search(r"^//\s+Q\b(.*?)(?=^//\s+L\b)", hdr, re.M | re.S)
+    assert m_hdr is not None, "firmware/src/controller.h missing Q protocol comment block"
+    q_comment = m_hdr.group(1)
+    hdr_keys = re.findall(r"\(([a-z_]+)\)", q_comment)
+    assert hdr_keys == wiring_keys, (
+        f"firmware/src/controller.h Q comment fields {hdr_keys} != docs/wiring.md {wiring_keys}"
+    )
+
+    # 3. firmware/src/controller.cpp Q handler emits the exact same fields in the same order.
+    cpp = (ROOT / "firmware" / "src" / "controller.cpp").read_text()
+    m_cpp = re.search(r"cmd == 'Q'.*?(?=else if \(cmd == 'L')", cpp, re.S)
+    assert m_cpp is not None, "firmware/src/controller.cpp missing Q handler"
+    cpp_keys = list(dict.fromkeys(re.findall(r"\b([a-z_]+)=", m_cpp.group(0))))
+    assert cpp_keys == wiring_keys, (
+        f"firmware/src/controller.cpp Q fields {cpp_keys} != docs/wiring.md {wiring_keys}"
+    )
+
+

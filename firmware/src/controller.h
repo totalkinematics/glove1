@@ -16,8 +16,9 @@
 //   H                 heartbeat
 //   T <13 x mA>       joint currents (torque); all-or-nothing
 //   P <13 x deg>      joint position goals, held by the PD loop here; all-or-nothing
-//   Q                 enabled, release reason, mode, cap, ms since the last command, servo bus ok or down, us the last
-//                     state read took
+//   Q                 enabled (en), release reason (reason), mode (mode), cap (cap_ma), ms since the last command
+//                     (age_ms), servo bus ok or down (bus), us the last state read took (read_us), consecutive bus
+//                     errors (bus_err)
 //   L                 joint limits
 //   Z                 take the present pose as home (disabled only); Z <13 x counts> sets it; Z ? lists it
 // T, P, H and E answer with the state line:  S <ms> <enabled> <fresh> <13 x deg> <13 x mA measured>
