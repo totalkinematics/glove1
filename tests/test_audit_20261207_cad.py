@@ -1479,7 +1479,7 @@ def test_all_25_stl_print_orientations_and_zero_unbridged_overhangs_match_assemb
     # Specifically lock previously broken rows (NEON-R3-2 / CARBON-R3-1,2 / OPUS-R3-1 / NEON-R4-1)
     assert table_rows["link2"][1].lower() != "none", "link2 is stepped 3 mm and requires bed supports"
     assert table_rows["thumb_link2"][1].lower() != "none", "thumb_link2 has a 1.75 mm stepped horn hub and requires bed supports"
-    assert table_rows["thumb_swivel"][1].lower() == "none", "thumb_swivel is a pure 2D XZ extrusion needing zero supports"
+    assert table_rows["thumb_swivel"][1].lower() == "none", "thumb_swivel prints flat on -Y needing zero supports"
     assert "mast" in table_rows["carriage"][1].lower(), "carriage must document mast overhang supports"
     assert table_rows["thumb_saddle_M"][1].lower() != "none" and "minimal" not in table_rows["thumb_saddle_M"][1].lower()
     assert table_rows["saddle_M"][1].lower() != "none"
@@ -1499,24 +1499,55 @@ def test_all_25_stl_print_orientations_and_zero_unbridged_overhangs_match_assemb
 # --- Council R4 / Round 5 fixes: NEON-R4-1..5, CARBON-R4-1..3 ---
 @pytest.mark.parametrize("size", P.SIZES)
 def test_all_16_ball_links_stay_within_radial_swivel_cone_across_full_workspace(size):
-    """NEON-R4-1: every single one of the 16 RC M2 radial ball links (12 pushrod ends, 3 finger saddles,
-    and thumb_swivel) must stay within <= 22 deg off its swivel plane across the entire M and L workspaces
-    (thumb opp x abd x mcp x ip and all finger poses), with >= 30 deg gimbal-lock margin on thumb_swivel."""
+    """NEON-R4-1 / OPUS-R5-3: all 15 fixed-stud RC M2 radial ball links (12 pushrod ends + 3 finger saddles)
+    must stay within <= 22 deg off their swivel plane across the entire M and L workspaces, AND the 16th joint
+    (thumb_swivel 3-DoF spherical joint) must keep >= 30 deg gimbal-lock margin with ZERO clashes (vs thumb_link2,
+    modeled Ø5.0 mm ball-link stem barrel, thumb_saddle, and all other glove parts) and ZERO pinches
+    (>= PINCH_CLEARANCE to all hand capsules) across its entire uncentred free Axis-1 φ band [-φ_max(a), +φ_max(a)]."""
     scene = check.Scene(size)
+    hand = P.HANDS[size]
     assert hasattr(scene, "ball_link_tilts"), "Scene must implement ball_link_tilts() for NEON-R4-1"
+    assert hasattr(scene, "thumb_swivel_band"), "Scene must implement thumb_swivel_band() for OPUS-R5-3"
     worst_tilt: dict[str, float] = {}
     min_gimbal_margin = math.inf
+    min_link2_gap = math.inf
+    min_barrel_gap = math.inf
+    min_other_gap = math.inf
+    min_hand_gap = math.inf
+    band_clashes: list[tuple] = []
+    band_pinches: list[tuple] = []
+    checked_band_poses = 0
 
-    # Full thumb workspace sweep (opp x abd x mcp x ip)
-    for opp in np.linspace(*P.THUMB_OPP, 10):
-        for abd in np.linspace(*P.THUMB_ABD, 7):
-            for mcp in np.linspace(*P.THUMB_MCP, 7):
-                for ip in (P.THUMB_IP[0], P.THUMB_IP[1]):
-                    q = {"thumb_opp": float(opp), "thumb_abd": float(abd), "thumb_mcp": float(mcp), "thumb_ip": float(ip)}
-                    tilts, margin = scene.ball_link_tilts(q)
-                    min_gimbal_margin = min(min_gimbal_margin, margin)
-                    for k, v in tilts.items():
-                        worst_tilt[k] = max(worst_tilt.get(k, 0.0), v)
+    # Full thumb workspace sweep (opp x abd x mcp) + φ-band physical check on every feasible in-limit pose
+    for opp in np.linspace(*P.THUMB_OPP, 9):
+        for abd in np.linspace(*P.THUMB_ABD, 6):
+            for mcp in np.linspace(*P.THUMB_MCP, 5):
+                q0 = {"thumb_opp": float(opp), "thumb_abd": float(abd), "thumb_mcp": float(mcp), "thumb_ip": 0.0}
+                tilts, margin = scene.ball_link_tilts(q0)
+                min_gimbal_margin = min(min_gimbal_margin, margin)
+                for k, v in tilts.items():
+                    worst_tilt[k] = max(worst_tilt.get(k, 0.0), v)
+                servos = K.servo_angles(hand, q0)
+                if not all(j.lo <= servos[j.name] <= j.hi for j in P.JOINTS):
+                    continue
+                if not scene.feasible(q0):
+                    continue
+                checked_band_poses += 1
+                # Check both ip=0 and ip=80 on the tight corners (and ip=0 everywhere) for hand pinch + all parts/barrel
+                check_ips = (0.0, 80.0) if (opp in (P.THUMB_OPP[0], P.THUMB_OPP[1]) or abd == P.THUMB_ABD[1]) else (0.0,)
+                for ip in check_ips:
+                    qi = {**q0, "thumb_ip": ip}
+                    if ip != 0.0 and not scene.feasible(qi):
+                        continue
+                    band = scene.thumb_swivel_band(qi, n_phi=9, cone_deg=22.0, barrel_d=5.0, check_hand=True)
+                    min_link2_gap = min(min_link2_gap, float(band["min_link2_gap"]))
+                    min_barrel_gap = min(min_barrel_gap, float(band["min_barrel_gap"]))
+                    min_other_gap = min(min_other_gap, float(band["min_other_gap"]))
+                    min_hand_gap = min(min_hand_gap, float(band["min_hand_gap"]))
+                    if band["clashes"]:
+                        band_clashes.append((round(opp, 1), round(abd, 1), round(mcp, 1), ip, band["clashes"][:3]))
+                    if band["pinches"]:
+                        band_pinches.append((round(opp, 1), round(abd, 1), round(mcp, 1), ip, band["pinches"][:3]))
 
     # Full finger workspace sweep (each finger over mcp x abd x pip)
     for f in P.FINGERS:
@@ -1529,11 +1560,51 @@ def test_all_16_ball_links_stay_within_radial_swivel_cone_across_full_workspace(
                     for k, v in tilts.items():
                         worst_tilt[k] = max(worst_tilt.get(k, 0.0), v)
 
-    assert len(worst_tilt) == 16, f"expected 16 ball-link joints, got {len(worst_tilt)}: {sorted(worst_tilt)}"
+    assert len(worst_tilt) == 15, f"expected 15 fixed-stud ball-link joints (16th is thumb_swivel_band), got {len(worst_tilt)}: {sorted(worst_tilt)}"
     for name, deg in worst_tilt.items():
         assert deg <= 22.0, f"{size} ball link {name} tilts {deg:.2f} deg off swivel plane (> 22 deg rating)"
-    assert worst_tilt["thumb_saddle"] <= 1.0, f"{size} thumb spherical swivel should keep radial ball tilt near 0 deg, got {worst_tilt['thumb_saddle']:.2f}"
     assert min_gimbal_margin >= 30.0, f"{size} thumb_swivel gimbal-lock margin {min_gimbal_margin:.1f} deg < 30 deg"
+    assert checked_band_poses >= 200, (size, checked_band_poses)
+    assert not band_clashes, f"{size} thumb_swivel φ-band clashes: {band_clashes[:5]}"
+    assert not band_pinches, f"{size} thumb_swivel φ-band pinches: {band_pinches[:5]}"
+    assert min_link2_gap > 0.0, f"{size} thumb_swivel <-> thumb_link2 min gap {min_link2_gap:.3f} mm <= 0"
+    assert min_barrel_gap > 0.0, f"{size} thumb_swivel <-> Ø5 mm barrel min gap {min_barrel_gap:.3f} mm <= 0"
+    assert min_other_gap > 0.0, f"{size} thumb_swivel <-> other parts min gap {min_other_gap:.3f} mm <= 0"
+    assert min_hand_gap >= P.PINCH_CLEARANCE, f"{size} thumb_swivel <-> hand min gap {min_hand_gap:.3f} mm < {P.PINCH_CLEARANCE}"
+
+
+def test_thumb_swivel_phi_band_check_rejects_widened_leg_regression():
+    """OPUS-R5-3 revert-killer: deliberately regressing thumb_swivel to a full-width Y=[-3.8, +3.8] leg
+    (the 2b0bdc6 geometry) MUST trigger both thumb_link2 clash and Ø5 mm ball-link barrel interference
+    in Scene.thumb_swivel_band(), proving the check is physical and non-tautological."""
+    import tempfile
+    import cadquery as cq
+    import trimesh
+
+    old_pts = [(-8.0, -3.5), (-3.0, -3.5), (-3.0, 4.5), (-4.0, 5.5), (-4.0, 10.5), (3.8, 10.5), (3.8, 15.0), (-8.0, 15.0)]
+    old_wp = (
+        cq.Workplane("ZX")
+        .polyline([(z, x) for x, z in old_pts])
+        .close()
+        .extrude(7.6)
+        .translate((0.0, -3.8, 0.0))
+        .edges("|Y")
+        .fillet(0.5)
+        .cut(parts.cyl_x(P.M2_TAP / 2, -9.0, -2.0, 0.0, 0.0))
+        .cut(parts.cyl_z(P.PIN_BORE / 2, 9.5, 16.0, 0.0, 0.0))
+    )
+    with tempfile.NamedTemporaryFile(suffix=".stl") as f:
+        cq.exporters.export(old_wp, f.name, tolerance=P.STL_TOLERANCE, angularTolerance=P.STL_ANGULAR_TOLERANCE)
+        widened_mesh = trimesh.load(f.name, force="mesh")
+
+    q_clash = {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 0.0, "thumb_ip": 0.0}
+    for size in P.SIZES:
+        sc = check.Scene(size)
+        band = sc.thumb_swivel_band(q_clash, n_phi=9, cone_deg=22.0, barrel_d=5.0, check_hand=False, swivel_mesh=widened_mesh)
+        hit_parts = {other for _, other, _ in band["clashes"]}
+        assert "thumb_link2" in hit_parts, f"{size}: widened leg must trigger thumb_link2 clash, got {band['clashes']}"
+        assert "thumb_ball_barrel" in hit_parts, f"{size}: widened leg must trigger barrel clash, got {band['clashes']}"
+        assert band["min_barrel_gap"] < 0.0, (size, band["min_barrel_gap"])
 
 
 def test_deck_pocket_and_slot_dividing_walls_meet_min_wall():
@@ -1714,15 +1785,15 @@ def test_link2_and_thumb_link2_share_ball_link_stem_len_and_collar_specs():
 
 
 def test_thumb_spherical_joint_smooth_sleeves_washer_seats_and_zero_fillet_overlap():
-    """NEON-R5-4 / CARBON-R5-3 / CARBON-R5-5: both rotary pivots of the thumb spherical joint use smooth
+    """NEON-R5-4 / CARBON-R5-3 / CARBON-R5-5 / OPUS-R5-3: both rotary pivots of the thumb spherical joint use smooth
     Ø3.0 mm stainless bearing sleeves in M9 PIN_BORE (3.15 mm) running bores (PIN_PRESS=2.95 mm in thumb_saddle)
     rather than threaded M2 screws in 2.4 mm PETG bores; Axis 1 & Axis 3 washers/nuts/screw-tip have 0.000 mm^3
-    fillet/solid overlap and 100% flat bearing seats; thumb_swivel keeps 0.00 mm^2 unbridged overhang, 0.0000 deg
-    radial ball-link tilt, and >= 35 deg gimbal-lock margin across M & L."""
+    fillet/solid overlap and 100% flat bearing seats; thumb_swivel keeps >= MIN_WALL around both PIN_BORE and M2_TAP,
+    0.00 mm^2 unbridged overhang, >= 35 deg gimbal-lock margin, and zero φ-band clashes/pinches across M & L."""
     sw = parts.thumb_swivel()
     tl2 = parts.thumb_link2()
 
-    # 1. Rotary bores must be PIN_BORE (3.15 mm), NEVER M2_CLEAR (2.4 mm), with walls >= MIN_WALL
+    # 1. Rotary bores must be PIN_BORE (3.15 mm), NEVER M2_CLEAR (2.4 mm), with walls >= MIN_WALL; M2_TAP wall >= MIN_WALL
     # Check thumb_swivel hub bore (z=[10.5, 15.0]): empty inside r=PIN_BORE/2 - 0.05, solid outside r=PIN_BORE/2 + 0.05
     bore_in_sw = parts.cyl_z(P.PIN_BORE / 2 - 0.05, 10.6, 14.9, 0.0, 0.0)
     bore_wall_sw = parts.cyl_z(P.PIN_BORE / 2 + P.MIN_WALL, 10.6, 14.9, 0.0, 0.0).cut(
@@ -1730,6 +1801,13 @@ def test_thumb_spherical_joint_smooth_sleeves_washer_seats_and_zero_fillet_overl
     )
     assert sw.intersect(bore_in_sw).val().Volume() < 1e-6, "thumb_swivel Axis 1 bore must be PIN_BORE (3.15 mm)"
     assert sw.intersect(bore_wall_sw).val().Volume() == pytest.approx(bore_wall_sw.val().Volume(), rel=1e-2)
+    # Check thumb_swivel M2_TAP stud boss (x=[-8.0, -3.0]): empty inside r=M2_TAP/2 - 0.05, solid wall >= MIN_WALL
+    tap_in_sw = parts.cyl_x(P.M2_TAP / 2 - 0.05, -7.9, -3.1, 0.0, 0.0)
+    tap_wall_sw = parts.cyl_x(P.M2_TAP / 2 + P.MIN_WALL, -7.9, -3.1, 0.0, 0.0).cut(
+        parts.cyl_x(P.M2_TAP / 2 + 0.05, -8.0, -3.0, 0.0, 0.0)
+    )
+    assert sw.intersect(tap_in_sw).val().Volume() < 1e-6, "thumb_swivel ball-stud bore must be M2_TAP (1.7 mm)"
+    assert sw.intersect(tap_wall_sw).val().Volume() == pytest.approx(tap_wall_sw.val().Volume(), rel=1e-2)
 
     # Check thumb_link2 collar bore: empty inside r=PIN_BORE/2 - 0.05, wall >= MIN_WALL all around
     z_col1 = P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.4
@@ -1782,7 +1860,7 @@ def test_thumb_spherical_joint_smooth_sleeves_washer_seats_and_zero_fillet_overl
         seat2 = parts.cyl_z(2.5, zb1 - 0.1, zb1, bx, by).cut(parts.cyl_z(P.PIN_PRESS / 2, zb1 - 0.2, zb1 + 0.1, bx, by))
         assert ts.intersect(seat2).val().Volume() == pytest.approx(seat2.val().Volume(), rel=1e-3)
 
-    # 5. Gimbal margin >= 35 deg and 0.0000 deg thumb radial ball-link tilt across M & L, and THUMB_JOINED hygiene (NEON-R5-5)
+    # 5. Gimbal margin >= 35 deg, clean φ-band on tight corners, and THUMB_JOINED hygiene (NEON-R5-5, OPUS-R5-3)
     assert ("thumb_link2", "thumb_swivel") not in check.THUMB_JOINED
     assert ("thumb_swivel", "thumb_saddle") not in check.THUMB_JOINED
     for size in P.SIZES:
@@ -1790,9 +1868,11 @@ def test_thumb_spherical_joint_smooth_sleeves_washer_seats_and_zero_fillet_overl
         for opp in np.linspace(*P.THUMB_OPP, 7):
             for abd in np.linspace(*P.THUMB_ABD, 5):
                 for mcp in np.linspace(*P.THUMB_MCP, 5):
-                    tilts, margin = sc.ball_link_tilts({"thumb_opp": float(opp), "thumb_abd": float(abd), "thumb_mcp": float(mcp)})
-                    assert tilts["thumb_saddle"] < 1e-3, (size, tilts["thumb_saddle"])
+                    _, margin = sc.ball_link_tilts({"thumb_opp": float(opp), "thumb_abd": float(abd), "thumb_mcp": float(mcp)})
                     assert margin >= 35.0, (size, margin)
+        for q_tight in (None, {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 0.0}, {"thumb_opp": 80.0, "thumb_abd": 40.0, "thumb_mcp": 0.0}):
+            band = sc.thumb_swivel_band(q_tight, n_phi=9, cone_deg=22.0, barrel_d=5.0, check_hand=True)
+            assert not band["clashes"] and not band["pinches"], (size, q_tight, band["clashes"], band["pinches"])
 
 
 

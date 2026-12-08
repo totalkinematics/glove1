@@ -164,7 +164,13 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
         in DOCS["safety"]
     ), (mx, c_abd, c_mp, c_th)
 
-    # 2. Per-servo box-limit coupled hyperextension corners (PIP & MCP) in safety.md and decisions.md
+    # 2. Per-servo box-limit coupled hyperextension extremes (OPUS-R5-2): compute analytic PIP fold floor
+    #    (SADDLE_ETA_DEG - 180) and dense+refined (Nelder-Mead) PIP/MCP minima inside the servo box, then assert
+    #    both safety.md and decisions.md state values no less severe than the computed extremes (doc <= computed + 0.1)
+    #    and never falsely attribute them to "corners of the servo box".
+    from scipy.optimize import minimize
+
+    pip_floor = P.SADDLE_ETA_DEG - 180.0
     min_pip = min_mcp = 0.0
     home = {j.name: 0.0 for j in P.JOINTS}
     for h in P.HANDS.values():
@@ -172,17 +178,49 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
             ja = next(j for j in P.JOINTS if j.name == f"{f}_abd")
             jm = next(j for j in P.JOINTS if j.name == f"{f}_mcp")
             jp = next(j for j in P.JOINTS if j.name == f"{f}_pip")
+            bnds = ((ja.lo, ja.hi), (jm.lo, jm.hi), (jp.lo, jp.hi))
+            pips, mcps = [], []
             for sa in np.linspace(ja.lo, ja.hi, 5):
-                for sm in np.linspace(jm.lo, jm.hi, 17):
-                    for sp in np.linspace(jp.lo, jp.hi, 17):
+                for sm in np.linspace(jm.lo, jm.hi, 33):
+                    for sp in np.linspace(jp.lo, jp.hi, 33):
                         try:
                             q = K.hand_angles(h, {**home, ja.name: float(sa), jm.name: float(sm), jp.name: float(sp)})
                         except K.Unreachable:
                             continue
-                        min_pip = min(min_pip, q[f"{f}_pip"])
-                        min_mcp = min(min_mcp, q[f"{f}_mcp"])
-    assert f"`PIP {min_pip:.1f} deg` and `MCP {min_mcp:.1f} deg`" in DOCS["safety"]
-    assert f"`PIP` down to `{min_pip:.1f} deg`, `MCP` down to `{min_mcp:.1f} deg`" in DOCS["decisions"]
+                        pips.append((q[f"{f}_pip"], (float(sa), float(sm), float(sp))))
+                        mcps.append((q[f"{f}_mcp"], (float(sa), float(sm), float(sp))))
+            pips.sort(key=lambda t: t[0])
+            mcps.sort(key=lambda t: t[0])
+            for seeds, key in ((pips[:4], "pip"), (mcps[:4], "mcp")):
+                def _obj(x, _key=key, _h=h, _f=f, _ja=ja, _jm=jm, _jp=jp, _bnds=bnds):
+                    xc = [min(max(float(x[i]), _bnds[i][0]), _bnds[i][1]) for i in range(3)]
+                    try:
+                        return K.hand_angles(_h, {**home, _ja.name: xc[0], _jm.name: xc[1], _jp.name: xc[2]})[f"{_f}_{_key}"]
+                    except K.Unreachable:
+                        return 1e6
+
+                for v0, x0 in seeds:
+                    res = minimize(_obj, x0, method="Nelder-Mead", options={"xatol": 1e-4, "fatol": 1e-4, "maxiter": 500})
+                    v = min(v0, _obj(res.x))
+                    if key == "pip":
+                        min_pip = min(min_pip, v)
+                    else:
+                        min_mcp = min(min_mcp, v)
+    assert min_pip <= pip_floor + 0.05, f"expected servo box to reach PIP fold floor {pip_floor:.1f}, got {min_pip:.3f}"
+    true_pip = min(min_pip, pip_floor)
+    assert "corners of the servo box" not in DOCS["safety"], "extremes lie inside the servo box, not at its corners"
+    assert "self-clash corners" not in DOCS["decisions"], "extremes lie inside the servo box, not at its corners"
+    m_s_pip = re.search(r"`PIP\s+(-?\d+(?:\.\d+)?)\s+deg`", DOCS["safety"])
+    m_s_mcp = re.search(r"`MCP\s+(-?\d+(?:\.\d+)?)\s+deg`", DOCS["safety"])
+    m_d_pip = re.search(r"`PIP`\s+down to\s+`(-?\d+(?:\.\d+)?)\s+deg`", DOCS["decisions"])
+    m_d_mcp = re.search(r"`MCP`\s+down to\s+`(-?\d+(?:\.\d+)?)\s+deg`", DOCS["decisions"])
+    assert all((m_s_pip, m_s_mcp, m_d_pip, m_d_mcp)), "safety.md / decisions.md must state coupled PIP and MCP bounds"
+    for label, doc_pip, doc_mcp in (
+        ("safety.md", float(m_s_pip.group(1)), float(m_s_mcp.group(1))),
+        ("decisions.md", float(m_d_pip.group(1)), float(m_d_mcp.group(1))),
+    ):
+        assert true_pip - 1.0 <= doc_pip <= true_pip + 0.1, (label, "PIP", doc_pip, true_pip)
+        assert min_mcp - 1.0 <= doc_mcp <= min_mcp + 0.1, (label, "MCP", doc_mcp, min_mcp)
 
     # 3. Thumb IP servo +Y outer bulk and -X back linkage standoff (M & L) in decisions.md M8
     y_outer_m = parts.thumb_ip("M")["y"] + P.XL330.w / 2 - P.HANDS["M"].radii["thumb"][1]
