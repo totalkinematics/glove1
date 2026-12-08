@@ -34,7 +34,6 @@ JOINED = {
 }  # fmt: skip
 THUMB_JOINED = {
     ("thumb_carriage", "servo_thumb_yaw"), ("thumb_link1", "servo_thumb_shoulder"), ("thumb_link2", "servo_thumb_elbow"),
-    ("thumb_link2", "thumb_swivel"), ("thumb_swivel", "thumb_saddle"),
     ("thumb_ip_crank", "servo_thumb_ip"), ("thumb_ip_crank", "thumb_ip_coupler"), ("thumb_ip_coupler", "thumb_ip_link"),
 }  # fmt: skip
 # Glove parts that ride on a digit (docs/safety.md S3). Those strapped to it (STRAPPED below) count as part of

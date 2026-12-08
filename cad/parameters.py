@@ -187,14 +187,16 @@ CRANK_T, BALL_STANDOFF = 3.0, 3.0  # crank thickness; consistent ball-centre sta
 STUD_BOSS_T, BALL_STUD_SHANK_MAX = 2.5, 2.5  # +X stud bosses on link1/idler/thumb_swivel (5.0 mm), cranks (3.0 mm), saddles (2.5 mm) all >= BALL_STUD_SHANK_MAX (2.5 mm): 0.0 mm bare thread protrusion across all 16 studs (NEON-R4-2, CARBON-R4-2)
 ARM_X_B = LINK1_X + PLATE_LINK_T / 2 + STUD_BOSS_T + BALL_STANDOFF  # 9.75: link 1 outer boss face + BALL_STANDOFF
 ARM_X_C = -(abs(IDLER_X) + PLATE_LINK_T / 2 + BALL_STANDOFF)  # -7.25: idler outer face - BALL_STANDOFF (its stud boss grows inboard +X)
-ARM_PHASE_B_DEG = 102.0  # link 1's drive arm leads link 1 by this, keeping adjacent fanned driven balls >= 1.47 mm apart and crank-rod clearance >= 1.22 mm (CARBON-R4-1)
+ARM_PHASE_B_DEG = 102.0  # link 1's drive arm leads link 1 by this, keeping adjacent fanned driven balls >= 1.74 mm apart and intra-finger rod/crank clearance >= 1.38 mm (CARBON-R4-1, NEON-R5-3)
 # The idler's drive arm leads link 2 by this. The back row's rod flies over the front row's crank and its ball
-# link in the same plane; this phase, the 20.0 mm driven arm and the 20 mm crank keep both intra-finger and
-# adjacent-finger shoulder-axle driven balls >= ROD_CLEARANCE apart over the whole range (NEON-R3-1, CARBON-R4-1).
-ARM_PHASE_C_DEG = 228.0
+# link in the same plane; this phase, the 20.0 mm driven arm and the 20 mm crank keep both intra-finger (all solo &
+# fanned M/L poses >= 1.38 mm) and adjacent-finger shoulder-axle driven balls (>= 1.74 mm) >= ROD_CLEARANCE apart
+# over the whole range (NEON-R3-1, CARBON-R4-1, NEON-R5-3).
+ARM_PHASE_C_DEG = 226.0
 COUPLER_ARM = 14.0  # coupler pin radius on the idler arm = link 2's arm (parallelogram along link 1)
 COUPLER_PHASE_DEG = 194.5  # the coupler arms stay 33 to 145 deg off link 1 over the whole range: clear of the dead points
 ROD_D, BALL_LINK_D = 2.0, 7.0  # M2 pushrod; ball-link body diameter (nominal)
+BALL_LINK_STEM_LEN = 12.5  # RC M2 radial ball-link centre-to-stem-base length (nominal, 3.5 mm eye + 9.0 mm female M2 stem; measured in assembly step 0; shared by link2 & thumb_link2, NEON-R5-2/CARBON-R5-2)
 ROD_CLEARANCE = 1.0  # a finger's pushrods, their ball links and the other row's crank keep this apart (tests/test_clash.py)
 
 # --- Rack: the six flexion servos, standing in two rows (decisions M6) -----------------------
@@ -225,6 +227,7 @@ THUMB_LINK1_X, THUMB_T2_FACE_X, THUMB_T3_FACE_X = 3.0, 4.25, 1.25  # link 1 plan
 THUMB_BED_T = 3.0
 THUMB_SHOULDER = (22.0, 14.0)  # shoulder axis: (forward of the swing axis, out along it from the horn face)
 THUMB_LINK1, THUMB_LINK2 = 66.0, 64.0
+THUMB_COLLAR_LEN = 5.5  # axial length of thumb_link2's Axis 3 thrust collar (rides on 5.7 mm Ø3.0xØ2.2 mm stainless bearing sleeve for 0.2 mm axial play, NEON-R5-1/CARBON-R5-2)
 THUMB_RHO, THUMB_ETA_DEG = 20.0, 150.0  # saddle ball from the thumb MCP axis, in the proximal phalanx frame
 THUMB_BALL_BACK = 9.0  # and this far off the skin on the back of the thumb (-X), where the arm reaches it from above
 THUMB_SADDLE_START, THUMB_SADDLE_LEN = 6.0, 14.0

@@ -232,14 +232,17 @@ def coupler() -> cq.Workplane:
 
 
 def link2() -> cq.Workplane:
-    """Elbow to the saddle's ball link. Frame: elbow pin, +Z to the ball. Its coupler arm is in the idler's plane."""
+    """Elbow to the saddle's ball link. Frame: elbow pin, +Z to the ball. Its coupler arm is in the idler's plane.
+    Tip terminates square at z = LINK2 - BALL_LINK_STEM_LEN (53.5 mm) so the single RC M2 ball-link SKU seats flush
+    with 6.0 mm M2 thread engagement on both ends of its 12 mm stud (NEON-R5-2, CARBON-R5-2)."""
     x0, arm_x = P.LINK2_X - T / 2, P.IDLER_X - T / 2
-    out = bar((0, 0), (0, P.LINK2 - P.BALL_LINK_D), P.LINK_W, x0, r0=P.HUB_R, r1=P.LINK_W / 2)
+    z_tip = P.LINK2 - P.BALL_LINK_STEM_LEN
+    out = box(x0, x0 + T, -P.LINK_W / 2, P.LINK_W / 2, 0.0, z_tip).union(cyl_x(P.HUB_R, x0, x0 + T, 0.0, 0.0))
     arm_tip = polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG)
     out = out.union(bar((0, 0), arm_tip, P.LINK_W, arm_x, r0=P.HUB_R, r1=3.5))
     out = out.union(cyl_x(P.HUB_R, arm_x, x0 + T))
     out = pin(pin(out, 0, 0), *arm_tip)
-    return out.cut(cyl_z(P.M2_TAP / 2, P.LINK2 - P.BALL_LINK_D - 9, P.LINK2, P.LINK2_X, 0))  # the ball link's M2 stud
+    return out.cut(cyl_z(P.M2_TAP / 2, z_tip - 8.0, z_tip + 1.0, P.LINK2_X, 0))  # the ball link's 12 mm M2 stud
 
 
 def crank(radius: float, tip_d: float = P.M2_TAP) -> cq.Workplane:
@@ -332,36 +335,43 @@ def thumb_link1() -> cq.Workplane:
 
 
 def thumb_link2() -> cq.Workplane:
-    """Elbow horn to the thumb swivel's ball link, with a free-spinning axial M2x12 swivel collar at its tip
-    (NEON-R4-1: Axis 3 along +Z_l2, paired with thumb_swivel on +Z_prox for 0 deg ball-link misalignment).
-    Frame: elbow, +Z to the ball."""
+    """Elbow horn to the thumb swivel's ball link, with a free-spinning axial M9 bearing-sleeve swivel collar at its tip
+    (NEON-R4-1, NEON-R5-1/R5-2, CARBON-R5-1/R5-2/R5-5: Axis 3 along +Z_l2, paired with thumb_swivel on +Z_prox for 0 deg
+    ball-link misalignment). A 16.6 mm open window lets the rigid 14.0 mm M2x12 SHCS + 0.3 mm DIN 125 washer drop straight
+    in sideways with 0 deg tilt and slide coaxially through a 5.7 mm Ø3.0xØ2.2 mm stainless bearing sleeve inside the
+    5.5 mm PIN_BORE (3.15 mm) collar, locking 0.20 mm axial play with zero thread-in-PETG contact. Frame: elbow, +Z to ball."""
+    z_col1 = P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.4  # 51.1: 0.1 mm play + 0.3 mm front washer -> stem base at 51.5, ball at 64.0
+    z_col0 = z_col1 - P.THUMB_COLLAR_LEN  # 45.6: exact 5.5 mm axial thrust collar
+    z_win0 = z_col0 - 16.6  # 29.0: 16.6 mm open window >> 14.3 mm rigid M2x12 + rear washer
     hub = cyl_x(S.horn_d / 2 + 1.0, -T / 2, T / 2, 0.0, 0.0)
     neck = bar((0, 0), (0, 12.0), 8.0, -T / 2, r0=S.horn_d / 2 + 1.0, r1=4.0)
-    # Thickened -X beam from z=10.5 to 51.0 seats flat on -X print bed (291 mm^2) with supports only under 1.5 mm horn hub
-    beam = box(-2.75, T / 2, -4.0, 4.0, 10.5, 40.0)
+    # Thickened 4.25 mm beam (x=[-3.0, +1.25]) seats flat on -X print bed with bed supports only under 1.75 mm horn hub
+    beam = box(-3.0, T / 2, -4.0, 4.0, 10.5, z_win0 + 0.5)
     out = hub.union(neck).union(beam)
     for sy in (-1, 1):
-        ya, yb = sorted((sy * 3.0, sy * 4.8))
-        out = out.union(box(-2.75, T / 2, ya, yb, 38.0, 47.0))
-    # Solid 5.5 mm axial thrust collar at z=[46.5, 51.0] (1.55 mm >= MIN_WALL around M2_CLEAR=2.4 mm bore)
-    collar = cyl_z(3.3, 46.5, 51.0, 0.0, 0.0).intersect(box(-2.75, 2.75, -3.5, 3.5, 46.5, 51.0))
-    bridge = box(-2.75, T / 2, -4.8, 4.8, 46.5, 49.0)
+        ya, yb = sorted((sy * 3.0, sy * 5.0))
+        out = out.union(box(-3.0, T / 2, ya, yb, z_win0 - 1.5, z_col0 + 1.5))
+    # Solid 5.5 mm axial thrust collar (6.0 x 7.2 mm, >= 1.425 mm > MIN_WALL around PIN_BORE=3.15 mm, vertical +X walls: zero overhangs)
+    collar = box(-3.0, 3.0, -3.6, 3.6, z_col0, z_col1)
+    bridge = box(-3.0, T / 2, -5.0, 5.0, z_col0, z_col0 + 2.5)
     out = out.union(bridge).union(collar)
     out = horn_holes_x(out)
-    out = out.cut(cyl_z(P.M2_CLEAR / 2, 45.5, 52.0, 0.0, 0.0))
-    return out.cut(box(-5.0, 5.0, -2.95, 2.95, 39.5, 46.5))
+    out = out.cut(cyl_z(P.PIN_BORE / 2, z_col0 - 1.0, z_col1 + 1.0, 0.0, 0.0))
+    return out.cut(box(-5.0, 5.0, -2.95, 2.95, z_win0, z_col0))
 
 
 def thumb_swivel() -> cq.Workplane:
-    """Spherical-joint swivel block on thumb_saddle (NEON-R4-1): pivots on thumb_saddle's +Z_prox boss (Axis 1)
-    and carries the standard M2 ball stud along +X (Axis 2, mounting face at x=-BALL_STANDOFF, 5.0 mm tapped boss)
-    so thumb_link2's radial ball link articulates at 0.0 deg out-of-plane tilt across the full M and L thumb workspace.
-    Pure 2D XZ extrusion along Y=[-3.5, +3.5] prints flat on -Y with zero supports. Frame: origin at ball centre."""
-    pts = [(-8.0, -3.5), (-3.0, -3.5), (-3.0, 10.5), (3.5, 10.5), (3.5, 14.0), (-8.0, 14.0)]
-    out = cq.Workplane("ZX").polyline([(z, x) for x, z in pts]).close().extrude(7.0).translate((0.0, -3.5, 0.0))
-    out = out.edges("|Y").fillet(1.2)
+    """Spherical-joint swivel block on thumb_saddle (NEON-R4-1, NEON-R5-4, CARBON-R5-3/R5-5): pivots on a smooth
+    Ø3.0xØ2.2x8.7 mm stainless bearing sleeve pressed into thumb_saddle (Axis 1, PIN_BORE=3.15 mm in 4.5 mm hub) and
+    carries the standard M2 ball stud along +X (Axis 2, mounting face at x=-BALL_STANDOFF, 5.0 mm tapped boss) so
+    thumb_link2's radial ball link articulates at 0.0 deg out-of-plane tilt across the full M and L thumb workspace.
+    Inner wall steps out to x=-4.0 above z=4.5 with R=0.5 fillets (flat seats x=[-3.5, +3.3], 0.000 mm^3 washer overlap).
+    Pure 2D XZ extrusion along Y=[-3.8, +3.8] prints flat on -Y/+Y with zero supports. Frame: origin at ball centre."""
+    pts = [(-8.0, -3.5), (-3.0, -3.5), (-3.0, 4.5), (-4.0, 5.5), (-4.0, 10.5), (3.8, 10.5), (3.8, 15.0), (-8.0, 15.0)]
+    out = cq.Workplane("ZX").polyline([(z, x) for x, z in pts]).close().extrude(7.6).translate((0.0, -3.8, 0.0))
+    out = out.edges("|Y").fillet(0.5)
     out = out.cut(cyl_x(P.M2_TAP / 2, -9.0, -2.0, 0.0, 0.0))
-    return out.cut(cyl_z(P.M2_CLEAR / 2, 9.5, 15.0, 0.0, 0.0))
+    return out.cut(cyl_z(P.PIN_BORE / 2, 9.5, 16.0, 0.0, 0.0))
 
 
 def thumb_ip(size: str) -> dict[str, float]:
@@ -400,17 +410,18 @@ def thumb_saddle(size: str) -> cq.Workplane:
         out = out.union(box(fin_x, -r + 1.0, edge - 3.0, edge, za, zb))
         out = out.union(box(fin_x, fin_x + T, edge - 3.0, bed_bot + 0.1, za, zb))
         out = out.union(box(-3.5, 3.5, top - 2.0, bed_bot + 0.1, za, zb))
-    # Z-axis swivel pivot boss centred on (ball_x, by) (Axis 1 of NEON-R4-1 spherical joint, z=[bz+14.3, bz+18.3]):
-    # leaves 0.30 mm DIN 125 thrust-washer clearance to thumb_swivel hub (z=bz+14.0) across all 360 deg.
-    zb0, zb1 = bz + 14.3, bz + 18.3
+    # Z-axis swivel pivot boss centred on (ball_x, by) (Axis 1 of NEON-R4-1 spherical joint, z=[bz+15.2, bz+19.2]):
+    # press-fits (PIN_PRESS=2.95 mm) the smooth Ø3.0xØ2.2x8.7 mm stainless bearing sleeve, leaving 0.20 mm axial
+    # running clearance to thumb_swivel's 4.5 mm hub (z=bz+15.0) across all 360 deg (CARBON-R5-5).
+    zb0, zb1 = bz + 15.2, bz + 19.2
     zb_mid = (zb0 + zb1) / 2
     struts = bar((edge + 2.5, z0 + 1.0), (by, zb_mid), 5.0, fin_x, r0=2.0, r1=3.0).union(
         bar((edge + 2.5, z1 - 1.0), (by, zb_mid), 5.0, fin_x, r0=2.0, r1=3.0)
     ).intersect(box(-50.0, 50.0, -50.0, 50.0, zb0, 100.0))
-    boss = box(ball_x, fin_x + T, by - 3.5, by + 3.5, zb0, zb1).union(cyl_z(3.5, zb0, zb1, ball_x, by))
+    boss = box(ball_x, fin_x + T, by - 3.8, by + 3.8, zb0, zb1).union(cyl_z(3.8, zb0, zb1, ball_x, by))
     out = out.union(struts).union(boss)
-    out = out.cut(cyl_z(P.M2_CLEAR / 2, zb0 - 1.0, zb1 + 1.0, ball_x, by))
-    out = out.cut(cyl_z(3.8, zb1 + 0.01, zb1 + 6.0, ball_x, by))  # room above boss for jammed M2 locknuts
+    out = out.cut(cyl_z(P.PIN_PRESS / 2, zb0 - 1.0, zb1 + 1.0, ball_x, by))
+    out = out.cut(cyl_z(3.8, zb1 + 0.01, zb1 + 7.5, ball_x, by))  # room above boss for Washer 2, 2 jammed M2 nuts & M2x16 tip
     bed = box(min(bx0 - 1.0, fin_x), bx1, bed_bot, bed_y, z0, body[1] + 4.5)
     out = out.union(bed)
     # Longitudinal YZ-plane cable-tie slots strictly outside servo_thumb_ip Z=[10.5, 44.5], inboard of the -X horn
