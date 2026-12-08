@@ -1823,12 +1823,12 @@ def test_carbon_r5_3_sim_controller_matches_cpp_feed_on_512_byte_line_limit(tmp_
         '  return 0;\n'
         '}\n'
     )
-    from tests.test_firmware import _sanitizer_flags
+    from tests.test_firmware import HOST_CXX_FLAGS, _sanitizer_flags
 
     exe = tmp_path / "feed_parity_probe"
     root = Path(__file__).resolve().parents[1]
     comp = subprocess.run(
-        [CXX, "-std=c++17", *_sanitizer_flags(), "-Wall", "-Wextra", "-Werror", "-I", str(FW), "-I", str(root / "tests"),
+        [CXX, *HOST_CXX_FLAGS, *_sanitizer_flags(), "-I", str(FW), "-I", str(root / "tests"),
          str(FW / "src" / "controller.cpp"), str(probe), "-o", str(exe)],
         capture_output=True, text=True, timeout=120,
     )
@@ -2415,7 +2415,7 @@ def test_carbon_r8_1_mid_line_dropped_replies_poisoned_and_rejected_end_to_end(t
     import serial
 
     from app.link import LinkError, SerialLink
-    from tests.test_firmware import CXX, FW, _sanitizer_flags
+    from tests.test_firmware import CXX, FW, HOST_CXX_FLAGS, _sanitizer_flags
 
     if not CXX:
         pytest.skip("no host C++ compiler")
@@ -2498,7 +2498,7 @@ def test_carbon_r8_1_mid_line_dropped_replies_poisoned_and_rejected_end_to_end(t
     exe = tmp_path / "reply_tx_poison_probe"
     root = Path(__file__).resolve().parents[1]
     comp = subprocess.run(
-        [CXX, "-std=c++17", *_sanitizer_flags(), "-Wall", "-Wextra", "-Werror", "-I", str(FW), "-I", str(root / "tests"),
+        [CXX, *HOST_CXX_FLAGS, *_sanitizer_flags(), "-I", str(FW), "-I", str(root / "tests"),
          str(FW / "src" / "controller.cpp"), str(probe), "-o", str(exe)],
         capture_output=True, text=True, timeout=120,
     )
@@ -3560,3 +3560,123 @@ def test_r13_carbon3_sim_glove_begin_initializes_from_operator_t0():
     sim_empty.speed = [12.0] * N
     sim_empty.begin(0)
     assert sim_empty.deg == [0.0] * N and sim_empty.speed == [0.0] * N
+
+
+# --- Round 14 (OPUS-R13-1): Disable FMA contraction in host C++ parity builds across -O0..-O3 -----------
+def test_r14_opus1_host_cpp_disables_fma_contraction_and_matches_sim_across_opt_levels(tmp_path):
+    """Host C++ parity builds must disable FMA contraction (-ffp-contract=off + clang pragma backstop in
+    controller.cpp) so Opus's FMA-sensitive P goals and high-precision fuzz match SimController bit for bit
+    across -O0, -O1, -O2, and -O3 while keeping OpenRB-150 ARM GCC at 0 warnings."""
+    import subprocess
+    from pathlib import Path
+
+    import numpy as np
+
+    from app.sim import SimBus, SimController
+    from tests.test_firmware import CXX, FW, HOST_CXX_FLAGS, build
+
+    assert "-ffp-contract=off" in HOST_CXX_FLAGS
+
+    # Verify controller.cpp guards #pragma STDC FP_CONTRACT OFF strictly under __clang__ (ARM GCC 7.2.1 emits
+    # -Wunknown-pragmas on an unguarded pragma).
+    ctrl_src = (FW / "src" / "controller.cpp").read_text()
+    assert "#if defined(__clang__)\n#pragma STDC FP_CONTRACT OFF\n#endif" in ctrl_src
+
+    def run_sim(script: list[str]) -> list[str]:
+        bus = SimBus()
+        sim: SimController | None = None
+        now = 0
+        py_out: list[str] = []
+        for line in script:
+            if sim is None:
+                if line.startswith("# start "):
+                    now = int(line[8:]) & 0xFFFFFFFF
+                    continue
+                sim = SimController(bus, execution_mode=(line == "# execution"))
+                py_out.append("BEGIN ok" if sim.begin(now) else "BEGIN fault")
+                if line.startswith("#"):
+                    continue
+            if line.startswith("@"):
+                for _ in range(0, int(line[1:]), P.CONTROL_PERIOD_MS):
+                    now = (now + P.CONTROL_PERIOD_MS) & 0xFFFFFFFF
+                    bus.advance(P.CONTROL_PERIOD_MS)
+                    sim.tick(now)
+            elif line.startswith("!"):
+                j, counts = (int(v) for v in line[1:].split())
+                if 0 <= j < N:
+                    bus.servo[j].position = counts
+            elif line.startswith("~"):
+                bus.power = int(line[1:]) != 0
+            else:
+                py_out.append(sim.handle(line, now)[1])
+        return py_out
+
+    def run_cpp(exe: Path, script: list[str]) -> list[str]:
+        fw_run = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60)
+        assert fw_run.returncode == 0 and fw_run.stderr.strip() == "", fw_run.stdout + fw_run.stderr
+        return fw_run.stdout.splitlines()
+
+    # 1. Exact 3 FMA-sensitive P goals from OPUS-R13-1 (plus 2.45 control) through build() and -O0..-O3.
+    fma_cases = (
+        ("1.9833333333333332", 59),
+        ("1.916666666666666614", 57),
+        ("1.7166666666666665940667", 52),
+        ("2.45", 73),
+    )
+
+    # Build the sanitized harness via test_firmware.build() and explicit -O0/-O1/-O2/-O3 executables.
+    root = Path(__file__).resolve().parents[1]
+    san_dir = tmp_path / "san"
+    san_dir.mkdir()
+    exes: list[tuple[str, Path]] = [("build", build(san_dir, "firmware_replay.cpp"))]
+    for opt in ("-O0", "-O1", "-O2", "-O3"):
+        exe = tmp_path / f"replay_{opt[1:]}"
+        comp = subprocess.run(
+            [CXX, *HOST_CXX_FLAGS, opt, "-I", str(FW),
+             str(FW / "src" / "controller.cpp"), str(root / "tests" / "firmware_replay.cpp"), "-o", str(exe)],
+            capture_output=True, text=True, timeout=120,
+        )
+        assert comp.returncode == 0, f"{opt}: {comp.stderr}"
+        exes.append((opt, exe))
+
+    # On Clang hosts, also verify controller.cpp's #pragma STDC FP_CONTRACT OFF holds even without -ffp-contract=off.
+    ver = subprocess.run([CXX, "--version"], capture_output=True, text=True, timeout=30).stdout.lower()
+    if "clang" in ver:
+        exe_noflag = tmp_path / "replay_clang_pragma_O3"
+        comp = subprocess.run(
+            [CXX, "-std=c++17", "-O3", "-Wall", "-Wextra", "-Werror", "-I", str(FW),
+             str(FW / "src" / "controller.cpp"), str(root / "tests" / "firmware_replay.cpp"), "-o", str(exe_noflag)],
+            capture_output=True, text=True, timeout=120,
+        )
+        assert comp.returncode == 0, comp.stderr
+        exes.append(("clang-O3-pragma", exe_noflag))
+
+    for goal_str, expected_ma in fma_cases:
+        script = ["E", "P " + " ".join([goal_str] * N), "@ 20", "H"]
+        py_out = run_sim(script)
+        py_currents = [int(t) for t in py_out[-1].split()[4 + N :]]
+        assert py_currents == [expected_ma] * N, f"sim P {goal_str}: expected {expected_ma}, got {py_currents}"
+        for label, exe in exes:
+            cpp_out = run_cpp(exe, script)
+            assert cpp_out == py_out, f"{label} P {goal_str} diverged:\ncpp={cpp_out[-1]}\npy ={py_out[-1]}"
+
+    # 2. Seeded high-precision long-decimal P/T + nonzero-rate PD fuzz across all opt levels.
+    rng = np.random.default_rng(1401)
+    fuzz_script = ["E"]
+    for step in range(250):
+        # Mix near-half-mA k/60 high-precision goals with random 17-digit decimals and joint motion (nonzero rate).
+        if step % 3 == 0:
+            k = int(rng.integers(-180, 181))
+            base = (2 * k + 1) / 60.0
+            vals = [f"{base + float(rng.uniform(-1e-14, 1e-14)):.17f}" for _ in range(N)]
+            fuzz_script.append("P " + " ".join(vals))
+        elif step % 3 == 1:
+            vals = [f"{float(rng.uniform(-10.0, 10.0)):.17f}" for _ in range(N)]
+            fuzz_script.append("P " + " ".join(vals))
+        else:
+            fuzz_script.append(f"! {int(rng.integers(0, N))} {2048 + int(rng.integers(-400, 400))}")
+        fuzz_script += ["@ 10", "H"]
+    py_fuzz = run_sim(fuzz_script)
+    for label, exe in exes:
+        assert run_cpp(exe, fuzz_script) == py_fuzz, f"{label} high-precision fuzz diverged"
+

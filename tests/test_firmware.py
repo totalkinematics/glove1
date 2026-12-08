@@ -25,6 +25,9 @@ ROOT = Path(__file__).resolve().parents[1]
 FW = ROOT / "firmware"
 FQBN = "OpenRB-150:samd:OpenRB-150"
 CXX = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+# Disable FP contraction on host parity builds so Clang/GCC do not fuse multiply-adds that neither
+# SAMD21 soft-float nor Python's SimController fuse (Council R13, OPUS-R13-1).
+HOST_CXX_FLAGS = ("-std=c++17", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror")
 
 
 @functools.lru_cache(maxsize=1)
@@ -53,7 +56,7 @@ def build(tmp_path: Path, test_source: str) -> Path:
         pytest.skip("no host C++ compiler")
     exe = tmp_path / Path(test_source).stem
     r = subprocess.run(
-        [CXX, "-std=c++17", *_sanitizer_flags(), "-Wall", "-Wextra", "-Werror", "-I", str(FW),
+        [CXX, *HOST_CXX_FLAGS, *_sanitizer_flags(), "-I", str(FW),
          str(FW / "src" / "controller.cpp"), str(ROOT / "tests" / test_source), "-o", str(exe)],
         capture_output=True, text=True, timeout=300,
     )  # fmt: skip

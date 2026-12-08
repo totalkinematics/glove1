@@ -1,3 +1,7 @@
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 #include "controller.h"
 
 #include <math.h>
