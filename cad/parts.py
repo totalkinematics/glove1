@@ -289,7 +289,7 @@ def saddle(size: str) -> cq.Workplane:
     fx = P.BALL_STANDOFF  # inner stud-boss face sits BALL_STANDOFF from the ball centre (same stud SKU as cranks/arms)
     # Step the fin posts and truss +0.9 mm outboard (x=[3.9, 6.0], t=2.1 mm >= MIN_WALL, <= ring_r - 1.5) behind the
     # r=3.0 mm M2 ball-stud boss (x=[3.0, 6.0], 3.0 mm >= BALL_STUD_SHANK_MAX tapped depth) so finger link2's Ø5.0 mm
-    # ball-link stem barrel clears its own saddle by >= 0.34 mm across all feasible M & L poses (OPUS-R7-2, CARBON-R7-2).
+    # ball-link stem barrel clears its own saddle by >= 0.34 mm across all admissible M & L poses within HAND_RANGE (OPUS-R7-2, CARBON-R7-2, OPUS-R9-2).
     fx_truss, t_truss, r_boss = fx + 0.9, 2.1, 3.0
     fx_out = fx_truss + t_truss
     foot_y = math.sqrt(r_out**2 - fx_out**2) - 0.8
@@ -436,7 +436,8 @@ def thumb_ip(size: str) -> dict[str, float]:
     """The IP parallelogram in the thumb's proximal frame: servo axis (y, z), horn face x, plate planes,
     the crank angle at ip = 0 and the coupler's length and heading. The servo body is recessed -X by
     THUMB_IP_SERVO_X_SHIFT off the finger-facing +X side with its short end distal (+Z) so the long end runs
-    proximally over the thumb metacarpal and clears opposing fingertips in all feasible pinch poses (NEON-R7-1)."""
+    proximally over the thumb metacarpal and clears opposing fingertips in all admissible pinch poses within
+    HAND_RANGE (and uncoupled G13 thumb_ip firmware limits [-3, +83] deg; NEON-R7-1, NEON-R9-1, OPUS-R9-2)."""
     hand = P.HANDS[size]
     r, lp = hand.radii["thumb"][1], hand.lengths["thumb"][1]
     y = r + P.SADDLE_PAD + P.CAP_WALL + P.THUMB_CROWN_GAP + P.THUMB_BED_GAP + S.w / 2
@@ -482,9 +483,10 @@ def thumb_saddle(size: str) -> cq.Workplane:
     out = out.union(struts).union(boss)
     out = out.cut(cyl_z(P.PIN_PRESS / 2, zb0 - 1.0, zb1 + 1.0, ball_x, by))
     out = out.cut(cyl_z(2.7, zb1 + 0.01, zb1 + 7.5, ball_x, by))  # room above boss for Ø5 mm Washer 2, 2 jammed M2 nuts & M2x16 tip (zero strut notch)
-    # Bed extends +THUMB_IP_BED_GUARD_X (+1.5 mm) flush past servo_thumb_ip's +X face (holding bed +X at r - 3.0 mm
-    # with zero overhangs when printed +Y down) so opposing fingertips stay > PINCH_CLEARANCE across all basins.
-    bed = box(min(bx0 - 1.0, fin_x), bx1 + P.THUMB_IP_BED_GUARD_X, bed_bot, bed_y, body[0] - 4.5, body[1] + 4.5)
+    # Bed extends +THUMB_IP_BED_GUARD_X (+2.0 mm) flush past servo_thumb_ip's +X face (holding bed +X at r - 2.5 mm)
+    # and +THUMB_IP_BED_GUARD_Z (+10.0 mm) past its +Z face (zero overhangs when printed +Y down) so opposing
+    # fingertips stay > PINCH_CLEARANCE across all admissible poses within HAND_RANGE and thumb_ip in [-3, +83] deg.
+    bed = box(min(bx0 - 1.0, fin_x), bx1 + P.THUMB_IP_BED_GUARD_X, bed_bot, bed_y, body[0] - 4.5, body[1] + P.THUMB_IP_BED_GUARD_Z)
     # Full-height XZ relief notch on the unused rear-outer (-X, -Z) bed corner up to body[0] (-4.5 mm), plus a
     # 0.25 x 0.5 mm underside step along bed_bot (preserving 100% of servo_thumb_ip's +Y flat seat and 2.0 mm >= MIN_WALL
     # bed thickness, zero overhang when printed +Y down), clears thumb_swivel by the full 0.20 mm axial boss floor

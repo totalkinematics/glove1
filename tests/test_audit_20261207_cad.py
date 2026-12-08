@@ -524,7 +524,7 @@ def test_thumb_carriage_bottom_runs_and_locking_heads_clear_posed_scene(size):
             for zc in (44.5, 53.5):
                 head_el = check._box(((bx0_el + S.d, bx0_el + S.d + 4.5), (-2.5, 2.5), (zc - 3.0, zc + 3.0)))
                 min_el_head = min(min_el_head, float(others_el.min_distance_single(head_el, poses["thumb_link1"])))
-            for x_lo, x_hi in ((bx0_ip + 7.0, bx0_ip + 11.0), (bx1_ip - 5.2, bx1_ip - 1.2)):
+            for x_lo, x_hi in ((bx0_ip + P.THUMB_IP_TIE_NEG_OFFSET, bx0_ip + P.THUMB_IP_TIE_NEG_OFFSET + 4.0), (bx1_ip - 5.2, bx1_ip - 1.2)):
                 xc_ip = (x_lo + x_hi) / 2
                 head_ip = check._box(((xc_ip - 2.5, xc_ip + 2.5), (bed_y_ip + S.w, bed_y_ip + S.w + 4.5), (z_mid_ip - 3.0, z_mid_ip + 3.0)))
                 min_ip_head = min(min_ip_head, float(others_ip.min_distance_single(head_ip, poses["thumb_saddle"])))
@@ -663,9 +663,19 @@ def test_thumb_saddle_and_ip_link_slots_walls_and_3d_ties_clear_all_parts(size):
             moved_crank = crank.rotate((0, 0, 0), (0, 0, 1), 180.0).rotate((0, 0, 0), (1, 0, 0), -(g["crank0"] - ip)).translate((g["face"], g["y"], g["z"]))
             assert tie.intersect(moved_crank).val().Volume() < 1e-6, (size, xc, "crank_ip", ip)
 
-    # Outer +X wall of thumb_saddle bed >= MIN_WALL
+    # Outer +X wall of thumb_saddle bed >= MIN_WALL, plus NEON-R9-1/NEON-R9-3 single-source checks
     w_bed_x = parts.box(bx1 - P.MIN_WALL, bx1, bed_bot + 0.1, bed_y - 0.1, body[0] - 2.5, body[1] + 2.5)
     assert ts.intersect(w_bed_x).val().Volume() == pytest.approx(w_bed_x.val().Volume(), rel=1e-2), (size, "bed +X")
+    # Verify +X and +Z integral flush bed guard lips match P.THUMB_IP_BED_GUARD_X / P.THUMB_IP_BED_GUARD_Z
+    bb_bed = ts.intersect(parts.box(-60.0, 60.0, bed_bot + 0.1, bed_y - 0.1, -60.0, 80.0)).val().BoundingBox()
+    assert bb_bed.xmax == pytest.approx(bx1 + P.THUMB_IP_BED_GUARD_X, abs=0.05), (size, bb_bed.xmax)
+    assert bb_bed.zmax == pytest.approx(body[1] + P.THUMB_IP_BED_GUARD_Z, abs=0.05), (size, bb_bed.zmax)
+    # NEON-R9-3: no stale hardcoded -X tie-slot offset anywhere in cad/ or tests/
+    import re
+    stale_tie_pat = re.compile(r"bx0(?:_ip)?\s*\+\s*7(?:\.0)?(?![.\d])")
+    for src_dir in ("cad", "tests"):
+        for src_p in (ROOT / src_dir).rglob("*.py"):
+            assert not stale_tie_pat.search(src_p.read_text()), f"stale hardcoded -X tie-slot offset in {src_p}"
 
     # Outer +X wall of strap tab >= MIN_WALL
     w_x = parts.box(rd - P.MIN_WALL, rd, top + 0.1, top + 2.4, tz0 + 1.5, tz1 - 1.5)
@@ -2505,8 +2515,8 @@ def test_m6_rack_clearances_pinned_in_parameters_and_decisions():
 
     # Pin cad/parameters.py ARM_PHASE_B_DEG & ARM_PHASE_C_DEG comments (zero stale pre-fix figures!)
     assert "1.38 mm" not in params_text and "1.74 mm" not in params_text and "+0.09 mm" not in params_text
-    m_p_c_intra = re.search(r"all solo &[\s\n#]+fanned M/L poses >= (\d+\.\d+) mm", params_text)
-    m_p_c_adj = re.search(r"adjacent-finger shoulder-axle driven balls \(>= (\d+\.\d+) mm L / >= (\d+\.\d+) mm M\)", params_text)
+    m_p_c_intra = re.search(r"all[\s\n#]+admissible[\s\n#]+solo &[\s\n#]+fanned M/L poses within HAND_RANGE >= (\d+\.\d+) mm", params_text)
+    m_p_c_adj = re.search(r"adjacent-finger[\s\n#]+shoulder-axle driven balls \(>= (\d+\.\d+) mm L / >= (\d+\.\d+) mm M\)", params_text)
     m_p_rb = re.search(r"ring_rod_B's Ø5(?:\.0)? mm barrel clear of servo_middle_mcp \(>= (\d+\.\d+) mm\)", params_text)
     m_p_adj = re.search(r"adjacent fanned driven balls >= (\d+\.\d+) mm \(L\) / >= (\d+\.\d+) mm \(M\)", params_text)
     m_p_intra = re.search(r"intra-finger rod(?:/barrel)?/crank clearance >= (\d+\.\d+) mm", params_text)

@@ -688,6 +688,37 @@ def hand_gap(size: str, q: Mapping[str, float] | None = None) -> float:
     return gap
 
 
+def in_hand_range(q: Mapping[str, float] | None = None, *, include_thumb_ip_fw: bool = False) -> bool:
+    """True if every joint lies within the hand model's anatomical HAND_RANGE and finger abd_range taper.
+    When include_thumb_ip_fw is True, the uncoupled 1:1 G13 thumb_ip joint is allowed across its full firmware
+    limit box [-3.0, +83.0] deg while the other 12 joints remain strictly inside HAND_RANGE and abd_range."""
+    qf = K.full(q)
+    tol = 1e-9
+    j_ip = next(j for j in P.JOINTS if j.name == "thumb_ip")
+    ip_fw_lo = K.HAND_HOME["thumb_ip"] + j_ip.lo
+    ip_fw_hi = K.HAND_HOME["thumb_ip"] + j_ip.hi
+    for name, (lo, hi) in K.HAND_RANGE.items():
+        if include_thumb_ip_fw and name == "thumb_ip":
+            lo, hi = ip_fw_lo, ip_fw_hi
+        if not (lo - tol <= float(qf[name]) <= hi + tol):
+            return False
+    for f in P.FINGERS:
+        lo, hi = K.abd_range(f, float(qf[f"{f}_mcp"]))
+        if not (lo - tol <= float(qf[f"{f}_abd"]) <= hi + tol):
+            return False
+    return True
+
+
+def in_firmware_limits(size: str, q: Mapping[str, float] | None = None) -> bool:
+    """True if every servo angle of the pose lies inside the independent per-servo box (parameters.JOINTS).
+    Checks ONLY P.JOINTS (NOT HAND_RANGE or abd_range); use Scene.admissible(q) for the complete domain."""
+    try:
+        s = K.servo_angles(P.HANDS[size], q)
+    except K.Unreachable:
+        return False
+    return all(j.lo <= s[j.name] <= j.hi for j in P.JOINTS)
+
+
 def _box(extents) -> trimesh.Trimesh:
     (x0, x1), (y0, y1), (z0, z1) = extents
     m = trimesh.creation.box((x1 - x0, y1 - y0, z1 - z0))
@@ -1257,8 +1288,9 @@ class Scene:
         return bad
 
     def feasible(self, q: Mapping[str, float] | None = None) -> bool:
-        """True if the hand can make the pose with the glove on: no digit, and nothing strapped to a digit,
-        passes through another digit."""
+        """True if the hand can make the pose geometrically with the glove on: no digit, and nothing strapped
+        to a digit, passes through another digit. Does NOT enforce HAND_RANGE, abd_range, or P.JOINTS firmware
+        limits — use Scene.admissible(q) for the complete anatomical + firmware domain (OPUS-R9-2)."""
         if hand_gap(self.size, q) < 0:
             return False
         poses = self.pose(q)
@@ -1272,6 +1304,16 @@ class Scene:
                 if digit(name) != on and self.riders[rider].in_collision_other(self._hand_part_mgrs[name]):
                     return False
         return True
+
+    def admissible(self, q: Mapping[str, float] | None = None, *, include_thumb_ip_fw: bool = False) -> bool:
+        """Single admissibility predicate unifying HAND_RANGE + abd_range + geometric feasibility + P.JOINTS
+        firmware box limits (OPUS-R9-2). Set include_thumb_ip_fw=True to include the uncoupled 1:1 G13 thumb_ip
+        firmware range [-3, +83] deg while holding the other 12 joints within HAND_RANGE and abd_range."""
+        return (
+            in_hand_range(q, include_thumb_ip_fw=include_thumb_ip_fw)
+            and in_firmware_limits(self.size, q)
+            and self.feasible(q)
+        )
 
     def pinch(self, q: Mapping[str, float] | None = None) -> list[tuple[str, str, float]]:
         """(glove part, hand part, gap in mm) wherever ANY part that is not strapped to the hand (including all

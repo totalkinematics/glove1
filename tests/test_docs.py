@@ -164,24 +164,30 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
         in DOCS["safety"]
     ), (mx, c_abd, c_mp, c_th)
 
-    # 2. Per-servo box-limit coupled hyperextension extremes on the physical elbow = +1 (fold > 0) branch
-    #    (OPUS-R5-2, OPUS-R6-3, Deep CAD Math CRIT-1): compute analytic PIP fold floor (SADDLE_ETA_DEG - 180) and
-    #    dense+refined (Nelder-Mead) PIP/MCP minima on M & L inside P.JOINTS, then assert safety.md and decisions.md
-    #    state accurate physical fold > 0 bounds without citing the inverted-elbow -90.0 deg artifact.
+    # 2. Per-servo box-limit coupled excursions (BOTH min and max: hyperextension, hyperflexion, hyper-abduction)
+    #    on the physical elbow = +1 (fold > 0) branch (OPUS-R5-2, OPUS-R6-3, Deep CAD Math CRIT-1, OPUS-R9-1):
+    #    compute exact analytic floors/ceilings + dense+refined (Nelder-Mead) extremes for abd, mcp, and pip on M & L
+    #    inside P.JOINTS, then assert safety.md and decisions.md state BOTH ends accurately.
     from scipy.optimize import least_squares, minimize
 
     pip_floor = P.SADDLE_ETA_DEG - 180.0
-    min_pip = 0.0
+    pip_ceil = P.SADDLE_ETA_DEG
+    min_pip, max_pip = 0.0, 0.0
+    min_abd, max_abd = 0.0, 0.0
     min_mcp_by_size: dict[str, float] = {}
+    max_mcp_by_size: dict[str, float] = {}
+    mcp_ceil_by_size: dict[str, float] = {}
     home = {j.name: 0.0 for j in P.JOINTS}
     for sz, h in P.HANDS.items():
-        min_mcp_sz = 0.0
+        min_mcp_sz, max_mcp_sz = 0.0, 0.0
+        min_l1 = min(h.lengths[f][0] for f in P.FINGERS)
+        mcp_ceil_by_size[sz] = 90.0 + math.degrees(math.asin(P.SADDLE_RHO / min_l1))
         for f in P.FINGERS:
             ja = next(j for j in P.JOINTS if j.name == f"{f}_abd")
             jm = next(j for j in P.JOINTS if j.name == f"{f}_mcp")
             jp = next(j for j in P.JOINTS if j.name == f"{f}_pip")
             bnds = ((ja.lo, ja.hi), (jm.lo, jm.hi), (jp.lo, jp.hi))
-            pips, mcps = [], []
+            abds, pips, mcps = [], [], []
             for sa in np.linspace(ja.lo, ja.hi, 5):
                 for sm in np.linspace(jm.lo, jm.hi, 49):
                     for sp in np.linspace(jp.lo, jp.hi, 49):
@@ -189,56 +195,83 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
                             q = K.hand_angles(h, {**home, ja.name: float(sa), jm.name: float(sm), jp.name: float(sp)})
                         except K.Unreachable:
                             continue
-                        pips.append((q[f"{f}_pip"], (float(sa), float(sm), float(sp))))
-                        mcps.append((q[f"{f}_mcp"], (float(sa), float(sm), float(sp))))
+                        pt = (float(sa), float(sm), float(sp))
+                        abds.append((q[f"{f}_abd"], pt))
+                        pips.append((q[f"{f}_pip"], pt))
+                        mcps.append((q[f"{f}_mcp"], pt))
+            abds.sort(key=lambda t: t[0])
             pips.sort(key=lambda t: t[0])
             mcps.sort(key=lambda t: t[0])
-            for seeds, key in ((pips[:6], "pip"), (mcps[:6], "mcp")):
-                def _obj(x, _key=key, _h=h, _f=f, _ja=ja, _jm=jm, _jp=jp, _bnds=bnds):
+            for seeds, key, sign in (
+                (abds[:6], "abd", 1), (abds[-6:], "abd", -1),
+                (pips[:6], "pip", 1), (pips[-6:], "pip", -1),
+                (mcps[:6], "mcp", 1), (mcps[-6:], "mcp", -1),
+            ):
+                def _obj(x, _key=key, _sign=sign, _h=h, _f=f, _ja=ja, _jm=jm, _jp=jp, _bnds=bnds):
                     xc = [min(max(float(x[i]), _bnds[i][0]), _bnds[i][1]) for i in range(3)]
                     try:
-                        return K.hand_angles(_h, {**home, _ja.name: xc[0], _jm.name: xc[1], _jp.name: xc[2]})[f"{_f}_{_key}"]
+                        return _sign * K.hand_angles(_h, {**home, _ja.name: xc[0], _jm.name: xc[1], _jp.name: xc[2]})[f"{_f}_{_key}"]
                     except K.Unreachable:
                         return 1e6
 
                 for v0, x0 in seeds:
-                    res = minimize(_obj, x0, method="Nelder-Mead", options={"xatol": 1e-6, "fatol": 1e-6, "maxiter": 1000})
-                    v = min(v0, _obj(res.x))
-                    if key == "pip":
-                        min_pip = min(min_pip, v)
+                    res = minimize(_obj, x0, method="Nelder-Mead", options={"xatol": 1e-6, "fatol": 1e-6, "maxiter": 1500})
+                    v = sign * min(sign * v0, _obj(res.x))
+                    if key == "abd":
+                        min_abd = min(min_abd, v) if sign == 1 else min_abd
+                        max_abd = max(max_abd, v) if sign == -1 else max_abd
+                    elif key == "pip":
+                        min_pip = min(min_pip, v) if sign == 1 else min_pip
+                        max_pip = max(max_pip, v) if sign == -1 else max_pip
                     else:
-                        min_mcp_sz = min(min_mcp_sz, v)
+                        min_mcp_sz = min(min_mcp_sz, v) if sign == 1 else min_mcp_sz
+                        max_mcp_sz = max(max_mcp_sz, v) if sign == -1 else max_mcp_sz
         min_mcp_by_size[sz] = min_mcp_sz
-    assert min_pip <= pip_floor + 0.05, f"expected servo box to reach PIP fold floor {pip_floor:.1f}, got {min_pip:.3f}"
+        max_mcp_by_size[sz] = max_mcp_sz
+    assert min_abd <= -89.95 and max_abd >= 89.95, (min_abd, max_abd)
+    assert min_pip <= pip_floor + 0.05 and max_pip >= pip_ceil - 0.05, (min_pip, max_pip, pip_floor, pip_ceil)
     assert all(-55.0 <= v <= -45.0 for v in min_mcp_by_size.values()), min_mcp_by_size
-    true_pip = min(min_pip, pip_floor)
+    for sz in P.SIZES:
+        assert max_mcp_by_size[sz] >= mcp_ceil_by_size[sz] - 0.05, (sz, max_mcp_by_size[sz], mcp_ceil_by_size[sz])
+    true_pip_lo, true_pip_hi = min(min_pip, pip_floor), max(max_pip, pip_ceil)
     assert "corners of the servo box" not in DOCS["safety"], "extremes lie inside the servo box, not at its corners"
     assert "self-clash corners" not in DOCS["decisions"], "extremes lie inside the servo box, not at its corners"
     assert "-89.9 deg" not in DOCS["safety"] and "-89.99 deg" not in DOCS["safety"]
     assert "-89.9 deg" not in DOCS["decisions"] and "-89.99 deg" not in DOCS["decisions"]
-    m_s_pip = re.search(r"`PIP\s+(-?\d+\.\d+)\s+deg`", DOCS["safety"])
-    m_s_mcp = re.search(r"`MCP\s+(-?\d+\.\d+)\s+deg`\s+M\s*/\s*`(-?\d+\.\d+)\s+deg`\s+L", DOCS["safety"])
-    m_d_pip = re.search(r"`PIP`\s+reaches down to\s+`(-?\d+\.\d+)\s+deg`", DOCS["decisions"])
-    m_d_mcp = re.search(r"`MCP`\s+down to\s+`(-?\d+\.\d+)\s+deg`\s+M\s*/\s*`(-?\d+\.\d+)\s+deg`\s+L", DOCS["decisions"])
-    assert all((m_s_pip, m_s_mcp, m_d_pip, m_d_mcp)), "safety.md / decisions.md must state coupled PIP and physical fold > 0 MCP bounds (M/L)"
-    for label, doc_pip, doc_mcp_m, doc_mcp_l in (
-        ("safety.md", float(m_s_pip.group(1)), float(m_s_mcp.group(1)), float(m_s_mcp.group(2))),
-        ("decisions.md", float(m_d_pip.group(1)), float(m_d_mcp.group(1)), float(m_d_mcp.group(2))),
-    ):
-        assert true_pip - 0.1 <= doc_pip <= true_pip + 0.05, (label, "PIP", doc_pip, true_pip)
-        assert min_mcp_by_size["M"] - 0.15 <= doc_mcp_m <= min_mcp_by_size["M"] + 0.05, (label, "MCP M", doc_mcp_m, min_mcp_by_size["M"])
-        assert min_mcp_by_size["L"] - 0.15 <= doc_mcp_l <= min_mcp_by_size["L"] + 0.05, (label, "MCP L", doc_mcp_l, min_mcp_by_size["L"])
+    pat_finger_box = re.compile(
+        r"`abd\s+±(\d+\.\d+)\s+deg`[^`]*`p\[2\] -> 0\+`[^`]*"
+        r"`PIP\s+(-?\d+\.\d+)\s+to\s+\+?(\d+\.\d+)\s+deg`[^`]*`SADDLE_ETA_DEG - 180 deg`[^`]*`SADDLE_ETA_DEG`[^`]*"
+        r"`MCP\s+(-?\d+\.\d+)\s+to\s+\+?(\d+\.\d+)\s+deg`\s+M\s*/\s*`(-?\d+\.\d+)\s+to\s+\+?(\d+\.\d+)\s+deg`\s+L"
+    )
+    for label, text in (("safety.md", DOCS["safety"]), ("decisions.md", DOCS["decisions"])):
+        mf = pat_finger_box.search(text)
+        assert mf, f"{label} must state BOTH min and max coupled finger abd, PIP, and MCP box bounds (OPUS-R9-1)"
+        doc_abd, doc_pip_lo, doc_pip_hi, doc_mcp_m_lo, doc_mcp_m_hi, doc_mcp_l_lo, doc_mcp_l_hi = (
+            float(mf.group(i)) for i in range(1, 8)
+        )
+        assert 89.95 <= doc_abd <= 90.05, (label, "abd", doc_abd)
+        assert true_pip_lo - 0.1 <= doc_pip_lo <= true_pip_lo + 0.05, (label, "PIP lo", doc_pip_lo, true_pip_lo)
+        assert true_pip_hi - 0.05 <= doc_pip_hi <= true_pip_hi + 0.1, (label, "PIP hi", doc_pip_hi, true_pip_hi)
+        assert min_mcp_by_size["M"] - 0.15 <= doc_mcp_m_lo <= min_mcp_by_size["M"] + 0.05, (label, "MCP M lo", doc_mcp_m_lo, min_mcp_by_size["M"])
+        assert mcp_ceil_by_size["M"] - 0.05 <= doc_mcp_m_hi <= mcp_ceil_by_size["M"] + 0.15, (label, "MCP M hi", doc_mcp_m_hi, mcp_ceil_by_size["M"])
+        assert min_mcp_by_size["L"] - 0.15 <= doc_mcp_l_lo <= min_mcp_by_size["L"] + 0.05, (label, "MCP L lo", doc_mcp_l_lo, min_mcp_by_size["L"])
+        assert mcp_ceil_by_size["L"] - 0.05 <= doc_mcp_l_hi <= mcp_ceil_by_size["L"] + 0.15, (label, "MCP L hi", doc_mcp_l_hi, mcp_ceil_by_size["L"])
 
-    # 2b. Coupled thumb servo-box excursions inside P.JOINTS (CARBON-R7-3, NEON-R7-4): compute exact analytic floors and
-    #     continuous grid + Nelder-Mead + direct least_squares boundary witnesses on both M and L, then pin docs!
+    # 2b. Coupled thumb servo-box excursions inside P.JOINTS (CARBON-R7-3, NEON-R7-4, OPUS-R9-1): compute exact
+    #     analytic floors AND ceilings + continuous grid + Nelder-Mead + direct least_squares boundary witnesses on M & L!
     jy = next(j for j in P.JOINTS if j.name == "thumb_yaw")
     js = next(j for j in P.JOINTS if j.name == "thumb_shoulder")
     je = next(j for j in P.JOINTS if j.name == "thumb_elbow")
     tbnds = ((jy.lo, jy.hi), (js.lo, js.hi), (je.lo, je.hi))
     thumb_mcp_floor = P.THUMB_ETA_DEG - 180.0
+    thumb_mcp_ceil = P.THUMB_ETA_DEG
+    thumb_abd_ceil = 180.0 - P.THUMB_SPLAY0
     thumb_min_mcp: dict[str, float] = {}
+    thumb_max_mcp: dict[str, float] = {}
     thumb_min_abd: dict[str, float] = {}
+    thumb_max_abd: dict[str, float] = {}
     thumb_min_opp: dict[str, float] = {}
+    thumb_max_opp: dict[str, float] = {}
     thumb_abd_floor: dict[str, float] = {}
     for sz, h in P.HANDS.items():
         l1_t = h.lengths["thumb"][0]
@@ -253,30 +286,37 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
                         q = K.hand_angles(h, {**home, "thumb_yaw": float(sy), "thumb_shoulder": float(ss), "thumb_elbow": float(se)})
                     except K.Unreachable:
                         continue
-                    mcps_t.append((q["thumb_mcp"], (float(sy), float(ss), float(se))))
-                    abds_t.append((q["thumb_abd"], (float(sy), float(ss), float(se))))
-                    opps_t.append((q["thumb_opp"], (float(sy), float(ss), float(se))))
+                    pt = (float(sy), float(ss), float(se))
+                    mcps_t.append((q["thumb_mcp"], pt))
+                    abds_t.append((q["thumb_abd"], pt))
+                    opps_t.append((q["thumb_opp"], pt))
         mcps_t.sort(key=lambda t: t[0])
         abds_t.sort(key=lambda t: t[0])
         opps_t.sort(key=lambda t: t[0])
-        for key, seeds, dst in (
-            ("thumb_mcp", mcps_t[:6], thumb_min_mcp),
-            ("thumb_abd", abds_t[:6], thumb_min_abd),
-            ("thumb_opp", opps_t[:6], thumb_min_opp),
+        for key, sign, seeds, dst in (
+            ("thumb_mcp", 1, mcps_t[:6], thumb_min_mcp),
+            ("thumb_mcp", -1, mcps_t[-6:], thumb_max_mcp),
+            ("thumb_abd", 1, abds_t[:6], thumb_min_abd),
+            ("thumb_abd", -1, abds_t[-6:], thumb_max_abd),
+            ("thumb_opp", 1, opps_t[:6], thumb_min_opp),
+            ("thumb_opp", -1, opps_t[-6:], thumb_max_opp),
         ):
-            def _tobj(x, _k=key, _h=h):
+            def _tobj(x, _k=key, _s=sign, _h=h):
                 xc = [min(max(float(x[i]), tbnds[i][0]), tbnds[i][1]) for i in range(3)]
                 try:
-                    return K.hand_angles(_h, {**home, "thumb_yaw": xc[0], "thumb_shoulder": xc[1], "thumb_elbow": xc[2]})[_k]
+                    return _s * K.hand_angles(_h, {**home, "thumb_yaw": xc[0], "thumb_shoulder": xc[1], "thumb_elbow": xc[2]})[_k]
                 except K.Unreachable:
                     return 1e6
 
-            best_v = seeds[0][0]
+            best_v = seeds[0][0] if sign == 1 else seeds[-1][0]
             for v0, x0 in seeds:
-                res = minimize(_tobj, x0, method="Nelder-Mead", options={"xatol": 1e-6, "fatol": 1e-6, "maxiter": 2000})
-                best_v = min(best_v, v0, _tobj(res.x))
+                res = minimize(_tobj, x0, method="Nelder-Mead", options={"xatol": 1e-6, "fatol": 1e-6, "maxiter": 2500})
+                v = sign * min(sign * v0, _tobj(res.x))
+                best_v = min(best_v, v) if sign == 1 else max(best_v, v)
             dst[sz] = best_v
-        # Direct boundary solve onto radial -> 0+, pz -> sqrt(l1^2 - rho^2) for thumb_abd analytic floor
+        # Direct boundary solves on radial -> 0+:
+        # (a) thumb_abd floor at pz = +sqrt(l1^2 - rho^2); (b) thumb_abd ceiling at pz = -(l1 - rho);
+        # (c) thumb_opp max at thumb_shoulder = js.lo, radial -> 0+, |pz| = l1 - rho.
         pz_opt = math.sqrt(l1_t * l1_t - P.THUMB_RHO * P.THUMB_RHO)
         y0_t, a0_t, b0_t = K.HOME_ARM["thumb"]
 
@@ -293,23 +333,52 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
                 thumb_min_abd[sz] = min(thumb_min_abd[sz], q_te["thumb_abd"])
             except K.Unreachable:
                 pass
+
+        for pz_sign, seed_2 in ((-1.0, [12.06, 51.5]), (1.0, [-11.88, 22.7])):
+            pz_tgt = pz_sign * (l1_t - P.THUMB_RHO + 1e-6)
+
+            def _opp_edge(x, _cmc=cmc_pt, _bx=bx_t, _pz=pz_tgt):
+                alpha = js.lo + a0_t
+                ball = K.arm_frames(K.ARMS["thumb"], float(x[0]) + y0_t, alpha, alpha + float(x[1]) + (b0_t - a0_t))["ball"]
+                p = ball - _cmc
+                return [math.hypot(p[0], p[1]) - (abs(_bx) + 1e-8), p[2] - _pz]
+
+            ls_o = least_squares(_opp_edge, seed_2, bounds=([jy.lo, je.lo], [jy.hi, je.hi]), xtol=1e-12, ftol=1e-12)
+            try:
+                q_oe = K.hand_angles(h, {**home, "thumb_yaw": float(ls_o.x[0]), "thumb_shoulder": js.lo, "thumb_elbow": float(ls_o.x[1])})
+                thumb_max_opp[sz] = max(thumb_max_opp[sz], q_oe["thumb_opp"])
+            except K.Unreachable:
+                pass
+
         assert thumb_min_mcp[sz] <= thumb_mcp_floor + 0.05, (sz, thumb_min_mcp[sz], thumb_mcp_floor)
+        assert thumb_max_mcp[sz] >= thumb_mcp_ceil - 0.05, (sz, thumb_max_mcp[sz], thumb_mcp_ceil)
         assert thumb_min_abd[sz] <= thumb_abd_floor[sz] + 0.05, (sz, thumb_min_abd[sz], thumb_abd_floor[sz])
+        assert thumb_max_abd[sz] >= thumb_abd_ceil - 0.05, (sz, thumb_max_abd[sz], thumb_abd_ceil)
 
     pat_thumb_box = re.compile(
-        r"coupled thumb excursions \(`thumb_mcp` down to `(-?\d+\.\d+) deg`[^`]*`THUMB_ETA_DEG - 180 deg`[^`]*"
-        r"`thumb_abd` down to `(-?\d+\.\d+) deg` M / `(-?\d+\.\d+) deg` L[^`]*"
-        r"(?:`[^`]*`[^`]*)*`thumb_opp` down to `(-?\d+\.\d+) deg` M / `(-?\d+\.\d+) deg` L"
+        r"coupled thumb excursions \(`thumb_mcp`\s+`(-?\d+\.\d+)\s+to\s+\+?(\d+\.\d+)\s+deg`[^`]*`THUMB_ETA_DEG - 180 deg`[^`]*`THUMB_ETA_DEG`[^`]*"
+        r"`thumb_abd`\s+`(-?\d+\.\d+)\s+to\s+\+?(\d+\.\d+)\s+deg`\s+M\s*/\s*`(-?\d+\.\d+)\s+to\s+\+?(\d+\.\d+)\s+deg`\s+L[^`]*"
+        r"(?:`[^`]*`[^`]*)*`thumb_opp`\s+`(-?\d+\.\d+)\s+to\s+\+?(\d+\.\d+)\s+deg`\s+M\s*/\s*`(-?\d+\.\d+)\s+to\s+\+?(\d+\.\d+)\s+deg`\s+L"
     )
     for label, text in (("safety.md", DOCS["safety"]), ("decisions.md", DOCS["decisions"])):
         mt = pat_thumb_box.search(text)
-        assert mt, f"{label} missing refined coupled thumb servo-box excursions (CARBON-R7-3, NEON-R7-4)"
-        doc_tmcp, doc_tabd_m, doc_tabd_l, doc_topp_m, doc_topp_l = (float(mt.group(i)) for i in range(1, 6))
-        assert thumb_mcp_floor - 0.1 <= doc_tmcp <= thumb_mcp_floor + 0.05, (label, "thumb_mcp", doc_tmcp, thumb_mcp_floor)
-        assert thumb_abd_floor["M"] - 0.1 <= doc_tabd_m <= thumb_min_abd["M"] + 0.05, (label, "thumb_abd M", doc_tabd_m, thumb_min_abd["M"])
-        assert thumb_abd_floor["L"] - 0.1 <= doc_tabd_l <= thumb_min_abd["L"] + 0.05, (label, "thumb_abd L", doc_tabd_l, thumb_min_abd["L"])
-        assert thumb_min_opp["M"] - 0.1 <= doc_topp_m <= thumb_min_opp["M"] + 0.05, (label, "thumb_opp M", doc_topp_m, thumb_min_opp["M"])
-        assert thumb_min_opp["L"] - 0.1 <= doc_topp_l <= thumb_min_opp["L"] + 0.05, (label, "thumb_opp L", doc_topp_l, thumb_min_opp["L"])
+        assert mt, f"{label} missing two-sided (min and max) coupled thumb servo-box excursions (OPUS-R9-1)"
+        (
+            doc_tmcp_lo, doc_tmcp_hi,
+            doc_tabd_m_lo, doc_tabd_m_hi, doc_tabd_l_lo, doc_tabd_l_hi,
+            doc_topp_m_lo, doc_topp_m_hi, doc_topp_l_lo, doc_topp_l_hi,
+        ) = (float(mt.group(i)) for i in range(1, 11))
+        assert thumb_mcp_floor - 0.1 <= doc_tmcp_lo <= thumb_mcp_floor + 0.05, (label, "thumb_mcp lo", doc_tmcp_lo, thumb_mcp_floor)
+        assert thumb_mcp_ceil - 0.05 <= doc_tmcp_hi <= thumb_mcp_ceil + 0.1, (label, "thumb_mcp hi", doc_tmcp_hi, thumb_mcp_ceil)
+        assert thumb_abd_floor["M"] - 0.1 <= doc_tabd_m_lo <= thumb_min_abd["M"] + 0.05, (label, "thumb_abd M lo", doc_tabd_m_lo, thumb_min_abd["M"])
+        assert thumb_abd_ceil - 0.05 <= doc_tabd_m_hi <= thumb_abd_ceil + 0.1, (label, "thumb_abd M hi", doc_tabd_m_hi, thumb_abd_ceil)
+        assert thumb_abd_floor["L"] - 0.1 <= doc_tabd_l_lo <= thumb_min_abd["L"] + 0.05, (label, "thumb_abd L lo", doc_tabd_l_lo, thumb_min_abd["L"])
+        assert thumb_abd_ceil - 0.05 <= doc_tabd_l_hi <= thumb_abd_ceil + 0.1, (label, "thumb_abd L hi", doc_tabd_l_hi, thumb_abd_ceil)
+        assert thumb_min_opp["M"] - 0.1 <= doc_topp_m_lo <= thumb_min_opp["M"] + 0.05, (label, "thumb_opp M lo", doc_topp_m_lo, thumb_min_opp["M"])
+        assert thumb_max_opp["M"] - 0.05 <= doc_topp_m_hi <= thumb_max_opp["M"] + 0.1, (label, "thumb_opp M hi", doc_topp_m_hi, thumb_max_opp["M"])
+        assert thumb_min_opp["L"] - 0.1 <= doc_topp_l_lo <= thumb_min_opp["L"] + 0.05, (label, "thumb_opp L lo", doc_topp_l_lo, thumb_min_opp["L"])
+        assert thumb_max_opp["L"] - 0.05 <= doc_topp_l_hi <= thumb_max_opp["L"] + 0.1, (label, "thumb_opp L hi", doc_topp_l_hi, thumb_max_opp["L"])
+        assert "protection against every coupled excursion" in text.lower(), f"{label} must cover every coupled excursion, not only hyperextension"
 
     # 3. Thumb IP servo +Y outer bulk and -X back linkage standoff (M & L) in decisions.md M8
     y_outer_m = parts.thumb_ip("M")["y"] + P.XL330.w / 2 - P.HANDS["M"].radii["thumb"][1]
@@ -414,17 +483,29 @@ def test_readme_commands_point_at_real_files(command):
 
 
 def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
-    """OPUS-R8-2, OPUS-R8-3 & OPUS-R8-5: single-constant pins for documented pinch clearance, adjacent driven-ball
-    clearance, ring_rod_B barrel clearance, and honest README test-suite runtime."""
+    """OPUS-R8-2, OPUS-R8-3, OPUS-R8-5, NEON-R9-1/2 & OPUS-R9-2: single-constant pins for documented pinch clearance,
+    bed guard lips, adjacent driven-ball clearance, ring_rod_B barrel clearance, honest HAND_RANGE scope qualification,
+    and README test-suite runtime."""
     params_text = (ROOT / "cad" / "parameters.py").read_text()
+    parts_text = (ROOT / "cad" / "parts.py").read_text()
 
-    # 1. OPUS-R8-2: Pinch clearances tied to P.PINCH_MIN_CLEARANCE_MM
+    # 1. OPUS-R8-2 / NEON-R9-1 / NEON-R9-2: Pinch clearances & bed guard lips tied to P.PINCH_MIN_CLEARANCE_MM / THUMB_IP_BED_GUARD_{X,Z}
     pm, pl = P.PINCH_MIN_CLEARANCE_MM["M"], P.PINCH_MIN_CLEARANCE_MM["L"]
+    gx, gz = P.THUMB_IP_BED_GUARD_X, P.THUMB_IP_BED_GUARD_Z
+    inset = abs(P.THUMB_IP_SERVO_X_SHIFT) - gx
     assert f"opposing fingertips stay >= {pm:.2f} mm M / >= {pl:.2f} mm L" in params_text
+    assert f"THUMB_IP_BED_GUARD_X = {gx:.1f} mm" in params_text
+    assert f"THUMB_IP_BED_GUARD_Z = {gz:.1f} mm" in params_text
+    assert f"r - {inset:.1f} mm" in params_text and f"r - {inset:.1f} mm" in parts_text
     for name in ("assembly", "decisions"):
         assert f"opposing fingertips stay `>= {pm:.2f} mm` M / `>= {pl:.2f} mm` L" in DOCS[name], name
-        assert "2.59 mm" not in DOCS[name] and "3.3 mm" not in DOCS[name] and "2.47 mm" not in DOCS[name], name
-    assert "2.59 mm" not in params_text and "3.3 mm" not in params_text and "2.47 mm" not in params_text
+        assert f"r - {inset:.1f} mm" in DOCS[name], name
+        assert f"{gx:.1f} mm `+X`" in DOCS[name] and f"{gz:.1f} mm `+Z`" in DOCS[name], name
+        for stale in ("2.59 mm", "3.3 mm", "2.47 mm", "2.44 mm", "2.64 mm", "r - 3.0 mm", "1150-1159"):
+            assert stale not in DOCS[name], (name, stale)
+    for stale in ("2.59 mm", "3.3 mm", "2.47 mm", "2.44 mm", "2.64 mm", "r - 3.0 mm"):
+        assert stale not in params_text, stale
+    assert "r - 3.0 mm" not in parts_text and "+1.5 mm" not in parts_text
 
     # 2. OPUS-R8-3: Adjacent driven-ball clearances tied to P.ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM
     am, al = P.ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM["M"], P.ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM["L"]
@@ -442,6 +523,17 @@ def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
     for label, text in (("parameters.py", params_text), ("decisions.md", DOCS["decisions"]), ("README.md", README), ("assembly.md", DOCS["assembly"])):
         assert "1.08 mm" not in text, label
 
-    # 4. OPUS-R8-5: README does not claim the entire suite takes "about a minute"
+    # 4. OPUS-R9-2: Clearance floors are honestly scoped to HAND_RANGE (and uncoupled thumb_ip firmware [-3, +83] deg)
+    assert "entire continuous feasible domain" not in params_text
+    assert "all feasible pinch poses" not in parts_text
+    assert "HAND_RANGE" in params_text and "HAND_RANGE" in parts_text
+    assert "HAND_RANGE" in DOCS["decisions"] and "HAND_RANGE" in DOCS["assembly"] and "HAND_RANGE" in README
+    for label, text in (("decisions.md", DOCS["decisions"]), ("assembly.md", DOCS["assembly"]), ("README.md", README)):
+        assert "across all feasible poses" not in text, label
+        assert "across all feasible M and L poses" not in text, label
+        assert "across all feasible solo and fanned" not in text, label
+        assert "across all feasible fanned" not in text, label
+
+    # 5. OPUS-R8-5: README does not claim the entire suite takes "about a minute"
     assert "about a minute" not in README
     assert "several minutes" in README

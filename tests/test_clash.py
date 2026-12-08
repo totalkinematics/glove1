@@ -137,12 +137,9 @@ def test_random_poses_are_clear(scene):
 
 
 def in_firmware_limits(size: str, q) -> bool:
-    """True if every servo angle of the pose lies inside the limits the firmware allows (parameters.JOINTS)."""
-    try:
-        s = K.servo_angles(P.HANDS[size], q)
-    except K.Unreachable:
-        return False
-    return all(j.lo <= s[j.name] <= j.hi for j in P.JOINTS)
+    """True if every servo angle of the pose lies inside the independent per-servo box (parameters.JOINTS).
+    Checks ONLY the servo box — NOT HAND_RANGE or abd_range; use Scene.admissible(q) for the full domain."""
+    return check.in_firmware_limits(size, q)
 
 
 def corner_poses(finger: str):
@@ -167,7 +164,7 @@ def test_finger_range_corners_inside_the_firmware_limits_are_clear(scene, finger
     """Neon review 2026-12-02, C23: every corner the hand can make and the firmware allows is clear."""
     kept, bad = 0, {}
     for q in corner_poses(finger):
-        if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+        if not scene.admissible(q):
             continue
         kept += 1
         if hits := clean(scene, q):
@@ -187,7 +184,7 @@ def test_multi_finger_antagonistic_corners_are_clear(scene):
     ]
     kept, bad = 0, {}
     for i, q in enumerate(poses):
-        if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+        if not scene.admissible(q):
             continue
         kept += 1
         if hits := clean(scene, q):
@@ -220,8 +217,8 @@ def test_adjacent_finger_driven_balls_and_rods_clear_each_other(scene):
             or (scene.size == "L" and label == "opus_r8_adj_l")
         )
         if must_be_feasible:
-            assert scene.feasible(q) and in_firmware_limits(scene.size, q), (scene.size, label)
-        elif not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+            assert scene.admissible(q), (scene.size, label)
+        elif not scene.admissible(q):
             continue
         assert scene.clashes(q) == [], (scene.size, label, scene.clashes(q))
         gaps = scene.inter_finger_rod_gaps(q)
@@ -264,16 +261,16 @@ def test_adjacent_finger_driven_balls_and_rods_clear_each_other(scene):
                     if check.hand_gap(scene.size, q) < 0:
                         continue
                     kept += 1
-                    if gap < P.ROD_CLEARANCE and scene.feasible(q) and in_firmware_limits(scene.size, q):
+                    if gap < P.ROD_CLEARANCE and scene.admissible(q):
                         pytest.fail(f"({scene.size}, {pair_key}, gap={gap:.3f} mm < {P.ROD_CLEARANCE}, {q})")
                     tightest.append((gap, pair_key, q))
                     break
     assert kept >= 500, (scene.size, kept)
-    # Run full 3D Scene.clashes() on the 8 tightest feasible pairwise poses
+    # Run full 3D Scene.clashes() on the 8 tightest admissible pairwise poses
     tightest.sort(key=lambda t: t[0])
     checked_3d = 0
     for gap, pair_key, q in tightest:
-        if scene.feasible(q) and in_firmware_limits(scene.size, q):
+        if scene.admissible(q):
             assert gap >= adj_floor, (scene.size, pair_key, round(gap, 4), adj_floor, q)
             assert scene.clashes(q) == [], (scene.size, pair_key, q, scene.clashes(q))
             checked_3d += 1
@@ -421,7 +418,7 @@ def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
         ("middle_mcp0_pip50", {"index_abd": 10.0, "middle_abd": 10.0, "middle_mcp": 0.0, "middle_pip": 50.0}),
     ]
     for label, q in explicit:
-        assert scene.feasible(q) and in_firmware_limits(scene.size, q), (scene.size, label)
+        assert scene.admissible(q), (scene.size, label)
         assert scene.clashes(q) == [], (scene.size, label, scene.clashes(q))
         gaps = scene.horn_screw_barrel_gaps(q)
         for key, (bar_gap, rod_gap) in gaps.items():
@@ -433,7 +430,7 @@ def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
     worst_rod = (math.inf, None)
     for f in P.FINGERS:
         for q in corner_poses(f):
-            if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+            if not scene.admissible(q):
                 continue
             for key, (bar_gap, rod_gap) in scene.horn_screw_barrel_gaps(q).items():
                 if bar_gap < worst_bar[0]:
@@ -498,7 +495,7 @@ def test_ring_rod_b_barrel_clears_servo_middle_mcp_across_dense_grid(scene):
     bar_floor = P.RING_ROD_B_BARREL_MIN_CLEARANCE_MM
     assert bar_floor >= P.ROD_CLEARANCE, bar_floor
     for label, q in explicit:
-        assert scene.feasible(q) and in_firmware_limits(scene.size, q), (scene.size, label)
+        assert scene.admissible(q), (scene.size, label)
         assert scene.clashes(q) == [], (scene.size, label, scene.clashes(q))
         gaps = scene.inter_finger_rod_gaps(q)
         assert ("ring_rod_B_crank_barrel", "servo_middle_mcp") in gaps, "inter_finger_rod_gaps() omits rod barrels"
@@ -535,7 +532,7 @@ def test_ring_rod_b_barrel_clears_servo_middle_mcp_across_dense_grid(scene):
                         "ring_pip": float(pip),
                     })
                 for q in cands:
-                    if not in_firmware_limits(scene.size, q) or not scene.feasible(q):
+                    if not scene.admissible(q):
                         continue
                     kept += 1
                     p0, p1 = A.rods(scene.size, q)["ring_rod_B"]
@@ -568,7 +565,7 @@ def test_all_four_saddle_end_barrels_clear_saddles_and_are_checked_in_clashes_an
     z0, z1 = P.LINK2 - P.BALL_LINK_STEM_LEN, P.LINK2 - P.BALL_LINK_D / 2.0
     sad_solid = parts.saddle(scene.size)
     for label, q in explicit:
-        assert scene.feasible(q) and in_firmware_limits(scene.size, q), (scene.size, label)
+        assert scene.admissible(q), (scene.size, label)
         assert scene.clashes(q) == [], (scene.size, label, scene.clashes(q))
         assert scene.pinch(q) == [], (scene.size, label, scene.pinch(q))
         fr = A.link_frames(scene.size, q)
@@ -698,21 +695,35 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         },
         "L": {
             "thumb_opp": 60.5847, "thumb_abd": 0.001, "thumb_mcp": 14.1214, "thumb_ip": 0.0,
-            "index_abd": -8.4431, "middle_abd": -8.4431, "ring_abd": -8.4431,
-            "index_mcp": 41.8565, "index_pip": 85.9049,
+            "index_abd": -8.443, "middle_abd": -8.443, "ring_abd": -8.443,
+            "index_mcp": 41.85, "index_pip": 85.9049,
         },
     }
-    # Global continuous curled-thumb (thumb_ip=80 deg) index-over-thumb minima (failed at 1.12 mm M / 1.33 mm L without bed guard)
+    # Global continuous curled-thumb (thumb_ip=80 deg) index-over-thumb minima within HAND_RANGE (M: 2.9148 mm, L: 3.1472 mm)
     global_cont_by_size = {
         "M": {
-            "thumb_opp": 64.0111, "thumb_abd": 34.2162, "thumb_mcp": 60.0, "thumb_ip": 80.0,
-            "index_abd": -1.5223, "middle_abd": -1.5223, "ring_abd": -1.5223,
-            "index_mcp": 64.668, "index_pip": 59.5717,
+            "thumb_opp": 63.8604, "thumb_abd": 36.2254, "thumb_mcp": 60.0, "thumb_ip": 80.0,
+            "index_abd": -0.5431, "middle_abd": -0.5431, "ring_abd": -0.5431,
+            "index_mcp": 68.1665, "index_pip": 55.5742,
         },
         "L": {
-            "thumb_opp": 63.9209, "thumb_abd": 35.9697, "thumb_mcp": 60.0, "thumb_ip": 80.0,
-            "index_abd": -0.5328, "middle_abd": -0.5328, "ring_abd": -0.5328,
-            "index_mcp": 68.0953, "index_pip": 57.5042,
+            "thumb_opp": 63.5192, "thumb_abd": 36.584, "thumb_mcp": 59.8421, "thumb_ip": 79.9873,
+            "index_abd": -0.1491, "middle_abd": -0.1491, "ring_abd": -0.1491,
+            "index_mcp": 69.1472, "index_pip": 57.4623,
+        },
+    }
+    # NEON-R9-1 / NEON-R9-2: global continuous curled-thumb witnesses at uncoupled G13 thumb_ip firmware limit (83.0 deg)
+    # (M: 2.4746 mm at +X guard corner; L: 2.6830 mm at +Z distal guard lip — both strictly > PINCH_CLEARANCE)
+    fw_tip83_by_size = {
+        "M": {
+            "thumb_opp": 63.7381, "thumb_abd": 35.0053, "thumb_mcp": 60.0, "thumb_ip": 83.0,
+            "index_abd": -0.3951, "middle_abd": -0.3951, "ring_abd": -0.3951,
+            "index_mcp": 68.098, "index_pip": 55.9999,
+        },
+        "L": {
+            "thumb_opp": 72.2425, "thumb_abd": 33.7153, "thumb_mcp": 60.0, "thumb_ip": 83.0,
+            "index_abd": -1.784, "middle_abd": -1.784, "ring_abd": -1.784,
+            "index_mcp": 64.0144, "index_pip": 50.1276,
         },
     }
     head_witness_by_size = {
@@ -728,15 +739,21 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         ("opus_r8_pinch", opus_r8_witness_by_size[scene.size]),
         ("ulnar_ridge", ulnar_ridge_by_size[scene.size]),
         ("global_cont_min", global_cont_by_size[scene.size]),
+        ("fw_tip83_min", fw_tip83_by_size[scene.size]),
         ("cont_min_head", head_witness_by_size[scene.size]),
     ]
+    assert P.THUMB_IP_BED_GUARD_X == pytest.approx(2.0, abs=1e-9)
+    assert P.THUMB_IP_BED_GUARD_Z == pytest.approx(10.0, abs=1e-9)
     pinch_floor = P.PINCH_MIN_CLEARANCE_MM[scene.size]
     assert pinch_floor > P.PINCH_CLEARANCE, (scene.size, pinch_floor)
     kept_w = 0
     min_srv_gap, min_head_gap = math.inf, math.inf
     for label, q in witnesses:
-        if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
-            assert label not in ("cont_min_srv", "opus_r8_pinch", "ulnar_ridge", "global_cont_min", "cont_min_head"), (scene.size, label)
+        allow_fw_ip = label == "fw_tip83_min"
+        if not scene.admissible(q, include_thumb_ip_fw=allow_fw_ip):
+            assert label not in (
+                "cont_min_srv", "opus_r8_pinch", "ulnar_ridge", "global_cont_min", "fw_tip83_min", "cont_min_head"
+            ), (scene.size, label)
             continue
         kept_w += 1
         assert clean(scene, q) == [], (scene.size, label, clean(scene, q))
@@ -744,14 +761,26 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         min_srv_gap = min(min_srv_gap, ds)
         min_head_gap = min(min_head_gap, dh)
         assert ds >= pinch_floor and dh >= P.PINCH_CLEARANCE, (scene.size, label, ds, dh, pinch_floor)
-    assert kept_w >= 8, (scene.size, kept_w)
+    assert kept_w >= 9, (scene.size, kept_w)
 
-    # 2. Dense opposed-thumb (opp in [50, 80]) x flexed index/middle/ring sweep (including +Y locking heads)
+    # Exact NEON-R9-1 and distal-edge thumb_ip=83.0 counterexamples must NEVER produce a feasible pinch violation
+    for q_r9 in (
+        {"thumb_opp": 64.08, "thumb_abd": 33.4531, "thumb_mcp": 60.0, "thumb_ip": 83.0,
+         "index_abd": -1.38, "middle_abd": -1.38, "ring_abd": -1.38, "index_mcp": 65.3, "index_pip": 58.3931},
+        {"thumb_opp": 73.1115, "thumb_abd": 32.3313, "thumb_mcp": 60.0, "thumb_ip": 83.0,
+         "index_abd": -0.0042, "middle_abd": -0.0042, "ring_abd": -0.0042, "index_mcp": 60.7042, "index_pip": 53.5899},
+    ):
+        if scene.admissible(q_r9, include_thumb_ip_fw=True):
+            assert clean(scene, q_r9) == [], (scene.size, q_r9, clean(scene, q_r9))
+            ds_r9, _ = _ip_and_head_clearances(q_r9)
+            assert ds_r9 >= pinch_floor, (scene.size, q_r9, ds_r9, pinch_floor)
+
+    # 2. Dense opposed-thumb (opp in [50, 80]) x flexed index/middle/ring sweep across full G13 thumb_ip firmware range [-3, +83] deg
     kept = 0
     for opp in (50.0, 65.0, 80.0):
         for tabd in (10.0, 30.0, 45.0):
             for tmcp in (0.0, 30.0, 60.0):
-                for tip in (0.0, 80.0):
+                for tip in (-3.0, 0.0, 80.0, 83.0):
                     for f in P.FINGERS:
                         for fmcp in (45.0, 90.0):
                             for fpip in (10.0, 50.0, 100.0):
@@ -759,7 +788,7 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
                                     "thumb_opp": opp, "thumb_abd": tabd, "thumb_mcp": tmcp, "thumb_ip": tip,
                                     f"{f}_mcp": fmcp, f"{f}_pip": fpip,
                                 }
-                                if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+                                if not scene.admissible(q, include_thumb_ip_fw=True):
                                     continue
                                 kept += 1
                                 assert scene.clashes(q) == [] and scene.pinch(q) == [], (
@@ -768,8 +797,8 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
                                 ds, dh = _ip_and_head_clearances(q)
                                 min_srv_gap = min(min_srv_gap, ds)
                                 min_head_gap = min(min_head_gap, dh)
-                                assert dh >= P.PINCH_CLEARANCE, (scene.size, q, dh)
-    assert kept >= 120, (scene.size, kept)
+                                assert ds >= pinch_floor and dh >= P.PINCH_CLEARANCE, (scene.size, q, ds, dh, pinch_floor)
+    assert kept >= 220, (scene.size, kept)
     assert min_srv_gap >= P.PINCH_CLEARANCE and min_head_gap >= 3.3, (scene.size, min_srv_gap, min_head_gap)
 
     # 2b. Regex-pin conservative live opposing-fingertip clearances in parameters.py, assembly.md, and decisions.md
@@ -783,17 +812,18 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         text = (root / rel).read_text()
         assert "stay >= 3.3 mm" not in text and "stay `>= 3.3 mm`" not in text, f"stale 3.3 mm claim in {rel}"
         assert "stay >= 2.59 mm" not in text and "stay `>= 2.59 mm`" not in text, f"stale 2.59 mm claim in {rel}"
+        assert "2.44 mm" not in text and "2.64 mm" not in text, f"stale R9 2.44/2.64 mm claim in {rel}"
         m = re.search(pat, text)
         assert m, f"{rel} missing conservative M/L servo_thumb_ip pinch clearance"
         doc_val = float(m.group(idx))
         assert doc_val == pytest.approx(pinch_floor, abs=1e-9), (rel, scene.size, doc_val, pinch_floor)
-        assert min_srv_gap - 0.02 <= doc_val <= min_srv_gap + 1e-6, (rel, scene.size, doc_val, min_srv_gap)
+        assert min_srv_gap - 0.03 <= doc_val <= min_srv_gap - 0.005, (rel, scene.size, doc_val, min_srv_gap)
 
-    # 3. Revert-killers: (a) relocating servo_thumb_ip back to the old distal flush (+X=r, short_end=-Z) pose MUST fail pinch(),
-    #    and (b) shifting servo_thumb_ip back to x_shift=-3.0 MUST fail PINCH_CLEARANCE on the R9 M -7.95 deg ulnar-index ridge
-    #    and on BOTH M and L curled-thumb global witnesses.
+    # 3. Revert-killers: (a) old distal flush (+X=r, short_end=-Z) pose fails pinch();
+    #    (b) x_shift=-3.0 fails PINCH_CLEARANCE on ulnar ridge and curled-thumb witnesses;
+    #    (c) R9 bed guard (1.5 mm +X / 4.5 mm +Z) fails PINCH_CLEARANCE on Size M at thumb_ip=83.0 deg (NEON-R9-1).
     q_rev = {"thumb_opp": 80.0, "thumb_abd": 35.0, "thumb_mcp": 45.0, "thumb_ip": 0.0, "middle_mcp": 90.0, "middle_pip": 10.0}
-    assert scene.feasible(q_rev)
+    assert scene.admissible(q_rev)
     old_face = r_t - P.XL330.d - P.XL330.horn_t
     old_loc = A.servo_frame((old_face, g_ip["y"], g_ip["z"]), (-1, 0, 0), (0, 0, -1))
     fr = A.link_frames(scene.size, q_rev)
@@ -819,6 +849,126 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         hmgr_i.set_transform("index_distal", check._capsule_xform(*caps_u["index_distal"][:2]))
         r8_u_gap = float(hmgr_i.min_distance_single(scene.meshes["servo_thumb_ip"], fr_u["thumb_proximal"] @ r8_loc))
         assert r8_u_gap < P.PINCH_CLEARANCE, r8_u_gap
+        # R9 NEON-R9-1 revert-killer: at the 83 deg poses, servo_thumb_ip is < 2.0 mm from index_distal
+        # (blocked only because THUMB_IP_BED_GUARD_X=2.0 and THUMB_IP_BED_GUARD_Z=10.0 make them infeasible)
+        for q_r9_bad in (
+            {"thumb_opp": 64.08, "thumb_abd": 33.4531, "thumb_mcp": 60.0, "thumb_ip": 83.0,
+             "index_abd": -1.38, "middle_abd": -1.38, "ring_abd": -1.38, "index_mcp": 65.3, "index_pip": 58.3931},
+            {"thumb_opp": 73.1115, "thumb_abd": 32.3313, "thumb_mcp": 60.0, "thumb_ip": 83.0,
+             "index_abd": -0.0042, "middle_abd": -0.0042, "ring_abd": -0.0042, "index_mcp": 60.7042, "index_pip": 53.5899},
+        ):
+            assert not scene.feasible(q_r9_bad), f"widened bed guard must block R9 83-deg pinch pose: {q_r9_bad}"
+            ds_bad, _ = _ip_and_head_clearances(q_r9_bad)
+            assert ds_bad < P.PINCH_CLEARANCE, (q_r9_bad, ds_bad)
+
+
+def test_scene_admissible_enforces_hand_range_and_pins_out_of_range_boundary_sensitivities(scene):
+    """Council R9 OPUS-R9-2: Scene.admissible(q) unifies HAND_RANGE + abd_range + Scene.feasible + P.JOINTS so
+    'feasible' cannot mean two domains; out-of-HAND_RANGE boundary crossings (thumb_mcp > 60 deg past PINCH_CLEARANCE
+    and ring_mcp < -10 deg past ROD_CLEARANCE) are dynamically bisected and regex-pinned in docs/safety.md, and
+    docs/calibration.md section 3 checks both poses on the bench."""
+    import re
+
+    # 1. Scene.admissible() rejects out-of-HAND_RANGE and abd_range poses even when feasible() and in_firmware_limits() pass
+    assert scene.admissible(None)
+    q_oob_tmcp = {
+        "thumb_opp": 63.8604, "thumb_abd": 36.2254, "thumb_mcp": 80.0, "thumb_ip": 80.0,
+        "index_abd": -0.5431, "middle_abd": -0.5431, "ring_abd": -0.5431, "index_mcp": 68.1665, "index_pip": 55.5742,
+    }
+    assert not check.in_hand_range(q_oob_tmcp)
+    assert not scene.admissible(q_oob_tmcp)
+    assert scene.feasible(q_oob_tmcp) and check.in_firmware_limits(scene.size, q_oob_tmcp)
+
+    q_oob_rmcp = {
+        "index_abd": 15.0, "middle_abd": 10.0,
+        "ring_abd": 12.67 if scene.size == "M" else 12.87,
+        "ring_mcp": -11.3 if scene.size == "M" else -12.2,
+        "ring_pip": 57.91 if scene.size == "M" else 52.39,
+    }
+    assert not check.in_hand_range(q_oob_rmcp)
+    assert not scene.admissible(q_oob_rmcp)
+    assert scene.feasible(q_oob_rmcp) and check.in_firmware_limits(scene.size, q_oob_rmcp)
+
+    q_oob_abd = {"index_mcp": 70.0, "index_abd": 5.0}  # abd_range("index", 70.0) == (0.0, 0.0)
+    assert not check.in_hand_range(q_oob_abd)
+    assert not scene.admissible(q_oob_abd)
+
+    q_fw83 = (
+        {"thumb_opp": 63.7381, "thumb_abd": 35.0053, "thumb_mcp": 60.0, "thumb_ip": 83.0,
+         "index_abd": -0.3951, "middle_abd": -0.3951, "ring_abd": -0.3951, "index_mcp": 68.098, "index_pip": 55.9999}
+        if scene.size == "M" else
+        {"thumb_opp": 72.2425, "thumb_abd": 33.7153, "thumb_mcp": 60.0, "thumb_ip": 83.0,
+         "index_abd": -1.784, "middle_abd": -1.784, "ring_abd": -1.784, "index_mcp": 64.0144, "index_pip": 50.1276}
+    )
+    assert not scene.admissible(q_fw83, include_thumb_ip_fw=False)
+    assert scene.admissible(q_fw83, include_thumb_ip_fw=True)
+
+    # 2. Bisect exact out-of-HAND_RANGE boundary crossings from the curled-thumb and ring-barrel witnesses
+    def _d_srv_idx(q: dict[str, float]) -> float:
+        poses = scene.pose(q)
+        caps = A.hand_capsules(scene.size, q)
+        hmgr = scene._hand_part_mgrs["index_distal"]
+        hmgr.set_transform("index_distal", check._capsule_xform(*caps["index_distal"][:2]))
+        return float(hmgr.min_distance_single(scene.meshes["servo_thumb_ip"], poses["servo_thumb_ip"]))
+
+    q_hr80 = (
+        {"thumb_opp": 63.8604, "thumb_abd": 36.2254, "thumb_mcp": 60.0, "thumb_ip": 80.0,
+         "index_abd": -0.5431, "middle_abd": -0.5431, "ring_abd": -0.5431, "index_mcp": 68.1665, "index_pip": 55.5742}
+        if scene.size == "M" else
+        {"thumb_opp": 63.5292, "thumb_abd": 36.584, "thumb_mcp": 60.0, "thumb_ip": 80.0,
+         "index_abd": -0.1491, "middle_abd": -0.1491, "ring_abd": -0.1491, "index_mcp": 69.1472, "index_pip": 57.4623}
+    )
+    lo, hi = 60.0, 80.0
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        if _d_srv_idx({**q_hr80, "thumb_mcp": mid}) >= P.PINCH_CLEARANCE:
+            lo = mid
+        else:
+            hi = mid
+    tmcp_hr_cross = hi
+
+    lo, hi = 60.0, 80.0
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        if _d_srv_idx({**q_fw83, "thumb_mcp": mid}) >= P.PINCH_CLEARANCE:
+            lo = mid
+        else:
+            hi = mid
+    tmcp_fw_cross = hi
+
+    srv_mid = trimesh.collision.CollisionManager()
+    srv_mid.add_object("servo_middle_mcp", scene.meshes["servo_middle_mcp"], scene.pose(None)["servo_middle_mcp"])
+    q_ring = {
+        "index_abd": 15.0, "middle_abd": 10.0,
+        "ring_abd": 13.08 if scene.size == "M" else 13.17,
+        "ring_mcp": -10.0,
+        "ring_pip": 57.91 if scene.size == "M" else 52.39,
+    }
+    lo, hi = -20.0, -10.0
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        p0, p1 = A.rods(scene.size, {**q_ring, "ring_mcp": mid})["ring_rod_B"]
+        scene._rod_barrel_mgr.set_transform("barrel", check._rod_barrel_xform(p0, p1))
+        if float(srv_mid.min_distance_other(scene._rod_barrel_mgr)) < P.ROD_CLEARANCE:
+            lo = mid
+        else:
+            hi = mid
+    rmcp_cross = lo
+
+    # 3. Regex-pin documented out-of-HAND_RANGE boundary crossings in docs/safety.md and bench checks in docs/calibration.md
+    safety = (ROOT / "docs" / "safety.md").read_text()
+    calib = (ROOT / "docs" / "calibration.md").read_text()
+    idx = 1 if scene.size == "M" else 2
+    assert "Scene.admissible" in safety
+    m_hr = re.search(r"curled-thumb `thumb_ip = 80 deg` witness[^\n]*?`(\d+\.\d+) deg` \(M\) / `(\d+\.\d+) deg` \(L\)", safety)
+    m_fw = re.search(r"`thumb_ip = 83 deg` firmware-limit witness[^\n]*?`(\d+\.\d+) deg` \(M\) / `(\d+\.\d+) deg` \(L\)", safety)
+    m_rg = re.search(r"`ring_rod_B`[^\n]*?`ring_mcp` = `(-?\d+\.\d+) deg` \(M\) / `(-?\d+\.\d+) deg` \(L\)", safety)
+    assert all((m_hr, m_fw, m_rg)), "docs/safety.md S3 missing regex-pinned out-of-HAND_RANGE boundary crossings"
+    assert abs(float(m_hr.group(idx)) - tmcp_hr_cross) <= 0.15, (scene.size, "HR_80 tmcp", m_hr.group(idx), tmcp_hr_cross)
+    assert abs(float(m_fw.group(idx)) - tmcp_fw_cross) <= 0.15, (scene.size, "FW_83 tmcp", m_fw.group(idx), tmcp_fw_cross)
+    assert abs(float(m_rg.group(idx)) - rmcp_cross) <= 0.15, (scene.size, "ring_mcp", m_rg.group(idx), rmcp_cross)
+    assert "index-tip pinch" in calib.lower() and "servo_thumb_ip" in calib
+    assert "mcp hyperextension" in calib.lower() and "rack" in calib.lower()
 
 
 def test_pushrod_barrels_clear_own_parent_plates_without_exemption(scene):
