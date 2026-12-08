@@ -67,8 +67,19 @@ def replay_script() -> list[str]:
             lines += ["Q", "bogus", "T 1 2", "H now", f"@ {int(rng.choice([90, 110, 250]))}", "H", "Q", "E"]
     lines += ["X", "~ 0", "@ 30", "H", "Q", "~ 1", "@ 20", "H", "Q",
               "E", "@ 20", "~ 0", "X", "@ 10", "Q", "Z", "Z foo", "Z 1 2 3", "Z " + " ".join(["10000000"] * N),
-              "Z ?", "Z " + " ".join(["2050"] * N), "~ 1", "@ 20", "Q",
-              "Z 2048 2048 2148 " + " ".join(["2048"] * 10), "Z 1 2 3", "Z ?", "E", "P " + " ".join(["500"] * N), "@ 400", "Q"]
+              "Z ?", "Z ?x", "Z 2048+2048 " + " ".join(["2048"] * (N - 2)), "Z " + " ".join(["2048"] * (N + 1)),
+              "Z " + " ".join(["2050"] * N), "~ 1", "@ 20", "Q",
+              "Z 2048 2048 2148 " + " ".join(["2048"] * 10), "Z 1 2 3", "Z ?", "E",
+              # NEON-R24-1 / OPUS-R24-1 / CARBON-R24-3: succeeding re-entrant E zeroes want_ma & clears position_mode,
+              # exact G06 middle_pip 45.0 deg (+512 counts) clamps outward torque, and glued T tokens are refused.
+              "T " + " ".join(["100.0"] * N), "@ 10", "E", "@ 10", "H",
+              "P " + " ".join(["15.0"] * N), "@ 10", "X", "E", "! 0 2148", "@ 10", "H",
+              "P " + " ".join(["15.0"] * N), "@ 10", "E", "! 0 2198", "@ 10", "H",
+              "Z " + " ".join(["2048"] * N), "X", "Z " + " ".join(["2048"] * N), "E",
+              "! 5 2560", "T " + " ".join(["100.0"] * N), "@ 10", "H",
+              "T " + " ".join(["-100.0"] * N), "@ 10", "H",
+              "T 1-2 3 4 5 6 7 8 9 10 11 12 13",
+              "P " + " ".join(["500"] * N), "@ 400", "Q"]
     return lines
 
 
@@ -101,6 +112,54 @@ def test_simulator_and_firmware_give_the_same_replies(tmp_path, execution):
     assert len(firmware) == len(mine) > 150
     assert firmware == mine
     assert bus.max_goal == sim.cap_ma and bus.refused == 0
+
+
+def test_sim_controller_enable_reset_and_exact_limit_boundaries():
+    """Pin app/sim.py safety guards directly (NEON-R24-1 SIM1/SIM2/SIM3, CARBON-R24-3):
+    re-entrant E zeroes want_ma, E clears position_mode across X->E and re-entrant E, and limit() enforces >= / <=."""
+    from app.sim import HOME_COUNTS
+
+    bus = SimBus()
+    sim = SimController(bus)
+    assert sim.begin(1000)
+    assert sim.handle("E", 1000)[0]
+    assert sim.handle("T " + " ".join(["100.0"] * N), 1000)[0]
+    sim.tick(1010)
+    assert all(s.goal == j.sign * 100 for s, j in zip(bus.servo, P.JOINTS))
+    # Succeeding re-entrant E zeroes want_ma so the next tick writes 0 mA without a new T.
+    assert sim.handle("E", 1010)[0]
+    sim.tick(1020)
+    assert sim.enabled and all(s.goal == 0 for s in bus.servo)
+
+    # E clears position_mode after both P -> X -> E and P -> re-entrant E.
+    for reentrant in (False, True):
+        bus2 = SimBus()
+        sim2 = SimController(bus2)
+        assert sim2.begin(1000) and sim2.handle("E", 1000)[0]
+        assert sim2.handle("P " + " ".join(["15.0"] * N), 1000)[0]
+        sim2.tick(1010)
+        assert bus2.servo[0].goal != 0
+        if not reentrant:
+            assert sim2.handle("X", 1010)[0]
+        assert sim2.handle("E", 1010)[0]
+        for s in bus2.servo:
+            s.position = HOME_COUNTS + 100
+        sim2.tick(1020)
+        assert sim2.enabled and all(s.goal == 0 for s in bus2.servo)
+
+    # Exact deg == hi and deg == lo boundaries in SimController.limit() and end-to-end G06 middle_pip at +512 (45.0 deg).
+    for j, joint in enumerate(P.JOINTS):
+        assert sim.limit(j, 100.0, joint.hi) == 0.0
+        assert sim.limit(j, -100.0, joint.hi) == -100.0
+        assert sim.limit(j, -100.0, joint.lo) == 0.0
+        assert sim.limit(j, 100.0, joint.lo) == 100.0
+    bus.servo[5].position = HOME_COUNTS + 512
+    assert sim.handle("T " + " ".join(["100.0"] * N), 1020)[0]
+    sim.tick(1030)
+    assert sim.angle[5] == 45.0 and bus.servo[5].goal == 0
+    assert sim.handle("T " + " ".join(["-100.0"] * N), 1030)[0]
+    sim.tick(1040)
+    assert bus.servo[5].goal == P.JOINTS[5].sign * -100
 
 
 # --- Client, cap and link loss, as the app sees them -------------------------------------------------

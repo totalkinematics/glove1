@@ -820,6 +820,32 @@ static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
     CHECK(proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 5));
     CHECK(read_val == 2048u);
 
+    // OPUS-R24-2 (dxl2.h:153, kills d_h3_to_h2): FF FF FD FF FD 00 noise must reset H3->H1 (not H2) on single FF
+    // so FF FD 00 is NOT accepted as a false header eating the real status packet right behind it.
+    uint8_t h3_single_ff[64];
+    const uint8_t noise_h3[] = {0xFF, 0xFF, 0xFD, 0xFF, 0xFD, 0x00};
+    memcpy(h3_single_ff, noise_h3, sizeof noise_h3);
+    memcpy(h3_single_ff + sizeof noise_h3, valid_pos, vp_n);
+    uart.clear_rx();
+    uart.arm_reply(h3_single_ff, sizeof noise_h3 + vp_n);
+    read_val = 0;
+    CHECK(proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 5));
+    CHECK(read_val == 2048u);
+
+    // NEON-R24-2 (dxl2.h:185-188, kills M4 pkt_len < 4 on Status Packet):
+    // corrupt INST=0x55 with pkt_len==3 must reject immediately at INST (byte 8) without uint16 underflow or writing out_buf.
+    {
+      const uint8_t bad_status_len3[] = {0xFF, 0xFF, 0xFD, 0x00, 0x03, 0x03, 0x00, dxl2::INST_STATUS,
+                                         0xAA, 0xBB, 0xCC, 0xDD};
+      uint8_t out_guard[4] = {0x11, 0x22, 0x33, 0x44};
+      uart.clear_rx();
+      uart.push_rx(bad_status_len3, sizeof bad_status_len3);
+      CHECK(!proto.rx_status(3, out_guard, 4, 5000, &err));
+      CHECK(proto.idle_wait_pending());
+      CHECK(uart.rx_head == 8);
+      CHECK(out_guard[0] == 0x11 && out_guard[1] == 0x22 && out_guard[2] == 0x33 && out_guard[3] == 0x44);
+    }
+
     // pkt_len == 2 (< 3) non-status frame followed by valid status: must reject immediately at LEN_H.
     uint8_t min_stream[64];
     const uint8_t bad_len2[] = {0xFF, 0xFF, 0xFD, 0x00, 0x01, 0x02, 0x00, 0x01, 0x00};
@@ -913,6 +939,35 @@ static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
     CHECK(!proto.sync_write(glove1::ADDR_GOAL_CURRENT, 2, many_ids, many_data2, 43));   // 43 * 3 = 129 > 128
     CHECK(!proto.sync_write(glove1::ADDR_PRESENT_POSITION, 4, many_ids, many_data4, 26));  // 26 * 5 = 130 > 128
     CHECK(proto.sync_write(glove1::ADDR_GOAL_CURRENT, 2, many_ids, many_data2, 42));    // 42 * 3 = 126 <= 128
+
+    // (9) OPUS-R24-2 buffer/size guards (dxl2.h:58 build_packet cap, :254 write_reg/read_reg size==0/>4, :299 sync_read count>32).
+    {
+      const uint8_t p4[4] = {0x10, 0x20, 0x30, 0x40};
+      uint8_t *small_cap = new uint8_t[13];  // 8 header + 4 params + 2 CRC = 14 > 13 (ASan traps any OOB write)
+      CHECK(dxl2::build_packet(1, dxl2::INST_WRITE, p4, 4, small_cap, 13) == 0);
+      delete[] small_cap;
+      uint8_t exact_cap[14] = {};
+      CHECK(dxl2::build_packet(1, dxl2::INST_WRITE, p4, 4, exact_cap, 14) == 14);
+
+      uart.tx_len = 0;
+      CHECK(!proto.write_reg(1, glove1::ADDR_TORQUE_ENABLE, 0, 0, 5));
+      CHECK(uart.tx_len == 0);
+      CHECK(!proto.write_reg(1, glove1::ADDR_TORQUE_ENABLE, 0, 5, 5));
+      CHECK(uart.tx_len == 0);
+      CHECK(!proto.read_reg(1, glove1::ADDR_TORQUE_ENABLE, 0, read_val, 5));
+      CHECK(uart.tx_len == 0);
+      CHECK(!proto.read_reg(1, glove1::ADDR_TORQUE_ENABLE, 5, read_val, 5));
+      CHECK(uart.tx_len == 0);
+
+      uint8_t ids33[33] = {};
+      for (uint8_t i = 0; i < 33; i++) ids33[i] = (uint8_t)(i + 1);
+      uint8_t sr33[33 * 4] = {};
+      uart.tx_len = 0;
+      CHECK(!proto.sync_read(glove1::ADDR_PRESENT_POSITION, 4, ids33, 33, sr33, 1, &alert));
+      CHECK(uart.tx_len == 0);
+      CHECK(!proto.sync_read(glove1::ADDR_PRESENT_POSITION, 4, ids33, 0, sr33, 1, &alert));
+      CHECK(uart.tx_len == 0);
+    }
   }
 
   // 9. Partial sync_read preserves upstream servo's 0x80 HW alert when downstream servo times out (NEON-5, CARBON-3).
@@ -1675,6 +1730,56 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
     CHECK(sink.wire_len == 63 + 3 + 4);
     CHECK(!memcmp(sink.wire + 63, "\0\r\nOK\r\n", 7));
     CHECK(sink.blocked_violations == 0);
+
+    // NEON-R24-2 / OPUS-R24-2 (serial_tx.hpp:118, kills M5 / s_sep_midline_keep):
+    // After a mid-line drop's "\0\r\n" drains, mid_line_ MUST be cleared so dropping a subsequent *unstarted*
+    // whole line on stall does NOT emit a spurious extra "\0\r\n" poison separator.
+    {
+      glove1::ReplyTx tx2;
+      FakeUsbSink sink2;
+      tx2.send_line(long_reply, 1000);
+      tx2.pump(sink2, 1000);  // 63 bytes enter Bank 1 -> mid_line_ == true
+      tx2.pump(sink2, 1000 + glove1::ReplyTx::STALL_TIMEOUT_MS);  // mid-line drop -> sep_pending_ == 3
+      CHECK(!tx2.pending() && tx2.sep_pending() == 3);
+      sink2.host_drain();
+      tx2.pump(sink2, 1070);  // drains "\0\r\n" -> sep_pending_ == 0 and MUST clear mid_line_ = false!
+      CHECK(tx2.sep_pending() == 0 && !tx2.pending() && sink2.bank_busy);
+      // Keep Bank 1 stalled while queuing a new unstarted whole line, then stall-drop it.
+      tx2.send_line("UNSTARTED", 1075);
+      tx2.pump(sink2, 1075 + glove1::ReplyTx::STALL_TIMEOUT_MS);
+      CHECK(!tx2.pending() && tx2.sep_pending() == 0);
+    }
+
+    // OPUS-R24-2 (serial_tx.hpp:79 s_trunc_len & :90 s_crlf_scrub):
+    // Overlong lines (600 B and 2100 B > CAPACITY) truncate cleanly to MAX_REPLY_LEN (511) + "\r\n",
+    // and embedded CR/LF inside a reply are scrubbed to spaces so one reply never splits into two lines.
+    {
+      const size_t lens[] = {600, 2100};
+      for (size_t L : lens) {
+        glove1::ReplyTx tx3;
+        FakeUsbSink sink3;
+        char huge[2105];
+        memset(huge, 'A', L);
+        huge[L] = 0;
+        tx3.send_line(huge, 1000);
+        int guard = 0;
+        while (tx3.pending() && guard++ < 64) {
+          tx3.pump(sink3, 1000);
+          sink3.host_drain();
+        }
+        CHECK(!tx3.pending() && tx3.dropped() == 0);
+        CHECK(sink3.wire_len == glove1::ReplyTx::MAX_REPLY_LEN + 2);
+        CHECK(!memcmp(sink3.wire + glove1::ReplyTx::MAX_REPLY_LEN, "\r\n", 2));
+        bool all_a = true;
+        for (size_t i = 0; i < glove1::ReplyTx::MAX_REPLY_LEN; ++i) all_a = all_a && (sink3.wire[i] == 'A');
+        CHECK(all_a);
+      }
+      glove1::ReplyTx tx4;
+      FakeUsbSink sink4;
+      tx4.send_line("L1\rL2\nL3", 2000);
+      tx4.pump(sink4, 2000);
+      CHECK(!tx4.pending() && !strcmp(sink4.wire, "L1 L2 L3\r\n"));
+    }
   }
 
   // 4. Hardware Bulk IN drain across a slow 120 ms command (E) makes progress with 0 drops,
@@ -2890,6 +2995,7 @@ static void test_configure_safety_order_hw_error_and_wdt_pets() {  // Audit 2026
     CHECK(!c.handle("E", 1000, reply, sizeof reply));
     CHECK(!c.enabled() && !strcmp(c.reason(), "bus"));
     CHECK(!strcmp(reply, "ERR bus: a servo did not take the enable"));
+    CHECK(c.handle("Q", 1000, reply, sizeof reply) && strstr(reply, "en=0 reason=bus"));
     for (int j = 0; j < NUM_JOINTS; j++) CHECK(bus.servo[j].torque == 0);
   }
 
@@ -2928,7 +3034,152 @@ static void test_configure_safety_order_hw_error_and_wdt_pets() {  // Audit 2026
   }
 }
 
+static void test_r25_controller_safety_mutants_and_parser_strictness() {  // Council R24: OPUS-R24-1/2, NEON-R24-1, CARBON-R24-3
+  char line[256];
+
+  // 1. OPUS-R24-1(a) / NEON-R24-1 (controller.cpp:465, kills c_E_no_want_zero / M1):
+  //    A succeeding re-entrant E after T 100 must reset want_ma_[j] = 0.0 so the next tick drives 0 mA.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+    r.all("T", 100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    for (int j = 0; j < NUM_JOINTS; j++) CHECK(r.bus.servo[j].goal == JOINTS[j].sign * 100);
+    CHECK(r.cmd("E") && r.c.enabled());  // succeeding re-entrant E (no X, no fault)
+    r.run(CONTROL_PERIOD_MS);            // no new T sent
+    CHECK(r.c.enabled());
+    for (int j = 0; j < NUM_JOINTS; j++) CHECK(r.bus.servo[j].goal == 0);
+  }
+
+  // 2. NEON-R24-1 (controller.cpp:473, kills M2a position_mode_ = false in E):
+  //    Both P -> X -> E and P -> re-entrant E must clear position_mode_ so moving a joint afterwards drives 0 mA.
+  for (int reentrant = 0; reentrant < 2; reentrant++) {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+    r.all("P", 15.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[0].goal != 0);
+    if (!reentrant) CHECK(r.cmd("X") && !r.c.enabled());
+    CHECK(r.cmd("E") && r.c.enabled());
+    for (int j = 0; j < NUM_JOINTS; j++) r.bus.servo[j].position = glove1::HOME_COUNTS + 100;
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.c.enabled());
+    for (int j = 0; j < NUM_JOINTS; j++) CHECK(r.bus.servo[j].goal == 0);
+  }
+
+  // 3. OPUS-R24-1(b) (controller.cpp:435-436, kills c_E_off_not_cleared):
+  //    If servo 5 (G06) missed X's torque-off (off_[5] = true) and E succeeds before the retry tick,
+  //    E must clear off_[5] so the next tick does NOT silently switch G06 off while Q says en=1 bus=ok.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+    r.bus.deaf = 5;
+    r.bus.deaf_writes = 1;
+    CHECK(r.cmd("X") && !r.c.enabled() && r.bus.servo[5].torque == 1);
+    CHECK(r.cmd("E") && r.c.enabled());
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.c.enabled() && r.bus.servo[5].torque == 1 && r.torque_on() == NUM_JOINTS);
+    CHECK(r.cmd("Q") && strstr(reply, "en=1 reason=none") && strstr(reply, "bus=ok") && strstr(reply, "bus_err=0"));
+  }
+
+  // 4. OPUS-R24-1(c) (controller.cpp:314-315, kills c_tick_write_ok_noreset):
+  //    Non-consecutive read misses (miss, miss, good, miss; and 3 isolated misses separated by good ticks)
+  //    must reset bus_errors_ = 0 on good enabled ticks and NEVER release with reason="bus".
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+    r.bus.fail_reads = 2;
+    r.run(2 * CONTROL_PERIOD_MS);
+    CHECK(r.c.enabled() && r.cmd("Q") && strstr(reply, "bus_err=2"));
+    CHECK(r.cmd("H"));
+    r.run(CONTROL_PERIOD_MS);  // good read + write_currents(out) -> resets bus_errors_ to 0
+    CHECK(r.c.enabled() && r.cmd("Q") && strstr(reply, "bus_err=0"));
+    r.bus.fail_reads = 1;
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.c.enabled() && !strcmp(r.c.reason(), "none") && r.cmd("Q") && strstr(reply, "bus_err=1"));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.c.enabled() && r.cmd("Q") && strstr(reply, "bus_err=0"));
+
+    // Three isolated single-tick read misses separated by good ticks and H keepalives.
+    for (int i = 0; i < 3; i++) {
+      r.bus.fail_reads = 1;
+      r.run(CONTROL_PERIOD_MS);
+      CHECK(r.cmd("H"));
+      r.run(CONTROL_PERIOD_MS);
+      CHECK(r.c.enabled() && !strcmp(r.c.reason(), "none") && r.cmd("Q") && strstr(reply, "bus_err=0"));
+    }
+    CHECK(r.c.enabled() && !strcmp(r.c.reason(), "none") && r.torque_on() == NUM_JOINTS);
+  }
+
+  // 5. OPUS-R24-1(d) (controller.cpp:476, kills c_E_buserr_keep):
+  //    Stale bus_err=2 from disabled failed ticks must be cleared to 0 by a clean E, so one later miss does not release.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    r.bus.fail_reads = 2;
+    r.run(2 * CONTROL_PERIOD_MS);
+    CHECK(r.cmd("Q") && strstr(reply, "bus_err=2"));
+    CHECK(r.cmd("E") && r.c.enabled());
+    CHECK(r.cmd("Q") && strstr(reply, "bus_err=0"));
+    r.bus.fail_reads = 1;
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.c.enabled() && !strcmp(r.c.reason(), "none") && r.cmd("Q") && strstr(reply, "bus_err=1"));
+  }
+
+  // 6. OPUS-R24-1(e) (controller.cpp:248 used at :569, kills c_ra_no_pos):
+  //    After a tick reads servo 0 at HOME+52 (2100), Z <2100, 2048..> must recompute angle_[0] == 0.00 immediately.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    r.bus.servo[0].position = glove1::HOME_COUNTS + 52;
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.cmd("Z 2100 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
+    CHECK(fabs(r.c.angle(0)) < 1e-9);
+    CHECK(r.cmd("H") && strstr(reply, " 0 1 0.00 "));
+  }
+
+  // 7. OPUS-R24-1(f) / NEON-R24-1 / CARBON-R24-3 (controller.cpp:218, kills >=/> and <=/< exact-bound mutants):
+  //    Exact deg == hi and deg == lo clamp outward torque to 0.0 while allowing inward torque, including G06 middle_pip
+  //    at exact encoder count HOME_COUNTS + 512 (45.0 deg == JOINTS[5].hi bit-for-bit).
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+    for (int j = 0; j < NUM_JOINTS; j++) {
+      CHECK(r.c.limit(j, 100.0, JOINTS[j].hi) == 0.0);
+      CHECK(r.c.limit(j, -100.0, JOINTS[j].hi) == -100.0);
+      CHECK(r.c.limit(j, -100.0, JOINTS[j].lo) == 0.0);
+      CHECK(r.c.limit(j, 100.0, JOINTS[j].lo) == 100.0);
+    }
+    r.bus.servo[5].position = glove1::HOME_COUNTS + 512;  // G06 middle_pip: 512 * 360.0 / 4096.0 == 45.0 exact
+    r.all("T", 100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.c.angle(5) == 45.0 && r.bus.servo[5].goal == 0);
+    r.all("T", -100.0, line);
+    CHECK(r.cmd(line));
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.bus.servo[5].goal == JOINTS[5].sign * -100);
+  }
+
+  // 8. OPUS-R24-2 parser strictness (controller.cpp:124, :114, :69, :531):
+  //    Reject 14-count Z, glued token Z 2048+2048, glued token T/P 1-2, and trailing chars after Z ?.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    CHECK(!r.cmd("Z 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048") && strstr(reply, "ERR home"));
+    CHECK(!r.cmd("Z 2048+2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048") && strstr(reply, "ERR home"));
+    CHECK(!r.cmd("Z ?x") && strstr(reply, "ERR home"));
+    CHECK(!r.cmd("Z ? 1") && strstr(reply, "ERR home"));
+    CHECK(r.cmd("E") && r.c.enabled());
+    CHECK(!r.cmd("T 1-2 3 4 5 6 7 8 9 10 11 12 13") && !strcmp(reply, "ERR need 13 numbers"));
+    CHECK(!r.cmd("P 1-2 3 4 5 6 7 8 9 10 11 12 13") && !strcmp(reply, "ERR need 13 numbers"));
+  }
+}
+
 int main() {
+  test_r25_controller_safety_mutants_and_parser_strictness();
   test_r19_carbon2_handle_enforces_line_length_cap();
   test_r18_carbon3_begin_resets_zero_bus_errors_pd_and_feed_state();
   test_r18_neon1_v_seq_tag_echo_and_rejection();

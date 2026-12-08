@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-from app.link import GloveClient, SerialLink, State
+from app.link import GloveClient, GloveError, SerialLink, State
 from app.mapping import _preview, finite_real, finite_vector, validate_hand_size
 from app.recorder import CAMERA_HZ, CAMERA_JOIN_TIMEOUT_S
 from cad import kinematics as K
@@ -214,9 +214,10 @@ class Runner:
             raise ValueError(f"seconds must be a finite positive number, got {_preview(seconds)}")
         if self.camera_thread_alive:
             raise RuntimeError("previous camera reader thread is still running")
+        req_home = isinstance(self.glove.link, SerialLink) if self.require_home is None else bool(self.require_home)
         self.glove.check(
             allow_execution=self.allow_execution,
-            require_home=isinstance(self.glove.link, SerialLink) if self.require_home is None else self.require_home,
+            require_home=req_home,
         )
         states: list[State] = []
         async_cam = self.camera is not None and getattr(self.camera, "blocking", True) and self.clock is time.monotonic_ns
@@ -227,6 +228,10 @@ class Runner:
         run_err: BaseException | None = None
         try:
             state = self.glove.enable()
+            q_en = self.glove.query()
+            if q_en.get("en") != "1":
+                raise GloveError(f"the glove did not stay enabled ({q_en.get('reason', 'unknown')}): aborting policy run")
+            self.glove._validate_status(q_en, allow_execution=self.allow_execution, require_home=req_home)
             start = self.clock()
             end_ns = start + seconds_f * 1e9
             if async_cam:

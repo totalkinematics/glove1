@@ -235,6 +235,7 @@ class Recorder:
         self.clock, self.sleep = clock, sleep
         self.require_home = require_home
         self._cam_thread: threading.Thread | None = None
+        self._in_record: bool = False
         self._record_require_homed: bool = False
         self._saw_homed: bool = False
         self._last_glove_ms: int | None = None
@@ -254,14 +255,18 @@ class Recorder:
             isinstance(self.glove.link, SerialLink) if self.require_home is None else bool(self.require_home)
         )
 
+    def _validate_worn_query(self, q: dict[str, str]) -> None:
+        if q.get("en") != "0":
+            self._abort_enabled()
+        self.glove._validate_status(q, allow_execution=False, require_home=False)
+
     def _append_joint(self, s) -> None:
         try:
             hand = K.hand_angles(self.hand, s.named())
         except K.Unreachable:
             if self._effective_require_homed():
                 q = self.glove.query()
-                if q.get("en") != "0":
-                    self._abort_enabled()
+                self._validate_worn_query(q)
                 if q.get("homed") != "1":
                     raise GloveError("controller reset during recording (home lost)") from None
             raise
@@ -282,8 +287,7 @@ class Recorder:
         Returns `(recovered, bus_err, query)` where `recovered` is True when `bus == 'ok'`, and raises GloveError once
         consecutive failed firmware ticks reach `MAX_CONSECUTIVE_STALE` or if a homed controller resets."""
         q = self.glove.query()
-        if q.get("en") != "0":
-            self._abort_enabled()
+        self._validate_worn_query(q)
         if require_homed and q.get("homed") != "1":
             if home_was_known:
                 raise GloveError("controller reset during recording (home lost)")
@@ -305,25 +309,27 @@ class Recorder:
         )
         home_was_known = self._record_require_homed or backward_jump or self._saw_homed
         if not s.fresh:
-            self._check_stale_or_abort(
+            _, _, q = self._check_stale_or_abort(
                 "servo bus went down during recording (stale joint sample)",
                 require_homed=req_homed,
                 home_was_known=home_was_known,
             )
-            if req_homed:
+            if q.get("homed") == "1" and self.require_home is not False:
                 self._saw_homed = True
             self._last_glove_ms = s.glove_ms
             return  # tolerate 1..2 transient missed firmware ticks without logging frozen angles (OPUS-R8-1/R10-2)
-        if req_homed and (backward_jump or not self._record_require_homed):
+        observed_homed = False
+        if not self._in_record or backward_jump:
             q = self.glove.query()
-            if q.get("en") != "0":
-                self._abort_enabled()
-            if q.get("homed") != "1":
+            self._validate_worn_query(q)
+            if req_homed and q.get("homed") != "1":
                 if home_was_known:
                     raise GloveError("controller reset during recording (home lost)")
                 raise GloveError("the controller has no home set; calibrate or pass --home before recording")
-            self._saw_homed = True
+            observed_homed = q.get("homed") == "1"
         self._append_joint(s)
+        if observed_homed:
+            self._saw_homed = True
         self._last_glove_ms = s.glove_ms
 
     def record(self, seconds: float) -> None:
@@ -346,8 +352,8 @@ class Recorder:
         if q_init.get("bus") != "ok":
             raise GloveError("servo bus is down (hub switched off?): refusing to record empty joint samples")
         was_homed = require_home or q_init.get("homed") == "1"
-        if was_homed:
-            self._saw_homed = True
+        saw_homed_before = self._saw_homed
+        last_glove_ms_before = self._last_glove_ms
         joint_start = len(self.joint)
         frames_start = len(self.frames)
         poses_start = len(self.poses)
@@ -394,9 +400,12 @@ class Recorder:
         err: BaseException | None = None
         succeeded = False
         joined = False
-        self._record_require_homed = was_homed
-        self._last_glove_ms = None
         try:
+            self._in_record = True
+            self._record_require_homed = was_homed
+            if was_homed:
+                self._saw_homed = True
+            self._last_glove_ms = None
             while (now := self.clock()) < end_ns:
                 with cam_lock:
                     loop_err = cam_err[0] if cam_err else None
@@ -425,8 +434,7 @@ class Recorder:
             #   good tick, and an async single-tick miss on short recordings needing their first fresh sample), while
             #   aborting on any sustained outage (`bus_err >= MAX_CONSECUTIVE_STALE`) or stalled controller.
             q_tail = self.glove.query()
-            if q_tail.get("en") != "0":
-                self._abort_enabled()
+            self._validate_worn_query(q_tail)
             if was_homed and q_tail.get("homed") != "1":
                 raise GloveError("controller reset during recording (home lost)")
             if q_tail["bus"] != "ok" and int(q_tail["bus_err"]) >= MAX_CONSECUTIVE_STALE:
@@ -445,8 +453,7 @@ class Recorder:
                     if s.fresh:
                         if was_homed:
                             q_fresh = self.glove.query()
-                            if q_fresh.get("en") != "0":
-                                self._abort_enabled()
+                            self._validate_worn_query(q_fresh)
                             if q_fresh.get("homed") != "1":
                                 raise GloveError("controller reset during recording (home lost)")
                         if len(self.joint) == joint_start:
@@ -493,6 +500,7 @@ class Recorder:
                     raise GloveError(msg)
             succeeded = True
         finally:
+            self._in_record = False
             self._record_require_homed = False
             try:
                 if cam_thread is not None:
@@ -514,6 +522,8 @@ class Recorder:
                     del self.joint[joint_start:]
                     del self.frames[frames_start:]
                     del self.poses[poses_start:]
+                    self._saw_homed = saw_homed_before
+                    self._last_glove_ms = last_glove_ms_before
         if err is not None:
             raise err
         if cam_hung:

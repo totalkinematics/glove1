@@ -490,17 +490,13 @@ class GloveClient:
             raise self._protocol_error(f"L: expected {N} joint limits, got {len(out)}")
         return out
 
-    def check(self, allow_execution: bool = False, require_home: bool | None = None) -> None:
-        """Refuse to run against a controller whose joint table or cap differs from this checkout's, and, unless
-        allow_execution, one in execution mode: its cap is for the bench with nothing in the glove (safety S1).
-        When require_home is True (or None on a hardware SerialLink), also refuse a controller that has not
-        received Z since boot (DF-M1, CARBON-R17-4)."""
-        if require_home is None:
-            require_home = isinstance(self.link, SerialLink)
-        want = [(j.name, (j.lo, j.hi)) for j in P.JOINTS]
-        if list(self.limits().items()) != want:
-            raise GloveError("the controller's joint limits or joint order differ from cad/parameters.py: reflash it")
-        status = self.query()
+    def _validate_status(
+        self,
+        status: dict[str, str],
+        *,
+        allow_execution: bool = False,
+        require_home: bool = False,
+    ) -> int:
         mode_name = status.get("mode")
         cap_raw = status.get("cap_ma")
         if mode_name not in ("worn", "execution") or not isinstance(cap_raw, str) or not _ASCII_UINT_RE.fullmatch(cap_raw):
@@ -517,6 +513,19 @@ class GloveClient:
             raise GloveError(f"the controller's cap {cap_raw} mA is not this checkout's {cap} mA")
         if require_home and status.get("homed") != "1":
             raise GloveError("the controller has no home set (rebooted?): pass --home FILE or call set_home() first (docs/calibration.md section 1)")
+        return got_cap
+
+    def check(self, allow_execution: bool = False, require_home: bool | None = None) -> None:
+        """Refuse to run against a controller whose joint table or cap differs from this checkout's, and, unless
+        allow_execution, one in execution mode: its cap is for the bench with nothing in the glove (safety S1).
+        When require_home is True (or None on a hardware SerialLink), also refuse a controller that has not
+        received Z since boot (DF-M1, CARBON-R17-4)."""
+        if require_home is None:
+            require_home = isinstance(self.link, SerialLink)
+        want = [(j.name, (j.lo, j.hi)) for j in P.JOINTS]
+        if list(self.limits().items()) != want:
+            raise GloveError("the controller's joint limits or joint order differ from cad/parameters.py: reflash it")
+        self._validate_status(self.query(), allow_execution=allow_execution, require_home=require_home)
 
     def enable(self) -> State:
         return self._state("E", timeout_s=ENABLE_TIMEOUT_S)

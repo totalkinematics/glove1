@@ -364,23 +364,37 @@ class Bridge:
             except Exception:
                 pass
 
+    def _abort_glove_enabled(self) -> None:
+        try:
+            self.glove.stop()
+        except Exception:
+            pass
+        raise GloveError("the glove's joints are already enabled: release the glove (X) before starting teleop")
+
     def start(self) -> None:
         # Teleop is worn: refuse execution mode, mismatched limits, and unhomed hardware (safety S1, DF-M1).
-        self.glove.check(
-            require_home=isinstance(self.glove.link, SerialLink) if self.require_home is None else self.require_home
-        )
+        req_home = isinstance(self.glove.link, SerialLink) if self.require_home is None else bool(self.require_home)
+        self.glove.check(require_home=req_home)
         self.currents = [0.0] * len(P.JOINTS)  # a reused bridge sends no feedback left over from its last run
         flashed = self.hand1.limits()  # before anything is enabled: a hand1 flashed from another table is refused
         if list(flashed.items()) != list(HAND1.items()):  # in order too: P's angles go in hand1's joint order
             wrong = sorted(n for n in set(flashed) | set(HAND1) if flashed.get(n) != HAND1.get(n)) or ["the joint order"]
             raise RuntimeError(f"hand1's flashed limits differ from app/mapping.py HAND1 on {', '.join(wrong)}: "
                                "reflash hand1 or update the table")  # fmt: skip
+        # Re-verify glove after hand1.limits() in case the controller reset during hand1's serial handshake (CARBON-R24-1).
         status = self.glove.query()
+        if status.get("en") != "0":
+            self._abort_glove_enabled()
+        cap_ma = self.glove._validate_status(status, allow_execution=False, require_home=req_home)
         if status.get("bus") != "ok":
             raise GloveError("the glove's servo bus is down (hub switched off?): cannot read starting pose")
-        self.cap_ma = float(status["cap_ma"])
+        if status.get("homed") == "1" and self.require_home is not False:
+            req_home = True
+        self.cap_ma = float(cap_ma)
         # Read operator pose while both hands are still unpowered (GLOVE1-FWA-7, CROSS-03).
         state = self.glove.heartbeat()
+        if state.enabled:
+            self._abort_glove_enabled()
         if not state.fresh:
             raise GloveError("the glove's servo bus is down (hub switched off?): cannot read starting pose")
         operator = K.hand_angles(self.hand, state.named())
@@ -395,6 +409,13 @@ class Bridge:
         self._glove_enabled = False
         self._hand1_enabled = False
         self.hand1.command(goals)  # verify hand1 link and pose while unpowered (E jumps to this pose)
+        # Re-verify glove after hand1.command() before energizing either device (CARBON-R24-1).
+        pre_en = self.glove.query()
+        if pre_en.get("en") != "0":
+            self._abort_glove_enabled()
+        self.glove._validate_status(pre_en, allow_execution=False, require_home=req_home)
+        if pre_en.get("bus") != "ok":
+            raise GloveError("the glove's servo bus is down (hub switched off?): cannot start teleop")
         try:
             # Enable glove BEFORE hand1: glove.enable() may commit XL330 EEPROM (up to 3.5 s >> hand1's 300 ms
             # timeout) and finishes at 0 mA with a fresh link clock, while hand1.enable() takes ~7 ms (max 50 ms
@@ -403,6 +424,12 @@ class Bridge:
             self._glove_enabled = True
             self._hand1_enabled = True
             self.glove.enable()
+            # Re-verify after glove.enable() (while glove sits at 0 mA and before hand1.enable() snaps hand1)
+            # so a reset onto unhomed/bench state right at E rolls back cleanly before energizing hand1.
+            q_en = self.glove.query()
+            if q_en.get("en") != "1":
+                raise GloveError(f"the glove did not stay enabled ({q_en.get('reason', 'unknown')}): aborting teleop start")
+            self.glove._validate_status(q_en, allow_execution=False, require_home=req_home)
             self.hand1.enable()
         except BaseException:
             self._rollback()

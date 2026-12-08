@@ -4517,9 +4517,10 @@ def test_r15_glove_client_bounds_glove_ms_to_uint32(tmp_path):
     ang_cur = " ".join(["0.00"] * N) + " " + " ".join(["0"] * N)
 
     # Boundary valid uint32 values (0 and 0xFFFFFFFF) succeed and save cleanly without OverflowError.
+    worn_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0 homed=0"
     for valid_ms in (0, 0xFFFFFFFF):
         reply = f"S {valid_ms} 0 1 {ang_cur}"
-        g = GloveClient(_CannedLink({"H": reply}))
+        g = GloveClient(_CannedLink({"H": reply, "Q": worn_q}))
         st = g.heartbeat()
         assert st.glove_ms == valid_ms
         rec = Recorder(g)
@@ -9593,5 +9594,436 @@ def test_r24_recorder_atomic_multistream_rollback_session_home_stale_diag_and_24
             rec6.record(0.02)
         assert len(rec6.joint) == 0, start_ms
 
+
+# --- Round 25 (CARBON-R24-1/2/3, OPUS-R24-1/2, NEON-R24-1/2): Bridge TOCTOU, Recorder state & mutants ---
+def test_r25_carbon1_bridge_start_and_runner_catch_mid_handshake_resets():
+    """CARBON-R24-1: Bridge.start() must re-verify homed, mode=worn, cap_ma, and en==0 after hand1.limits(),
+    after hand1.command(), and after glove.enable() (before hand1.enable()), and Runner.run() must re-verify
+    after glove.enable(), so any mid-handshake controller reset onto unhomed/bench/enabled state fails cleanly
+    without leaving either device energized."""
+    from app.link import HOME_COUNTS, GloveClient, ManualClock, SerialLink
+    from app.policy import Runner
+    from app.sim import SimGlove
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    trimmed = [HOME_COUNTS + 114] + [HOME_COUNTS] * (N - 1)
+
+    def make_serial_rig(homed: bool = True):
+        clock = ManualClock(5_000_000_000)
+        sg = SimGlove(None)
+
+        def _place():
+            for s, c in zip(sg.bus.servo, trimmed):
+                s.position = c
+
+        sg._place = _place
+        sg.begin(clock() // 1_000_000)
+        sent_glove: list[str] = []
+
+        class FakeSer(SerialLink):
+            def __init__(self) -> None:
+                self._before_e_reset = False
+
+            def request(self, line: str, timeout_s=None) -> str:
+                sent_glove.append(line.split()[0])
+                if line == "E" and self._before_e_reset:
+                    self._before_e_reset = False
+                    sg.controller.begin(clock() // 1_000_000)
+                return sg.handle(line, clock() // 1_000_000)
+
+        fser = FakeSer()
+        glove = GloveClient(fser, clock)
+        if homed:
+            glove.set_home(trimmed)
+        return clock, sg, fser, glove, sent_glove
+
+    # 1. Reset during hand1.limits() (Carbon's exact repro with +114-count horn trim): refused before P or E!
+    clock1, sg1, _, glove1, sent1 = make_serial_rig()
+    h1_1 = SimHand1(lambda: clock1() // 1_000_000)
+    h1_1_cmds: list[str] = []
+    orig1 = h1_1.request
+
+    def _req1(line: str) -> str:
+        h1_1_cmds.append(line.split()[0])
+        if line == "L":
+            sg1.controller.begin(clock1() // 1_000_000)
+        return orig1(line)
+
+    h1_1.request = _req1
+    with pytest.raises(GloveError, match="no home set"):
+        Bridge(glove1, Hand1(h1_1)).start()
+    assert not sg1.controller.enabled and sum(s.torque for s in sg1.bus.servo) == 0
+    assert not h1_1.enabled and h1_1_cmds == ["L"] and "E" not in sent1
+
+    # 2. Reset onto execution mode (cap_ma=318) during hand1.limits(): refused before reading pose, P, or E!
+    clock2, sg2, _, glove2, sent2 = make_serial_rig()
+    h1_2 = SimHand1(lambda: clock2() // 1_000_000)
+    h1_2_cmds: list[str] = []
+    orig2 = h1_2.request
+
+    def _flip_exec(line: str) -> str:
+        h1_2_cmds.append(line.split()[0])
+        if line == "L":
+            sg2.controller.execution = True
+            sg2.controller.cap_ma = P.EXEC_CURRENT_CAP_MA
+        return orig2(line)
+
+    h1_2.request = _flip_exec
+    bridge2 = Bridge(glove2, Hand1(h1_2))
+    with pytest.raises(GloveError, match="execution"):
+        bridge2.start()
+    assert not sg2.controller.enabled and sum(s.torque for s in sg2.bus.servo) == 0
+    assert not h1_2.enabled and h1_2_cmds == ["L"] and "E" not in sent2
+    assert bridge2.cap_ma == float(P.WORN_CURRENT_CAP_MA)
+
+    # 3. Glove becomes enabled (en=1) during hand1.limits(): refused and stopped via X before P or E!
+    clock3, sg3, _, glove3, _ = make_serial_rig()
+    h1_3 = SimHand1(lambda: clock3() // 1_000_000)
+    h1_3_cmds: list[str] = []
+    orig3 = h1_3.request
+
+    def _req3(line: str) -> str:
+        h1_3_cmds.append(line.split()[0])
+        if line == "L":
+            sg3.handle("E", clock3() // 1_000_000)
+        return orig3(line)
+
+    h1_3.request = _req3
+    with pytest.raises(GloveError, match="enabled"):
+        Bridge(glove3, Hand1(h1_3)).start()
+    assert not sg3.controller.enabled and sum(s.torque for s in sg3.bus.servo) == 0
+    assert not h1_3.enabled and h1_3_cmds == ["L"]
+
+    # 4. Reset during hand1.command() (P command): caught by pre_en BEFORE glove.enable() or hand1.enable()!
+    clock4, sg4, _, glove4, sent4 = make_serial_rig()
+    h1_4 = SimHand1(lambda: clock4() // 1_000_000)
+    orig4 = h1_4.request
+    h1_4.request = lambda line: (sg4.controller.begin(clock4() // 1_000_000) if line.startswith("P ") else None, orig4(line))[1]
+    with pytest.raises(GloveError, match="no home set"):
+        Bridge(glove4, Hand1(h1_4)).start()
+    assert not sg4.controller.enabled and sum(s.torque for s in sg4.bus.servo) == 0
+    assert not h1_4.enabled and "E" not in sent4
+
+    # 5. Reset immediately before glove.enable() executes (E enables unhomed controller): caught by post-E q_en,
+    #    rolls back glove via X and NEVER enables hand1!
+    clock5, sg5, fser5, glove5, _ = make_serial_rig()
+    fser5._before_e_reset = True
+    h1_5 = SimHand1(lambda: clock5() // 1_000_000)
+    h1_5_cmds: list[str] = []
+    orig5 = h1_5.request
+
+    def _spy5(line: str) -> str:
+        h1_5_cmds.append(line.split()[0])
+        return orig5(line)
+
+    h1_5.request = _spy5
+    with pytest.raises(GloveError, match="no home set"):
+        Bridge(glove5, Hand1(h1_5)).start()
+    assert not sg5.controller.enabled and sum(s.torque for s in sg5.bus.servo) == 0
+    assert not h1_5.enabled and "E" not in h1_5_cmds
+
+    # 6. Runner.run() also catches a reset right before glove.enable(), releases via X, and runs 0 policy steps!
+    clock6, sg6, fser6, glove6, _ = make_serial_rig()
+    fser6._before_e_reset = True
+    policy_calls = [0]
+    pol = type("Pol", (), {"act": lambda _s, _o: (policy_calls.__setitem__(0, policy_calls[0] + 1), [0.0] * N)[1]})()
+    runner = Runner(glove6, pol, clock=clock6, sleep=lambda s: clock6.advance_ms(max(s, 0.001) * 1000))
+    with pytest.raises(GloveError, match="no home set"):
+        runner.run(0.05)
+    assert not sg6.controller.enabled and sum(s.torque for s in sg6.bus.servo) == 0
+    assert policy_calls[0] == 0
+
+
+def test_r25_carbon2_and_opus_r24_recorder_state_mutants_and_guards(monkeypatch):
+    """CARBON-R24-2 + OPUS-R24-1(g,h) + OPUS-R24-2 (recorder.py:472, :478, :481, :496, :509):
+    1. Direct sample_joints() on default require_home=None latches _saw_homed after set_home().
+    2. Direct sample_joints() refuses execution-mode controllers on both SerialLink and SimLink (fresh & stale).
+    3. Failed record() rolls back _saw_homed atomically alongside joint/frames/poses (and preserves prior True).
+    4. Post-loop async camera fault during cam_thread.join() rolls back all 3 streams and _saw_homed (kills rec_extend_noerr).
+    5. >=24.85 d uptime reboot during tail settle with 45 ms (>= recovery_span_ms) host poll delay raises GloveError
+       (kills rec_skew_off & rec_hostns_off at recorder.py:471-472).
+    6. Tail settle requires controller elapsed_ms >= recovery_span_ms (kills rec_glovespan_off at :481) and
+       len(self.joint) > joint_start (kills rec_len_joint_gt at :478).
+    7. record() finally resets _record_require_homed and _in_record (kills rec_rrh_finally_keep at :496)."""
+    import threading
+    import time
+
+    import numpy as np
+
+    import app.recorder as rec_mod
+    from app.link import HOME_COUNTS, GloveClient, ManualClock, SerialLink, SimLink
+    from app.recorder import Recorder, SimTracker
+    from app.sim import SimGlove
+
+    trimmed = [HOME_COUNTS + 100] + [HOME_COUNTS] * (N - 1)
+
+    def make_rig(start_ns: int = 1_000_000_000, real_clock: bool = False, homed: bool = True, execution_mode: bool = False):
+        h_clk = time.monotonic_ns if real_clock else ManualClock(start_ns)
+        c_clk = ManualClock(start_ns)
+        sim = SimGlove(None, execution_mode=execution_mode)
+        link = SimLink(sim, c_clk)
+
+        def _place():
+            for s, j, d, c in zip(sim.bus.servo, P.JOINTS, sim.deg, trimmed):
+                s.position = c + round(j.sign * d / (360.0 / 4096))
+
+        sim._place = _place
+        sim._place()
+        sim.controller.tick(c_clk() // 1_000_000)
+        glove = GloveClient(link, h_clk)
+        if homed:
+            glove.set_home(trimmed)
+        return h_clk, c_clk, sim, link, glove
+
+    # 1. CARBON-R24-2 probe #1: Direct sample_joints() on default require_home=None latches _saw_homed.
+    h1, c1, s1, l1, g1 = make_rig()
+    rec1 = Recorder(g1, clock=h1, sleep=lambda _s: (h1.advance_ms(10), c1.advance_ms(10), l1.poll()))
+    rec1.sample_joints()
+    assert len(rec1.joint) == 1 and abs(rec1.joint[0][2][0]) < 1e-6
+    h1.advance_ms(10)
+    c1.now_ns = 50_000_000
+    l1._last_ms = 50
+    s1.controller.begin(50)  # reset drops home
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec1.sample_joints()
+    assert len(rec1.joint) == 1
+    with pytest.raises(GloveError, match="no home set"):
+        rec1.record(0.02)
+    assert len(rec1.joint) == 1
+
+    # 2. CARBON-R24-2 probe #2: Direct sample_joints() refuses execution mode (cap_ma=318) on SerialLink & SimLink (fresh & stale).
+    for use_serial in (False, True):
+        for stale in (False, True):
+            h2, c2, s2, l2, g2 = make_rig(homed=True, execution_mode=True)
+            if use_serial:
+                class _FakeExecSer(SerialLink):
+                    def __init__(self, inner) -> None:
+                        self._inner = inner
+
+                    def request(self, line: str, timeout_s=None) -> str:
+                        return self._inner.request(line)
+
+                g2 = GloveClient(_FakeExecSer(l2), h2)
+            if stale:
+                s2.bus.fail_reads = 1
+                h2.advance_ms(10)
+                c2.advance_ms(10)
+                l2.poll()
+            rec2 = Recorder(g2, clock=h2)
+            with pytest.raises(GloveError, match="execution"):
+                rec2.sample_joints()
+            assert len(rec2.joint) == 0, (use_serial, stale)
+
+    # 3. CARBON-R24-2 probe #3: Failed record() restores _saw_homed to pre-call value (both False -> False and True -> True).
+    h3, c3, s3, l3, g3 = make_rig(homed=True)
+    BadCam = type("BadCam", (), {"blocking": False, "read": lambda _self: (_ for _ in ()).throw(RuntimeError("cam"))})
+    rec3 = Recorder(g3, camera=BadCam(), clock=h3, sleep=lambda _s: (h3.advance_ms(10), c3.advance_ms(10), l3.poll()), require_home=False)
+    with pytest.raises(RuntimeError, match="cam"):
+        rec3.record(0.02)
+    assert len(rec3.joint) == 0 and rec3._saw_homed is False
+    # After reset, retry with camera=None succeeds cleanly because _saw_homed was rolled back!
+    c3.now_ns = 50_000_000
+    l3._last_ms = 50
+    s3.controller.begin(50)
+    rec3.camera = None
+    rec3.record(0.02)
+    assert len(rec3.joint) >= 2
+
+    # Contrast: when _saw_homed was ALREADY True from a succeeded call, a subsequent failed record() preserves _saw_homed=True.
+    rec3.reset()
+    g3.set_home(trimmed)
+    rec3.record(0.02)
+    n_ok = len(rec3.joint)
+    assert n_ok >= 2 and rec3._saw_homed is True
+    rec3.camera = BadCam()
+    with pytest.raises(RuntimeError, match="cam"):
+        rec3.record(0.02)
+    assert len(rec3.joint) == n_ok and rec3._saw_homed is True
+
+    # 4. OPUS-R24-1(g) (recorder.py:509, kills rec_extend_noerr):
+    #    Post-loop async camera fault raised during cam_thread.join() (AFTER loop & q_tail succeeded!)
+    #    must roll back joint, frames, poses, and _saw_homed atomically with 0 leaked items.
+    monkeypatch.setattr(rec_mod, "CAMERA_HZ", 200)
+    in_second_read = threading.Event()
+    release_second_read = threading.Event()
+
+    class LateFailAsyncCam:
+        blocking = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def read(self):
+            self.calls += 1
+            if self.calls == 1:
+                return np.zeros((4, 4, 3), np.uint8)
+            in_second_read.set()
+            release_second_read.wait(timeout=2.0)
+            raise RuntimeError("late async camera fault")
+
+    h4, c4, s4, l4, g4 = make_rig(real_clock=True, homed=True)
+    orig_query4 = g4.query
+    q_count4 = [0]
+
+    def _query4():
+        q_count4[0] += 1
+        res = orig_query4()
+        # 1st Q = q_init, 2nd Q = glove.check(), 3rd Q = post-loop q_tail (while loop has exited!)
+        if q_count4[0] == 3:
+            release_second_read.set()
+        return res
+
+    g4.query = _query4
+    rec4 = Recorder(g4, camera=LateFailAsyncCam(), tracker=SimTracker(h4), require_home=False)
+    slept4 = [0]
+
+    def _sleep4(sec: float) -> None:
+        slept4[0] += 1
+        if slept4[0] == 1:
+            assert in_second_read.wait(timeout=2.0), "async camera never entered 2nd read"
+        time.sleep(min(sec, 0.01))
+        c4.advance_ms(10)
+        l4.poll()
+
+    rec4.sleep = _sleep4
+    with pytest.raises(RuntimeError, match="late async camera fault"):
+        rec4.record(0.04)
+    assert (len(rec4.joint), len(rec4.frames), len(rec4.poses)) == (0, 0, 0)
+    assert rec4._saw_homed is False
+    monkeypatch.undo()
+
+    # 5. OPUS-R24-1(h) (recorder.py:472, kills rec_skew_off & rec_hostns_off):
+    #    >=24.85 d uptime reboot during tail settle with 45 ms (>= recovery_span_ms = 40 ms) late host poll!
+    for start_ms in (0x80000050, 0x90000000):
+        h5 = ManualClock(start_ms * 1_000_000)
+        c5 = ManualClock(start_ms * 1_000_000)
+        s5 = SimGlove(None)
+        l5 = SimLink(s5, c5)
+        g5 = GloveClient(l5, h5)
+        st5 = [0]
+
+        def _sleep5(sec: float, _st=st5, _h=h5, _c=c5, _l=l5, _s=s5) -> None:
+            _st[0] += 1
+            if _st[0] == 2:
+                _h.advance_ms(10)
+                _s.bus.fail_reads = 1
+                _c.advance_ms(10)
+                _l.poll()
+            elif _st[0] == 3:
+                # Host poll arrives 45 ms late (>= recovery_span_ms = 40 ms!) across >=24.85 d reboot!
+                _h.advance_ms(45)
+                _c.now_ns = 50_000_000
+                _l._last_ms = 50
+                _s.controller.begin(50)
+                _s.bus.power = False
+                _c.advance_ms(10)
+                _l.poll()
+            else:
+                dt = max(sec * 1000.0, 10.0)
+                _h.advance_ms(dt)
+                _c.advance_ms(dt)
+                _l.poll()
+
+        rec5 = Recorder(g5, clock=h5, sleep=_sleep5, require_home=False)
+        with pytest.raises(GloveError, match="servo bus went down"):
+            rec5.record(0.02)
+        assert len(rec5.joint) == 0, start_ms
+
+    # 6A. OPUS-R24-2 RP3-A (recorder.py:481, kills rec_glovespan_off):
+    #     Host poll 45 ms late (>= 40 ms) while controller only ticked 10 ms (bus_err=2, elapsed_ms=10 < 40),
+    #     followed by bus_err=3 -> MUST abort (never treat host delay alone as recovery_span_ms).
+    h6 = ManualClock(1_000_000_000)
+    c6 = ManualClock(1_000_000_000)
+    s6 = SimGlove(None)
+    l6 = SimLink(s6, c6)
+    g6 = GloveClient(l6, h6)
+    st6 = [0]
+
+    def _sleep6(sec: float) -> None:
+        st6[0] += 1
+        if st6[0] == 2:
+            h6.advance_ms(10)
+            s6.bus.power = False
+            c6.advance_ms(10)
+            l6.poll()  # bus_err=1 -> enters tail settle
+        elif st6[0] == 3:
+            h6.advance_ms(45)  # host_elapsed_ms = 45 >= 40, while controller only ticks 10 ms (bus_err=2)
+            c6.advance_ms(10)
+            l6.poll()
+        else:
+            dt = max(sec * 1000.0, 10.0)
+            h6.advance_ms(dt)
+            c6.advance_ms(dt)
+            l6.poll()
+
+    rec6 = Recorder(g6, clock=h6, sleep=_sleep6, require_home=False)
+    with pytest.raises(GloveError, match="servo bus went down"):
+        rec6.record(0.02)
+    assert len(rec6.joint) == 0
+
+    # 6B. OPUS-R24-2 (recorder.py:478, kills rec_len_joint_gt):
+    #     Short recording where EVERY sample is stale (len(self.joint) == joint_start == 0) with separated
+    #     single-tick misses keeping bus_err=1 across elapsed_ms >= 40 and host_elapsed_ms >= 40 -> MUST refuse empty!
+    h7 = ManualClock(1_000_000_000)
+    c7 = ManualClock(1_000_000_000)
+    s7 = SimGlove(None)
+    l7 = SimLink(s7, c7)
+    g7 = GloveClient(l7, h7)
+    orig_req7 = l7.request
+    saw_loop_h7 = [False]
+
+    def _req7(line: str, timeout_s=None) -> str:
+        if line == "H" and not saw_loop_h7[0]:
+            # Inject 1 missed tick right before the very first H inside the loop so 0 loop rows are captured.
+            saw_loop_h7[0] = True
+            s7.bus.fail_reads = 1
+            c7.advance_ms(10)
+            l7.poll()
+        return orig_req7(line, timeout_s=timeout_s)
+
+    l7.request = _req7  # type: ignore[method-assign]
+
+    def _sleep7(sec: float) -> None:
+        # Advance 20 ms per poll: 1 good tick (resets bus_err -> 0) + 1 missed tick (bus_err -> 1, fresh=False)
+        # so elapsed_ms & host_elapsed_ms both exceed 40 ms while bus_err stays 1 and 0 fresh rows ever arrive.
+        h7.advance_ms(20)
+        c7.advance_ms(10)
+        l7.poll()
+        s7.bus.fail_reads = 1
+        c7.advance_ms(10)
+        l7.poll()
+
+    rec7 = Recorder(g7, clock=h7, sleep=_sleep7, require_home=False)
+    with pytest.raises(GloveError, match="no fresh joint samples"):
+        rec7.record(0.015)
+    assert len(rec7.joint) == 0
+
+    # 7. OPUS-R24-2 RP3-B (recorder.py:496, kills rec_rrh_finally_keep & leaked _in_record):
+    #    Homed record() -> controller reboot -> reset() -> direct sample_joints() with require_home=True must
+    #    report 'no home set' (NOT 'home lost' and NOT appending a row), and with require_home=None on SimLink
+    #    must accept a fresh unhomed session cleanly.
+    h8, c8, s8, l8, g8 = make_rig(homed=True)
+    rec8 = Recorder(g8, clock=h8, sleep=lambda _s: (h8.advance_ms(10), c8.advance_ms(10), l8.poll()), require_home=True)
+    rec8.record(0.02)
+    assert len(rec8.joint) >= 2
+    c8.now_ns = 50_000_000
+    l8._last_ms = 50
+    s8.controller.begin(50)  # homed -> 0
+    rec8.reset()
+    with pytest.raises(GloveError) as exc8:
+        rec8.sample_joints()
+    assert "no home set" in str(exc8.value) and "home lost" not in str(exc8.value)
+    assert len(rec8.joint) == 0
+
+    h9, c9, s9, l9, g9 = make_rig(homed=True)
+    rec9 = Recorder(g9, clock=h9, sleep=lambda _s: (h9.advance_ms(10), c9.advance_ms(10), l9.poll()), require_home=None)
+    rec9.record(0.02)
+    assert len(rec9.joint) >= 2
+    c9.now_ns = 50_000_000
+    l9._last_ms = 50
+    s9.controller.begin(50)
+    rec9.reset()
+    rec9.sample_joints()
+    assert len(rec9.joint) == 1
 
 
