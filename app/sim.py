@@ -76,6 +76,42 @@ def numbers(args: str) -> list[float] | None:
     return values if i == n else None
 
 
+def _integer(s: str, i: int) -> tuple[int, int] | None:
+    """Mirror firmware/src/controller.cpp integer(): plain ASCII integer without decimal point, |v| < 1e6."""
+    n = len(s)
+    while i < n and s[i] in BLANK:
+        i += 1
+    sign = 1
+    if i < n and s[i] in "+-":
+        sign = -1 if s[i] == "-" else 1
+        i += 1
+    digits = 0
+    v = 0
+    while i < n and "0" <= s[i] <= "9":
+        if v < 1_000_000:
+            v = v * 10 + (ord(s[i]) - 48)
+        i += 1
+        digits += 1
+    if not digits or (i < n and s[i] not in BLANK) or v >= 1_000_000:
+        return None
+    return sign * v, i
+
+
+def integers(args: str) -> list[int] | None:
+    values: list[int] = []
+    i = 0
+    for _ in range(N):
+        parsed = _integer(args, i)
+        if parsed is None:
+            return None
+        v, i = parsed
+        values.append(v)
+    n = len(args)
+    while i < n and args[i] in BLANK:
+        i += 1
+    return values if i == n else None
+
+
 def clamp(v: float, lo: float, hi: float) -> float:
     return lo if v < lo else (hi if v > hi else v)
 
@@ -216,7 +252,7 @@ class SimController:
     def __init__(self, bus: SimBus, execution_mode: bool = False) -> None:
         self.bus, self.execution = bus, execution_mode
         self.cap_ma = P.EXEC_CURRENT_CAP_MA if execution_mode else P.WORN_CURRENT_CAP_MA
-        self.enabled = self.fault = self.position_mode = self.fresh = False
+        self.enabled = self.fault = self.position_mode = self.fresh = self.homed = False
         self.off = [False] * N  # released, but its torque-off not yet confirmed
         self.reason = "boot"
         self.last_cmd_ms = self.last_tick_ms = self.last_read_ms = self.bus_errors = 0
@@ -261,7 +297,7 @@ class SimController:
     def begin(self, now_ms: int) -> bool:
         now_ms &= 0xFFFFFFFF
         self.last_cmd_ms = self.last_tick_ms = self.last_read_ms = now_ms
-        self.enabled, self.fault = False, False
+        self.enabled, self.fault, self.homed = False, False, False
         self.bus.write_currents([0] * N)  # a reset under a live hub: every goal to zero first
         for j, joint in enumerate(P.JOINTS):
             self.off[j] = not self.configure(joint.dxl_id)  # retried by tick(), which polls nobody meanwhile
@@ -448,7 +484,8 @@ class SimController:
                 state = True
         elif cmd == "Q" and bare:
             reply = (f"OK en={1 if self.enabled else 0} reason={self.reason} mode={mode} cap_ma={self.cap_ma}"
-                     f" age_ms={(now_ms - self.last_cmd_ms) & 0xFFFFFFFF} bus={'ok' if self.fresh else 'down'} read_us={self.bus.read_us()} bus_err={self.bus_errors}")  # fmt: skip
+                     f" age_ms={(now_ms - self.last_cmd_ms) & 0xFFFFFFFF} bus={'ok' if self.fresh else 'down'}"
+                     f" read_us={self.bus.read_us()} bus_err={self.bus_errors} homed={1 if self.homed else 0}")  # fmt: skip
         elif cmd == "L" and bare:
             reply = "OK " + " ".join(f"{j.name}={fixed2(j.lo)}:{fixed2(j.hi)}" for j in P.JOINTS)
         elif cmd == "Z":
@@ -456,7 +493,7 @@ class SimController:
             if not listing and self.enabled:
                 ok, reply = False, "ERR release the joints first (X)"
             elif not listing:
-                v = None if bare else numbers(args)
+                v = None if bare else integers(args)
                 ok = bare or v is not None
                 bus_down = False
                 if bare and any(self.off):
@@ -466,7 +503,7 @@ class SimController:
                     if not ok:
                         break
                     if v is not None:
-                        raw = int(v[j])
+                        raw = v[j]
                     else:
                         raw = self.bus.read(joint.dxl_id, ADDR["position"])
                         if raw is None:
@@ -475,6 +512,7 @@ class SimController:
                     ok = HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS <= raw <= HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
                     zero.append(raw)
                 if ok:
+                    self.homed = True
                     self.zero = zero
                     for j, joint in enumerate(P.JOINTS):
                         if v is not None:

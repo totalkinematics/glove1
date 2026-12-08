@@ -155,6 +155,7 @@ def test_serial_link_turns_port_faults_and_cut_lines_into_link_errors(monkeypatc
             if port == "/dev/gone":
                 raise OSError(2, "No such file or directory")
             self.replies, self.fail_write, self.fail_read, self.fail_reset = [], False, False, False
+            self._poison = False
 
         def reset_input_buffer(self):
             if self.fail_reset:  # pyserial's POSIX tcflush on an unplugged port (Neon re-check, glove1-code-6 F2)
@@ -165,11 +166,16 @@ def test_serial_link_turns_port_faults_and_cut_lines_into_link_errors(monkeypatc
         def write(self, data):
             if self.fail_write:
                 raise serial.SerialTimeoutException("Write timeout")
+            if data == b"\x00\n":
+                self._poison = True
             return len(data)
 
         def readline(self):
             if self.fail_read:
                 raise serial.SerialException("device reports readiness to read but returned no data")
+            if self._poison:
+                self._poison = False
+                return b"ERR bad byte in line\r\n"
             return self.replies.pop(0) if self.replies else b""
 
         def close(self):
@@ -431,7 +437,7 @@ def test_bridge_checks_hand1s_flashed_limits_before_it_enables_anything():  # Ne
     assert rig.torque_on() == 0 and not hand1.enabled
 
 
-def test_teleop_closes_both_serial_links(monkeypatch):  # Neon review 2026-12-02, cross-repo
+def test_teleop_closes_both_serial_links(monkeypatch, tmp_path):  # Neon review 2026-12-02, cross-repo
     import time
 
     closed = []
@@ -449,8 +455,10 @@ def test_teleop_closes_both_serial_links(monkeypatch):  # Neon review 2026-12-02
         def close(self):
             closed.append(self.port)
 
+    home = tmp_path / "home.json"
+    home.write_text(json.dumps([2048] * N))
     monkeypatch.setattr(cli, "SerialLink", FakeSerial)
-    assert cli.main(["teleop", "--port", "glove", "--hand1-port", "hand1", "--seconds", "0.1"]) == 0
+    assert cli.main(["teleop", "--port", "glove", "--hand1-port", "hand1", "--home", str(home), "--seconds", "0.1"]) == 0
     assert sorted(closed) == ["glove", "hand1"]
 
 

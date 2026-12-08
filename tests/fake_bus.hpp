@@ -37,9 +37,19 @@ struct FakeBus : glove1::Bus {
   bool hw_alert_ = false;
   uint32_t *live_clock_ms = nullptr;  // optional simulated live clock advanced during bus ops
   uint32_t write_delay_ms = 0;
+  uint32_t now_ms_step = 0;           // optional per-call clock tick to test mid-handle() millis() ticks (DEEP-G1-M02)
+  mutable int now_ms_calls = 0;
   int watchdog_pets = 0;
 
-  uint32_t now_ms(uint32_t fallback_ms) const override { return live_clock_ms ? *live_clock_ms : fallback_ms; }
+  uint32_t now_ms(uint32_t fallback_ms) const override {
+    now_ms_calls++;
+    if (live_clock_ms) {
+      const uint32_t t = *live_clock_ms;
+      *live_clock_ms += now_ms_step;
+      return t;
+    }
+    return fallback_ms;
+  }
   void pet_watchdog() override { watchdog_pets++; }
 
   int find(uint8_t id) const {

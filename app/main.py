@@ -1,23 +1,25 @@
 """glove1 command line.
 
-  uv run python -m app.main info     [--sim | --port PORT]
+  uv run python -m app.main info     [--sim | --port PORT] [--home FILE]
   uv run python -m app.main home     --home FILE [--arm ARM] [--sim | --port PORT]     (docs/calibration.md)
-  uv run python -m app.main record   OUT.npz --seconds 10 [--sim | --port PORT] [--camera] [--tracker]
-  uv run python -m app.main teleop   --hand1-port PORT [--sim | --port PORT] [--gain 1.0] [--allow-curled] [--seconds 60]
-  uv run python -m app.main run      POLICY --seconds 10 [--execution] [--sim | --port PORT] [--camera] [--tracker]
-  uv run python -m app.main hold     JOINT=mA --seconds 10 [--execution] [--sim | --port PORT]   (docs/calibration.md section 4)
+  uv run python -m app.main record   OUT.npz --seconds 10 [--sim | --port PORT --home FILE] [--camera] [--tracker]
+  uv run python -m app.main teleop   --hand1-port PORT [--sim | --port PORT --home FILE] [--gain 1.0] [--allow-curled] [--seconds 60]
+  uv run python -m app.main run      POLICY --seconds 10 [--execution] [--sim | --port PORT --home FILE] [--camera] [--tracker]
+  uv run python -m app.main hold     JOINT=mA --seconds 10 [--execution] [--sim | --port PORT --home FILE]   (docs/calibration.md section 4)
 
 --execution lets run and hold use a controller with the D2 jumper fitted (318 mA cap), on the bench with nothing in
 the glove. Without it they refuse one, and record and teleop always do: the glove is never worn in execution mode.
 
 --sim runs everything against the simulated glove (and, for teleop, a simulated hand1), with no hardware.
 --size picks the hand model (M or L) used to turn servo angles into the operator's joint angles.
---home FILE restores the home counts that the home command saved; the controller keeps none itself.
+--home FILE restores the home counts that the home command saved; the controller keeps none itself, so --home FILE
+is required for record, teleop, run, and hold on hardware (--port).
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -155,6 +157,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("teleop needs --hand1-port, or --sim")
     if args.command == "run" and not args.target:
         ap.error("run needs a policy")
+    if args.command in ("record", "teleop", "run", "hold") and not args.sim and args.home is None:
+        ap.error(f"{args.command} needs --home FILE on hardware: the controller forgets home at every reset (docs/calibration.md section 1)")
     saved_home: list[int] | None = None
     home_path: Path | None = None
     record_out: Path | None = None
@@ -325,18 +329,23 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "hold":  # one joint's current for the bench checks; the others at zero
             assert hold_joint is not None
             currents = [hold_ma if n == hold_joint else 0.0 for n in P.JOINT_NAMES]
-            glove.enable()
             state = None
-            period = P.CONTROL_PERIOD_MS / 1000.0
-            next_t = time.monotonic()
-            end = next_t + seconds
-            while time.monotonic() < end:  # Ctrl-C leaves without X, so the controller's link timer lets go
-                state = glove.torque(currents)
-                next_t += period
-                now = time.monotonic()
-                if next_t < now:
-                    next_t = now
-                time.sleep(max(0.0, next_t - now))
+            try:
+                glove.enable()
+                period = P.CONTROL_PERIOD_MS / 1000.0
+                next_t = time.monotonic()
+                end = next_t + seconds
+                while time.monotonic() < end:  # Ctrl-C leaves without X, so the controller's link timer lets go
+                    state = glove.torque(currents)
+                    next_t += period
+                    now = time.monotonic()
+                    if next_t < now:
+                        next_t = now
+                    time.sleep(max(0.0, next_t - now))
+            except Exception:  # not KeyboardInterrupt: Ctrl-C must leave without X ("Host silent" bench gate; DF-5)
+                with contextlib.suppress(Exception):
+                    glove.stop()
+                raise
             glove.stop()
             if state is not None:
                 print(f"{hold_joint}: {state.currents[P.JOINT_NAMES.index(hold_joint)]:.0f} mA measured at the end")

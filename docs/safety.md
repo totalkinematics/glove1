@@ -64,11 +64,11 @@ A host that stops talking (an app that crashed or hung, or Ctrl-C) is this case.
 
 ## S5. Before wearing: every time
 
-1. No jumper on D2. `uv run python -m app.main info --port PORT` prints `worn cap_ma=155` and `'bus': 'ok'`.
+1. No jumper on D2. `uv run python -m app.main info --home home.json --port PORT` prints `worn cap_ma=155`, `'bus': 'ok'`, and `'homed': '1'`.
 2. The 3 A fuse is fitted.
-3. On the bench with nothing in the glove, run `uv run python -m app.main hold index_pip=5000 --seconds 30 --port PORT` and press Ctrl-C: the arm goes limp at once. Run it again and pull the USB cable instead: the arm goes limp at once.
+3. On the bench with nothing in the glove, run `uv run python -m app.main hold index_pip=5000 --seconds 30 --home home.json --port PORT` and press Ctrl-C: the arm goes limp within 120 ms (link timeout, decisions F3). Run it again (still passing `--home home.json`, since every reset drops RAM home) and pull the USB cable instead: the arm goes limp within about 100 ms (servo bus watchdog).
 4. Hub on, joints released: `info` and recording never enable torque. Put the glove on. No step with torque on is done on a hand until C24 and link 2's bending are settled (README, What is left). Open and close the hand fully. Nothing touches a finger except the caps.
-5. **Before running `teleop`:** hold your hand open and flat/neutral (`K.HAND_HOME` ± 15 deg) matching `hand1`'s resting open pose. `Bridge.start()` enforces this open-hand guard by default and refuses a curled hand because `hand1` jumps unslewed at full servo speed (458–1285 deg/s) to the first commanded pose on `E`; pass `--allow-curled` only for an intentional curled start.
+5. **Before running `teleop`:** hold your hand open and neutral (`K.HAND_HOME` ± 15 deg: straight fingers at 0 deg, thumb at opposition 30, splay 20, MCP 10, IP 10 deg). `Bridge.start()` enforces this open-hand guard by default and refuses a curled hand because `hand1` jumps unslewed at full servo speed (458–1285 deg/s) to the first commanded pose on `E`; pass `--allow-curled` only for an intentional curled start. Because `hand1` boots at 0 deg on all 18 joints, `K.HAND_HOME` matches `hand1`'s finger flexion (0 deg) and bounds finger snaps to ≤ 15 deg, whereas `hand1`'s thumb still jumps unslewed from 0 deg to its mapped `K.HAND_HOME` pose (~30 deg CMC rotation, ~20 deg CMC abduction, ~10.7 deg MCP flexion, plus up to 15 deg tolerance) on `E` — keep fingers and objects clear of `hand1`'s thumb at startup.
 6. Keep the other hand near the hub's switch from here on.
 
 ## Not yet proven on hardware

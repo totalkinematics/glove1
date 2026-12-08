@@ -2192,7 +2192,124 @@ static void test_r17_deep_audit_drain_budget_pump_negative_read_and_limit_guards
   }
 }
 
+static void test_r17_deep_fold_single_clock_z_integers_bounds_fresh_and_homed() {
+  // 1. DEEP-G1-M02: Controller::handle() samples bus_.now_ms() ONCE at entry for Q/H/T/P so a 1 ms millis()
+  //    tick mid-handle() cannot emit inconsistent `en=1 age_ms=101` or stamp last_cmd_ms_ = t0 + 101.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+    const uint32_t t0 = r.now;
+    r.bus.live_clock_ms = &r.now;
+    r.bus.now_ms_step = 1;
+
+    // Q at exact t0 + LINK_TIMEOUT_MS (100): must call now_ms() once and emit en=1 with age_ms=100, never 101.
+    r.now = t0 + LINK_TIMEOUT_MS;
+    r.bus.now_ms_calls = 0;
+    CHECK(r.c.handle("Q", r.now, reply, sizeof reply));
+    CHECK(r.bus.now_ms_calls == 1);
+    CHECK(r.c.enabled() && strstr(reply, "en=1") && strstr(reply, "age_ms=100") && !strstr(reply, "age_ms=101"));
+
+    // H at t1 + LINK_TIMEOUT_MS: single clock sample -> S timestamp is t1+100 (not +101), and last_cmd_ms_ = t1+100.
+    const uint32_t t1 = t0 + LINK_TIMEOUT_MS;
+    r.now = t1 + LINK_TIMEOUT_MS;
+    r.bus.now_ms_calls = 0;
+    CHECK(r.c.handle("H", r.now, reply, sizeof reply));
+    CHECK(r.bus.now_ms_calls == 1);
+    char want_s[32];
+    snprintf(want_s, sizeof want_s, "S %lu 1 1 ", (unsigned long)(t1 + LINK_TIMEOUT_MS));
+    CHECK(!strncmp(reply, want_s, strlen(want_s)));
+    // 101 ms past t1+100 (which is only 100 ms past t1+101!): must release because last_cmd_ms_ was t1+100!
+    r.bus.now_ms_step = 0;
+    r.now = t1 + 2 * LINK_TIMEOUT_MS + 1;
+    CHECK(r.c.handle("Q", r.now, reply, sizeof reply));
+    CHECK(!r.c.enabled() && !strcmp(r.c.reason(), "link") && strstr(reply, "en=0 reason=link"));
+
+    // Repeat for T and P at exact t_prev + LINK_TIMEOUT_MS with live 1 ms tick mid-handle().
+    const char *const tp_cmds[] = {"T", "P"};
+    for (const char *prefix : tp_cmds) {
+      CHECK(r.c.handle("E", r.now, reply, sizeof reply) && r.c.enabled());
+      const uint32_t base = r.now;
+      char cmd_line[256];
+      r.all(prefix, 0.0, cmd_line);
+      r.now = base + LINK_TIMEOUT_MS;
+      r.bus.now_ms_step = 1;
+      r.bus.now_ms_calls = 0;
+      CHECK(r.c.handle(cmd_line, r.now, reply, sizeof reply));
+      CHECK(r.bus.now_ms_calls == 1);
+      snprintf(want_s, sizeof want_s, "S %lu 1 1 ", (unsigned long)(base + LINK_TIMEOUT_MS));
+      CHECK(!strncmp(reply, want_s, strlen(want_s)));
+      r.bus.now_ms_step = 0;
+      r.now = base + 2 * LINK_TIMEOUT_MS + 1;
+      CHECK(r.c.handle("Q", r.now, reply, sizeof reply));
+      CHECK(!r.c.enabled() && !strcmp(r.c.reason(), "link"));
+    }
+    r.bus.live_clock_ms = nullptr;
+  }
+
+  // 2. DEEP-G1-M05 & DF-M1: Z <13 counts> rejects non-integer floats, enforces exact lower & upper trim
+  //    bounds (1478 vs 1479, 2617 vs 2618), preserves angle_ when fresh_ == false, and tracks homed=0/1 in Q.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    CHECK(r.cmd("Q") && strstr(reply, "homed=0"));
+    CHECK(r.cmd("Z ?") && strstr(reply, "OK 2048 2048 2048"));
+    CHECK(r.cmd("Q") && strstr(reply, "homed=0"));  // Z ? must NOT set homed=1
+
+    const int lo = glove1::HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS;  // 1479
+    const int hi = glove1::HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS;  // 2617
+    CHECK(lo == 1479 && hi == 2617);
+
+    auto make_z = [](const char *first, char *buf, size_t cap) {
+      size_t n = (size_t)snprintf(buf, cap, "Z %s", first);
+      for (int j = 1; j < NUM_JOINTS && n < cap; j++) n += (size_t)snprintf(buf + n, cap - n, " 2048");
+    };
+    char zbuf[256];
+    // Non-integer float tokens and out-of-range lower/upper bounds must all fail and leave homed=0.
+    const char *const bad_z[] = {"2617.99", "2048.5", "2048.0", "1478.99", "2048.", ".5", "1478", "2618", "-1479", "99999999999999999999"};
+    for (const char *bad : bad_z) {
+      make_z(bad, zbuf, sizeof zbuf);
+      CHECK(!r.cmd(zbuf) && strstr(reply, "ERR home"));
+      CHECK(r.cmd("Q") && strstr(reply, "homed=0"));
+    }
+    // Lower trim boundary on bare Z capture: 1478 fails, 1479 succeeds and sets homed=1.
+    r.bus.servo[0].position = lo - 1;
+    CHECK(!r.cmd("Z") && strstr(reply, "ERR home"));
+    CHECK(r.cmd("Q") && strstr(reply, "homed=0"));
+    r.bus.servo[0].position = lo;
+    CHECK(r.cmd("Z") && strstr(reply, "OK 1479 2048 "));
+    CHECK(r.cmd("Q") && strstr(reply, "homed=1"));
+
+    // Exact wire lower (1479) and upper (2617) bounds accepted.
+    make_z("1479", zbuf, sizeof zbuf);
+    CHECK(r.cmd(zbuf) && !strcmp(reply, "OK 1479 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
+    make_z("2617", zbuf, sizeof zbuf);
+    CHECK(r.cmd(zbuf) && !strcmp(reply, "OK 2617 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
+
+    // Re-begin simulates reboot: homed resets to 0.
+    r.bus.servo[0].position = glove1::HOME_COUNTS;
+    CHECK(r.c.begin(r.now));
+    CHECK(r.cmd("Q") && strstr(reply, "homed=0"));
+
+    // Z <13 counts> while fresh_ == false (bus power off): updates zero_ & homed=1, does NOT overwrite stale angle_.
+    r.bus.servo[2].position = glove1::HOME_COUNTS + 100;
+    r.run(CONTROL_PERIOD_MS);
+    const double angle2_before = r.c.angle(2);
+    CHECK(fabs(angle2_before) > 5.0);
+    r.bus.power = false;
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "homed=0"));
+    CHECK(r.cmd("Z 2048 2048 2148 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
+    CHECK(r.c.angle(2) == angle2_before);  // fresh_ == false -> stale angle_ untouched
+    CHECK(r.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "homed=1"));
+    r.bus.power = true;
+    r.run(CONTROL_PERIOD_MS);
+    CHECK(r.c.angle(2) == 0.0);  // live tick after power restore uses the new zero_[2] == 2148
+    CHECK(r.cmd("Q") && strstr(reply, "bus=ok") && strstr(reply, "homed=1"));
+  }
+}
+
 int main() {
+  test_r17_deep_fold_single_clock_z_integers_bounds_fresh_and_homed();
   test_r17_deep_audit_drain_budget_pump_negative_read_and_limit_guards();
   test_out_of_order_read_dt_clamped_to_zero();
   test_bus_errors_saturates_and_reports_in_q();

@@ -7,6 +7,7 @@ when one is beside this repo. MAP gives, for each hand1 joint, the operator join
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 
 import numpy as np
@@ -46,7 +47,17 @@ FEEDBACK = np.array([[0.0 if h in COPIES else MAP[h].get(o, 0.0) for o in K.HAND
 
 def to_hand1(operator: Mapping[str, float]) -> dict[str, float]:
     """Operator joint angles (cad.kinematics names) -> hand1's 18 joint goals, inside hand1's limits."""
-    raw = MATRIX @ np.array([operator[o] for o in K.HAND_NAMES])
+    vals: list[float] = []
+    for o in K.HAND_NAMES:
+        v = operator[o]
+        if isinstance(v, bool):
+            raise ValueError(f"operator joint {o!r} angle must be a finite number, got {v!r}")
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"operator joint {o!r} angle must be finite, got {v!r}")
+        vals.append(fv)
+    with np.errstate(over="ignore"):
+        raw = MATRIX @ np.array(vals, dtype=np.float64)
     return {h: float(min(max(v, HAND1[h][1]), HAND1[h][2])) for h, v in zip(HAND1_NAMES, raw)}
 
 
@@ -54,8 +65,28 @@ def feedback_torques(hand1_load: Mapping[str, float], gain: float) -> dict[str, 
     """hand1 joint loads (N.m, + when the joint is held back from where it was sent) -> torque to put on the
     operator's joints (N.m, opposing the motion that loaded hand1). A load comes back on the joint that
     commanded it, weighted as the command was."""
-    load = np.array([hand1_load.get(h, 0.0) for h in HAND1_NAMES])
-    return dict(zip(K.HAND_NAMES, (-gain * (FEEDBACK.T @ load)).tolist()))
+    if isinstance(gain, bool):
+        raise ValueError(f"feedback gain must be a finite number, got {gain!r}")
+    gain_f = float(gain)
+    if not math.isfinite(gain_f):
+        raise ValueError(f"feedback gain must be finite, got {gain!r}")
+    vals: list[float] = []
+    for h in HAND1_NAMES:
+        v = hand1_load.get(h, 0.0)
+        if isinstance(v, bool):
+            raise ValueError(f"hand1 load for {h!r} must be a finite number, got {v!r}")
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"hand1 load for {h!r} must be finite, got {v!r}")
+        vals.append(fv)
+    if gain_f == 0.0:
+        return dict.fromkeys(K.HAND_NAMES, 0.0)
+    load = np.array(vals, dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        out = -gain_f * (FEEDBACK.T @ load)
+    if not np.all(np.isfinite(out)):
+        raise ValueError("feedback torques overflowed to non-finite values")
+    return dict(zip(K.HAND_NAMES, out.tolist()))
 
 
 _ARM_BLOCKS = (slice(0, 3), slice(3, 6), slice(6, 9), slice(9, 13))  # 4 mechanically independent arms

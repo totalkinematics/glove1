@@ -21,11 +21,11 @@ from cad import parameters as P
 N = len(P.JOINTS)
 HOME_COUNTS = P.SERVO_COUNTS_PER_REV // 2
 ZERO_TRIM_LIMIT_COUNTS = round(P.ZERO_TRIM_LIMIT_DEG * P.SERVO_COUNTS_PER_REV / 360)
-# E configures all 13 servos and may commit XL330 EEPROM writes on first bring-up or mode switch (GLOVE1-FWA-3).
-ENABLE_TIMEOUT_S = 2.0
+# E configures all 13 servos and may commit up to 4 XL330 EEPROM writes per servo (2.14-2.79 s worst case; DF-3).
+ENABLE_TIMEOUT_S = 3.5
 _FLUSH_POISON_ERR_PREFIXES = (b"ERR bad byte in line", b"ERR line too long")
 _LATE_POISON_ERR_PREFIX = b"ERR bad byte in line"
-_QUERY_REQUIRED_KEYS = frozenset({"en", "reason", "mode", "cap_ma", "age_ms", "bus", "read_us", "bus_err"})
+_QUERY_REQUIRED_KEYS = frozenset({"en", "reason", "mode", "cap_ma", "age_ms", "bus", "read_us", "bus_err", "homed"})
 _CAPTURE = object()
 _NON_VECTOR_TYPES = (str, bytes, bytearray, memoryview, Mapping, Set)
 _ASCII_UINT_RE = re.compile(r"\A[0-9]{1,20}\Z", re.ASCII)  # firmware put_uint() emits at most 20 ASCII digits (uint64)
@@ -105,7 +105,8 @@ class SimLink:
 class SerialLink:
     """USB serial link to the controller."""
 
-    _dirty_tx: bool = False
+    _dirty_tx: bool = True
+    _first_flush: bool = False
     _owed_poison_errs: int = 0
 
     def __init__(self, port: str, baud: int = P.USB_BAUD, timeout_s: float = 0.5) -> None:  # E configures 13 servos
@@ -119,7 +120,8 @@ class SerialLink:
             posix = ()
         self._serial_error = (serial.SerialException, OSError, *posix)  # SerialTimeoutException (a blocked write) is one
         self._timeout_s = timeout_s
-        self._dirty_tx = False
+        self._dirty_tx = True  # resync any stale device-side partial line or unread reply on port open (DF-2)
+        self._first_flush = True
         self._owed_poison_errs = 0
         try:  # a write that cannot go out times out as a read does, rather than block the caller's release
             self._port = serial.Serial(port, baud, timeout=timeout_s, write_timeout=timeout_s)
@@ -177,15 +179,20 @@ class SerialLink:
                 except self._serial_error:
                     pass
 
-    def _flush_dirty_tx(self) -> None:
+    def _flush_dirty_tx(self, *, reset_out: bool = True) -> None:
         """Poison and discard any partial line left in glove1's Controller::feed or hand1's LineReader
-        after a failed/short/interrupted write using b'\\x00\\n' (never bare b'\\n', which could run a
-        valid prefix), then drain until its guaranteed ERR reply arrives within timeout_s."""
+        after port open or a failed/short/interrupted/timed-out transaction using b'\\x00\\n' (never bare
+        b'\\n', which could run a valid prefix), then drain until its guaranteed ERR reply arrives."""
         self._port.reset_input_buffer()
         self._owed_poison_errs = min(self._owed_poison_errs + 1, 64)
         self._write_all(b"\x00\n")
-        deadline = time.monotonic() + self._timeout_s
-        wait: float | None = None
+        budget = self._timeout_s
+        if self._first_flush:
+            self._first_flush = False
+            if self._timeout_s >= 0.5:
+                budget = max(self._timeout_s, ENABLE_TIMEOUT_S)
+        deadline = time.monotonic() + budget
+        wait: float | None = budget if budget != self._timeout_s else None
         for _ in range(64):
             raw = self._readline_nonempty(wait)
             if not raw.endswith(b"\n") or not raw.strip(b"\x00\r\n"):
@@ -198,19 +205,33 @@ class SerialLink:
             wait = deadline - time.monotonic()
             if wait <= 0.0:
                 break
-        self._reset_output_buffer()
+        if reset_out:
+            self._reset_output_buffer()
         raise LinkError("no reply to dirty-TX flush")
 
     def request(self, line: str, timeout_s: float | None = None) -> str:
         wire = _validate_request_line(line)
         try:
             if self._dirty_tx:
-                self._flush_dirty_tx()
+                try:
+                    self._flush_dirty_tx(reset_out=(line != "X"))
+                except LinkError:
+                    if line == "X":
+                        # _flush_dirty_tx() already wrote b"\x00\n" to poison any partial line; even if the
+                        # controller is still busy (e.g. Ctrl-C during a slow E), put X\n on the wire right
+                        # behind it so release runs in FIFO order as soon as the controller finishes (DF-6).
+                        try:
+                            self._write_all(wire)
+                        except self._serial_error:
+                            pass
+                    raise
             self._port.reset_input_buffer()
             self._dirty_tx = True
             self._write_all(wire)
             raw = self._readline_nonempty(timeout_s, skip_late_poison=self._owed_poison_errs > 0)
-            self._dirty_tx = False
+        except LinkError:
+            self._dirty_tx = True
+            raise
         except self._serial_error as e:  # unplugged, short write, or a write that timed out
             self._dirty_tx = True
             self._reset_output_buffer()
@@ -229,6 +250,7 @@ class SerialLink:
         reply = line_bytes.decode("ascii", errors="replace")
         if not reply.strip():
             raise LinkError(f"no reply to {line[:1]!r}")
+        self._dirty_tx = False
         self._owed_poison_errs = 0  # FIFO wire: a genuine reply to `line` means all earlier poison ERRs are gone
         return reply
 
@@ -311,7 +333,12 @@ class GloveClient:
         if not (_QUERY_REQUIRED_KEYS <= out.keys()):
             missing = sorted(_QUERY_REQUIRED_KEYS - out.keys())
             raise GloveError(f"Q: missing required fields {missing} in {body!r}")
-        if out["en"] not in ("0", "1") or out["mode"] not in ("worn", "execution") or out["bus"] not in ("ok", "down"):
+        if (
+            out["en"] not in ("0", "1")
+            or out["mode"] not in ("worn", "execution")
+            or out["bus"] not in ("ok", "down")
+            or out["homed"] not in ("0", "1")
+        ):
             raise GloveError(f"Q: malformed status fields in {body!r}")
         for num_key in ("cap_ma", "age_ms", "read_us", "bus_err"):
             if not _ASCII_UINT_RE.fullmatch(out[num_key]):
@@ -341,9 +368,10 @@ class GloveClient:
             raise GloveError(f"L: expected {N} joint limits, got {len(out)}")
         return out
 
-    def check(self, allow_execution: bool = False) -> None:
+    def check(self, allow_execution: bool = False, require_home: bool = False) -> None:
         """Refuse to run against a controller whose joint table or cap differs from this checkout's, and, unless
-        allow_execution, one in execution mode: its cap is for the bench with nothing in the glove (safety S1)."""
+        allow_execution, one in execution mode: its cap is for the bench with nothing in the glove (safety S1).
+        When require_home is True, also refuse a controller that has not received Z since boot (DF-M1)."""
         want = [(j.name, (j.lo, j.hi)) for j in P.JOINTS]
         if list(self.limits().items()) != want:
             raise GloveError("the controller's joint limits or joint order differ from cad/parameters.py: reflash it")
@@ -362,6 +390,8 @@ class GloveClient:
         cap = P.EXEC_CURRENT_CAP_MA if mode_name == "execution" else P.WORN_CURRENT_CAP_MA
         if got_cap != cap:
             raise GloveError(f"the controller's cap {cap_raw} mA is not this checkout's {cap} mA")
+        if require_home and status.get("homed") != "1":
+            raise GloveError("the controller has no home set (rebooted?): pass --home FILE or call set_home() first (docs/calibration.md section 1)")
 
     def enable(self) -> State:
         return self._state("E", timeout_s=ENABLE_TIMEOUT_S)
@@ -447,4 +477,7 @@ class GloveClient:
         lo, hi = HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS, HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
         if not all(lo <= c <= hi for c in ints):
             raise GloveError(f"home counts outside trim limit [{lo}, {hi}]: {ints!r}")
-        return self._parse_counts(self._ok("Z " + " ".join(str(c) for c in ints)))
+        got = self._parse_counts(self._ok("Z " + " ".join(str(c) for c in ints)))
+        if got != ints:
+            raise GloveError(f"Z: controller stored {got}, sent {ints}")
+        return got

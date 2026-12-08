@@ -18,7 +18,7 @@
 //   P <13 x deg>      joint position goals, held by the PD loop here; all-or-nothing
 //   Q                 enabled (en), release reason (reason), mode (mode), cap (cap_ma), ms since the last command
 //                     (age_ms), servo bus ok or down (bus), us the last state read took (read_us), consecutive bus
-//                     errors (bus_err)
+//                     errors (bus_err), home set since boot (homed)
 //   L                 joint limits
 //   Z                 take the present pose as home (disabled only); Z <13 x counts> sets it; Z ? lists it
 // T, P, H and E answer with the state line:  S <ms> <enabled> <fresh> <13 x deg> <13 x mA measured>
@@ -100,6 +100,7 @@ class Controller {
 
   bool enabled() const { return enabled_; }
   bool fault() const { return fault_; }
+  bool homed() const { return homed_; }
   const char *reason() const { return reason_; }
   int cap_ma() const { return cap_ma_; }
   double angle(int j) const { return angle_[j]; }
@@ -116,7 +117,7 @@ class Controller {
   Bus &bus_;
   const bool execution_;
   const int cap_ma_;
-  bool enabled_, fault_, position_mode_, fresh_;  // fresh_: the last tick read every servo
+  bool enabled_, fault_, position_mode_, fresh_, homed_;  // fresh_: last tick read every servo; homed_: Z succeeded since boot
   bool off_[NUM_JOINTS];                          // released, but its torque-off not yet confirmed
   const char *reason_;
   uint32_t last_cmd_ms_, last_tick_ms_, last_read_ms_;  // last_read_ms_: the last tick or E that read every servo

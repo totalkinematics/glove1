@@ -79,7 +79,7 @@ class _CannedLink:
 def test_fwa6_check_rejects_reordered_and_duplicate_limits():
     """GloveClient.check() must verify exact joint order; limits() must reject duplicates and malformed spans."""
     reversed_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in reversed(P.JOINTS))
-    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0"
+    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0 homed=0"
     client = GloveClient(_CannedLink({"L": reversed_l, "Q": good_q}))
     with pytest.raises(GloveError, match="limits|order"):
         client.check()
@@ -137,21 +137,25 @@ def test_fwa3_serial_link_uses_extended_timeout_for_enable_and_restores_default(
 
     from app.link import SerialLink
 
-    seen_timeouts: list[float] = []
+    seen_timeouts: list[tuple[bytes, float]] = []
 
     class FakePort:
         def __init__(self, port, baud, timeout=None, write_timeout=None):
             self.timeout = timeout
             self.write_timeout = write_timeout
+            self._last_write = b""
 
         def reset_input_buffer(self):
             pass
 
         def write(self, data):
+            self._last_write = bytes(data)
             return len(data)
 
         def readline(self):
-            seen_timeouts.append(self.timeout)
+            seen_timeouts.append((self._last_write, self.timeout))
+            if self._last_write == b"\x00\n":
+                return b"ERR bad byte in line\r\n"
             return ("S 10 1 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N) + "\n").encode()
 
         def close(self):
@@ -161,10 +165,12 @@ def test_fwa3_serial_link_uses_extended_timeout_for_enable_and_restores_default(
     link = SerialLink("/dev/fake", timeout_s=0.5)
     glove = GloveClient(link)
     glove.enable()
-    assert seen_timeouts == [pytest.approx(2.0)] or (len(seen_timeouts) == 1 and seen_timeouts[0] >= 1.5)
+    e_timeouts = [t for w, t in seen_timeouts if w == b"E\n"]
+    assert e_timeouts == [pytest.approx(3.5)]
     assert link._port.timeout == pytest.approx(0.5)  # restored after E
     glove.heartbeat()
-    assert seen_timeouts[-1] == pytest.approx(0.5)
+    h_timeouts = [t for w, t in seen_timeouts if w == b"H\n"]
+    assert h_timeouts == [pytest.approx(0.5)]
 
 
 # --- GLOVE1-FWA-7, GLOVE1-FWA-8, GLOVE1-FWA-14, CROSS-03: teleop startup safety & Jacobian --------------
@@ -224,7 +230,7 @@ def test_fwa7_bridge_start_rolls_back_both_devices_on_failure():
     assert not hand1.enabled
 
 
-def test_fwa7_cross03_main_teleop_preserves_startup_error_and_uses_hand1_50ms_timeout(monkeypatch):
+def test_fwa7_cross03_main_teleop_preserves_startup_error_and_uses_hand1_50ms_timeout(monkeypatch, tmp_path):
     """main.py teleop opens hand1 with 50 ms timeout (matching tkhand) and never masks primary startup/loop errors."""
     from app.link import LinkError
 
@@ -245,9 +251,11 @@ def test_fwa7_cross03_main_teleop_preserves_startup_error_and_uses_hand1_50ms_ti
         def close(self):
             closed.append(self.port)
 
+    home = tmp_path / "home.json"
+    home.write_text(json.dumps([2048] * N))
     monkeypatch.setattr(cli, "SerialLink", FakeSerial)
     with pytest.raises(LinkError, match="no reply to 'L'"):
-        cli.main(["teleop", "--port", "glove", "--hand1-port", "hand1", "--seconds", "0.1"])
+        cli.main(["teleop", "--port", "glove", "--hand1-port", "hand1", "--home", str(home), "--seconds", "0.1"])
     assert opened["hand1"]["timeout_s"] == pytest.approx(0.05)
     assert sorted(closed) == ["glove", "hand1"]
 
@@ -498,7 +506,7 @@ def test_fwa13_runner_observe_handles_unreachable_and_replay_validates_inputs(tm
             ReplayPolicy(tmp_path / f"{name}.npz")
 
 
-def test_fwa13_cli_validates_seconds_hold_and_closes_link_on_check_error(monkeypatch):
+def test_fwa13_cli_validates_seconds_hold_and_closes_link_on_check_error(monkeypatch, tmp_path):
     """CLI rejects --seconds <= 0 and bad hold mA cleanly via ap.error, and closes link even when check() fails."""
     for argv in (
         ["teleop", "--sim", "--seconds", "0"],
@@ -524,9 +532,11 @@ def test_fwa13_cli_validates_seconds_hold_and_closes_link_on_check_error(monkeyp
         def close(self):
             closed.append(True)
 
+    home = tmp_path / "home.json"
+    home.write_text(json.dumps([2048] * N))
     monkeypatch.setattr(cli, "SerialLink", FakePortLink)
     with pytest.raises(GloveError, match="execution"):
-        cli.main(["teleop", "--port", "/dev/fake", "--hand1-port", "/dev/h1", "--seconds", "0.1"])
+        cli.main(["teleop", "--port", "/dev/fake", "--hand1-port", "/dev/h1", "--home", str(home), "--seconds", "0.1"])
     assert closed == [True]
 
 
@@ -951,13 +961,15 @@ def test_neon2_carbon2_recorder_raises_on_hung_camera_and_avoids_concurrent_clos
         def close(self):
             events.append("camera_close")
 
+    rec_home = tmp_path / "home.json"
+    rec_home.write_text(json.dumps([2048] * N))
     try:
         sim2 = SimGlove(lambda _t: {})
         monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: SimLink(sim2))
         monkeypatch.setattr(cli, "RealSenseCamera", HungCamera2)
         monkeypatch.setattr(cli, "ViveTracker", SpyTracker)
         with pytest.raises(RuntimeError, match="camera"):
-            cli.main(["record", str(tmp_path / "hung.npz"), "--port", "/dev/fake", "--camera", "--tracker", "--seconds", "0.05"])
+            cli.main(["record", str(tmp_path / "hung.npz"), "--port", "/dev/fake", "--home", str(rec_home), "--camera", "--tracker", "--seconds", "0.05"])
         assert "camera_close" not in events  # must NOT call pipe.stop() concurrently with live read()!
         assert "tracker_close" in events  # tracker.close() MUST still run!
     finally:
@@ -989,7 +1001,7 @@ def test_neon2_carbon2_recorder_raises_on_hung_camera_and_avoids_concurrent_clos
     monkeypatch.setattr(cli, "RealSenseCamera", FailingCamera)
     monkeypatch.setattr(cli, "ViveTracker", SpyTracker3)
     with pytest.raises(RuntimeError, match="USB camera disconnected"):
-        cli.main(["record", str(tmp_path / "fail.npz"), "--port", "/dev/fake", "--camera", "--tracker", "--seconds", "0.2"])
+        cli.main(["record", str(tmp_path / "fail.npz"), "--port", "/dev/fake", "--home", str(rec_home), "--camera", "--tracker", "--seconds", "0.2"])
     assert fail_events == ["read_fail", "camera_close", "tracker_close"]
 
 
@@ -1019,11 +1031,14 @@ def test_neon2_main_record_always_closes_tracker_and_preserves_primary_error(mon
     monkeypatch.setattr(cli, "RealSenseCamera", BadCloseCamera)
     monkeypatch.setattr(cli, "ViveTracker", GoodTracker)
 
+    home_file = tmp_path / "home.json"
+    home_file.write_text(json.dumps([2048] * N))
+
     # Case A: record succeeds, camera.close() raises -> tracker.close() still runs and camera close error propagates.
     sim1 = SimGlove(lambda _t: {})
     monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: SimLink(sim1))
     with pytest.raises(RuntimeError, match="camera close failed"):
-        cli.main(["record", str(tmp_path / "a.npz"), "--port", "/dev/fake", "--camera", "--tracker", "--seconds", "0.05"])
+        cli.main(["record", str(tmp_path / "a.npz"), "--port", "/dev/fake", "--home", str(home_file), "--camera", "--tracker", "--seconds", "0.05"])
     assert closed == ["camera", "tracker"]
 
     # Case B: record fails (bus down) AND camera.close() raises -> tracker.close() runs AND GloveError is NOT masked!
@@ -1033,7 +1048,7 @@ def test_neon2_main_record_always_closes_tracker_and_preserves_primary_error(mon
     sim2.controller.tick(sim2.now_ms + P.CONTROL_PERIOD_MS)
     monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: SimLink(sim2))
     with pytest.raises(GloveError, match="bus"):
-        cli.main(["record", str(tmp_path / "b.npz"), "--port", "/dev/fake", "--camera", "--tracker", "--seconds", "0.05"])
+        cli.main(["record", str(tmp_path / "b.npz"), "--port", "/dev/fake", "--home", str(home_file), "--camera", "--tracker", "--seconds", "0.05"])
     assert closed == ["camera", "tracker"]
 
 
@@ -1489,6 +1504,8 @@ def test_carbon_r5_1_serial_link_skips_replytx_blank_crlf_and_handles_timeout_an
             self.fail_timeout_set = False
             self.kbint_on_read = False
             self.return_zero_write = False
+            self.auto_poison = True
+            self._poison_pending = False
 
         @property
         def timeout(self):
@@ -1512,12 +1529,17 @@ def test_carbon_r5_1_serial_link_skips_replytx_blank_crlf_and_handles_timeout_an
             if self.return_zero_write:
                 self.return_zero_write = False
                 return 0
+            if self.auto_poison and data == b"\x00\n":
+                self._poison_pending = True
             return len(data)
 
         def readline(self) -> bytes:
             if self.kbint_on_read:
                 self.kbint_on_read = False
                 raise KeyboardInterrupt("Ctrl-C during readline")
+            if self._poison_pending:
+                self._poison_pending = False
+                return b"ERR bad byte in line\r\n"
             return self.replies.pop(0) if self.replies else b""
 
         def close(self) -> None:
@@ -1541,6 +1563,9 @@ def test_carbon_r5_1_serial_link_skips_replytx_blank_crlf_and_handles_timeout_an
         link.request("P 0")
 
     # 3. Zero-byte short write raises LinkError and marks _dirty_tx; owed poison ERR from a timed-out flush is skipped.
+    link._port.replies = [b"OK\r\n"]
+    assert link.request("X") == "OK"  # resync cleanly after section 2's cut-short reply (DF-1)
+    link._port.auto_poison = False
     link._port.return_zero_write = True
     with pytest.raises(LinkError, match="short serial write"):
         link.request("H")
@@ -1609,6 +1634,9 @@ def test_r6_serial_link_never_swallows_genuine_err_line_too_long_as_owed_poison(
     monkeypatch.setattr(serial, "Serial", FlushPort)
     link = SerialLink("/dev/glove", timeout_s=0.2)
     port = link._port
+    # Complete open-time resync (DF-2) before testing mid-session flush recovery.
+    port.on_write_replies = [[b"ERR bad byte in line\r\n"], [b"OK\r\n"]]
+    assert link.request("X") == "OK" and not link._dirty_tx and link._owed_poison_errs == 0
 
     # Case 1: Dirty TX -> flush attempt 1 times out (_owed_poison_errs == 1) -> attempt 1's late ERR arrives
     # and is cleared by attempt 2's reset_input_buffer() -> attempt 2's flush consumes attempt 2's ERR
@@ -2109,7 +2137,7 @@ def test_carbon_r6_2_runner_decouples_blocking_camera_without_tripping_link_time
             runner_hung._cam_thread.join(timeout=1.0)
 
 
-def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_unused_flags(monkeypatch):
+def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_unused_flags(monkeypatch, tmp_path):
     """app.main run must wire --camera and --tracker into Runner with safe try/finally cleanup (including
     skipping concurrent camera.close() if the reader thread hung), and reject --camera/--tracker on other commands."""
     import threading
@@ -2117,6 +2145,9 @@ def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_
     import numpy as np
 
     import app.policy as policy_mod
+
+    run_home = tmp_path / "home.json"
+    run_home.write_text(json.dumps([2048] * N))
 
     # 1. --port with --camera --tracker opens both, passes them to Runner, and closes both cleanly.
     events: list[str] = []
@@ -2164,7 +2195,7 @@ def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_
     monkeypatch.setattr(cli, "ViveTracker", FakeTrk)
     monkeypatch.setattr(cli, "load_policy", lambda _spec: SpyPolicy())
 
-    assert cli.main(["run", "fake:policy", "--port", "p", "--execution", "--camera", "--tracker", "--seconds", "0.12"]) == 0
+    assert cli.main(["run", "fake:policy", "--port", "p", "--home", str(run_home), "--execution", "--camera", "--tracker", "--seconds", "0.12"]) == 0
     assert "cam.open" in events and "trk.open" in events
     assert "cam.close" in events and "trk.close" in events and "link.close" in events
     assert any(has_frame and has_pose for has_frame, has_pose in observed)
@@ -2178,7 +2209,7 @@ def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_
 
     monkeypatch.setattr(cli, "ViveTracker", BrokenTrk)
     with pytest.raises(RuntimeError, match="no tracker attached"):
-        cli.main(["run", "fake:policy", "--port", "p", "--execution", "--camera", "--tracker", "--seconds", "0.1"])
+        cli.main(["run", "fake:policy", "--port", "p", "--home", str(run_home), "--execution", "--camera", "--tracker", "--seconds", "0.1"])
     assert events == ["cam.open", "cam.close", "link.close"]
 
     # 3. If camera reader thread hangs past join timeout, main.py skips concurrent camera.close() but still closes tracker & link.
@@ -2195,7 +2226,7 @@ def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_
     monkeypatch.setattr(cli, "ViveTracker", FakeTrk)
     try:
         with pytest.raises(RuntimeError, match="camera reader thread did not stop cleanly"):
-            cli.main(["run", "fake:policy", "--port", "p", "--execution", "--camera", "--tracker", "--seconds", "0.06"])
+            cli.main(["run", "fake:policy", "--port", "p", "--home", str(run_home), "--execution", "--camera", "--tracker", "--seconds", "0.06"])
     finally:
         hung_release.set()
     assert "cam.close" not in events
@@ -2526,6 +2557,7 @@ def test_carbon_r8_1_mid_line_dropped_replies_poisoned_and_rejected_end_to_end(t
             self.timeout = timeout
             self.write_timeout = write_timeout
             self.lines: list[bytes] = []
+            self._poison = False
 
         def reset_input_buffer(self) -> None:
             pass
@@ -2534,9 +2566,14 @@ def test_carbon_r8_1_mid_line_dropped_replies_poisoned_and_rejected_end_to_end(t
             pass
 
         def write(self, data: bytes) -> int:
+            if data == b"\x00\n":
+                self._poison = True
             return len(data)
 
         def readline(self) -> bytes:
+            if self._poison:
+                self._poison = False
+                return b"ERR bad byte in line\r\n"
             return self.lines.pop(0) if self.lines else b""
 
         def close(self) -> None:
@@ -2558,7 +2595,7 @@ def test_carbon_r8_1_mid_line_dropped_replies_poisoned_and_rejected_end_to_end(t
             call()
 
     # Post-drain standalone poison separator b"\x00\r\n" is skipped cleanly so recovery Q and X succeed.
-    link._port.lines = [b"\x00\r\n", b"OK en=1 reason=none mode=worn cap_ma=155 age_ms=5 bus=ok read_us=3130 bus_err=0\r\n"]
+    link._port.lines = [b"\x00\r\n", b"OK en=1 reason=none mode=worn cap_ma=155 age_ms=5 bus=ok read_us=3130 bus_err=0 homed=1\r\n"]
     assert glove.query()["en"] == "1"
     link._port.lines = [b"\x00\r\n", b"OK\r\n"]
     glove.stop()
@@ -2598,10 +2635,11 @@ def test_carbon_r8_1_client_and_link_reject_poison_newlines_and_truncated_replie
     link = SerialLink("/dev/fake", timeout_s=0.2)
 
     # 1. SerialLink.request rejects embedded \r or \n with ValueError before touching the serial port.
+    assert link._dirty_tx  # starts dirty on port open (DF-2)
     for bad_req in ("H\nE", "H\rE", "X\n", "\r"):
         with pytest.raises(ValueError, match="CR|LF"):
             link.request(bad_req)
-    assert link._port.writes == [] and not link._dirty_tx
+    assert link._port.writes == [] and link._dirty_tx
 
     # 2. _flush_dirty_tx() skips standalone b"\x00\r\n" and rejects a poisoned aborted ERR line until clean ERR arrives.
     link._dirty_tx = True
@@ -3881,9 +3919,9 @@ def test_r14_carbon1_recorder_refuses_enabled_torque_and_cli_record_refuses_exec
 
     # 3. Post-loop tail check seeing en=1 (on Q or on tail H poll) aborts and sends X.
     enabled_s = "S 20 1 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N)
-    enabled_q = f"OK en=1 reason=none mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0"
-    ok_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0"
-    stale_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=down read_us=0 bus_err=1"
+    enabled_q = f"OK en=1 reason=none mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0 homed=0"
+    ok_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0 homed=0"
+    stale_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=down read_us=0 bus_err=1 homed=0"
     fresh_s = "S 10 0 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N)
 
     class _SeqLink:
@@ -3934,8 +3972,10 @@ def test_r14_carbon1_recorder_refuses_enabled_torque_and_cli_record_refuses_exec
 
     monkeypatch.setattr(cli, "SerialLink", _ExecPortLink)
     out_npz = tmp_path / "exec_record.npz"
+    rec_home = tmp_path / "home.json"
+    rec_home.write_text(json.dumps([2048] * N))
     with pytest.raises(GloveError, match="execution"):
-        cli.main(["record", str(out_npz), "--port", "/dev/fake", "--seconds", "0.1"])
+        cli.main(["record", str(out_npz), "--port", "/dev/fake", "--home", str(rec_home), "--seconds", "0.1"])
     assert not out_npz.exists() and closed == ["/dev/fake"]
     # Positive control: read-only bench `info` still inspects an execution-mode controller.
     assert cli.main(["info", "--port", "/dev/fake"]) == 0
@@ -4077,6 +4117,7 @@ def test_r15_hand1_strict_ascii_wire_reply_validation(monkeypatch):
             self.timeout = 0.05
             self.write_timeout = 0.05
             self.raw_reply = b""
+            self._poison = False
 
         def reset_input_buffer(self) -> None:
             pass
@@ -4085,9 +4126,14 @@ def test_r15_hand1_strict_ascii_wire_reply_validation(monkeypatch):
             pass
 
         def write(self, data: bytes) -> int:
+            if data == b"\x00\n":
+                self._poison = True
             return len(data)
 
         def readline(self) -> bytes:
+            if self._poison:
+                self._poison = False
+                return b"ERR bad byte in line\r\n"
             return self.raw_reply
 
         def close(self) -> None:
@@ -4184,6 +4230,7 @@ def test_r15_link_validation_parity_and_sim_hand1_vs_tkhand_cpp(tmp_path, monkey
             self.timeout = 0.2
             self.write_timeout = 0.2
             self.writes: list[bytes] = []
+            self._poison = False
 
         def reset_input_buffer(self) -> None:
             pass
@@ -4193,9 +4240,14 @@ def test_r15_link_validation_parity_and_sim_hand1_vs_tkhand_cpp(tmp_path, monkey
 
         def write(self, data: bytes) -> int:
             self.writes.append(bytes(data))
+            if data == b"\x00\n":
+                self._poison = True
             return len(data)
 
         def readline(self) -> bytes:
+            if self._poison:
+                self._poison = False
+                return b"ERR bad byte in line\r\n"
             return b"OK glove1 0.1.0 XL330-M077-T worn cap_ma=155\r\n"
 
         def close(self) -> None:
@@ -4232,10 +4284,10 @@ def test_r15_link_validation_parity_and_sim_hand1_vs_tkhand_cpp(tmp_path, monkey
             ser_link.request(bad)
         with pytest.raises(ValueError):
             sim_link.request(bad)
-    assert ser_link._port.writes == [] and not ser_link._dirty_tx
+    assert ser_link._port.writes == [] and ser_link._dirty_tx
     assert sim_link._last_ms == last_ms_before  # rejected before poll()
     assert ser_link.request("V").startswith("OK glove1 ")
-    assert ser_link._port.writes == [b"V\n"]
+    assert ser_link._port.writes == [b"\x00\n", b"V\n"] and not ser_link._dirty_tx
     assert sim_link.request("V").startswith("OK glove1 ")
 
     # 2. SimHand1 LINE_MAX_LEN = 256, overlong > NUL precedence, empty line -> LinkError, and float32 narrowing.
@@ -4953,7 +5005,7 @@ def test_r16_neon1_recorder_record_enforces_glove_check_and_aborts_enabled_first
     assert len(rec.joint) == 0
 
     # 3. Mismatched L joint table (wrong bounds and wrong order) is refused directly by Recorder.record().
-    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0"
+    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0 homed=0"
     bad_bounds_l = "OK index_abd=-99.00:99.00 " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS[1:])
     reversed_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in reversed(P.JOINTS))
     for bad_l in (bad_bounds_l, reversed_l):
@@ -4965,7 +5017,7 @@ def test_r16_neon1_recorder_record_enforces_glove_check_and_aborts_enabled_first
 
     # 4. Wrong cap_ma in worn mode is refused directly by Recorder.record().
     good_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS)
-    bad_cap_q = f"OK en=0 reason=boot mode=worn cap_ma={P.EXEC_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0"
+    bad_cap_q = f"OK en=0 reason=boot mode=worn cap_ma={P.EXEC_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0 homed=0"
     tclk2 = ManualClock(1_000_000_000)
     rec_cap = Recorder(GloveClient(_CannedLink({"Q": bad_cap_q, "L": good_l}), tclk2), clock=tclk2)
     with pytest.raises(GloveError, match="cap"):
@@ -5106,7 +5158,7 @@ def test_r16_neon2_carbon3_hand1_command_clips_large_finite_goals_for_wire():
 
 
 # --- Round 16 (NEON-R15-4): load_policy() & Runner.__init__() require callable .act pre-link ------------
-def test_r16_neon4_load_policy_and_runner_validate_callable_act_pre_link(monkeypatch, capsys):
+def test_r16_neon4_load_policy_and_runner_validate_callable_act_pre_link(monkeypatch, capsys, tmp_path):
     """load_policy() and Runner.__init__() must reject policies lacking a callable .act method with ValueError
     BEFORE CLI `run` opens any serial link or energizes servos."""
     import types
@@ -5125,11 +5177,13 @@ def test_r16_neon4_load_policy_and_runner_validate_callable_act_pre_link(monkeyp
     assert not sim.controller.enabled
 
     # 3. CLI `run builtins:dict` exits 2 via ap.error BEFORE opening SerialLink/SimLink or calling enable().
+    home = tmp_path / "home.json"
+    home.write_text(json.dumps([2048] * N))
     opens: list[str] = []
     monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
     monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
     with pytest.raises(SystemExit) as exc_info:
-        cli.main(["run", "builtins:dict", "--port", "/dev/nonexistent", "--seconds", "0.1"])
+        cli.main(["run", "builtins:dict", "--port", "/dev/nonexistent", "--home", str(home), "--seconds", "0.1"])
     assert exc_info.value.code == 2
     err = capsys.readouterr().err
     assert "cannot load policy" in err and "Traceback" not in err
@@ -5653,6 +5707,7 @@ def test_r17_deep_audit_serial_dirty_tx_state_angle_bounds_and_sim_limit(monkeyp
             self.write_timeout = 0.2
             self.replies: list[bytes] = []
             self.raise_on_read: BaseException | None = None
+            self._poison = False
 
         def reset_input_buffer(self) -> None:
             pass
@@ -5661,9 +5716,14 @@ def test_r17_deep_audit_serial_dirty_tx_state_angle_bounds_and_sim_limit(monkeyp
             pass
 
         def write(self, data: bytes) -> int:
+            if data == b"\x00\n":
+                self._poison = True
             return len(data)
 
         def readline(self) -> bytes:
+            if self._poison:
+                self._poison = False
+                return b"ERR bad byte in line\r\n"
             dirty_during_read.append(link_ref[0]._dirty_tx)
             if self.raise_on_read is not None:
                 exc, self.raise_on_read = self.raise_on_read, None
@@ -5687,7 +5747,7 @@ def test_r17_deep_audit_serial_dirty_tx_state_angle_bounds_and_sim_limit(monkeyp
     assert dirty_during_read == [True] and slink._dirty_tx
 
     # 2. GloveClient._state() bounds angles to |v| < 2.0e7 so present_counts() can never raise OverflowError.
-    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0"
+    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0 homed=0"
     good_z = "OK " + " ".join([str(HOME_COUNTS)] * N)
     zeros_ma = " ".join(["0"] * N)
     for bad_ang in ("2.0e7", "-2.0e7", "1e308", "-1e308"):
@@ -5936,4 +5996,506 @@ def test_r17_opus4_cli_run_catches_any_policy_load_exception(tmp_path, monkeypat
         assert proc.stdout == "", (spec, proc.stdout)
         assert "cannot load policy" in proc.stderr and exc_name in proc.stderr, (spec, proc.stderr)
         assert "Traceback" not in proc.stderr, (spec, proc.stderr)
+
+
+# --- Round 17 Pre-Council Deep Fold: Carbon W2 (C04, M01, M02, M05) & Opus Formal (DF-1..6, DF-M1, DF-8) ---
+def test_r17_deep_c04_replay_policy_wraparound_overflow_and_corrupt_deflate_members(tmp_path):
+    """DEEP-G1-C04: ReplayPolicy rejects unsigned wraparound (uint8..uint64), int64 sign-flip reversal,
+    and float64 span overflow; handles wide monotonic int64 without int64 subtraction overflow; and wraps
+    zlib.error from corrupt compressed t_joint / servo_deg deflate streams into clean ValueError & CLI exit 2."""
+    import os
+    import struct
+    import subprocess
+    import sys
+    import warnings
+    import zipfile
+    import zlib
+    from pathlib import Path
+
+    import numpy as np
+
+    from app.policy import ReplayPolicy
+
+    names = np.array(P.JOINT_NAMES)
+
+    # 1. Unsigned backwards timestamps across uint8/16/32/64, int64 reversal, float64 span -> inf.
+    bad_ts = {
+        "u8_dec.npz": np.array([20, 10], dtype=np.uint8),
+        "u16_dec.npz": np.array([20, 10], dtype=np.uint16),
+        "u32_dec.npz": np.array([20, 10], dtype=np.uint32),
+        "u64_dec.npz": np.array([20, 10], dtype=np.uint64),
+        "i64_rev_ovf.npz": np.array([5 * 10**18, -5 * 10**18], dtype=np.int64),
+        "f64_inf_span.npz": np.array([-1e308, 1e308], dtype=np.float64),
+    }
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for fname, t_arr in bad_ts.items():
+            p = tmp_path / fname
+            np.savez(p, t_joint=t_arr, servo_deg=np.zeros((len(t_arr), N)), joint_names=names)
+            with pytest.raises(ValueError, match="episode"):
+                ReplayPolicy(p)
+
+        # 2. Monotonic wide int64 timestamps that overflow signed int64 subtraction must stay finite & monotonic.
+        for fname, t_arr in (
+            ("i64_3pt.npz", np.array([-4 * 10**18, 0, 5 * 10**18], dtype=np.int64)),
+            ("i64_3pt_ovf.npz", np.array([-5 * 10**18, 0, 5 * 10**18], dtype=np.int64)),
+            ("i64_minmax.npz", np.array([-(2**63), 0, 2**63 - 1], dtype=np.int64)),
+        ):
+            p = tmp_path / fname
+            np.savez(p, t_joint=t_arr, servo_deg=np.zeros((len(t_arr), N)), joint_names=names)
+            rp = ReplayPolicy(p)
+            assert rp.t.dtype == np.float64 and rp.t[0] == 0.0
+            assert np.all(np.isfinite(rp.t)) and np.all(np.diff(rp.t) > 0.0)
+    assert caught == [], [str(w.message) for w in caught]
+
+    # 3. Corrupt compressed deflate payload specifically in t_joint.npy and servo_deg.npy -> zlib.error wrapped.
+    base_comp = tmp_path / "base_comp.npz"
+    np.savez_compressed(
+        base_comp,
+        joint_names=names,
+        t_joint=np.arange(200, dtype=np.int64) * 10_000_000,
+        servo_deg=np.linspace(-10.0, 10.0, 200 * N).reshape(200, N),
+    )
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ, PYTHONPATH=repo_root, PYTHONDONTWRITEBYTECODE="1")
+    for member in ("t_joint.npy", "servo_deg.npy"):
+        raw = bytearray(base_comp.read_bytes())
+        with zipfile.ZipFile(base_comp, "r") as zf:
+            info = zf.getinfo(member)
+            fname_len, extra_len = struct.unpack_from("<HH", raw, info.header_offset + 26)
+            # Corrupt bytes well past the local file header + extra field inside the deflate bitstream.
+            offset = info.header_offset + 30 + fname_len + extra_len + 4
+        raw[offset] ^= 0xFF
+        raw[offset + 1] ^= 0xAA
+        raw[offset + 2] ^= 0x55
+        bad_p = tmp_path / f"corrupt_{member}.npz"
+        bad_p.write_bytes(bytes(raw))
+        # Confirm this exact fixture raises zlib.error (or BadZipFile) when read directly.
+        with zipfile.ZipFile(bad_p, "r") as zf:
+            with pytest.raises((zlib.error, zipfile.BadZipFile)):
+                zf.read(member)
+        with pytest.raises(ValueError, match="episode"):
+            ReplayPolicy(bad_p)
+        proc = subprocess.run(
+            [sys.executable, "-m", "app.main", "run", str(bad_p), "--sim", "--seconds", "0.1"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 2 and "cannot load policy" in proc.stderr and "Traceback" not in proc.stderr
+
+
+def test_r17_deep_m01_mapping_nan_inf_guards_and_all_fallback_jacobian_branches(monkeypatch):
+    """DEEP-G1-M01: to_hand1() and feedback_torques() reject NaN/Inf (even at gain=0.0 or zero-weight
+    wrist/copy keys) without propagating NaN; _fallback_jacobian() one-sided (hi-only, lo-only), zero-column,
+    unreachable-base, and servo_currents() non-finite torque branches are all exercised."""
+    import math
+
+    import numpy as np
+
+    from app import mapping as M
+    from cad import kinematics as K
+
+    # 1. to_hand1() rejects NaN/Inf on any operator joint instead of poisoning wrist / all 18 joints.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        for key in ("index_mcp", "ring_abd", "thumb_opp"):
+            q_bad = {**K.HAND_HOME, key: bad}
+            with pytest.raises(ValueError):
+                M.to_hand1(q_bad)
+
+    # 2. feedback_torques() rejects NaN/Inf on any load key (even with gain=0.0 or zero-weight wrist/pinky)
+    #    and rejects non-finite gain; finite huge loads with gain=0.0 return exact zeros (no 0.0 * inf = nan).
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        for gain in (1.0, 0.0):
+            for key in ("index_mcp_flex", "pinky_mcp_flex", "wrist_pitch", "thumb_mcp_flex"):
+                with pytest.raises(ValueError):
+                    M.feedback_torques({key: bad}, gain=gain)
+        with pytest.raises(ValueError):
+            M.feedback_torques({"index_mcp_flex": 0.1}, gain=bad)
+    zero_out = M.feedback_torques({"index_mcp_flex": 1e308, "thumb_mcp_flex": -1e308}, gain=0.0)
+    assert all(v == 0.0 and not math.isnan(v) for v in zero_out.values())
+
+    # 3. servo_currents() rejects non-finite torque inputs.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            M.servo_currents(P.HANDS["M"], K.HAND_HOME, {"index_mcp": bad})
+
+    # 4. Exercise EVERY branch of _fallback_jacobian() and servo_currents() Unreachable-base guard.
+    hand = P.HANDS["M"]
+    real_servo_angles = K.servo_angles
+    step = 0.05
+    base_q = K.full(K.HAND_HOME)
+    base_s = real_servo_angles(hand, base_q)
+    expected_hi = real_servo_angles(hand, {**base_q, "index_mcp": base_q["index_mcp"] + step})
+    expected_lo = real_servo_angles(hand, {**base_q, "middle_mcp": base_q["middle_mcp"] - step})
+
+    def selective_servo_angles(h, q):
+        # index_mcp: -step unreachable -> hits `elif hi is not None` (forward difference)
+        if q["index_mcp"] < base_q["index_mcp"] - 1e-6:
+            raise K.Unreachable("lo boundary on index_mcp")
+        # middle_mcp: +step unreachable -> hits `elif lo is not None` (backward difference)
+        if q["middle_mcp"] > base_q["middle_mcp"] + 1e-6:
+            raise K.Unreachable("hi boundary on middle_mcp")
+        # ring_mcp: both +/- step unreachable -> hits `else` (zero column)
+        if abs(q["ring_mcp"] - base_q["ring_mcp"]) > 1e-6:
+            raise K.Unreachable("both sides unreachable on ring_mcp")
+        return real_servo_angles(h, q)
+
+    monkeypatch.setattr(K, "servo_angles", selective_servo_angles)
+    j_fb = M._fallback_jacobian(hand, base_q, step=step)
+    idx_col = K.HAND_NAMES.index("index_mcp")
+    mid_col = K.HAND_NAMES.index("middle_mcp")
+    rng_col = K.HAND_NAMES.index("ring_mcp")
+    assert np.allclose(j_fb[:, idx_col], [(expected_hi[j] - base_s[j]) / step for j in P.JOINT_NAMES])
+    assert np.allclose(j_fb[:, mid_col], [(base_s[j] - expected_lo[j]) / step for j in P.JOINT_NAMES])
+    assert np.allclose(j_fb[:, rng_col], 0.0)
+
+    # Through servo_currents() when K.jacobian raises Unreachable: healthy forward/backward arms drive,
+    # while ring arm (singular zero column) is safely zeroed.
+    monkeypatch.setattr(K, "jacobian", lambda *_a, **_kw: (_ for _ in ()).throw(K.Unreachable("boundary")))
+    res = M.servo_currents(hand, base_q, {"index_mcp": -0.02, "middle_mcp": -0.02, "ring_mcp": -0.02})
+    assert any(abs(v) > 0.0 for v in res[0:3])
+    assert any(abs(v) > 0.0 for v in res[3:6])
+    assert res[6:9] == [0.0, 0.0, 0.0]
+
+    # Base pose itself unreachable -> servo_currents() returns all zeros cleanly.
+    monkeypatch.setattr(K, "servo_angles", lambda *_a, **_kw: (_ for _ in ()).throw(K.Unreachable("base")))
+    assert M.servo_currents(hand, base_q, {"index_mcp": -0.02}) == [0.0] * N
+
+
+def test_r17_deep_m05_sim_and_cpp_z_integer_bounds_and_stale_fresh_parity(tmp_path):
+    """DEEP-G1-M05 & DF-M1: Wire Z <13 counts> rejects non-integer floats, enforces 1478/1479 & 2617/2618
+    trim bounds, preserves stale angle_ when fresh_ == false, and emits homed=0/1 identically in C++ & Sim."""
+    import subprocess
+
+    from app.sim import SimBus, SimController
+    from tests.test_firmware import build
+
+    tail = " " + " ".join(["2048"] * (N - 1))
+    script = [
+        "Q",
+        "Z ?",
+        "Q",
+        "Z 2617.99" + tail,
+        "Z 2048.5" + tail,
+        "Z 2048.0" + tail,
+        "Z 1478.99" + tail,
+        "Z 1478" + tail,
+        "Z 2618" + tail,
+        "Q",
+        "Z 1479" + tail,
+        "Q",
+        "Z 2617" + tail,
+        "Z ?",
+        "! 2 2148",
+        "@ 20",
+        "H",
+        "~ 0",
+        "@ 20",
+        "Q",
+        "Z 2048 2048 2148 " + " ".join(["2048"] * (N - 3)),
+        "H",
+        "Q",
+        "~ 1",
+        "@ 20",
+        "H",
+        "Q",
+    ]
+    exe = build(tmp_path, "firmware_replay.cpp")
+    fw_run = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60)
+    assert fw_run.returncode == 0 and fw_run.stderr.strip() == "", fw_run.stdout + fw_run.stderr
+    fw_lines = fw_run.stdout.splitlines()
+
+    bus = SimBus()
+    sim, now, py_lines = SimController(bus, False), 0, []
+    py_lines.append("BEGIN ok" if sim.begin(now) else "BEGIN fault")
+    for line in script:
+        if line.startswith("@"):
+            for _ in range(0, int(line[1:]), P.CONTROL_PERIOD_MS):
+                now += P.CONTROL_PERIOD_MS
+                bus.advance(P.CONTROL_PERIOD_MS)
+                sim.tick(now)
+        elif line.startswith("!"):
+            j, counts = (int(v) for v in line[1:].split())
+            bus.servo[j].position = counts
+        elif line.startswith("~"):
+            bus.power = int(line[1:]) != 0
+        else:
+            py_lines.append(sim.handle(line, now)[1])
+
+    assert fw_lines == py_lines
+    assert "homed=0" in py_lines[1] and "homed=0" in py_lines[3] and "homed=0" in py_lines[10]
+    for idx in range(4, 10):
+        assert py_lines[idx].startswith("ERR home"), (idx, py_lines[idx])
+    assert py_lines[11].startswith("OK 1479 ") and "homed=1" in py_lines[12]
+    assert py_lines[13].startswith("OK 2617 ")
+
+
+def test_r17_deep_df1_df2_df3_df6_serial_link_resync_timeout_and_slow_e_ctrlc_x(monkeypatch):
+    """DF-1 / DF-2 / DF-3 / DF-6: ENABLE_TIMEOUT_S == 3.5; SerialLink opens dirty (_dirty_tx=True) and
+    resyncs stale partial lines & stale reply bytes; timed-out/cut-short/aborted/blank replies keep
+    _dirty_tx=True; and Ctrl-C during a slow E still puts X\\n on the wire behind \\x00\\n."""
+    import serial
+
+    from app.link import ENABLE_TIMEOUT_S, LinkError, SerialLink
+
+    assert ENABLE_TIMEOUT_S == pytest.approx(3.5)
+
+    # 1. DF-2: fresh SerialLink starts dirty, poisons stale firmware partial line & drains stale reply before V.
+    clock, sim_glove, _, _ = _rig(lambda _t: {})
+
+    class StaleDevicePort:
+        def __init__(self, *_a, timeout=None, write_timeout=None, **_kw) -> None:
+            self.timeout = timeout
+            self.write_timeout = write_timeout
+            self.rx_line = bytearray(b"T 10 20")  # stale partial line left by killed previous session (DF-2a)
+            self.rx_bad = False
+            self.tx_queue: list[bytes] = [b"S 999 0 1 stale\r\n"]  # stale unread reply (DF-2b)
+            self.writes: list[bytes] = []
+            self.slow_e_busy = False
+            self.kbint_on_e_read = False
+            self.deferred_rx = bytearray()
+
+        def reset_input_buffer(self) -> None:
+            # Device-side EP3 IN still holds stale reply; only host OS queue drops, simulate device sending it on read.
+            pass
+
+        def reset_output_buffer(self) -> None:
+            pass
+
+        def _process_bytes(self, data: bytes) -> None:
+            for b in data:
+                if b == ord("\n"):
+                    if self.rx_bad:
+                        reply = "ERR bad byte in line"
+                    else:
+                        cmd_str = self.rx_line.decode("ascii", "replace")
+                        reply = sim_glove.handle(cmd_str, clock() // 1_000_000)
+                    self.rx_line.clear()
+                    self.rx_bad = False
+                    self.tx_queue.append((reply + "\r\n").encode("ascii"))
+                elif b == 0:
+                    self.rx_bad = True
+                else:
+                    self.rx_line.append(b)
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(bytes(data))
+            if self.slow_e_busy:
+                # Firmware is blocked committing EEPROM inside E: bytes buffer in USB RX FIFO until E finishes.
+                self.deferred_rx.extend(data)
+                return len(data)
+            self._process_bytes(data)
+            return len(data)
+
+        def readline(self) -> bytes:
+            if self.kbint_on_e_read:
+                self.kbint_on_e_read = False
+                self.slow_e_busy = True
+                raise KeyboardInterrupt("Ctrl-C during slow E")
+            if self.slow_e_busy:
+                return b""  # read timeout while E is still committing EEPROM
+            return self.tx_queue.pop(0) if self.tx_queue else b""
+
+        def finish_slow_e(self) -> None:
+            self.slow_e_busy = False
+            buf = bytes(self.deferred_rx)
+            self.deferred_rx.clear()
+            self._process_bytes(buf)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(serial, "Serial", StaleDevicePort)
+    link = SerialLink("/dev/glove", timeout_s=0.5)
+    assert link._dirty_tx is True
+    glove = GloveClient(link, clock)
+    # First request V resyncs with b"\x00\n", discards stale partial + stale reply, and returns valid V!
+    assert glove.version().startswith("glove1 ")
+    assert link._port.writes[0] == b"\x00\n" and link._port.writes[1] == b"V\n"
+    assert link._dirty_tx is False
+
+    # 2. DF-1: timed-out / cut-short / aborted-mid-line replies keep _dirty_tx = True so next request resyncs.
+    class FlakyPort:
+        def __init__(self, *_a, timeout=None, write_timeout=None, **_kw) -> None:
+            self.timeout = timeout
+            self.write_timeout = write_timeout
+            self.replies: list[bytes] = []
+            self.writes: list[bytes] = []
+
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def reset_output_buffer(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(bytes(data))
+            if data == b"\x00\n":
+                self.replies.insert(0, b"ERR bad byte in line\r\n")
+            return len(data)
+
+        def readline(self) -> bytes:
+            return self.replies.pop(0) if self.replies else b""
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(serial, "Serial", FlakyPort)
+    flink = SerialLink("/dev/flaky", timeout_s=0.1)
+    flink._port.replies = [b"OK\r\n"]
+    assert flink.request("X") == "OK" and not flink._dirty_tx
+
+    for bad_reply, pat in (
+        (b"", "no reply"),
+        (b"   \r\n", "no reply"),
+        (b"OK P clam", "cut short"),
+        (b"S 10 1 1\x00\r\n", "aborted mid-line"),
+    ):
+        flink._port.replies = [bad_reply]
+        with pytest.raises(LinkError, match=pat):
+            flink.request("H")
+        assert flink._dirty_tx is True
+        # Next request MUST resync via b"\x00\n" and drop a late reply sitting ahead of the poison ERR!
+        flink._port.writes.clear()
+        flink._port.replies = [b"S 10 1 1 late_stale_reply\r\n", b"OK\r\n"]
+        # Note: write(b"\x00\n") inserts poison ERR at index 0; put late reply ahead of it manually to verify draining.
+        orig_write = flink._port.write
+
+        def write_late_then_poison(data: bytes) -> int:
+            flink._port.writes.append(bytes(data))
+            if data == b"\x00\n":
+                flink._port.replies = [b"S 10 1 1 late_stale_reply\r\n", b"ERR bad byte in line\r\n", b"OK\r\n"]
+            return len(data)
+
+        flink._port.write = write_late_then_poison
+        assert flink.request("X") == "OK"
+        assert flink._port.writes == [b"\x00\n", b"X\n"] and not flink._dirty_tx
+        flink._port.write = orig_write
+
+    # 3. DF-6: Ctrl-C during a slow E -> cleanup glove.stop() still writes b"\x00\n" then b"X\n" to wire,
+    #    so once E completes on firmware, X executes immediately in FIFO order and releases all 13 joints!
+    link._port.writes.clear()
+    link._port.kbint_on_e_read = True
+    with pytest.raises(KeyboardInterrupt, match="Ctrl-C during slow E"):
+        glove.enable()
+    assert sim_glove.controller.enabled  # E ran on firmware before Ctrl-C interrupted host read
+    assert link._dirty_tx is True
+    with pytest.raises(LinkError, match="dirty-TX flush"):
+        glove.stop()
+    assert b"\x00\n" in link._port.writes and b"X\n" in link._port.writes
+    assert link._port.writes.index(b"\x00\n") < link._port.writes.index(b"X\n")
+    assert link._dirty_tx is True
+    # Firmware finishes slow E and drains its USB RX FIFO -> X executes immediately and releases every joint!
+    link._port.finish_slow_e()
+    assert not sim_glove.controller.enabled and sim_glove.controller.reason == "stop"
+    assert sum(1 for s in sim_glove.bus.servo if s.torque) == 0
+
+
+def test_r17_deep_df5_hold_sends_x_on_enable_or_torque_error_not_ctrlc(monkeypatch, tmp_path):
+    """DF-5: CLI `hold` must send X (glove.stop()) when enable() or torque() raises Exception,
+    while Ctrl-C (KeyboardInterrupt) leaves without X to preserve the 'Host silent' bench gate."""
+    from app.link import HOME_COUNTS, LinkError
+
+    home = tmp_path / "home.json"
+    home.write_text(json.dumps([HOME_COUNTS] * N))
+
+    def run_hold_case(fail_cmd: str, exc_factory):
+        sent: list[str] = []
+
+        class _HoldLink:
+            def __init__(self, *_a, **_kw) -> None:
+                self.inner = SimLink(SimGlove(cli.demo_operator))
+
+            def request(self, line: str, timeout_s=None) -> str:
+                sent.append(line.split()[0])
+                if line.split()[0] == fail_cmd:
+                    raise exc_factory()
+                return self.inner.request(line)
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(cli, "SerialLink", _HoldLink)
+        return sent
+
+    # 1. enable() raises LinkError -> hold MUST send X!
+    sent1 = run_hold_case("E", lambda: LinkError("no reply to 'E'"))
+    with pytest.raises(LinkError, match="no reply to 'E'"):
+        cli.main(["hold", "index_pip=100", "--port", "/dev/fake", "--home", str(home), "--seconds", "0.2"])
+    assert "E" in sent1 and sent1[-1] == "X"
+
+    # 2. torque() raises GloveError -> hold MUST send X!
+    sent2 = run_hold_case("T", lambda: GloveError("T: ERR bus"))
+    with pytest.raises(GloveError, match="ERR bus"):
+        cli.main(["hold", "index_pip=100", "--port", "/dev/fake", "--home", str(home), "--seconds", "0.2"])
+    assert "T" in sent2 and sent2[-1] == "X"
+
+    # 3. Ctrl-C (KeyboardInterrupt) during torque() -> hold MUST NOT send X ("Host silent" bench gate)!
+    sent3 = run_hold_case("T", lambda: KeyboardInterrupt("Ctrl-C"))
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["hold", "index_pip=100", "--port", "/dev/fake", "--home", str(home), "--seconds", "0.2"])
+    assert "T" in sent3 and "X" not in sent3
+
+
+def test_r17_deep_dfm1_df8_hardware_home_required_homed_field_and_docs_honesty(tmp_path, monkeypatch, capsys):
+    """DF-M1 / DF-8 / DF-9: hardware record/teleop/run/hold require --home FILE pre-link (exit 2, zero opens)
+    while --sim and info --port work without --home; GloveClient validates homed in Q, check(require_home=True),
+    and set_home() echo parity; docs honestly describe USB-pull home loss and hand1's 0-deg thumb boot jump."""
+    from pathlib import Path
+
+    from app.link import HOME_COUNTS
+
+    opens: list[str] = []
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+
+    # 1. Hardware record/teleop/run/hold without --home exit 2 BEFORE opening any serial link.
+    ep = tmp_path / "ep.npz"
+    for argv in (
+        ["record", str(ep), "--port", "/dev/fake", "--seconds", "0.1"],
+        ["teleop", "--port", "/dev/fake", "--hand1-port", "/dev/h1", "--seconds", "0.1"],
+        ["run", str(ep), "--port", "/dev/fake", "--seconds", "0.1"],
+        ["hold", "index_pip=100", "--port", "/dev/fake", "--seconds", "0.1"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(argv)
+        assert exc_info.value.code == 2, (argv, exc_info.value.code)
+        err = capsys.readouterr().err
+        assert "--home" in err and "Traceback" not in err, (argv, err)
+    assert opens == []
+
+    # 2. GloveClient.query() validates homed=0|1, check(require_home=True) enforces it, set_home() checks echo.
+    _, sim, _, glove = _rig(cli.demo_operator)
+    assert glove.query()["homed"] == "0"
+    glove.check()  # default allows sim/unhomed
+    with pytest.raises(GloveError, match="home"):
+        glove.check(require_home=True)
+    glove.set_home([HOME_COUNTS] * N)
+    assert glove.query()["homed"] == "1"
+    glove.check(require_home=True)
+
+    # Missing or invalid homed in Q is rejected by GloveClient.query().
+    for bad_q in (
+        f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0",
+        f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0 homed=2",
+    ):
+        with pytest.raises(GloveError, match="Q:"):
+            GloveClient(_CannedLink({"Q": bad_q})).query()
+
+    # DF-9: set_home(counts) refuses a mismatched echo from the controller.
+    wrong_echo = "OK " + " ".join([str(HOME_COUNTS + 1)] * N)
+    with pytest.raises(GloveError, match="stored"):
+        GloveClient(_CannedLink({"Z": wrong_echo})).set_home([HOME_COUNTS] * N)
+
+    # 3. Docs parity for DF-M1 (calibration USB-pull home drop + --home on hold), DF-3 (3.5 s), DF-8 (thumb jump).
+    root = Path(__file__).resolve().parents[1]
+    cal = (root / "docs" / "calibration.md").read_text()
+    safety = (root / "docs" / "safety.md").read_text()
+    readme = (root / "README.md").read_text()
+    assert "--home home.json" in cal[cal.index("### On the glove") :]
+    assert "homed" in cal.lower() and "reset" in cal[cal.index("USB pulled") :].lower()
+    assert "--home home.json" in safety[safety.index("## S5.") :]
+    assert "30" in safety[safety.index("## S5.") :] and "thumb" in safety[safety.index("## S5.") :].lower()
+    assert "3.5 s" in readme and "thumb" in readme[readme.index("Open-hand teleop start") :].lower()
+    assert "matching `hand1`'s resting open pose" not in safety
+
 

@@ -80,6 +80,30 @@ bool numbers(const char *s, double *out) {
   return at_end(s);
 }
 
+// One signed/unsigned ASCII integer without decimal point, ended by a blank or end of line, |v| < 1e6.
+bool integer(const char *&s, int32_t &out) {
+  while (blank(*s)) s++;
+  const char *p = s;
+  int32_t sign = 1;
+  if (*p == '+' || *p == '-') sign = *p++ == '-' ? -1 : 1;
+  int digits = 0;
+  int32_t v = 0;
+  for (; *p >= '0' && *p <= '9'; p++, digits++) {
+    if (v < 1000000) v = v * 10 + (*p - '0');
+  }
+  if (!digits || (*p && !blank(*p)) || v >= 1000000) return false;
+  out = sign * v;
+  s = p;
+  return true;
+}
+
+// Exactly NUM_JOINTS integer counts and nothing after them.
+bool integers(const char *s, int32_t *out) {
+  for (int j = 0; j < NUM_JOINTS; j++)
+    if (!integer(s, out[j])) return false;
+  return at_end(s);
+}
+
 double clamp(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 }  // namespace
@@ -92,6 +116,7 @@ Controller::Controller(Bus &bus, bool execution_mode)
       fault_(false),
       position_mode_(false),
       fresh_(false),
+      homed_(false),
       reason_("boot"),
       last_cmd_ms_(0),
       last_tick_ms_(0),
@@ -142,6 +167,7 @@ bool Controller::configure(uint8_t id) {
 bool Controller::begin(uint32_t now_ms) {
   enabled_ = false;
   fault_ = false;
+  homed_ = false;
   bus_.write_currents(ZERO_MA);
   for (int j = 0; j < NUM_JOINTS; j++) {
     off_[j] = !configure(JOINTS[j].id);
@@ -318,9 +344,10 @@ bool Controller::feed(char c, uint32_t now_ms, char *reply, size_t cap) {
 }
 
 bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t cap) {
-  // Enforce link timeout before accepting any late command so a delayed line past LINK_TIMEOUT_MS
-  // cannot refresh last_cmd_ms_ and suppress release (Council R6, NEON-R6-2, safety S2).
-  check_link_timeout(bus_.now_ms(now_ms));
+  // Sample live clock ONCE at entry so a 1 ms millis() tick mid-handle() cannot emit inconsistent
+  // `en=1 age_ms=101` or stamp last_cmd_ms_ past LINK_TIMEOUT_MS without releasing (DEEP-G1-M02, safety S2).
+  const uint32_t entry_ms = bus_.now_ms(now_ms);
+  check_link_timeout(entry_ms);
   char scratch[1];
   if (!reply || cap == 0) {
     reply = scratch;
@@ -379,7 +406,7 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       ok = false;
       put(p, end, "ERR fault: a servo reports a hardware error");
     } else {
-      last_read_ms_ = bus_.now_ms(now_ms);
+      last_read_ms_ = bus_.now_ms(entry_ms);
       bool on = true;
       for (int j = 0; j < NUM_JOINTS; j++) {  // Goal Current reads 0 on every servo before any torque comes on
         bus_.pet_watchdog();
@@ -424,18 +451,18 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       state = true;
     }
   } else if (cmd == 'Q' && at_end(args)) {
-    const uint32_t cur_ms = bus_.now_ms(now_ms);
     put(p, end, enabled_ ? "OK en=1 reason=" : "OK en=0 reason=");
     put(p, end, reason_);
     put(p, end, execution_ ? " mode=execution cap_ma=" : " mode=worn cap_ma=");
     put_int(p, end, cap_ma_);
     put(p, end, " age_ms=");
-    put_uint(p, end, (unsigned long)(uint32_t)(cur_ms - last_cmd_ms_));
+    put_uint(p, end, (unsigned long)(uint32_t)(entry_ms - last_cmd_ms_));
     put(p, end, fresh_ ? " bus=ok" : " bus=down");
     put(p, end, " read_us=");
     put_uint(p, end, (unsigned long)bus_.read_us());
     put(p, end, " bus_err=");
     put_int(p, end, bus_errors_);
+    put(p, end, homed_ ? " homed=1" : " homed=0");
   } else if (cmd == 'L' && at_end(args)) {
     put(p, end, "OK");
     for (int j = 0; j < NUM_JOINTS; j++) {
@@ -458,7 +485,7 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       uint32_t raw = 0;
       const bool given = !at_end(args);
       bool bus_down = false;
-      ok = given ? numbers(args, v) : true;
+      ok = given ? integers(args, zero) : true;
       if (!given) {
         // Safety S2 / Decision F3 (CARBON-R9-1): while any servo has an unconfirmed torque-off
         // pending, keep the bus silent so bare Z neither resets the XL330 Bus Watchdog nor
@@ -472,9 +499,7 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
         }
       }
       for (int j = 0; ok && j < NUM_JOINTS; j++) {
-        if (given) {
-          zero[j] = (int32_t)v[j];
-        } else {
+        if (!given) {
           if (!bus_.read(JOINTS[j].id, ADDR_PRESENT_POSITION, 4, raw)) {
             bus_down = true;
             ok = false;
@@ -485,6 +510,7 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
         ok = ok && zero[j] >= HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS && zero[j] <= HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS;
       }
       if (ok) {
+        homed_ = true;
         for (int j = 0; j < NUM_JOINTS; j++) {
           zero_[j] = zero[j];
           if (given) {
@@ -514,7 +540,9 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
     put(p, end, "ERR unknown command");
   }
   *p = 0;
-  const uint32_t done_ms = bus_.now_ms(now_ms);
+  // Only E performs multi-millisecond blocking servo EEPROM/enable setup and refreshes done_ms after completion;
+  // every other command uses the single entry_ms snapshot validated by check_link_timeout() (DEEP-G1-M02).
+  const uint32_t done_ms = (cmd == 'E' && ok) ? bus_.now_ms(entry_ms) : entry_ms;
   if (ok) last_cmd_ms_ = done_ms;
   if (ok && state) state_line(done_ms, reply, cap);
   return ok;

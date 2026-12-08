@@ -42,7 +42,7 @@ The caps rest on a model of how the XL330 turns its supply current into torque (
 
 ### On the glove
 
-On the bench, nothing in the glove. Unclip the rod from G03's crank (index PIP row) and lay the deck on its side so that the crank's ball, 20.0 mm from the servo's axis, rests on the kitchen scale; tare it. `hold` is `uv run python -m app.main hold index_pip=5000 --seconds 30 --port PORT`: it enables, asks for 5000 mA on G03 every 10 ms, and sends `X` at the end.
+On the bench, nothing in the glove. Unclip the rod from G03's crank (index PIP row) and lay the deck on its side so that the crank's ball, 20.0 mm from the servo's axis, rests on the kitchen scale; tare it. `hold` is `uv run python -m app.main hold index_pip=5000 --seconds 30 --home home.json --port PORT`: it restores `home.json`, enables, asks for 5000 mA on G03 every 10 ms, and sends `X` at the end.
 
 | Check | Do | Expect |
 |---|---|---|
@@ -51,8 +51,8 @@ On the bench, nothing in the glove. Unclip the rod from G03's crank (index PIP r
 | Cap | `hold` | at most 356 g: the controller and the servo hold the cap |
 | Host silent | `hold`, then Ctrl-C: the app stops without sending `X` | the scale falls to zero at once (the controller lets go within 120 ms); `info` shows `'reason': 'link'` |
 | Host stops reading | Enable torque (`E`), send `H` at 50 Hz for about 2 s without reading from USB, then drain, send `Q`, and stop (`X`) | torque stays on with no `reason=link` release while `H` keeps arriving (verifying `UsbTxSink`'s EP3 `BK1RDY` gate never blocks `loop()`), replies resume cleanly after a NUL+CR/LF (`\x00\r\n`) poison recovery separator once reading resumes, and `Q` shows `en=1` with a small `age_ms` (at most 30 ms) |
-| USB pulled (gate) | `hold`, then pull the USB cable; then the same holding the controller's reset button instead | the scale falls to zero within about 100 ms; after reconnecting, `info` shows `'reason': 'boot'`. The controller dies with its USB power (`docs/wiring.md` W3), so only the servo's bus watchdog acts here. If the scale still reads, a servo whose watchdog has run out keeps its current: do not wear the glove (safety S2) |
-| Range | `hold`, and turn the crank by hand past G03's upper limit (`L` lists it) | no push beyond the limit |
+| USB pulled (gate) | `hold`, then pull the USB cable; then the same holding the controller's reset button instead | the scale falls to zero within about 100 ms; after reconnecting, `info` shows `'reason': 'boot'` and `'homed': '0'`. The controller dies with its USB power (`docs/wiring.md` W3), so only the servo's bus watchdog acts here — and the reset drops home from controller RAM, so reconnect and pass `--home home.json` again before the Range check below. If the scale still reads, a servo whose watchdog has run out keeps its current: do not wear the glove (safety S2) |
+| Range | `hold` (with `--home home.json` restored after the USB-pull reset), and turn the crank by hand past G03's upper limit (`L` lists it) | no push beyond the limit |
 
 ## 5. Still to calibrate on hardware
 
