@@ -857,7 +857,7 @@ def test_scene_checks_saddle_balls_exact_crank_mesh_and_intra_link_overlaps():
     strict=True,
     raises=AssertionError,
     reason="owner's decision (Audit 2026-12-07, GLOVE1-CAD-1): carriage 2.5 x 3.5 mm neck hits 188 MPa (abd only) "
-    "to 469 MPa (all 3 servos) von Mises at worn cap, link1 hits 40-100 MPa, and abduction horn takes 1.33 N.m roll",
+    "to 471 MPa (all 3 servos) von Mises at worn cap, link1 hits 40-100 MPa, and abduction horn takes 1.33 N.m roll",
 )
 def test_carriage_neck_and_link1_stay_below_petg_strength_at_worn_cap():
     """GLOVE1-CAD-1 / NEON-4: measure real CAD solids parts.carriage() and parts.link1() cross-sections and
@@ -903,7 +903,7 @@ def test_carriage_neck_and_link1_stay_below_petg_strength_at_worn_cap():
     strict=True,
     raises=AssertionError,
     reason="owner's decision (Audit 2026-12-07, GLOVE1-CAD-4): rack X spacing puts index_B/middle_B and "
-    "middle_C/ring_C Ø7 mm ball links 7.000 mm apart (0.00 mm clearance in curl/fist) and ring_B 0.55 mm from middle_mcp",
+    "middle_C/ring_C Ø7 mm ball links 7.000 mm apart (0.00 mm clearance in curl/fist) and ring_B 0.61 mm from middle_mcp",
 )
 @pytest.mark.parametrize("size", P.SIZES)
 def test_inter_finger_ball_links_and_servos_keep_rod_clearance(size):
@@ -931,7 +931,7 @@ def test_inter_finger_ball_links_and_servos_keep_rod_clearance(size):
 
 def test_ring_b_clearance_docs_match_live_reachable_scene_measurement():
     """OPUS-4 / NEON-R4-4: README.md, docs/assembly.md, and docs/decisions.md must state the exact live CAD-measured
-    worst reachable clearance between ring_B crank ball and servo_middle_mcp (0.55 mm at ring_radial_hyper)."""
+    worst reachable clearance between ring_B crank ball and servo_middle_mcp (0.61 mm at ring_radial_hyper)."""
     import re
     from tests.test_clash import in_firmware_limits
 
@@ -1546,7 +1546,7 @@ def test_all_16_ball_links_stay_within_radial_swivel_cone_across_full_workspace(
                     qi = {**q0, "thumb_ip": ip}
                     if ip != 0.0 and not scene.feasible(qi):
                         continue
-                    band = scene.thumb_swivel_band(qi, n_phi=9, cone_deg=22.0, barrel_d=5.0, check_hand=True)
+                    band = scene.thumb_swivel_band(qi, cone_deg=22.0, barrel_d=5.0, check_hand=True)
                     min_link2_gap = min(min_link2_gap, float(band["min_link2_gap"]))
                     min_barrel_gap = min(min_barrel_gap, float(band["min_barrel_gap"]))
                     min_other_gap = min(min_other_gap, float(band["min_other_gap"]))
@@ -1570,14 +1570,17 @@ def test_all_16_ball_links_stay_within_radial_swivel_cone_across_full_workspace(
     assert len(worst_tilt) == 15, f"expected 15 fixed-stud ball-link joints (16th is thumb_swivel_band), got {len(worst_tilt)}: {sorted(worst_tilt)}"
     for name, deg in worst_tilt.items():
         assert deg <= 22.0, f"{size} ball link {name} tilts {deg:.2f} deg off swivel plane (> 22 deg rating)"
-    assert min_gimbal_margin >= 30.0, f"{size} thumb_swivel gimbal-lock margin {min_gimbal_margin:.1f} deg < 30 deg"
+    assert min_gimbal_margin >= 39.5, f"{size} thumb_swivel gimbal-lock margin {min_gimbal_margin:.1f} deg < 39.5 deg"
     assert checked_band_poses >= 200, (size, checked_band_poses)
     assert not band_clashes, f"{size} thumb_swivel φ-band clashes: {band_clashes[:5]}"
     assert not band_pinches, f"{size} thumb_swivel φ-band pinches: {band_pinches[:5]}"
-    assert min_link2_gap > 0.0, f"{size} thumb_swivel <-> thumb_link2 min gap {min_link2_gap:.3f} mm <= 0"
-    assert min_barrel_gap > 0.0, f"{size} thumb_swivel <-> Ø5 mm barrel min gap {min_barrel_gap:.3f} mm <= 0"
-    assert min_other_gap > 0.0, f"{size} thumb_swivel <-> other parts min gap {min_other_gap:.3f} mm <= 0"
-    assert min_hand_gap >= P.PINCH_CLEARANCE, f"{size} thumb_swivel <-> hand min gap {min_hand_gap:.3f} mm < {P.PINCH_CLEARANCE}"
+    l2_floor = 0.82 if size == "M" else 0.96
+    assert min_link2_gap >= l2_floor, f"{size} thumb_swivel <-> thumb_link2 min gap {min_link2_gap:.3f} mm < {l2_floor}"
+    assert min_barrel_gap >= 0.15, f"{size} thumb_swivel <-> Ø5 mm barrel min gap {min_barrel_gap:.3f} mm < 0.15"
+    assert min_other_gap >= 0.19, f"{size} thumb_swivel <-> other parts min gap {min_other_gap:.3f} mm < 0.19"
+    assert min_hand_gap >= P.PINCH_CLEARANCE and min_hand_gap >= 2.35, (
+        f"{size} thumb_swivel <-> hand min gap {min_hand_gap:.3f} mm < max({P.PINCH_CLEARANCE}, 2.35)"
+    )
 
 
 def test_thumb_swivel_phi_band_check_rejects_widened_leg_regression():
@@ -1878,7 +1881,7 @@ def test_thumb_spherical_joint_smooth_sleeves_washer_seats_and_zero_fillet_overl
                     _, margin = sc.ball_link_tilts({"thumb_opp": float(opp), "thumb_abd": float(abd), "thumb_mcp": float(mcp)})
                     assert margin >= 35.0, (size, margin)
         for q_tight in (None, {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 0.0}, {"thumb_opp": 80.0, "thumb_abd": 40.0, "thumb_mcp": 0.0}):
-            band = sc.thumb_swivel_band(q_tight, n_phi=9, cone_deg=22.0, barrel_d=5.0, check_hand=True)
+            band = sc.thumb_swivel_band(q_tight, cone_deg=22.0, barrel_d=5.0, check_hand=True)
             assert not band["clashes"] and not band["pinches"], (size, q_tight, band["clashes"], band["pinches"])
 
 
@@ -2018,8 +2021,11 @@ def test_carriage_center_horn_relief_leaves_min_wall_rib_bridge():
 
 
 def test_decisions_m8_thumb_swivel_phi_band_bounds_match_dense_n_phi_61():
-    """NEON-R6-6: Scene.thumb_swivel_band() defaults to dense n_phi >= 61, and docs/decisions.md M8 records
-    conservative bounds (upper bounds rounded UP, lower bounds rounded DOWN) verified against dense n_phi=61."""
+    """NEON-R6-6 / OPUS-R6-2: Scene.thumb_swivel_band() defaults to dense n_phi >= 61 with continuous bounded
+    refinement (capturing the L interior link2 minimum at phi ~ +30.49 deg), and docs/decisions.md M8 records
+    conservative bounds (upper bounds rounded UP, lower bounds rounded DOWN) verified for EVERY M8 figure
+    (gimbal margin, +-phi_max, thumb_link2, Ø5.0 mm barrel, thumb_saddle/other, circumscribed hand capsules,
+    +Y IP servo bulk, and -X back-of-thumb IP standoff)."""
     import inspect
     import re
 
@@ -2028,11 +2034,14 @@ def test_decisions_m8_thumb_swivel_phi_band_bounds_match_dense_n_phi_61():
         f"thumb_swivel_band default n_phi={sig.parameters['n_phi'].default} < 61"
     )
 
-    # Probe exact tightest M & L poses at n_phi=61
+    # Probe exact tightest M & L poses (covering link2, barrel, other, hand, gimbal margin, phi_max)
     tight_poses = [
         {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 0.0, "thumb_ip": 0.0},
         {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 0.0, "thumb_ip": 80.0},
+        {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 45.0, "thumb_ip": 0.0},
         {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 60.0, "thumb_ip": 0.0},
+        {"thumb_opp": 15.0, "thumb_abd": 20.0, "thumb_mcp": 30.0, "thumb_ip": 0.0},
+        {"thumb_opp": 39.375, "thumb_abd": 50.0, "thumb_mcp": 0.0, "thumb_ip": 0.0},
         {"thumb_opp": 80.0, "thumb_abd": 40.0, "thumb_mcp": 0.0, "thumb_ip": 0.0},
         {"thumb_opp": 80.0, "thumb_abd": 50.0, "thumb_mcp": 0.0, "thumb_ip": 0.0},
         {"thumb_opp": 80.0, "thumb_abd": 50.0, "thumb_mcp": 60.0, "thumb_ip": 80.0},
@@ -2044,34 +2053,165 @@ def test_decisions_m8_thumb_swivel_phi_band_bounds_match_dense_n_phi_61():
     for size in P.SIZES:
         sc = check.Scene(size)
         max_phi = 0.0
-        min_l2 = min_bar = min_oth = min_h = math.inf
+        min_gm = min_l2 = min_bar = min_oth = min_h = math.inf
         for q in tight_poses:
             if not sc.feasible(q):
                 continue
-            b = sc.thumb_swivel_band(q, n_phi=61, cone_deg=22.0, barrel_d=5.0, check_hand=True)
+            b = sc.thumb_swivel_band(q, cone_deg=22.0, barrel_d=5.0, check_hand=True)
             assert not b["clashes"] and not b["pinches"], (size, q, b["clashes"], b["pinches"])
+            min_gm = min(min_gm, float(b["gimbal_margin_deg"]))
             max_phi = max(max_phi, float(b["phi_max_deg"]))
             min_l2 = min(min_l2, float(b["min_link2_gap"]))
             min_bar = min(min_bar, float(b["min_barrel_gap"]))
             min_oth = min(min_oth, float(b["min_other_gap"]))
             min_h = min(min_h, float(b["min_hand_gap"]))
-        stats[size] = {"phi": max_phi, "l2": min_l2, "bar": min_bar, "oth": min_oth, "hand": min_h}
+        stats[size] = {"gm": min_gm, "phi": max_phi, "l2": min_l2, "bar": min_bar, "oth": min_oth, "hand": min_h}
+
+    # Verify continuous refinement captures the exact L interior link2 minimum (~0.9706 mm at phi ~ +30.49 deg, OPUS-R6-2)
+    b_l_int = check.Scene("L").thumb_swivel_band(
+        {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 0.0, "thumb_ip": 0.0},
+        cone_deg=22.0,
+        barrel_d=5.0,
+        check_hand=False,
+    )
+    assert 0.9700 <= float(b_l_int["min_link2_gap"]) <= 0.97075, b_l_int["min_link2_gap"]
+    assert 30.2 <= float(b_l_int["worst_link2_phi_deg"]) <= 30.8, b_l_int["worst_link2_phi_deg"]
 
     m8 = (ROOT / "docs" / "decisions.md").read_text()
+    m_gm = re.search(r">= (\d+\.\d+) deg gimbal-lock margin across both M and L", m8)
     m_phi = re.search(r"up to ±(\d+\.\d+) deg on M / ±(\d+\.\d+) deg on L", m8)
     m_l2 = re.search(r"clear `thumb_link2` \(`>= (\d+\.\d+) mm` M / `>= (\d+\.\d+) mm` L\)", m8)
     m_bar = re.search(r"ball-link stem barrel \(`>= (\d+\.\d+) mm`\)", m8)
+    m_oth = re.search(r"all other glove parts \(`>= (\d+\.\d+) mm` to `thumb_saddle`\)", m8)
     m_hand = re.search(r"all hand capsules \(`>= (\d+\.\d+) mm`\)", m8)
-    assert all((m_phi, m_l2, m_bar, m_hand)), "docs/decisions.md M8 missing φ-band clearance numbers"
-    # Upper bounds conservative (>= measured) and tight (within 0.15 deg); lower bounds conservative (<= measured) and tight (within 0.02 mm)
+    m_ip_y = re.search(r"adds (\d+\.\d+) mm off the skin \(`\+Y`\)", m8)
+    m_ip_x = re.search(r"within (\d+\.\d+) mm of the skin on M \((\d+\.\d+) mm on L\)", m8)
+    assert all((m_gm, m_phi, m_l2, m_bar, m_oth, m_hand, m_ip_y, m_ip_x)), "docs/decisions.md M8 missing required clearance or standoff numbers"
+    # Upper bounds conservative (>= measured) and tight; lower bounds conservative (<= measured) and tight
+    min_gm_all = min(stats["M"]["gm"], stats["L"]["gm"])
+    assert min_gm_all - 0.1 <= float(m_gm.group(1)) <= min_gm_all + 1e-6, (m_gm.group(1), min_gm_all)
     assert stats["M"]["phi"] - 1e-6 <= float(m_phi.group(1)) <= stats["M"]["phi"] + 0.15, (m_phi.group(1), stats["M"]["phi"])
     assert stats["L"]["phi"] - 1e-6 <= float(m_phi.group(2)) <= stats["L"]["phi"] + 0.15, (m_phi.group(2), stats["L"]["phi"])
     assert stats["M"]["l2"] - 0.02 <= float(m_l2.group(1)) <= stats["M"]["l2"] + 1e-6, (m_l2.group(1), stats["M"]["l2"])
     assert stats["L"]["l2"] - 0.02 <= float(m_l2.group(2)) <= stats["L"]["l2"] + 1e-6, (m_l2.group(2), stats["L"]["l2"])
     min_bar_all = min(stats["M"]["bar"], stats["L"]["bar"])
+    min_oth_all = min(stats["M"]["oth"], stats["L"]["oth"])
     min_hand_all = min(stats["M"]["hand"], stats["L"]["hand"])
     assert min_bar_all - 0.02 <= float(m_bar.group(1)) <= min_bar_all + 1e-6, (m_bar.group(1), min_bar_all)
+    assert min_oth_all - 0.01 <= float(m_oth.group(1)) <= min_oth_all + 1e-6, (m_oth.group(1), min_oth_all)
     assert min_hand_all - 0.02 <= float(m_hand.group(1)) <= min_hand_all + 1e-6, (m_hand.group(1), min_hand_all)
+    # Pin IP servo +Y bulk and back-of-thumb -X standoff (M & L)
+    y_outer_m = parts.thumb_ip("M")["y"] + P.XL330.w / 2 - P.HANDS["M"].radii["thumb"][1]
+    x_back_m = abs(parts.thumb_ip("M")["coupler_x"]) - P.HANDS["M"].radii["thumb"][1]
+    x_back_l = abs(parts.thumb_ip("L")["coupler_x"]) - P.HANDS["L"].radii["thumb"][1]
+    assert float(m_ip_y.group(1)) == pytest.approx(y_outer_m, abs=0.05)
+    assert float(m_ip_x.group(1)) == pytest.approx(x_back_m, abs=0.05)
+    assert float(m_ip_x.group(2)) == pytest.approx(x_back_l, abs=0.05)
+
+
+# --- Council R6 / Blind Opus R6 fold: OPUS-R6-1..4 ---
+def test_check_capsules_and_cylinders_are_circumscribed_conservative():
+    """OPUS-R6-1: every capsule and cylinder clearance proxy in cad/check.py (hand capsules in _capsule and
+    Scene._hand_mgr, pushrod barrels, thumb_link2 barrel, horn screws/washers, servo horn, and stud shanks)
+    must be circumscribed (strictly contain the smooth surface: min face-plane distance >= r everywhere on
+    barrels AND hemispherical caps) so clearance/pinch checks never overestimate, and docs/assembly.md's
+    crank_b barrel clearance stays conservative against circumscribed cylinders."""
+    import re
+    import trimesh
+
+    def capsule_min_support_margin(mesh: trimesh.Trimesh, p0: np.ndarray, p1: np.ndarray) -> tuple[float, float]:
+        """Exact min face-plane margin n.v - (L/2)|n_z| (must be >= r) and max vertex radial overshoot."""
+        axis = p1 - p0
+        length = float(np.linalg.norm(axis))
+        u = axis / length
+        mid = (p0 + p1) / 2.0
+        v_rel = mesh.triangles_center - mid
+        n = mesh.face_normals
+        # Support function of smooth capsule centered at mid with half-length L/2 along u is (L/2)|n.u| + r
+        margins = np.einsum("ij,ij->i", v_rel, n) - (length / 2.0) * np.abs(n @ u)
+        # Max vertex distance to segment [p0, p1]
+        verts = mesh.vertices - p0
+        t = np.clip(verts @ u, 0.0, length)
+        closest = p0 + np.outer(t, u)
+        max_r = float(np.max(np.linalg.norm(mesh.vertices - closest, axis=1)))
+        return float(np.min(margins)), max_r
+
+    def cyl_z_min_radial_face_dist(mesh: trimesh.Trimesh, cx: float = 0.0, cy: float = 0.0) -> float:
+        """Min face-plane distance of all radial side faces (|n_z| < 1e-4) from vertical axis (cx, cy)."""
+        n = mesh.face_normals
+        side = np.abs(n[:, 2]) < 1e-4
+        assert np.any(side), "mesh has no cylindrical side faces"
+        v = mesh.triangles_center[side] - np.array([cx, cy, 0.0])
+        return float(np.min(np.einsum("ij,ij->i", v[:, :2], n[side, :2])))
+
+    # 1. check._capsule across all hand radii (6..12 mm) and pushrod radius (1.0 mm)
+    for r in (P.ROD_D / 2, 6.0, 8.0, 10.0, 11.0, 12.0):
+        p0, p1 = np.array([1.0, -2.0, 3.0]), np.array([1.0, 18.0, 33.0])
+        m = check._capsule(p0, p1, r)
+        min_margin, max_r = capsule_min_support_margin(m, p0, p1)
+        assert min_margin >= r - 1e-9, f"_capsule(r={r}) under-reports smooth capsule by {r - min_margin:.4f} mm"
+        assert max_r - r <= 0.05, f"_capsule(r={r}) overshoots smooth capsule by {max_r - r:.4f} mm (> 0.05 mm)"
+
+    # 2. Scene._hand_mgr cached hand capsules for both M & L
+    for size in P.SIZES:
+        sc = check.Scene(size)
+        for hname, (p0, p1, r) in A.hand_capsules(size).items():
+            length = float(np.linalg.norm(p1 - p0))
+            assert hasattr(sc, "_hand_caps") and hname in sc._hand_caps, "Scene must expose cached circumscribed _hand_caps"
+            hm = sc._hand_caps[hname]
+            min_margin, max_r = capsule_min_support_margin(hm, np.zeros(3), np.array([0.0, 0.0, length]))
+            assert min_margin >= r - 1e-9, f"{size} _hand_caps[{hname}] (r={r}) under-reports by {r - min_margin:.4f} mm"
+            assert max_r - r <= 0.05, f"{size} _hand_caps[{hname}] (r={r}) overshoots by {max_r - r:.4f} mm"
+
+    # 3. Rod barrel, thumb barrel, horn screws/washers, servo horn, and circumscribed cylinder helper
+    assert hasattr(check, "_circumscribed_cylinder"), "cad/check.py must expose _circumscribed_cylinder()"
+    for label, mesh, r in (
+        ("_rod_barrel_mesh", check._rod_barrel_mesh(P.BALL_LINK_BARREL_D), P.BALL_LINK_BARREL_D / 2.0),
+        ("_thumb_barrel", check.Scene("M")._thumb_barrel, P.BALL_LINK_BARREL_D / 2.0),
+        ("_make_thumb_barrel(5.5)", check.Scene("M")._make_thumb_barrel(5.5), 2.75),
+        ("_circumscribed_cylinder(1.0)", check._circumscribed_cylinder(1.0, 2.5), 1.0),
+    ):
+        d = cyl_z_min_radial_face_dist(mesh)
+        assert d >= r - 1e-9, f"{label} under-reports Ø{2*r} cylinder by {r - d:.5f} mm"
+
+    # Servo horn radial side faces (z in [-horn_t, 0])
+    sv = check._servo()
+    n = sv.face_normals
+    horn_side = (np.abs(n[:, 2]) < 1e-4) & (sv.triangles_center[:, 2] < -0.1) & (sv.triangles_center[:, 2] > -P.XL330.horn_t + 0.1)
+    assert np.any(horn_side)
+    horn_d = float(np.min(np.einsum("ij,ij->i", sv.triangles_center[horn_side, :2], n[horn_side, :2])))
+    assert horn_d >= P.XL330.horn_d / 2 - 1e-9, f"_servo() horn under-reports by {P.XL330.horn_d / 2 - horn_d:.5f} mm"
+
+    # Horn screw heads & washers (check radial face distances about one screw axis on _horn_screws_x)
+    hsx = check._horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=0.0)
+    sy, sz = K.polar(P.XL330.horn_pcd / 2.0, 0.0)
+    nh = hsx.face_normals
+    vc = hsx.triangles_center
+    # Washer faces near (P.CRANK_T + 0.15, sy, sz), head faces near (P.CRANK_T + 0.3 + 0.8, sy, sz)
+    near_axis = (np.hypot(vc[:, 1] - sy, vc[:, 2] - sz) < 3.0) & (np.abs(nh[:, 0]) < 1e-4)
+    w_mask = near_axis & (vc[:, 0] < P.CRANK_T + P.HORN_WASHER_T)
+    h_mask = near_axis & (vc[:, 0] > P.CRANK_T + P.HORN_WASHER_T)
+    assert np.any(w_mask) and np.any(h_mask)
+    dw = float(np.min(np.einsum("ij,ij->i", vc[w_mask, 1:] - np.array([sy, sz]), nh[w_mask, 1:])))
+    dh = float(np.min(np.einsum("ij,ij->i", vc[h_mask, 1:] - np.array([sy, sz]), nh[h_mask, 1:])))
+    assert dw >= P.HORN_WASHER_OD / 2 - 1e-9, f"_horn_screws_x washer under-reports by {P.HORN_WASHER_OD / 2 - dw:.5f} mm"
+    assert dh >= P.HORN_HEAD_D / 2 - 1e-9, f"_horn_screws_x head under-reports by {P.HORN_HEAD_D / 2 - dh:.5f} mm"
+
+    # 4. Sync docs/assembly.md crank_b barrel clearance bound against circumscribed cylinders at worst L pose,
+    #    and verify M ring hyperextension (0, -10, 50..70) clears servo_middle_mcp with circumscribed Ø5.0 mm barrel!
+    scM = check.Scene("M")
+    for pip in (50.0, 60.0, 70.0):
+        assert scM.clashes({"ring_mcp": -10.0, "ring_pip": pip}) == [], (pip, scM.clashes({"ring_mcp": -10.0, "ring_pip": pip}))
+    scL = check.Scene("L")
+    q_cb = {"index_abd": 10.0, "middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 55.0}
+    cb_gap = scL.horn_screw_barrel_gaps(q_cb)["middle_crank_b"][0]
+    assembly = (ROOT / "docs" / "assembly.md").read_text()
+    m_cb = re.search(r"clearing `rod_B`'s nominal Ø5\.0 mm stem barrel by >= (\d+\.\d+) mm", assembly)
+    assert m_cb, "docs/assembly.md must state crank_b barrel clearance"
+    doc_cb = float(m_cb.group(1))
+    assert cb_gap - 0.03 <= doc_cb <= cb_gap + 1e-6, (
+        f"docs/assembly.md crank_b barrel clearance >= {doc_cb} mm disagrees with circumscribed {cb_gap:.4f} mm"
+    )
 
 
 def test_thumb_swivel_assembly_orientation_matches_physical_web_direction():

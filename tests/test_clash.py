@@ -167,7 +167,7 @@ def test_finger_range_corners_inside_the_firmware_limits_are_clear(scene, finger
             continue
         kept += 1
         if hits := clean(scene, q):
-            bad[tuple(round(q[f"{finger}_{j}"], 1) for j in ("abd", "mcp", "pip"))] = hits
+            bad[tuple(round(q.get(f"{finger}_{j}", 0.0), 1) for j in ("abd", "mcp", "pip"))] = hits
     assert kept >= 30 and not bad, (kept, bad)
 
 

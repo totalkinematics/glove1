@@ -378,13 +378,47 @@ def test_stud_holes_leave_printable_walls():
     assert min(P.PLATE_LINK_T, P.LINK_W) - P.M2_TAP >= 2 * P.MIN_WALL, "link2"
 
 
-def test_thumb_link2_collar_leaves_printable_walls():
-    """NEON-R5-5 / CARBON-R5-4: thumb_link2's 6.0 x 7.2 mm Axis 3 thrust collar leaves >= MIN_WALL around PIN_BORE."""
-    tl2 = parts.thumb_link2()
+def _thumb_link2_collar_walls(tl2) -> tuple[dict[str, float], float]:
+    """Measure the four directional walls (+X, -X, +Y, -Y) around the Axis-3 PIN_BORE strictly above the 2.5 mm
+    bridge (z in [z_col0 + 2.6, z_col1 - 0.1]) plus full-collar 360-deg MIN_WALL solid annulus coverage (OPUS-R6-4)."""
     z_col1 = P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.4
     z_col0 = z_col1 - P.THUMB_COLLAR_LEN
-    bb = tl2.intersect(parts.box(-5.0, 5.0, -5.0, 5.0, z_col0 + 0.1, z_col1 - 0.1)).val().BoundingBox()
-    assert min(bb.xlen, bb.ylen) - P.PIN_BORE >= 2 * P.MIN_WALL - 1e-3, (bb.xlen, bb.ylen)
+    bb = tl2.intersect(parts.box(-5.0, 5.0, -5.0, 5.0, z_col0 + 2.6, z_col1 - 0.1)).val().BoundingBox()
+    r_bore = P.PIN_BORE / 2.0
+    walls = {
+        "+x": bb.xmax - r_bore,
+        "-x": -bb.xmin - r_bore,
+        "+y": bb.ymax - r_bore,
+        "-y": -bb.ymin - r_bore,
+    }
+    ann = parts.cyl_z(r_bore + P.MIN_WALL, z_col0 + 0.1, z_col1 - 0.1, 0.0, 0.0).cut(
+        parts.cyl_z(r_bore + 0.02, z_col0, z_col1, 0.0, 0.0)
+    )
+    ann_ratio = tl2.intersect(ann).val().Volume() / ann.val().Volume()
+    return walls, ann_ratio
+
+
+def test_thumb_link2_collar_leaves_printable_walls():
+    """NEON-R5-5 / CARBON-R5-4 / OPUS-R6-4: thumb_link2's 6.0 x 7.2 mm Axis 3 thrust collar leaves >= MIN_WALL
+    in BOTH +X/-X and +Y/-Y around PIN_BORE (measured above the 2.5 mm bridge so the 10 mm bridge/rails never mask
+    thin Y walls or off-centre X thinning), verified with synthetic thin-Y and thin-+X collar mutants."""
+    tl2 = parts.thumb_link2()
+    walls, ann_ratio = _thumb_link2_collar_walls(tl2)
+    assert min(walls.values()) >= P.MIN_WALL - 1e-3, walls
+    assert ann_ratio >= 0.999, f"360-deg MIN_WALL collar annulus incomplete ({ann_ratio:.4f})"
+
+    # Mutation self-check (OPUS-R6-4): synthetic thin-Y (0.425 mm) and off-centre thin-+X (1.025 mm) collars MUST fail
+    z_col1 = P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.4
+    z_col0 = z_col1 - P.THUMB_COLLAR_LEN
+    thin_y = tl2.cut(parts.box(-5.0, 5.0, 2.0, 5.0, z_col0 + 2.5, z_col1 + 0.5)).cut(
+        parts.box(-5.0, 5.0, -5.0, -2.0, z_col0 + 2.5, z_col1 + 0.5)
+    )
+    thin_px = tl2.cut(parts.box(2.6, 5.0, -5.0, 5.0, z_col0 - 0.5, z_col1 + 0.5))
+    for label, mutant in (("thin_y_0.425mm", thin_y), ("thin_+x_1.025mm", thin_px)):
+        mwalls, mratio = _thumb_link2_collar_walls(mutant)
+        assert min(mwalls.values()) < P.MIN_WALL - 0.05 and mratio < 0.995, (
+            f"collar wall check failed to reject {label}: walls={mwalls}, ann_ratio={mratio:.4f}"
+        )
 
 
 def test_almost_no_mass_rides_on_the_fingers():
