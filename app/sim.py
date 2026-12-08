@@ -523,6 +523,10 @@ class SimGlove:
 
     def begin(self, now_ms: int) -> None:
         self.now_ms = self.start_ms = now_ms  # the operator's time starts here
+        if self.operator is not None:
+            held = K.servo_angles(self.hand, K.full(self.operator(0.0)))
+            self.deg = [held[j.name] for j in P.JOINTS]
+        self.speed = [0.0] * N
         self._place()
         self.controller.begin(now_ms)
 

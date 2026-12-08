@@ -507,9 +507,15 @@ def test_teleop_start_and_restart_push_nothing_while_hand1_catches_up():  # Neon
     points the other way, closing the hand), the glove must push nothing on the wearer while hand1 catches up."""
     rig = Rig(curled_then_open)
     hand1 = SimHand1(rig.ms)
-    bridge = Bridge(rig.glove, Hand1(hand1))
-    for _ in range(2):  # at 0 s, curled; then at 1.4 s, open after a stop at 0.4 s with hand1 still curled
+    bridge = Bridge(rig.glove, Hand1(hand1), allow_curled=True)
+    for i in range(2):  # at 0 s, curled; then at 1.4 s, open after a stop at 0.4 s with hand1 still curled
         bridge.start()
+        if i == 0:
+            assert hand1.target["index_mcp_flex"] == pytest.approx(70.0, abs=1.0)
+            assert hand1.estimate["index_mcp_flex"] == pytest.approx(0.0, abs=0.1)
+        else:
+            assert hand1.target["index_mcp_flex"] == pytest.approx(0.0, abs=1.0)
+            assert hand1.estimate["index_mcp_flex"] == pytest.approx(70.0, abs=1.0)
         lag = max(abs(hand1.target[n] - hand1.estimate[n]) for n in HAND1_NAMES)
         assert lag > 20.0  # the simulated hand1 lags after E as hand1 does: the case is exercised
         for _ in range(40):

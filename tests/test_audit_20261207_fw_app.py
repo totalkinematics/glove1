@@ -3525,3 +3525,38 @@ def test_r13_carbon2_sim_hand1_pre_command_timeout_between_ticks():
     _, h_e = setup_past_timeout()
     assert h_e.request("E") == "ERR send P first: after a stop E needs a new pose"
     assert not h_e.enabled and h_e.reason == "timeout"
+
+
+# --- Round 13 (CARBON-R12-3): SimGlove.begin() initializes servo pose from operator(0.0) -----------------
+def test_r13_carbon3_sim_glove_begin_initializes_from_operator_t0():
+    """SimGlove.begin() must place the linkage at operator(0.0) when an operator callback is given so
+    curled starts are curled at t=0 without needing pre-advance ticks."""
+    from app.teleop import Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+
+    curled = {"index_mcp": 70.0, "index_pip": 60.0, "middle_mcp": 65.0, "ring_mcp": 60.0, "thumb_opp": 70.0}
+    clk, sim, _, glove = _rig(lambda _t: curled)
+    # Zero ticks elapsed after SimLink/SimGlove.begin(): operator pose is already curled.
+    op0 = K.hand_angles(P.HANDS["M"], glove.heartbeat().named())
+    assert op0["index_mcp"] == pytest.approx(70.0, abs=1.0)
+    assert op0["thumb_opp"] == pytest.approx(70.0, abs=1.0)
+    assert sim.speed == [0.0] * N
+
+    # Bridge.start() without allow_curled immediately refuses at t=0 with zero pre-advance ticks.
+    hand1 = SimHand1(lambda: clk() // 1_000_000)
+    with pytest.raises(RuntimeError, match="open your hand"):
+        Bridge(glove, Hand1(hand1)).start()
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0 and not hand1.enabled
+
+    # With allow_curled=True, hand1 jumps to the curled 70 deg finger pose immediately at t=0.
+    bridge = Bridge(glove, Hand1(hand1), allow_curled=True)
+    bridge.start()
+    assert hand1.target["index_mcp_flex"] == pytest.approx(70.0, abs=1.0)
+    assert hand1.estimate["index_mcp_flex"] == pytest.approx(0.0, abs=0.1)
+    bridge.stop()
+
+    # With operator=None, begin() leaves default 0.0 deg pose and resets speed to zero.
+    sim_empty = SimGlove(None)
+    sim_empty.speed = [12.0] * N
+    sim_empty.begin(0)
+    assert sim_empty.deg == [0.0] * N and sim_empty.speed == [0.0] * N
