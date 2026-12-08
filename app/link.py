@@ -294,6 +294,8 @@ class GloveClient:
         for num_key in ("cap_ma", "age_ms", "read_us"):
             if not out[num_key].isdigit():
                 raise GloveError(f"Q: non-integer {num_key}={out[num_key]!r} in {body!r}")
+        if "bus_err" in out and not out["bus_err"].isdigit():
+            raise GloveError(f"Q: non-integer bus_err={out['bus_err']!r} in {body!r}")
         return out
 
     def limits(self) -> dict[str, tuple[float, float]]:

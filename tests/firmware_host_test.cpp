@@ -1975,7 +1975,28 @@ static void test_controller_null_and_zero_capacity_reply_guards() {  // Council 
   delete[] buf;
 }
 
+static void test_bus_errors_saturates_and_reports_in_q() {  // OPUS-R10-2, OPUS-R10-3
+  Rig r;
+  CHECK(r.c.begin(r.now));
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("Q") && strstr(reply, "bus=ok") && strstr(reply, "bus_err=0"));
+  r.bus.power = false;
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "bus_err=1"));
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "bus_err=2"));
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "bus_err=3"));
+  // Saturated at BUS_ERROR_LIMIT (3) even across 100 further disabled failed ticks (zero signed overflow UB).
+  r.run(100 * CONTROL_PERIOD_MS);
+  CHECK(r.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "bus_err=3"));
+  r.bus.power = true;
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("Q") && strstr(reply, "bus=ok") && strstr(reply, "bus_err=0"));
+}
+
 int main() {
+  test_bus_errors_saturates_and_reports_in_q();
   test_dxl2_transport_hardening();
   test_dxl2_skips_echoed_and_non_status_frames();
   test_dxl2_preserves_hw_alert_with_protocol_error();

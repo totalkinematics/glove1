@@ -2839,13 +2839,16 @@ def test_neon_r9_1_and_carbon_r9_2_recorder_stale_reset_empty_episode_and_second
     glove.heartbeat = flaky_tail_hb
     rec.record(0.04)
     assert rec._consecutive_stale == 0 and rec._first_stale_ms is None
-    # One more stale sample right after confirmed bus=ok must be tolerated (not abort at 1).
-    st_ok = orig_hb()
-    glove.heartbeat = lambda: type(st_ok)(st_ok.host_ns, st_ok.glove_ms, st_ok.enabled, st_ok.angles, st_ok.currents, False)
+    # One more real failed tick right after confirmed bus=ok must be tolerated (bus_err=1, not abort).
+    glove.heartbeat = orig_hb
+    sg.bus.fail_reads = 1
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
     rec.sample_joints()
     assert rec._consecutive_stale == 1
-    # Starting a new recording after confirmed bus=ok resets stale state even if left nonzero.
-    glove.heartbeat = orig_hb
+    # Starting a new recording after bus recovers resets stale state even if left nonzero.
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
     rec._consecutive_stale = 2
     rec._first_stale_ms = 0
     rec.record(0.03)
@@ -2928,3 +2931,96 @@ def test_opus_r9_1_recorder_tolerates_two_tick_glitch_under_phase_and_jitter() -
         for late in (0.0, 5.0, 9.5):
             with pytest.raises(GloveError, match="bus|stale"):
                 run_case(phase, late, fail_ticks=4)
+
+
+def test_opus_r10_1_2_3_z_parity_bus_err_saturation_and_path_a_b_recorder() -> None:
+    """NEON-R10-1 / OPUS-R10-1..3:
+    1. While torque-off is unconfirmed, malformed/over-range explicit `Z` commands return the
+       trim-limit error (matching C++ controller.cpp) rather than 'ERR home: servo bus down'.
+    2. `bus_err` in `Q` tracks exact consecutive failed firmware ticks and saturates at BUS_ERROR_LIMIT (3).
+    3. Recorder Path A (2-tick glitch spanning >= 20 ms of controller clock) and Path B (two separated
+       1-tick misses with an unobserved good tick in between) NEVER abort, while 3 consecutive failed
+       firmware ticks abort immediately."""
+    from app.recorder import MAX_CONSECUTIVE_STALE, Recorder
+
+    # 1. NEON-R10-1 / OPUS-R10-1: Z malformed/over-range explicit args vs bare Z during pending off_
+    clock, sg, link, _glove = _rig(None)
+    now_ms = lambda: clock() // 1_000_000  # noqa: E731
+    assert sg.controller.handle("E", now_ms())[0]
+    clock.advance_ms(20)
+    link.poll()
+    sg.bus.power = False
+    assert sg.controller.handle("X", now_ms())[0]
+    clock.advance_ms(10)
+    link.poll()
+    assert sg.controller.handle("Z", now_ms()) == (False, "ERR home: servo bus down")
+    for bad_z in ("Z foo", "Z 1 2 3", "Z " + " ".join(["10000000"] * len(P.JOINTS))):
+        assert sg.controller.handle(bad_z, now_ms()) == (
+            False,
+            "ERR home must be 13 counts within the trim limit of mid travel",
+        ), bad_z
+
+    # 2. OPUS-R10-3: bus_err saturates at 3 across sustained disabled outage and resets on recovery.
+    sg.bus.power = True
+    clock.advance_ms(20)
+    link.poll()
+    assert _glove.query()["bus_err"] == "0"
+    sg.bus.power = False
+    for expected in ("1", "2", "3", "3", "3"):
+        clock.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+        q = _glove.query()
+        assert q["bus"] == "down" and q["bus_err"] == expected, (expected, q)
+    sg.bus.power = True
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
+    assert _glove.query()["bus"] == "ok" and _glove.query()["bus_err"] == "0"
+
+    # 3. OPUS-R10-2 Path A (2-tick glitch whose observed S lines span 20 ms: D, D+10, D+20) &
+    #    Path B (two separated 1-tick misses at D and D+20 with unobserved good tick at D+10):
+    #    neither aborts because firmware reports bus_err < 3; 3 consecutive misses (bus_err=3) abort.
+    c2, sg2, l2, g2 = _rig(cli.demo_operator)
+    rec = Recorder(g2, clock=c2, sleep=lambda s: (c2.advance_ms(max(s, 0.001) * 1000), l2.poll()))
+    # Path A: 2 failed ticks, polled at D, D+10, AND D+20 (simulated 20 ms stale span before tick D+20 runs)
+    sg2.bus.fail_reads = 2
+    c2.advance_ms(P.CONTROL_PERIOD_MS)
+    l2.poll()
+    rec.sample_joints()  # tick 1 fails: bus_err=1
+    c2.advance_ms(P.CONTROL_PERIOD_MS)
+    l2.poll()
+    rec.sample_joints()  # tick 2 fails: bus_err=2
+    # Simulate host heartbeat arriving 20 ms after first stale sample while controller is still at bus_err=2
+    orig_hb = g2.heartbeat
+    st2 = orig_hb()
+    g2.heartbeat = lambda: type(st2)(st2.host_ns, st2.glove_ms + 10, st2.enabled, st2.angles, st2.currents, False)
+    rec.sample_joints()  # 20 ms span from first stale, STILL bus_err=2 -> must NOT abort!
+    g2.heartbeat = orig_hb
+    assert rec._consecutive_stale == 2
+    # Next tick succeeds -> recovers cleanly.
+    c2.advance_ms(P.CONTROL_PERIOD_MS)
+    l2.poll()
+    rec.sample_joints()
+    assert rec._consecutive_stale == 0 and len(rec.joint) == 1
+
+    # Path B: miss at D, good tick at D+10 (unobserved by host), miss at D+20 -> bus_err=1 -> must NOT abort!
+    sg2.bus.fail_reads = 1
+    c2.advance_ms(P.CONTROL_PERIOD_MS)
+    l2.poll()
+    rec.sample_joints()  # miss #1 -> bus_err=1
+    c2.advance_ms(P.CONTROL_PERIOD_MS)
+    l2.poll()  # good tick at D+10 (not sampled by late host) -> firmware resets bus_errors to 0
+    sg2.bus.fail_reads = 1
+    c2.advance_ms(P.CONTROL_PERIOD_MS)
+    l2.poll()  # miss #2 at D+20 -> firmware sets bus_errors to 1 (20 ms after miss #1!)
+    rec.sample_joints()  # must NOT abort!
+    assert rec._consecutive_stale == 1
+
+    # Exact 3 consecutive misses (bus_err == MAX_CONSECUTIVE_STALE == 3) MUST abort immediately.
+    sg2.bus.fail_reads = MAX_CONSECUTIVE_STALE
+    for _ in range(MAX_CONSECUTIVE_STALE - 1):
+        c2.advance_ms(P.CONTROL_PERIOD_MS)
+        l2.poll()
+    c2.advance_ms(P.CONTROL_PERIOD_MS)
+    l2.poll()
+    with pytest.raises(GloveError, match="bus|stale"):
+        rec.sample_joints()

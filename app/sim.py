@@ -302,7 +302,8 @@ class SimController:
             self.fault = True
             self.release("fault")
         else:
-            self.bus_errors += 1
+            if self.bus_errors < BUS_ERROR_LIMIT:
+                self.bus_errors += 1
             if self.bus_errors >= BUS_ERROR_LIMIT and self.enabled:
                 self.release("bus")
         if not self.enabled:
@@ -324,7 +325,8 @@ class SimController:
         if self.bus.write_currents(out):
             self.bus_errors = 0
         else:
-            self.bus_errors += 1
+            if self.bus_errors < BUS_ERROR_LIMIT:
+                self.bus_errors += 1
             if self.bus_errors >= BUS_ERROR_LIMIT:
                 self.release("bus")
 
@@ -410,7 +412,7 @@ class SimController:
                 state = True
         elif cmd == "Q" and bare:
             reply = (f"OK en={1 if self.enabled else 0} reason={self.reason} mode={mode} cap_ma={self.cap_ma}"
-                     f" age_ms={(now_ms - self.last_cmd_ms) & 0xFFFFFFFF} bus={'ok' if self.fresh else 'down'} read_us={self.bus.read_us()}")  # fmt: skip
+                     f" age_ms={(now_ms - self.last_cmd_ms) & 0xFFFFFFFF} bus={'ok' if self.fresh else 'down'} read_us={self.bus.read_us()} bus_err={self.bus_errors}")  # fmt: skip
         elif cmd == "L" and bare:
             reply = "OK " + " ".join(f"{j.name}={fixed2(j.lo)}:{fixed2(j.hi)}" for j in P.JOINTS)
         elif cmd == "Z":
@@ -421,7 +423,7 @@ class SimController:
                 v = None if bare else numbers(args)
                 ok = bare or v is not None
                 bus_down = False
-                if v is None and any(self.off):
+                if bare and any(self.off):
                     bus_down, ok = True, False
                 zero = []
                 for j, joint in enumerate(P.JOINTS):

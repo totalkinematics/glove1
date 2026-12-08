@@ -218,8 +218,11 @@ void Controller::tick(uint32_t now_ms) {
   } else if (bus_.hw_alert() && enabled_) {  // Upstream servo set 0x80 before a downstream servo timed out
     fault_ = true;
     release("fault");
-  } else if (++bus_errors_ >= BUS_ERROR_LIMIT && enabled_) {
-    release("bus");
+  } else {
+    if (bus_errors_ < BUS_ERROR_LIMIT) bus_errors_++;
+    if (bus_errors_ >= BUS_ERROR_LIMIT && enabled_) {
+      release("bus");
+    }
   }
   if (!enabled_) {
     if (fresh_) bus_errors_ = 0;
@@ -243,8 +246,10 @@ void Controller::tick(uint32_t now_ms) {
   }
   if (bus_.write_currents(out))
     bus_errors_ = 0;
-  else if (++bus_errors_ >= BUS_ERROR_LIMIT)
-    release("bus");
+  else {
+    if (bus_errors_ < BUS_ERROR_LIMIT) bus_errors_++;
+    if (bus_errors_ >= BUS_ERROR_LIMIT) release("bus");
+  }
 }
 
 void Controller::state_line(uint32_t now_ms, char *reply, size_t cap) const {
@@ -420,6 +425,8 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
     put(p, end, fresh_ ? " bus=ok" : " bus=down");
     put(p, end, " read_us=");
     put_uint(p, end, (unsigned long)bus_.read_us());
+    put(p, end, " bus_err=");
+    put_int(p, end, bus_errors_);
   } else if (cmd == 'L' && at_end(args)) {
     put(p, end, "OK");
     for (int j = 0; j < NUM_JOINTS; j++) {
