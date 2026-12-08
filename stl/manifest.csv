@@ -18,10 +18,10 @@ cuff,cuff.stl,1,PETG,worn,86.00,7.00,112.00,28914,36.7
 arm_adapter,arm_adapter.stl,1,PETG,execution,137.00,63.00,81.50,57042,72.4
 standin_hand_M,standin_hand_M.stl,1,TPU,execution,132.92,22.00,189.00,207927,251.6
 saddle_M,saddle_M.stl,3,PETG,both,16.00,17.61,34.00,829,1.1
-thumb_saddle_M,thumb_saddle_M.stl,1,PETG,both,33.80,14.19,43.00,3542,4.5
-thumb_ip_link_M,thumb_ip_link_M.stl,1,PETG,both,34.00,9.41,22.33,1277,1.6
+thumb_saddle_M,thumb_saddle_M.stl,1,PETG,both,33.80,14.19,43.00,3690,4.7
+thumb_ip_link_M,thumb_ip_link_M.stl,1,PETG,both,35.50,9.41,22.33,1326,1.7
 thumb_ip_coupler_M,thumb_ip_coupler_M.stl,1,PETG,both,4.50,7.00,38.85,664,0.8
 saddle_L,saddle_L.stl,3,PETG,both,18.00,17.17,34.00,883,1.1
-thumb_saddle_L,thumb_saddle_L.stl,1,PETG,both,35.80,14.84,43.00,3641,4.6
-thumb_ip_link_L,thumb_ip_link_L.stl,1,PETG,both,34.00,10.10,22.96,1290,1.6
+thumb_saddle_L,thumb_saddle_L.stl,1,PETG,both,35.80,14.84,43.00,3789,4.8
+thumb_ip_link_L,thumb_ip_link_L.stl,1,PETG,both,35.50,10.10,22.96,1339,1.7
 thumb_ip_coupler_L,thumb_ip_coupler_L.stl,1,PETG,both,4.50,7.00,40.99,696,0.9

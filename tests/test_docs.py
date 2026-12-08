@@ -423,8 +423,8 @@ def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
     assert f"opposing fingertips stay >= {pm:.2f} mm M / >= {pl:.2f} mm L" in params_text
     for name in ("assembly", "decisions"):
         assert f"opposing fingertips stay `>= {pm:.2f} mm` M / `>= {pl:.2f} mm` L" in DOCS[name], name
-        assert "2.59 mm" not in DOCS[name] and "3.3 mm" not in DOCS[name], name
-    assert "2.59 mm" not in params_text and "3.3 mm" not in params_text
+        assert "2.59 mm" not in DOCS[name] and "3.3 mm" not in DOCS[name] and "2.47 mm" not in DOCS[name], name
+    assert "2.59 mm" not in params_text and "3.3 mm" not in params_text and "2.47 mm" not in params_text
 
     # 2. OPUS-R8-3: Adjacent driven-ball clearances tied to P.ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM
     am, al = P.ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM["M"], P.ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM["L"]

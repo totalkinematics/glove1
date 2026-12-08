@@ -241,8 +241,10 @@ THUMB_SADDLE_START, THUMB_SADDLE_LEN = 6.0, 14.0
 THUMB_BED_GAP = 2.5  # bed plate between the cradle and the IP servo
 THUMB_CROWN_GAP = 4.0  # dorsal strap tunnel above the thumb cap crown (clears thumb_ip_link >= 1.90 mm & 3.0 mm tip-strap overlap >= 0.58 mm to ip=-3 deg)
 THUMB_IP_SERVO_Z = 20.0  # IP servo axis along the proximal phalanx, from the MCP (short end distal +Z, long end proximal -Z; NEON-R7-1)
-THUMB_IP_SERVO_X_SHIFT = -3.0  # recess IP servo -3.0 mm off the finger-facing +X thumb edge so opposing fingertips stay >= 2.44 mm M / >= 2.47 mm L (> PINCH_CLEARANCE) clear across the verified pinch sweeps and witnesses (NEON-R7-1, NEON-R8-3, CARBON-R8-3, OPUS-R8-2)
-PINCH_MIN_CLEARANCE_MM = {"M": 2.44, "L": 2.47}  # single-constant doc/test pin for servo_thumb_ip opposing-fingertip clearance across verified pinch sweeps and Opus R8 witnesses (OPUS-R8-2)
+THUMB_IP_SERVO_X_SHIFT = -4.5  # recess IP servo -4.5 mm off the finger-facing +X thumb edge (with THUMB_IP_BED_GUARD_X = 1.5 mm keeping thumb_saddle's +X bed edge at r - 3.0 mm) so opposing fingertips stay >= 2.44 mm M / >= 2.64 mm L (> PINCH_CLEARANCE) clear across the entire continuous feasible domain including the curled-thumb thumb_ip=80 basin and the -7.95 deg ulnar-index ridge (NEON-R7-1, NEON-R8-3, CARBON-R8-3, OPUS-R8-2)
+THUMB_IP_BED_GUARD_X = 1.5  # integral flush +X bed guard lip past servo_thumb_ip (keeps thumb_saddle bed +X edge at r - 3.0 mm, zero overhang on +Y print bed, guards against curled-thumb thumb_ip=80 index-over-thumb pinch)
+THUMB_IP_TIE_NEG_OFFSET = 8.0  # -X cable-tie slot inner offset from bx0 on thumb_saddle (keeps >= 1.40 mm M / >= 3.40 mm L wall to swivel relief notch and >= 2.00 mm to fin post)
+PINCH_MIN_CLEARANCE_MM = {"M": 2.44, "L": 2.64}  # single-constant doc/test pin for servo_thumb_ip opposing-fingertip clearance across verified pinch sweeps and continuous M/L witnesses (OPUS-R8-2)
 THUMB_IP_CRANK = 10.0  # crank = tip-link arm
 THUMB_IP_COUPLER_BOSS_H = 2.0  # +X dowel bosses on thumb_ip_coupler_{M,L}: shifts main bar 2.5 mm off crank_ip (>= 0.60 mm clear of M2x6 pan head + washer, NEON-R6-1) while keeping 0.50 mm hub gap
 THUMB_IP_LEAD_DEG = 130.0  # crank leads the servo-to-IP line by this at ip = 0 (50 at full flexion)

@@ -465,11 +465,11 @@ def thumb_saddle(size: str) -> cq.Workplane:
     bx0, bx1 = r + P.THUMB_IP_SERVO_X_SHIFT - S.d, r + P.THUMB_IP_SERVO_X_SHIFT
     # Anchor both the ball-fin web/posts and the IP-bed bridge posts strictly on the cap's solid 2 mm end rings
     # (z=[z0, z0+2] and [z1-2, z1]), keeping the full 10 mm dorsal crown strap corridor [z0+2, z1-2] 100% open and
-    # keeping >= MIN_WALL horizontal steps to both underside tie channels (X=[-3.5, +0.5] central posts).
+    # keeping >= MIN_WALL horizontal steps to both underside tie channels (X=[-5.0, -1.0] central posts).
     for za, zb in ((z0, z0 + 2.0), (z1 - 2.0, z1)):
         out = out.union(box(fin_x, -r + 1.0, edge - 3.0, edge, za, zb))
         out = out.union(box(fin_x, fin_x + T, edge - 3.0, bed_bot + 0.1, za, zb))
-        out = out.union(box(-3.5, 0.5, top - 2.0, bed_bot + 0.1, za, zb))
+        out = out.union(box(-5.0, -1.0, top - 2.0, bed_bot + 0.1, za, zb))
     # Z-axis swivel pivot boss centred on (ball_x, by) (Axis 1 of NEON-R4-1 spherical joint, z=[bz+15.2, bz+19.2]):
     # press-fits (PIN_PRESS=2.95 mm) the smooth Ø3.0xØ2.2x8.7 mm stainless bearing sleeve, leaving 0.20 mm axial
     # running clearance to thumb_swivel's 4.5 mm hub (z=bz+15.0) across all 360 deg (CARBON-R5-5).
@@ -482,7 +482,9 @@ def thumb_saddle(size: str) -> cq.Workplane:
     out = out.union(struts).union(boss)
     out = out.cut(cyl_z(P.PIN_PRESS / 2, zb0 - 1.0, zb1 + 1.0, ball_x, by))
     out = out.cut(cyl_z(2.7, zb1 + 0.01, zb1 + 7.5, ball_x, by))  # room above boss for Ø5 mm Washer 2, 2 jammed M2 nuts & M2x16 tip (zero strut notch)
-    bed = box(min(bx0 - 1.0, fin_x), bx1, bed_bot, bed_y, body[0] - 4.5, body[1] + 4.5)
+    # Bed extends +THUMB_IP_BED_GUARD_X (+1.5 mm) flush past servo_thumb_ip's +X face (holding bed +X at r - 3.0 mm
+    # with zero overhangs when printed +Y down) so opposing fingertips stay > PINCH_CLEARANCE across all basins.
+    bed = box(min(bx0 - 1.0, fin_x), bx1 + P.THUMB_IP_BED_GUARD_X, bed_bot, bed_y, body[0] - 4.5, body[1] + 4.5)
     # Full-height XZ relief notch on the unused rear-outer (-X, -Z) bed corner up to body[0] (-4.5 mm), plus a
     # 0.25 x 0.5 mm underside step along bed_bot (preserving 100% of servo_thumb_ip's +Y flat seat and 2.0 mm >= MIN_WALL
     # bed thickness, zero overhang when printed +Y down), clears thumb_swivel by the full 0.20 mm axial boss floor
@@ -492,7 +494,7 @@ def thumb_saddle(size: str) -> cq.Workplane:
     out = out.union(bed)
     # Longitudinal YZ-plane cable-tie slots strictly outside servo_thumb_ip Z=[-4.5, +29.5], inboard of the -X horn
     # and recessed inside +X=r+THUMB_IP_SERVO_X_SHIFT, with 1.3 mm underside channels (>= MIN_WALL to posts, notch, and roof).
-    for x_lo, x_hi in ((bx0 + 7.0, bx0 + 11.0), (bx1 - 5.2, bx1 - 1.2)):
+    for x_lo, x_hi in ((bx0 + P.THUMB_IP_TIE_NEG_OFFSET, bx0 + P.THUMB_IP_TIE_NEG_OFFSET + 4.0), (bx1 - 5.2, bx1 - 1.2)):
         out = out.cut(box(x_lo, x_hi, bed_bot - 1, bed_y + 1, body[0] - 2.9, body[0] - 0.3))
         out = out.cut(box(x_lo, x_hi, bed_bot - 1, bed_y + 1, body[1] + 0.3, body[1] + 2.9))
         out = out.cut(box(x_lo, x_hi, bed_bot - 0.1, bed_bot + 1.3, body[0] - 0.4, body[1] + 0.4))

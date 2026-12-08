@@ -656,7 +656,7 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         check._box((((x_lo + x_hi) / 2 - 2.5, (x_lo + x_hi) / 2 + 2.5),
                     (bed_y_ip + S.w, bed_y_ip + S.w + 4.5),
                     (z_mid_ip - 3.0, z_mid_ip + 3.0)))
-        for x_lo, x_hi in ((bx0_ip + 7.0, bx0_ip + 11.0), (bx1_ip - 5.2, bx1_ip - 1.2))
+        for x_lo, x_hi in ((bx0_ip + P.THUMB_IP_TIE_NEG_OFFSET, bx0_ip + P.THUMB_IP_TIE_NEG_OFFSET + 4.0), (bx1_ip - 5.2, bx1_ip - 1.2))
     ]
 
     def _ip_and_head_clearances(q: dict[str, float]) -> tuple[float, float]:
@@ -673,7 +673,7 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
                 d_hd = min(d_hd, float(hmgr.min_distance_single(hd, poses["thumb_saddle"])))
         return d_srv, d_hd
 
-    # 1. Exact NEON-R7-1, NEON-R8-3 / CARBON-R8-3 & OPUS-R8-2 witness poses (both M and L)
+    # 1. Exact NEON-R7-1, NEON-R8-3 / CARBON-R8-3, OPUS-R8-2 & R9 continuous-opt witness poses (both M and L)
     cont_witness_by_size = {
         "M": {"thumb_opp": 80.0, "thumb_abd": 35.761, "thumb_mcp": 53.246, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 21.840},
         "L": {"thumb_opp": 80.0, "thumb_abd": 37.535, "thumb_mcp": 53.931, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 26.768},
@@ -689,9 +689,35 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
             "middle_mcp": 90.0, "middle_pip": 26.87,
         },
     }
+    # R9 ulnar-index abd_range ridge witnesses (M: -7.95 deg witness that failed at 1.917 mm on x_shift=-3.0; L: -8.44 deg)
+    ulnar_ridge_by_size = {
+        "M": {
+            "thumb_opp": 60.562, "thumb_abd": 0.0, "thumb_mcp": 14.2865, "thumb_ip": 0.0001,
+            "index_abd": -7.95, "middle_abd": -7.95, "ring_abd": -7.95,
+            "index_mcp": 43.5, "index_pip": 81.7723,
+        },
+        "L": {
+            "thumb_opp": 60.5847, "thumb_abd": 0.001, "thumb_mcp": 14.1214, "thumb_ip": 0.0,
+            "index_abd": -8.4431, "middle_abd": -8.4431, "ring_abd": -8.4431,
+            "index_mcp": 41.8565, "index_pip": 85.9049,
+        },
+    }
+    # Global continuous curled-thumb (thumb_ip=80 deg) index-over-thumb minima (failed at 1.12 mm M / 1.33 mm L without bed guard)
+    global_cont_by_size = {
+        "M": {
+            "thumb_opp": 64.0111, "thumb_abd": 34.2162, "thumb_mcp": 60.0, "thumb_ip": 80.0,
+            "index_abd": -1.5223, "middle_abd": -1.5223, "ring_abd": -1.5223,
+            "index_mcp": 64.668, "index_pip": 59.5717,
+        },
+        "L": {
+            "thumb_opp": 63.9209, "thumb_abd": 35.9697, "thumb_mcp": 60.0, "thumb_ip": 80.0,
+            "index_abd": -0.5328, "middle_abd": -0.5328, "ring_abd": -0.5328,
+            "index_mcp": 68.0953, "index_pip": 57.5042,
+        },
+    }
     head_witness_by_size = {
-        "M": {"thumb_opp": 80.0, "thumb_abd": 31.242, "thumb_mcp": 60.0, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 25.332},
-        "L": {"thumb_opp": 80.0, "thumb_abd": 32.831, "thumb_mcp": 60.0, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 29.922},
+        "M": {"thumb_opp": 80.0, "thumb_abd": 31.2061, "thumb_mcp": 60.0, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 25.2036},
+        "L": {"thumb_opp": 80.0, "thumb_abd": 32.8019, "thumb_mcp": 60.0, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 29.7921},
     }
     witnesses = [
         ("idx_pinch", {"thumb_opp": 80.0, "thumb_abd": 30.0, "thumb_mcp": 60.0, "thumb_ip": 0.0, "index_mcp": 50.0, "index_pip": 50.0}),
@@ -700,6 +726,8 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         ("mid_pinch_3", {"thumb_opp": 80.0, "thumb_abd": 30.0, "thumb_mcp": 30.0, "thumb_ip": 0.0, "middle_mcp": 85.0, "middle_pip": 30.0}),
         ("cont_min_srv", cont_witness_by_size[scene.size]),
         ("opus_r8_pinch", opus_r8_witness_by_size[scene.size]),
+        ("ulnar_ridge", ulnar_ridge_by_size[scene.size]),
+        ("global_cont_min", global_cont_by_size[scene.size]),
         ("cont_min_head", head_witness_by_size[scene.size]),
     ]
     pinch_floor = P.PINCH_MIN_CLEARANCE_MM[scene.size]
@@ -708,7 +736,7 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
     min_srv_gap, min_head_gap = math.inf, math.inf
     for label, q in witnesses:
         if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
-            assert label not in ("cont_min_srv", "opus_r8_pinch", "cont_min_head"), (scene.size, label)
+            assert label not in ("cont_min_srv", "opus_r8_pinch", "ulnar_ridge", "global_cont_min", "cont_min_head"), (scene.size, label)
             continue
         kept_w += 1
         assert clean(scene, q) == [], (scene.size, label, clean(scene, q))
@@ -716,7 +744,7 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         min_srv_gap = min(min_srv_gap, ds)
         min_head_gap = min(min_head_gap, dh)
         assert ds >= pinch_floor and dh >= P.PINCH_CLEARANCE, (scene.size, label, ds, dh, pinch_floor)
-    assert kept_w >= 6, (scene.size, kept_w)
+    assert kept_w >= 8, (scene.size, kept_w)
 
     # 2. Dense opposed-thumb (opp in [50, 80]) x flexed index/middle/ring sweep (including +Y locking heads)
     kept = 0
@@ -761,7 +789,9 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         assert doc_val == pytest.approx(pinch_floor, abs=1e-9), (rel, scene.size, doc_val, pinch_floor)
         assert min_srv_gap - 0.02 <= doc_val <= min_srv_gap + 1e-6, (rel, scene.size, doc_val, min_srv_gap)
 
-    # 3. Revert-killer: relocating servo_thumb_ip back to the old distal flush (+X=r, short_end=-Z) pose MUST fail pinch()
+    # 3. Revert-killers: (a) relocating servo_thumb_ip back to the old distal flush (+X=r, short_end=-Z) pose MUST fail pinch(),
+    #    and (b) shifting servo_thumb_ip back to x_shift=-3.0 MUST fail PINCH_CLEARANCE on the R9 M -7.95 deg ulnar-index ridge
+    #    and on BOTH M and L curled-thumb global witnesses.
     q_rev = {"thumb_opp": 80.0, "thumb_abd": 35.0, "thumb_mcp": 45.0, "thumb_ip": 0.0, "middle_mcp": 90.0, "middle_pip": 10.0}
     assert scene.feasible(q_rev)
     old_face = r_t - P.XL330.d - P.XL330.horn_t
@@ -772,6 +802,23 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
     hmgr.set_transform("middle_distal", check._capsule_xform(*caps["middle_distal"][:2]))
     old_gap = float(hmgr.min_distance_single(scene.meshes["servo_thumb_ip"], fr["thumb_proximal"] @ old_loc))
     assert old_gap < P.PINCH_CLEARANCE, (scene.size, old_gap)
+
+    r8_face = r_t - 3.0 - P.XL330.d - P.XL330.horn_t
+    r8_loc = A.servo_frame((r8_face, g_ip["y"], g_ip["z"]), (-1, 0, 0), (0, 0, 1))
+    q_glob = global_cont_by_size[scene.size]
+    fr_g = A.link_frames(scene.size, q_glob)
+    caps_g = A.hand_capsules(scene.size, q_glob)
+    hmgr_i = scene._hand_part_mgrs["index_distal"]
+    hmgr_i.set_transform("index_distal", check._capsule_xform(*caps_g["index_distal"][:2]))
+    r8_glob_gap = float(hmgr_i.min_distance_single(scene.meshes["servo_thumb_ip"], fr_g["thumb_proximal"] @ r8_loc))
+    assert r8_glob_gap < P.PINCH_CLEARANCE, (scene.size, r8_glob_gap)
+    if scene.size == "M":
+        q_u = ulnar_ridge_by_size["M"]
+        fr_u = A.link_frames("M", q_u)
+        caps_u = A.hand_capsules("M", q_u)
+        hmgr_i.set_transform("index_distal", check._capsule_xform(*caps_u["index_distal"][:2]))
+        r8_u_gap = float(hmgr_i.min_distance_single(scene.meshes["servo_thumb_ip"], fr_u["thumb_proximal"] @ r8_loc))
+        assert r8_u_gap < P.PINCH_CLEARANCE, r8_u_gap
 
 
 def test_pushrod_barrels_clear_own_parent_plates_without_exemption(scene):
