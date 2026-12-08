@@ -293,7 +293,7 @@ def test_fwa7_cross03_main_teleop_preserves_startup_error_and_uses_hand1_50ms_ti
         def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
             opened[port] = {"baud": baud, "timeout_s": timeout_s}
             self.port = port
-            self.inner = SimLink(SimGlove(cli.demo_operator)) if port == "glove" else None
+            self.inner = SimLink(SimGlove(cli.demo_operator), ManualClock(5_000_000_000)) if port == "glove" else None
 
         def request(self, line):
             if self.port == "hand1":
@@ -510,7 +510,7 @@ def test_fwa9_blocking_camera_decoupled_onto_background_thread():
 
     rec.sample_joints = tracked_sample
     try:
-        rec.record(0.45)
+        rec.record(0.75)
     finally:
         cam_release.set()
     assert cam_tids and all(tid != main_tid for tid in cam_tids), "blocking camera must run off the joint loop thread"
@@ -576,7 +576,7 @@ def test_fwa13_cli_validates_seconds_hold_and_closes_link_on_check_error(monkeyp
 
     class FakePortLink:
         def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
-            self.inner = SimLink(SimGlove(None, execution_mode=True))
+            self.inner = SimLink(SimGlove(None, execution_mode=True), ManualClock(5_000_000_000))
 
         def request(self, line):
             return self.inner.request(line)
@@ -884,6 +884,8 @@ def test_carbon1_runner_run_stops_glove_on_interrupt_during_enable_and_preserves
 def test_neon2_carbon2_realsense_uses_bounded_timeout_and_guards_closed_pipe(monkeypatch):
     """RealSenseCamera warms up in __init__ (5 s, stopping pipe on failure), uses 200 ms in read(), and guards close()."""
     import sys
+    import threading
+    import time
     import types
     import numpy as np
 
@@ -893,6 +895,7 @@ def test_neon2_carbon2_realsense_uses_bounded_timeout_and_guards_closed_pipe(mon
     stops: list[int] = []
     buf = np.zeros((2, 2, 3), np.uint8)
     first_frame_ms = 350
+    got_async_frame = threading.Event()
 
     def fake_wait(timeout_ms: int = 5000):
         idx = len(seen_timeouts)
@@ -900,6 +903,8 @@ def test_neon2_carbon2_realsense_uses_bounded_timeout_and_guards_closed_pipe(mon
         needed = first_frame_ms if idx == 0 else 33
         if timeout_ms < needed:
             raise RuntimeError(f"Frame didn't arrive within {timeout_ms}")
+        if idx >= 2:
+            got_async_frame.set()
         return types.SimpleNamespace(get_color_frame=lambda: types.SimpleNamespace(get_data=lambda: buf))
 
     rs = types.SimpleNamespace(
@@ -917,8 +922,17 @@ def test_neon2_carbon2_realsense_uses_bounded_timeout_and_guards_closed_pipe(mon
 
     # Cold-start camera (350 ms first frame, 33 ms steady-state) records cleanly after __init__ warmup.
     sim = SimGlove(lambda _t: {})
-    rec = Recorder(GloveClient(SimLink(sim)), camera=cam)
-    rec.record(0.05)
+    waited_async = [False]
+
+    def _sleep_wait_cam(dt: float) -> None:
+        if not waited_async[0]:
+            waited_async[0] = True
+            assert got_async_frame.wait(timeout=2.0), "async RealSense reader thread never entered read()"
+        time.sleep(min(dt, 0.01))
+
+    rec = Recorder(GloveClient(SimLink(sim)), camera=cam, sleep=_sleep_wait_cam)
+    rec.record(0.35)
+    assert got_async_frame.is_set()
     assert len(rec.frames) >= 1
     cam.close()
     assert cam.read() is None and len(stops) == 1
@@ -952,12 +966,15 @@ def test_neon2_carbon2_realsense_uses_bounded_timeout_and_guards_closed_pipe(mon
 
 def test_neon2_carbon2_recorder_raises_on_hung_camera_and_avoids_concurrent_close(monkeypatch, tmp_path):
     """A stalled camera exceeding join timeout raises cleanly, never races camera.close(), and still closes tracker."""
+    import functools
     import threading
+    import time
     import numpy as np
 
     from app import recorder as rec_mod
 
     monkeypatch.setattr(rec_mod, "CAMERA_JOIN_TIMEOUT_S", 0.15, raising=False)
+    orig_cli_recorder = cli.Recorder
     release_cam = threading.Event()
     entered_read = threading.Event()
     events: list[str] = []
@@ -985,9 +1002,17 @@ def test_neon2_carbon2_recorder_raises_on_hung_camera_and_avoids_concurrent_clos
         # 1. Direct Recorder raises RuntimeError instead of silently returning partial frames.
         sim = SimGlove(lambda _t: {})
         glove = GloveClient(SimLink(sim))
-        rec = rec_mod.Recorder(glove, camera=HungCamera())
+        waited1 = [False]
+
+        def _sleep1(dt: float) -> None:
+            if not waited1[0]:
+                waited1[0] = True
+                assert entered_read.wait(timeout=2.0), "hung camera thread never entered read()"
+            time.sleep(min(dt, 0.01))
+
+        rec = rec_mod.Recorder(glove, camera=HungCamera(), sleep=_sleep1)
         with pytest.raises(RuntimeError, match="camera"):
-            rec.record(0.05)
+            rec.record(0.35)
         assert entered_read.is_set()
         assert rec.camera_thread_alive
     finally:
@@ -1017,11 +1042,21 @@ def test_neon2_carbon2_recorder_raises_on_hung_camera_and_avoids_concurrent_clos
     rec_home.write_text(json.dumps([2048] * N))
     try:
         sim2 = SimGlove(lambda _t: {})
+        waited2 = [False]
+
+        def _sleep2(dt: float) -> None:
+            if not waited2[0]:
+                waited2[0] = True
+                assert entered_read.wait(timeout=2.0), "CLI hung camera thread never entered read()"
+            time.sleep(min(dt, 0.01))
+
         monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: SimLink(sim2))
         monkeypatch.setattr(cli, "RealSenseCamera", HungCamera2)
         monkeypatch.setattr(cli, "ViveTracker", SpyTracker)
+        monkeypatch.setattr(cli, "Recorder", functools.partial(orig_cli_recorder, sleep=_sleep2))
         with pytest.raises(RuntimeError, match="camera"):
-            cli.main(["record", str(tmp_path / "hung.npz"), "--port", "/dev/fake", "--home", str(rec_home), "--camera", "--tracker", "--seconds", "0.05"])
+            cli.main(["record", str(tmp_path / "hung.npz"), "--port", "/dev/fake", "--home", str(rec_home), "--camera", "--tracker", "--seconds", "0.35"])
+        assert entered_read.is_set()
         assert "camera_close" not in events  # must NOT call pipe.stop() concurrently with live read()!
         assert "tracker_close" in events  # tracker.close() MUST still run!
     finally:
@@ -1030,12 +1065,14 @@ def test_neon2_carbon2_recorder_raises_on_hung_camera_and_avoids_concurrent_clos
 
     # 3. Clean camera error propagates out of Recorder/CLI and thread exits BEFORE camera.close().
     fail_events: list[str] = []
+    fail_entered = threading.Event()
 
     class FailingCamera:
         blocking = True
 
         def read(self):
             fail_events.append("read_fail")
+            fail_entered.set()
             raise RuntimeError("USB camera disconnected")
 
         def close(self):
@@ -1049,11 +1086,20 @@ def test_neon2_carbon2_recorder_raises_on_hung_camera_and_avoids_concurrent_clos
             fail_events.append("tracker_close")
 
     sim3 = SimGlove(lambda _t: {})
+    waited3 = [False]
+
+    def _sleep3(dt: float) -> None:
+        if not waited3[0]:
+            waited3[0] = True
+            assert fail_entered.wait(timeout=2.0), "failing camera thread never entered read()"
+        time.sleep(min(dt, 0.01))
+
     monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: SimLink(sim3))
     monkeypatch.setattr(cli, "RealSenseCamera", FailingCamera)
     monkeypatch.setattr(cli, "ViveTracker", SpyTracker3)
+    monkeypatch.setattr(cli, "Recorder", functools.partial(orig_cli_recorder, sleep=_sleep3))
     with pytest.raises(RuntimeError, match="USB camera disconnected"):
-        cli.main(["record", str(tmp_path / "fail.npz"), "--port", "/dev/fake", "--home", str(rec_home), "--camera", "--tracker", "--seconds", "0.2"])
+        cli.main(["record", str(tmp_path / "fail.npz"), "--port", "/dev/fake", "--home", str(rec_home), "--camera", "--tracker", "--seconds", "1.0"])
     assert fail_events == ["read_fail", "camera_close", "tracker_close"]
 
 
@@ -1367,12 +1413,22 @@ def test_opus2_recorder_refuses_reentry_while_previous_camera_thread_alive(monke
         def close(self):
             pass
 
+    import time
+
     sim = SimGlove(lambda _t: {})
     glove = GloveClient(SimLink(sim))
-    rec = rec_mod.Recorder(glove, camera=HungCamera())
+    waited_hung = [False]
+
+    def _sleep_reentry(dt: float) -> None:
+        if not waited_hung[0]:
+            waited_hung[0] = True
+            assert entered_read.wait(timeout=2.0), "hung camera thread never entered read()"
+        time.sleep(min(dt, 0.01))
+
+    rec = rec_mod.Recorder(glove, camera=HungCamera(), sleep=_sleep_reentry)
     try:
         with pytest.raises(RuntimeError, match="did not stop cleanly"):
-            rec.record(0.05)
+            rec.record(0.35)
         assert entered_read.is_set()
         assert rec.camera_thread_alive
         hung_thread = rec._cam_thread
@@ -2106,8 +2162,22 @@ def test_carbon_r6_2_runner_decouples_blocking_camera_without_tripping_link_time
                 got_frame2.set()
             return np.full((4, 4, 3), val, np.uint8)
 
+    def _paced_sim_link(sim_dev: SimGlove, step_ms: float = 20.0) -> SimLink:
+        """Keep SimController's link clock deterministic so OS preemption cannot spuriously trip LINK_TIMEOUT_MS."""
+        clk = ManualClock(5_000_000_000)
+        lnk = SimLink(sim_dev, clk)
+        orig_req = lnk.request
+
+        def _req(line: str, timeout_s=None) -> str:
+            if line.startswith("P "):
+                clk.advance_ms(step_ms)
+            return orig_req(line, timeout_s=timeout_s)
+
+        lnk.request = _req  # type: ignore[method-assign]
+        return lnk
+
     sim = SimGlove(operator=None, execution_mode=True)
-    glove = GloveClient(SimLink(sim))
+    glove = GloveClient(_paced_sim_link(sim))
 
     class InspectPolicy:
         def act(self, obs):
@@ -2127,7 +2197,7 @@ def test_carbon_r6_2_runner_decouples_blocking_camera_without_tripping_link_time
 
     runner = Runner(glove, InspectPolicy(), camera=SlowBlockingCamera(), hz=50.0, allow_execution=True)
     try:
-        states = runner.run(0.4)
+        states = runner.run(0.75)
     finally:
         cam_release.set()
         seen_frame1.set()
@@ -2141,23 +2211,34 @@ def test_carbon_r6_2_runner_decouples_blocking_camera_without_tripping_link_time
 
     # 2. Camera error on background thread propagates cleanly and releases all 13 joints.
     sim_err = SimGlove(operator=None, execution_mode=True)
-    glove_err = GloveClient(SimLink(sim_err))
+    glove_err = GloveClient(_paced_sim_link(sim_err))
+    fail_entered = threading.Event()
 
     class FailingCamera:
         blocking = True
 
         def read(self):
+            fail_entered.set()
             raise RuntimeError("realsense disconnected")
+
+    waited_err = [False]
+
+    def _sleep_err(dt: float) -> None:
+        if not waited_err[0]:
+            waited_err[0] = True
+            assert fail_entered.wait(timeout=2.0), "failing camera thread never entered read()"
+        time.sleep(min(dt, 0.01))
 
     runner_err = Runner(
         glove_err,
         type("P", (), {"act": lambda _, obs: [0.0] * N})(),
         camera=FailingCamera(),
         hz=50.0,
+        sleep=_sleep_err,
         allow_execution=True,
     )
     with pytest.raises(RuntimeError, match="realsense disconnected"):
-        runner_err.run(0.3)
+        runner_err.run(1.0)
     assert sum(1 for s in sim_err.bus.servo if s.torque) == 0
     assert not runner_err.camera_thread_alive
 
@@ -2166,7 +2247,7 @@ def test_carbon_r6_2_runner_decouples_blocking_camera_without_tripping_link_time
     hung_release = threading.Event()
     hung_entered = threading.Event()
     sim_hung = SimGlove(operator=None, execution_mode=True)
-    glove_hung = GloveClient(SimLink(sim_hung))
+    glove_hung = GloveClient(_paced_sim_link(sim_hung))
     stop_at = [0.0]
     orig_stop = glove_hung.stop
 
@@ -2184,17 +2265,26 @@ def test_carbon_r6_2_runner_decouples_blocking_camera_without_tripping_link_time
             hung_release.wait(timeout=2.0)
             return None
 
+    waited_hung = [False]
+
+    def _sleep_hung(dt: float) -> None:
+        if not waited_hung[0]:
+            waited_hung[0] = True
+            assert hung_entered.wait(timeout=2.0), "hung camera thread never entered read()"
+        time.sleep(min(dt, 0.01))
+
     runner_hung = Runner(
         glove_hung,
         type("P", (), {"act": lambda _, obs: [0.0] * N})(),
         camera=HungCamera(),
         hz=50.0,
+        sleep=_sleep_hung,
         allow_execution=True,
     )
     try:
         t0 = time.monotonic()
         with pytest.raises(RuntimeError, match="camera reader thread did not stop cleanly"):
-            runner_hung.run(0.06)
+            runner_hung.run(0.35)
         done_t = time.monotonic()
         assert hung_entered.is_set()
         assert runner_hung.camera_thread_alive
@@ -2292,12 +2382,23 @@ def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_
     # 3. If camera reader thread hangs past join timeout, main.py skips concurrent camera.close() but still closes tracker & link.
     #    Keep Runner on real time.monotonic_ns so async_cam spawns the real thread, while giving the simulated glove its
     #    own ManualClock so OS preemption cannot trip SimController's 100 ms link timeout before join() runs.
+    import functools
+
     events.clear()
     monkeypatch.setattr(policy_mod, "CAMERA_JOIN_TIMEOUT_S", 0.05)
     monkeypatch.setattr(cli, "GloveClient", orig_glove_client)
-    monkeypatch.setattr(cli, "Runner", orig_runner)
     monkeypatch.setattr(cli, "time", orig_time)
     hung_release = threading.Event()
+    hung_entered = threading.Event()
+    waited_run_hung = [False]
+
+    def _hung_run_sleep(dt: float) -> None:
+        if not waited_run_hung[0]:
+            waited_run_hung[0] = True
+            assert hung_entered.wait(timeout=2.0), "CLI hung camera thread never entered read()"
+        orig_time.sleep(min(dt, 0.01))
+
+    monkeypatch.setattr(cli, "Runner", functools.partial(orig_runner, sleep=_hung_run_sleep))
 
     class HungFakePort:
         def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
@@ -2315,6 +2416,7 @@ def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_
 
     class HungFakeCam(FakeCam):
         def read(self):
+            hung_entered.set()
             hung_release.wait(timeout=2.0)
             return None
 
@@ -2323,9 +2425,11 @@ def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_
     monkeypatch.setattr(cli, "ViveTracker", FakeTrk)
     try:
         with pytest.raises(RuntimeError, match="camera reader thread did not stop cleanly"):
-            cli.main(["run", "fake:policy", "--port", "p", "--home", str(run_home), "--execution", "--camera", "--tracker", "--seconds", "0.06"])
+            cli.main(["run", "fake:policy", "--port", "p", "--home", str(run_home), "--execution", "--camera", "--tracker", "--seconds", "0.35"])
+        assert hung_entered.is_set()
     finally:
         hung_release.set()
+    monkeypatch.setattr(cli, "Runner", orig_runner)
     assert "cam.close" not in events
     assert "trk.close" in events and "link.close" in events
 
@@ -4078,7 +4182,7 @@ def test_r14_carbon1_recorder_refuses_enabled_torque_and_cli_record_refuses_exec
     class _ExecPortLink:
         def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
             self.port = port
-            self.inner = SimLink(SimGlove(cli.demo_operator, execution_mode=True))
+            self.inner = SimLink(SimGlove(cli.demo_operator, execution_mode=True), ManualClock(5_000_000_000))
 
         def request(self, line, timeout_s=None):
             return self.inner.request(line)
@@ -8133,7 +8237,7 @@ def test_r20_carbon_r19_1_serial_link_close_wrapping_idempotency_and_cli_teardow
             self.timeout = timeout
             self.write_timeout = write_timeout
             self._sync: list[bytes] = []
-            self._sim = SimLink(SimGlove(cli.demo_operator))
+            self._sim = SimLink(SimGlove(cli.demo_operator), ManualClock(5_000_000_000))
 
         def reset_input_buffer(self):
             pass
@@ -9469,13 +9573,16 @@ def test_r24_recorder_atomic_multistream_rollback_session_home_stale_diag_and_24
 
     # 1B. Async blocking camera (RealSenseCamera pattern) + SimTracker: cam_frames must NOT be extended on abort.
     cam_got_frame = threading.Event()
+    cam_calls2 = [0]
 
     class BlockingCam:
         blocking = True
 
         def read(self):
             time.sleep(0.004)
-            cam_got_frame.set()
+            cam_calls2[0] += 1
+            if cam_calls2[0] >= 2:
+                cam_got_frame.set()
             return np.zeros((4, 4, 3), np.uint8)
 
     h2, c2, s2, l2, g2 = make_rig(real_clock=True)
@@ -9489,7 +9596,7 @@ def test_r24_recorder_atomic_multistream_rollback_session_home_stale_diag_and_24
         st2[0] += 1
         time.sleep(min(sec, 0.01))
         if st2[0] == 1:
-            cam_got_frame.wait(timeout=0.5)
+            assert cam_got_frame.wait(timeout=2.0), "async camera never produced frame before reset"
             c2.now_ns = 30_000_000
             l2._last_ms = 30
             s2.controller.begin(30)
@@ -9499,7 +9606,7 @@ def test_r24_recorder_atomic_multistream_rollback_session_home_stale_diag_and_24
 
     rec2.sleep = sleep2
     with pytest.raises(GloveError, match="controller reset during recording"):
-        rec2.record(0.05)
+        rec2.record(1.0)
     assert cam_got_frame.is_set()
     assert (len(rec2.joint), len(rec2.frames), len(rec2.poses)) == (1, 1, 1)
     assert int(rec2.frames[0][1][0, 0, 0]) == 1
@@ -9547,6 +9654,8 @@ def test_r24_recorder_atomic_multistream_rollback_session_home_stale_diag_and_24
         assert abs(rec3.joint[0][2][0]) < 1e-6, mode
 
     # Async blocking camera raising an error after producing a frame (and on hung thread) rolls back all 3 streams.
+    async_fail_raised = threading.Event()
+
     class AsyncFailCam:
         blocking = True
 
@@ -9557,32 +9666,56 @@ def test_r24_recorder_atomic_multistream_rollback_session_home_stale_diag_and_24
             self.n += 1
             if self.n == 1:
                 return np.zeros((4, 4, 3), np.uint8)
+            async_fail_raised.set()
             raise RuntimeError("async camera fault")
 
     h3a, c3a, s3a, l3a, g3a = make_rig(real_clock=True)
     rec3a = Recorder(g3a, camera=AsyncFailCam(), tracker=SimTracker(h3a), require_home=True)
-    rec3a.sleep = lambda sec: (time.sleep(min(sec, 0.01)), c3a.advance_ms(10), l3a.poll())
+    waited3a = [False]
+
+    def _sleep3a(sec: float) -> None:
+        if not waited3a[0]:
+            waited3a[0] = True
+            assert async_fail_raised.wait(timeout=2.0), "async camera never reached fault on 2nd read"
+        time.sleep(min(sec, 0.01))
+        c3a.advance_ms(10)
+        l3a.poll()
+
+    rec3a.sleep = _sleep3a
     with pytest.raises(RuntimeError, match="async camera fault"):
-        rec3a.record(0.10)
+        rec3a.record(1.0)
     assert (len(rec3a.joint), len(rec3a.frames), len(rec3a.poses)) == (0, 0, 0)
 
     # Hung async camera thread rolls back all 3 streams cleanly too.
     release_hung = threading.Event()
+    hung_entered = threading.Event()
 
     class HungAsyncCam:
         blocking = True
 
         def read(self):
+            hung_entered.set()
             release_hung.wait(timeout=2.0)
             return np.zeros((4, 4, 3), np.uint8)
 
     monkeypatch.setattr(rec_mod, "CAMERA_JOIN_TIMEOUT_S", 0.03)
     h3h, c3h, s3h, l3h, g3h = make_rig(real_clock=True)
     rec3h = Recorder(g3h, camera=HungAsyncCam(), tracker=SimTracker(h3h), require_home=True)
-    rec3h.sleep = lambda sec: (time.sleep(min(sec, 0.01)), c3h.advance_ms(10), l3h.poll())
+    waited3h = [False]
+
+    def _sleep3h(sec: float) -> None:
+        if not waited3h[0]:
+            waited3h[0] = True
+            assert hung_entered.wait(timeout=2.0), "hung async camera never entered read()"
+        time.sleep(min(sec, 0.01))
+        c3h.advance_ms(10)
+        l3h.poll()
+
+    rec3h.sleep = _sleep3h
     try:
         with pytest.raises(RuntimeError, match="did not stop cleanly"):
-            rec3h.record(0.03)
+            rec3h.record(0.35)
+        assert hung_entered.is_set()
         assert (len(rec3h.joint), len(rec3h.frames), len(rec3h.poses)) == (0, 0, 0)
     finally:
         release_hung.set()
@@ -10009,7 +10142,7 @@ def test_r25_carbon2_and_opus_r24_recorder_state_mutants_and_guards(monkeypatch)
 
     rec4.sleep = _sleep4
     with pytest.raises(RuntimeError, match="late async camera fault"):
-        rec4.record(0.04)
+        rec4.record(0.40)
     assert (len(rec4.joint), len(rec4.frames), len(rec4.poses)) == (0, 0, 0)
     assert rec4._saw_homed is False
     monkeypatch.undo()
@@ -10972,11 +11105,12 @@ def test_r27_carbon2_state_require_enabled_rejects_disabled_s_replies(monkeypatc
         assert dirty_r[0] == 1 and sent_r[-1] == "X", (bad_cmd, dirty_r, sent_r)
         assert not sgr.controller.enabled and sgr.controller.reason == "stop" and sum(s.torque for s in sgr.bus.servo) == 0
 
-    # 5. CLI hold: disabled S reply to T raises GloveError, marks dirty, and sends X rollback!
+    # 5. CLI hold: disabled S reply to T raises GloveError, marks dirty, and sends X rollback (ManualClock)!
     home_file = tmp_path / "home_c2.json"
     home_file.write_text(json.dumps([HOME_COUNTS] * N))
+    hold_clock, _, reg_h = _patch_cli_clock(monkeypatch, patch_sim_link=False)
     sg_h = SimGlove(None)
-    inner_h = SimLink(sg_h)
+    inner_h = reg_h(SimLink(sg_h, hold_clock))
     sent_h: list[str] = []
     dirty_h = [0]
 
@@ -12979,5 +13113,489 @@ def test_r31_carbon_r30_2_servo_currents_ulp_cap_clamp():
         out = M.servo_currents(P.HANDS["M"], K.HAND_HOME, tau_dict, cap_ma=cap)
         assert max(abs(v) for v in out) <= cap, (cap, out)
         assert out[1] == cap and out[2] == pytest.approx(cap * 0.25, rel=1e-12)
+
+
+# --- Round 32 (NEON-R31-1, CARBON-R31-2, OPUS-R31-1/2/3): pin all 8 remaining safety/teardown/scheduling branches ---
+def test_r32_pin_bridge_pre_enable_bus_down_and_fault_isolated_stop():
+    """NEON-R31-1 / CARBON-R31-2 / OPUS-R31-1:
+    1. P08 (app/teleop.py:455-456): Bridge.start() pre-E `pre_en.get('bus') != 'ok'` guard aborts before sending E
+       when servo bus drops during hand1.command() (`P `), under both persistent and transient-recovering bus drops.
+    2. teleop_stop (app/teleop.py:496-510): Bridge.stop() still stops hand1 (`X`) and clears enable flags even when
+       glove.stop() raises LinkError, GloveError, or KeyboardInterrupt, and re-raises the glove error unmasked."""
+    from app.link import LinkError
+    from app.teleop import Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+
+    # 1. P08 (app/teleop.py:455-456): bus drops inside hand1.request on `P `, before pre-E Q (`pre_en`).
+    for recover_after_q in (False, True):
+        clock, sim, link, glove = _rig(lambda _t: K.HAND_HOME)
+        h1 = SimHand1(lambda _c=clock: _c() // 1_000_000)
+        orig_h1_req = h1.request
+
+        def _h1_drop_bus_on_p(line: str, _orig=orig_h1_req, _sim=sim, _clk=clock, _lnk=link) -> str:
+            res = _orig(line)
+            if line.startswith("P "):
+                _sim.bus.power = False
+                for _ in range(3):
+                    _clk.advance_ms(P.CONTROL_PERIOD_MS)
+                    _lnk.poll()
+            return res
+
+        h1.request = _h1_drop_bus_on_p  # type: ignore[method-assign]
+        cmds: list[str] = []
+        q_count = [0]
+        orig_req = link.request
+
+        def _spy_glove(
+            line: str,
+            timeout_s=None,
+            _o=orig_req,
+            _c=cmds,
+            _qc=q_count,
+            _rec=recover_after_q,
+            _s=sim,
+            _clk=clock,
+            _l=link,
+        ) -> str:
+            cmd = line.split()[0]
+            _c.append(cmd)
+            res = _o(line, timeout_s=timeout_s)
+            if cmd == "Q":
+                _qc[0] += 1
+                # 1st/2nd Q = check() pre/post-L, 3rd Q = post-hand1.limits(), 4th Q = pre_en post-hand1.command().
+                if _rec and _qc[0] == 4:
+                    _s.bus.power = True
+                    _clk.advance_ms(P.CONTROL_PERIOD_MS)
+                    _l.poll()
+            return res
+
+        link.request = _spy_glove  # type: ignore[method-assign]
+        with pytest.raises(GloveError, match="cannot start teleop"):
+            Bridge(glove, Hand1(h1), require_home=False).start()
+        assert cmds == ["Q", "L", "Q", "Q", "H", "Q"], (recover_after_q, cmds)
+        assert "E" not in cmds and "X" not in cmds, (recover_after_q, cmds)
+        assert not sim.controller.enabled and sim.controller.reason == "boot", recover_after_q
+        assert not h1.enabled, recover_after_q
+        assert sum(1 for s in sim.bus.servo if s.torque) == 0, recover_after_q
+
+    # 2. teleop_stop (app/teleop.py:496-510): glove.stop() raising MUST still stop hand1 and re-raise glove_err.
+    for case_name, glove_exc, hand1_exc in (
+        ("glove_link_err", LinkError("glove USB unplugged"), None),
+        ("glove_and_hand1_err", GloveError("X: ERR fault"), RuntimeError("hand1 serial timeout")),
+        ("glove_kbint", KeyboardInterrupt("Ctrl-C during glove X"), None),
+        ("hand1_only_err", None, LinkError("hand1 dead on X")),
+    ):
+        clock, sim, link, glove = _rig(lambda _t: K.HAND_HOME)
+        h1 = SimHand1(lambda _c=clock: _c() // 1_000_000)
+        h1_cmds: list[str] = []
+        orig_h1 = h1.request
+
+        def _spy_h1(line: str, _orig=orig_h1, _log=h1_cmds, _hexc=hand1_exc) -> str:
+            cmd = line.split()[0]
+            _log.append(cmd)
+            if cmd == "X" and _hexc is not None:
+                raise _hexc
+            return _orig(line)
+
+        h1.request = _spy_h1  # type: ignore[method-assign]
+        bridge = Bridge(glove, Hand1(h1), require_home=False)
+        bridge.start()
+        bridge.step()
+        assert sim.controller.enabled and h1.enabled and sum(1 for s in sim.bus.servo if s.torque) == N
+
+        if glove_exc is not None:
+            orig_g_stop = glove.stop
+
+            def _fail_g_stop(_exc=glove_exc, _o=orig_g_stop) -> None:
+                raise _exc
+
+            glove.stop = _fail_g_stop  # type: ignore[method-assign]
+
+        expected_exc = glove_exc if glove_exc is not None else hand1_exc
+        assert expected_exc is not None
+        with pytest.raises(type(expected_exc), match=str(expected_exc)):
+            bridge.stop()
+
+        assert h1_cmds[-1] == "X", (case_name, h1_cmds)
+        assert bridge._glove_enabled is False and bridge._hand1_enabled is False, case_name
+        if hand1_exc is None:
+            assert not h1.enabled and h1.reason == "host", case_name
+        if glove_exc is None:
+            assert not sim.controller.enabled and sim.controller.reason == "stop", case_name
+            assert sum(1 for s in sim.bus.servo if s.torque) == 0, case_name
+
+
+def test_r32_pin_cli_teleop_and_hold_release_paths(monkeypatch, tmp_path):
+    """OPUS-R31-2 (M07, M06):
+    1. M07 (app/main.py:345-351): cli.main(['teleop', ...]) sends X to BOTH glove (first) and hand1 when the loop
+       exits via KeyboardInterrupt OR RuntimeError after started=True, leaving both disabled with zero torque.
+    2. M06 (app/main.py:393): cli.main(['hold', ...]) on a NORMAL finish (rc == 0) sends final X and releases torque."""
+    from app.link import HOME_COUNTS
+    from app.teleop import SimHand1
+
+    # 1. M07 (app/main.py:345-351): teleop loop raises KeyboardInterrupt and RuntimeError after started=True.
+    for exc_cls, exc_msg in (
+        (KeyboardInterrupt, "Ctrl-C in teleop loop"),
+        (RuntimeError, "teleop runtime failure"),
+    ):
+        orig_sim_link = cli.SimLink
+        orig_sim_hand1 = cli.SimHand1
+        clock, base_sleep, reg = _patch_cli_clock(monkeypatch, patch_sim_link=False)
+        ordered_cmds: list[tuple[str, str]] = []
+        glove_cmds: list[str] = []
+        hand1_cmds: list[str] = []
+        glove_sim_ref: list[SimGlove] = []
+        hand1_ref: list[SimHand1] = []
+
+        def _make_glove_link(
+            sim=None,
+            _clk=None,
+            _orig=orig_sim_link,
+            _reg=reg,
+            _c=clock,
+            _ord=ordered_cmds,
+            _gc=glove_cmds,
+            _gref=glove_sim_ref,
+        ):
+            lnk = _reg(_orig(sim, _c))
+            _gref.append(lnk.sim)
+            orig_req = lnk.request
+
+            def _req(line: str, timeout_s=None, _o=orig_req) -> str:
+                cmd = line.split()[0]
+                _gc.append(cmd)
+                _ord.append(("glove", cmd))
+                return _o(line, timeout_s=timeout_s)
+
+            lnk.request = _req  # type: ignore[method-assign]
+            return lnk
+
+        def _make_hand1(
+            clock_ms=None,
+            _orig=orig_sim_hand1,
+            _ord=ordered_cmds,
+            _hc=hand1_cmds,
+            _href=hand1_ref,
+        ):
+            h1 = _orig(clock_ms)
+            _href.append(h1)
+            orig_req = h1.request
+
+            def _req(line: str, _o=orig_req) -> str:
+                cmd = line.split()[0]
+                _hc.append(cmd)
+                _ord.append(("hand1", cmd))
+                return _o(line)
+
+            h1.request = _req  # type: ignore[method-assign]
+            return h1
+
+        sleep_calls = [0]
+
+        def _failing_sleep(s: float, _base=base_sleep, _sc=sleep_calls, _cls=exc_cls, _msg=exc_msg) -> None:
+            _sc[0] += 1
+            if _sc[0] == 5:
+                raise _cls(_msg)
+            _base(s)
+
+        monkeypatch.setattr(cli, "SimLink", _make_glove_link)
+        monkeypatch.setattr(cli, "SimHand1", _make_hand1)
+        monkeypatch.setattr(cli.time, "sleep", _failing_sleep)
+
+        with pytest.raises(exc_cls, match=exc_msg):
+            cli.main(["teleop", "--sim", "--seconds", "5"])
+
+        assert sleep_calls[0] == 5
+        assert "T" in glove_cmds and "P" in hand1_cmds
+        assert glove_cmds[-1] == "X" and hand1_cmds[-1] == "X", (exc_cls, glove_cmds[-4:], hand1_cmds[-4:])
+        assert ordered_cmds[-2:] == [("glove", "X"), ("hand1", "X")], ordered_cmds[-4:]
+        sg = glove_sim_ref[0]
+        h1 = hand1_ref[0]
+        assert not sg.controller.enabled and sg.controller.reason == "stop"
+        assert sum(1 for s in sg.bus.servo if s.torque) == 0
+        assert not h1.enabled and h1.reason == "host"
+        monkeypatch.undo()
+
+    # 2. M06 (app/main.py:393): hold normal exit (rc == 0) sends final X and releases torque (both --sim & --port).
+    orig_sim_link = cli.SimLink
+    clock_sim, _, reg_sim = _patch_cli_clock(monkeypatch, patch_sim_link=False)
+    sim_hold_cmds: list[str] = []
+    sim_hold_ref: list[SimGlove] = []
+
+    def _spy_hold_sim_link(sim=None, _clk=None):
+        lnk = reg_sim(orig_sim_link(sim, clock_sim))
+        sim_hold_ref.append(lnk.sim)
+        orig_req = lnk.request
+
+        def _req(line: str, timeout_s=None) -> str:
+            sim_hold_cmds.append(line.split()[0])
+            return orig_req(line, timeout_s=timeout_s)
+
+        lnk.request = _req  # type: ignore[method-assign]
+        return lnk
+
+    monkeypatch.setattr(cli, "SimLink", _spy_hold_sim_link)
+    assert cli.main(["hold", "index_pip=100", "--sim", "--seconds", "0.05"]) == 0
+    assert "T" in sim_hold_cmds and sim_hold_cmds[-1] == "X", sim_hold_cmds
+    assert not sim_hold_ref[0].controller.enabled and sim_hold_ref[0].controller.reason == "stop"
+    assert sum(1 for s in sim_hold_ref[0].bus.servo if s.torque) == 0
+    monkeypatch.undo()
+
+    # Hardware --port --home normal hold finish under ManualClock.
+    home = tmp_path / "home_m06.json"
+    home.write_text(json.dumps([HOME_COUNTS] * N))
+    clock_hw, _, reg_hw = _patch_cli_clock(monkeypatch, patch_sim_link=False)
+    hw_sim = SimGlove(cli.demo_operator)
+    hw_link = reg_hw(SimLink(hw_sim, clock_hw))
+    hw_cmds: list[str] = []
+
+    class _SpyHoldSerial:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def request(self, line: str, timeout_s=None) -> str:
+            hw_cmds.append(line.split()[0])
+            return hw_link.request(line, timeout_s=timeout_s)
+
+        def close(self) -> None:
+            hw_link.close()
+
+    monkeypatch.setattr(cli, "SerialLink", _SpyHoldSerial)
+    assert cli.main(["hold", "index_pip=100", "--port", "/dev/fake", "--home", str(home), "--seconds", "0.05"]) == 0
+    assert "T" in hw_cmds and hw_cmds[-1] == "X", hw_cmds
+    assert not hw_sim.controller.enabled and hw_sim.controller.reason == "stop"
+    assert sum(1 for s in hw_sim.bus.servo if s.torque) == 0
+
+
+def test_r32_pin_recorder_unreachable_no_burst_and_tail_outage():
+    """CARBON-R31-2 / OPUS-R31-3:
+    1. app/recorder.py:275: Recorder._append_joint() re-raises K.Unreachable when homed is True (and when unhomed)
+       instead of silently dropping unreachable samples or misclassifying them as home-lost.
+    2. R17 (app/recorder.py:436): Recorder.record() never emits a catch-up burst after a >=5-period sleep stall.
+    3. R02 (app/recorder.py:451-452): Recorder.record() aborts immediately at q_tail with zero post-q_tail H traffic
+       when a tail outage reaches bus_err >= 3, even if the bus heals one tick after q_tail is answered."""
+    import numpy as np
+
+    from app.link import HOME_COUNTS
+    from app.recorder import Recorder
+    from cad import kinematics as K
+    from tests.test_cad import firmware_box_samples
+
+    # Find an unreachable servo vector that remains unreachable after integer servo-count quantization.
+    bad_servo = None
+    for cand in firmware_box_samples(500, 3):
+        c_probe, s_probe, l_probe, g_probe = _rig(None)
+        s_probe.deg = [cand[n] for n in P.JOINT_NAMES]
+        c_probe.advance_ms(P.CONTROL_PERIOD_MS)
+        l_probe.poll()
+        try:
+            K.hand_angles(P.HANDS["M"], g_probe.heartbeat().named())
+        except K.Unreachable:
+            bad_servo = cand
+            break
+    assert bad_servo is not None
+
+    # 1. app/recorder.py:275: K.Unreachable re-raised when homed=True (after Q confirms homed=1) and homed=False.
+    for homed in (True, False):
+        clock, sim, link, glove = _rig(None)
+        if homed:
+            glove.set_home([HOME_COUNTS] * N)
+        sim.deg = [bad_servo[n] for n in P.JOINT_NAMES]
+        clock.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+        cmds: list[str] = []
+        orig_req = link.request
+
+        def _spy_unreach(line: str, timeout_s=None, _o=orig_req, _c=cmds) -> str:
+            _c.append(line.split()[0])
+            return _o(line, timeout_s=timeout_s)
+
+        link.request = _spy_unreach  # type: ignore[method-assign]
+        rec = Recorder(glove, clock=clock, require_home=homed)
+        with pytest.raises(K.Unreachable):
+            rec.sample_joints()
+        assert len(rec.joint) == 0
+        if homed:
+            # sample_joints(): H -> pre-append Q (not _in_record) -> K.Unreachable -> Q confirms homed=1 -> re-raise!
+            assert cmds.count("Q") == 2, cmds
+
+    # Also inside record() while homed: sample 1 succeeds, sample 2 hits K.Unreachable -> re-raises & rolls back!
+    clock_u, sim_u, link_u, glove_u = _rig(None)
+    glove_u.set_home([HOME_COUNTS] * N)
+    step_u = [0]
+
+    def _sleep_to_unreach(s: float) -> None:
+        step_u[0] += 1
+        if step_u[0] == 1:
+            sim_u.deg = [bad_servo[n] for n in P.JOINT_NAMES]
+        clock_u.advance_ms(max(s * 1000.0, P.CONTROL_PERIOD_MS))
+        link_u.poll()
+
+    rec_u = Recorder(glove_u, clock=clock_u, sleep=_sleep_to_unreach, require_home=True)
+    with pytest.raises(K.Unreachable):
+        rec_u.record(0.05)
+    assert len(rec_u.joint) == 0
+
+    # 2. R17 (app/recorder.py:436): 200 ms sleep stall (>= 5 periods) must NOT trigger a catch-up burst.
+    clock_b, sim_b, link_b, glove_b = _rig(cli.demo_operator)
+    sleep_n = [0]
+
+    def _stall_once_sleep(s: float) -> None:
+        sleep_n[0] += 1
+        if sleep_n[0] == 5:
+            clock_b.advance_ms(200.0)
+        else:
+            clock_b.advance_ms(max(s * 1000.0, 0.5))
+        link_b.poll()
+
+    rec_b = Recorder(glove_b, clock=clock_b, sleep=_stall_once_sleep)
+    rec_b.record(0.4)
+    ts_ms = np.array([r[0] for r in rec_b.joint], dtype=np.int64) / 1e6
+    dt_ms = np.diff(ts_ms)
+    stall_idx = int(np.argmax(dt_ms))
+    assert float(dt_ms[stall_idx]) >= 190.0, dt_ms
+    post_stall = dt_ms[stall_idx + 1 :]
+    # HEAD takes at most 1 immediate post-stall sample (0.5 ms), then returns to the 10 ms cadence (9.5 ms + 10.0 ms...);
+    # without max(..., now) (R17 mutant), ~20 consecutive 0.5 ms catch-up burst samples fire (~40 total vs ~22).
+    burst_gaps = int(np.count_nonzero(post_stall < P.CONTROL_PERIOD_MS - 1.0))
+    assert burst_gaps <= 1, f"expected <=1 post-stall burst gap (<9 ms), got {burst_gaps}: {post_stall}"
+    assert len(rec_b.joint) <= 25, f"expected <=25 samples (no catch-up burst), got {len(rec_b.joint)}"
+
+    # 3. R02 (app/recorder.py:451-452): final sleep drops bus & stalls >=3 periods past end_ns; even if bus heals
+    #    1 tick after tail Q is answered (before settle H), record() MUST abort at q_tail with zero post-q_tail H.
+    for stall_ms, heal_after_q_tail in ((35.0, False), (35.0, True), (200.0, True)):
+        clock_t, sim_t, link_t, glove_t = _rig(cli.demo_operator)
+        glove_t.set_home([HOME_COUNTS] * N)
+        in_tail = [False]
+        tail_cmds: list[str] = []
+        healed = [False]
+        orig_req_t = link_t.request
+
+        def _spy_tail(
+            line: str,
+            timeout_s=None,
+            _o=orig_req_t,
+            _it=in_tail,
+            _tc=tail_cmds,
+            _hl=healed,
+            _heal=heal_after_q_tail,
+            _s=sim_t,
+            _c=clock_t,
+            _l=link_t,
+        ) -> str:
+            cmd = line.split()[0]
+            if _it[0]:
+                _tc.append(cmd)
+            res = _o(line, timeout_s=timeout_s)
+            if _it[0] and cmd == "Q" and not _hl[0]:
+                assert "bus=down" in res and "bus_err=3" in res, res
+                if _heal:
+                    _hl[0] = True
+                    _s.bus.power = True
+                    _c.advance_ms(P.CONTROL_PERIOD_MS)
+                    _l.poll()
+            return res
+
+        link_t.request = _spy_tail  # type: ignore[method-assign]
+        t_sleeps = [0]
+
+        def _tail_outage_sleep(
+            s: float,
+            _ts=t_sleeps,
+            _it=in_tail,
+            _sm=stall_ms,
+            _s=sim_t,
+            _c=clock_t,
+            _l=link_t,
+        ) -> None:
+            _ts[0] += 1
+            if _ts[0] == 5:
+                _it[0] = True
+                _s.bus.power = False
+                _c.advance_ms(_sm)
+                _l.poll()
+            else:
+                _c.advance_ms(max(s * 1000.0, 1.0))
+                _l.poll()
+
+        rec_t = Recorder(glove_t, clock=clock_t, sleep=_tail_outage_sleep, require_home=True)
+        with pytest.raises(GloveError, match="servo bus went down during recording"):
+            rec_t.record(0.05)
+        assert tail_cmds == ["Q"], (stall_ms, heal_after_q_tail, tail_cmds)
+        assert len(rec_t.joint) == 0, (stall_ms, heal_after_q_tail)
+
+
+def test_r32_pin_policy_runner_post_loop_camera_error():
+    """CARBON-R31-2 (app/policy.py:307-308): a background camera exception raised AFTER the Runner while-loop exits
+    and glove.stop() runs (so run_err is None) MUST still propagate cleanly from post-loop `if err is not None:`."""
+    import threading
+    import time
+
+    from app.policy import Runner
+
+    sim_clock = ManualClock(5_000_000_000)
+    sim = SimGlove(operator=None, execution_mode=True)
+    link = SimLink(sim, sim_clock)
+    orig_req = link.request
+
+    def _paced_req(line: str, timeout_s=None) -> str:
+        if line.startswith("P "):
+            sim_clock.advance_ms(20.0)
+        return orig_req(line, timeout_s=timeout_s)
+
+    link.request = _paced_req  # type: ignore[method-assign]
+    glove = GloveClient(link)  # default real time.monotonic_ns so Runner uses async_cam=True
+
+    in_read = threading.Event()
+    release_fail = threading.Event()
+    stop_called = [False]
+
+    orig_stop = glove.stop
+
+    def _stop_then_fail() -> None:
+        orig_stop()
+        stop_called[0] = True
+        # Release the camera error ONLY inside else: glove.stop() (after the while-loop has already exited!).
+        release_fail.set()
+
+    glove.stop = _stop_then_fail  # type: ignore[method-assign]
+
+    class LateFailPolicyCam:
+        blocking = True
+
+        def read(self):
+            in_read.set()
+            release_fail.wait(timeout=5.0)
+            raise RuntimeError("post-loop policy camera fault")
+
+    waited = [False]
+
+    def _sync_sleep(dt: float) -> None:
+        if not waited[0]:
+            waited[0] = True
+            assert in_read.wait(timeout=2.0), "async policy camera thread never entered read()"
+        time.sleep(min(dt, 0.01))
+
+    runner = Runner(
+        glove,
+        type("ZeroPolicy", (), {"act": lambda _, _obs: [0.0] * N})(),
+        camera=LateFailPolicyCam(),
+        hz=50.0,
+        sleep=_sync_sleep,
+        allow_execution=True,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="post-loop policy camera fault"):
+            runner.run(0.35)
+    finally:
+        release_fail.set()
+        if runner._cam_thread is not None:
+            runner._cam_thread.join(timeout=1.0)
+
+    assert in_read.is_set() and release_fail.is_set() and stop_called[0] is True
+    assert not sim.controller.enabled and sim.controller.reason == "stop"
+    assert sum(1 for s in sim.bus.servo if s.torque) == 0
+    assert not runner.camera_thread_alive
+
 
 
