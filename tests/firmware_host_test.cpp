@@ -1993,6 +1993,42 @@ static void test_bus_errors_saturates_and_reports_in_q() {  // OPUS-R10-2, OPUS-
   r.bus.power = true;
   r.run(CONTROL_PERIOD_MS);
   CHECK(r.cmd("Q") && strstr(reply, "bus=ok") && strstr(reply, "bus_err=0"));
+
+  // CARBON-R11-2: Pending off_[j] torque-off retries on a dead bus must still saturate-increment bus_errors_
+  // both after boot with hub off and after 1-miss -> X -> sustained dead bus.
+  {
+    Rig boot_off;
+    boot_off.bus.power = false;
+    CHECK(!boot_off.c.begin(boot_off.now));  // begin() runs 1 tick with pending off_ -> bus_err=1
+    CHECK(boot_off.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "bus_err=1"));
+    boot_off.run(CONTROL_PERIOD_MS);
+    CHECK(boot_off.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "bus_err=2"));
+    boot_off.run(CONTROL_PERIOD_MS);
+    CHECK(boot_off.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "bus_err=3"));
+    boot_off.run(100 * CONTROL_PERIOD_MS);
+    CHECK(boot_off.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "bus_err=3"));
+    boot_off.bus.power = true;
+    boot_off.run(CONTROL_PERIOD_MS);
+    CHECK(boot_off.cmd("Q") && strstr(reply, "bus=ok") && strstr(reply, "bus_err=0"));
+  }
+  {
+    Rig rel_off;
+    CHECK(rel_off.c.begin(rel_off.now));
+    CHECK(rel_off.cmd("E") && rel_off.c.enabled());
+    rel_off.bus.power = false;
+    rel_off.run(CONTROL_PERIOD_MS);  // 1 failed read tick -> bus_err=1
+    CHECK(rel_off.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "bus_err=1"));
+    CHECK(rel_off.cmd("X") && !rel_off.c.enabled());  // sets pending off_[j] on dead bus
+    rel_off.run(CONTROL_PERIOD_MS);
+    CHECK(rel_off.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "bus_err=2"));
+    rel_off.run(CONTROL_PERIOD_MS);
+    CHECK(rel_off.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "bus_err=3"));
+    rel_off.run(100 * CONTROL_PERIOD_MS);
+    CHECK(rel_off.cmd("Q") && strstr(reply, "bus=down") && strstr(reply, "bus_err=3"));
+    rel_off.bus.power = true;
+    rel_off.run(CONTROL_PERIOD_MS);
+    CHECK(rel_off.cmd("Q") && strstr(reply, "bus=ok") && strstr(reply, "bus_err=0"));
+  }
 }
 
 int main() {

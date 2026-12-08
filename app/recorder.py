@@ -201,17 +201,7 @@ class Recorder:
         return self._cam_thread is not None and self._cam_thread.is_alive()
 
     def _clear_stale(self) -> None:
-        self._first_stale_ms: int | None = None
         self._consecutive_stale = 0
-
-    def _note_stale(self, glove_ms: int) -> int:
-        if self._first_stale_ms is None:
-            self._first_stale_ms = glove_ms
-            self._consecutive_stale = 1
-        else:
-            elapsed_ms = (glove_ms - self._first_stale_ms) & 0xFFFFFFFF
-            self._consecutive_stale = 1 + elapsed_ms // P.CONTROL_PERIOD_MS
-        return self._consecutive_stale
 
     def reset(self) -> None:
         self.joint, self.frames, self.poses = [], [], []
@@ -222,31 +212,24 @@ class Recorder:
         hand = K.hand_angles(P.HANDS[self.size], s.named())
         self.joint.append((s.host_ns, s.glove_ms, s.angles, tuple(hand[n] for n in K.HAND_NAMES), s.currents))
 
-    def _check_stale_or_abort(self, glove_ms: int, msg: str) -> bool:
-        """Consult the controller's authoritative saturating `bus_err` count on a stale sample (OPUS-R10-2).
-        Returns True if the controller already recovered (`bus=ok`), False if still within 1..2 missed firmware
-        ticks, and raises GloveError once consecutive failed firmware ticks reach MAX_CONSECUTIVE_STALE."""
+    def _check_stale_or_abort(self, msg: str) -> tuple[bool, int]:
+        """Consult the controller's authoritative saturating `bus_err` count on a stale sample (OPUS-R10-2, CARBON-R11-2/3).
+        Returns `(recovered, bus_err)` where `recovered` is True when `bus == 'ok'`, and raises GloveError once
+        consecutive failed firmware ticks reach `MAX_CONSECUTIVE_STALE`."""
         q = self.glove.query()
-        if q.get("bus") == "ok":
+        if q["bus"] == "ok":
             self._clear_stale()
-            return True
-        raw_err = q.get("bus_err")
-        if raw_err is not None:
-            err_ticks = int(raw_err)
-            if err_ticks > 0:
-                self._first_stale_ms = glove_ms if self._first_stale_ms is None else self._first_stale_ms
-                self._consecutive_stale = err_ticks
-                if err_ticks >= MAX_CONSECUTIVE_STALE:
-                    raise GloveError(msg)
-                return False
-        if self._note_stale(glove_ms) >= MAX_CONSECUTIVE_STALE:
+            return True, 0
+        err_ticks = int(q["bus_err"])
+        self._consecutive_stale = err_ticks
+        if err_ticks >= MAX_CONSECUTIVE_STALE:
             raise GloveError(msg)
-        return False
+        return False, err_ticks
 
     def sample_joints(self) -> None:
         s = self.glove.heartbeat()  # also keeps the link alive: recording never drives the joints
         if not s.fresh:
-            self._check_stale_or_abort(s.glove_ms, "servo bus went down during recording (stale joint sample)")
+            self._check_stale_or_abort("servo bus went down during recording (stale joint sample)")
             return  # tolerate 1..2 transient missed firmware ticks without logging frozen angles (OPUS-R8-1/R10-2)
         self._append_joint(s)
 
@@ -323,34 +306,54 @@ class Recorder:
                             self.poses.append((self.clock(), pose))
                     due[stream] = max(due[stream] + period[stream], now)  # a slow read is no burst of catch-up samples
                 self.sleep(max(0.0, (min(due.values()) - self.clock()) / 1e9))
-            # Final tail check catches a bus drop during the last sleep after the final joint sample,
-            # consulting the controller's exact `bus_err` count (OPUS-R10-2).
+            # Unified post-loop tail check and minimum-sample settle loop (OPUS-R10-2, CARBON-R11-1):
+            # - Zero extra H traffic on normal recordings (`bus=ok` with >= 1 captured joint sample).
+            # - Sleeps only *before* subsequent retries (never sleeping after the final poll without re-checking).
+            # - Tolerates 1-2 missed firmware ticks (including early OS timer wakeup, separated 1-tick misses where
+            #   >= 40 ms of controller clock elapses with 0 < bus_err < 3 proving an intervening good tick, and an
+            #   async single-tick miss on short recordings needing their first fresh sample), while aborting on
+            #   any sustained outage (`bus_err >= MAX_CONSECUTIVE_STALE`) or stalled controller.
             q_tail = self.glove.query()
-            if q_tail.get("bus") != "ok":
-                if q_tail.get("bus_err") is not None and int(q_tail["bus_err"]) >= MAX_CONSECUTIVE_STALE:
-                    raise GloveError("servo bus went down during recording")
-                for _ in range(MAX_CONSECUTIVE_STALE):
+            if q_tail["bus"] == "ok":
+                self._clear_stale()
+            elif int(q_tail["bus_err"]) >= MAX_CONSECUTIVE_STALE:
+                raise GloveError("servo bus went down during recording")
+            if q_tail["bus"] != "ok" or len(self.joint) == joint_start:
+                max_polls = 16
+                first_stale_ms: int | None = None
+                recovery_span_ms = (MAX_CONSECUTIVE_STALE + 1) * P.CONTROL_PERIOD_MS
+                for poll_idx in range(max_polls):
+                    if poll_idx > 0:
+                        self.sleep(1.0 / JOINT_HZ)
                     s = self.glove.heartbeat()
                     if s.fresh:
                         self._clear_stale()
                         if len(self.joint) == joint_start:
                             self._append_joint(s)
                         break
-                    if self._check_stale_or_abort(s.glove_ms, "servo bus went down during recording"):
-                        if len(self.joint) == joint_start:
-                            self.sample_joints()
-                            if len(self.joint) == joint_start:
-                                raise GloveError("servo bus went down during recording (no fresh joint samples)")
+                    recovered, err_ticks = self._check_stale_or_abort("servo bus went down during recording")
+                    if recovered:
+                        if len(self.joint) > joint_start:
+                            break
+                        first_stale_ms = None
+                        continue
+                    if first_stale_ms is None:
+                        first_stale_ms = s.glove_ms
+                    elif (
+                        len(self.joint) > joint_start
+                        and err_ticks > 0
+                        and ((s.glove_ms - first_stale_ms) & 0xFFFFFFFF) >= recovery_span_ms
+                    ):
+                        # At least MAX_CONSECUTIVE_STALE ticks elapsed on the controller clock yet bus_err < 3:
+                        # at least one good firmware tick occurred in between (separated transient misses only).
                         break
-                    self.sleep(1.0 / JOINT_HZ)
                 else:
-                    raise GloveError("servo bus went down during recording")
-            else:
-                self._clear_stale()
-                if len(self.joint) == joint_start:
-                    self.sample_joints()
-                    if len(self.joint) == joint_start:
-                        raise GloveError("servo bus went down during recording (no fresh joint samples)")
+                    msg = (
+                        "servo bus went down during recording (no fresh joint samples)"
+                        if len(self.joint) == joint_start
+                        else "servo bus went down during recording"
+                    )
+                    raise GloveError(msg)
         finally:
             if cam_thread is not None:
                 cam_stop.set()

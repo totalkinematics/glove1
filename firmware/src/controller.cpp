@@ -206,7 +206,10 @@ void Controller::tick(uint32_t now_ms) {
     pending = pending || off_[j];
   }
   fresh_ = false;
-  if (pending) return;
+  if (pending) {
+    if (bus_errors_ < BUS_ERROR_LIMIT) bus_errors_++;
+    return;
+  }
 
   // The rate is taken over the time since the last good read, so a read lost in between is no derivative kick.
   if (read_angles((now_ms - last_read_ms_) / 1000.0)) {

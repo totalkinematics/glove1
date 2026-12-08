@@ -79,7 +79,7 @@ class _CannedLink:
 def test_fwa6_check_rejects_reordered_and_duplicate_limits():
     """GloveClient.check() must verify exact joint order; limits() must reject duplicates and malformed spans."""
     reversed_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in reversed(P.JOINTS))
-    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0"
+    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0"
     client = GloveClient(_CannedLink({"L": reversed_l, "Q": good_q}))
     with pytest.raises(GloveError, match="limits|order"):
         client.check()
@@ -2553,7 +2553,7 @@ def test_carbon_r8_1_mid_line_dropped_replies_poisoned_and_rejected_end_to_end(t
             call()
 
     # Post-drain standalone poison separator b"\x00\r\n" is skipped cleanly so recovery Q and X succeed.
-    link._port.lines = [b"\x00\r\n", b"OK en=1 reason=none mode=worn cap_ma=155 age_ms=5 bus=ok read_us=3130\r\n"]
+    link._port.lines = [b"\x00\r\n", b"OK en=1 reason=none mode=worn cap_ma=155 age_ms=5 bus=ok read_us=3130 bus_err=0\r\n"]
     assert glove.query()["en"] == "1"
     link._port.lines = [b"\x00\r\n", b"OK\r\n"]
     glove.stop()
@@ -2623,7 +2623,7 @@ def test_carbon_r8_1_client_and_link_reject_poison_newlines_and_truncated_replie
     # 4. GloveClient.stop() requires exact "OK" (rejects stale OK <...> prefixes from V/Q/L/Z or "OKAY").
     for bad_x in (
         "OK glove1 0.1.0 XL330-M077-T worn cap_ma=155",
-        "OK en=0 reason=boot mode=worn cap_ma=155 age_ms=0 bus=ok read_us=0",
+        "OK en=0 reason=boot mode=worn cap_ma=155 age_ms=0 bus=ok read_us=0 bus_err=0",
         "OK 2048 " + " ".join(["2048"] * (N - 1)),
         "OKAY",
     ):
@@ -2638,12 +2638,14 @@ def test_carbon_r8_1_client_and_link_reject_poison_newlines_and_truncated_replie
 
     # 6. GloveClient.query() rejects missing required keys, empty values, or malformed field domains.
     for bad_q in (
-        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok",  # missing read_us
-        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok read_us=",  # empty val
-        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=o read_us=0",  # truncated bus
-        "OK en=2 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok read_us=0",  # invalid en
-        "OK en=0 reason=fault mode=wor cap_ma=155 age_ms=1000000 bus=ok read_us=0",  # truncated mode
-        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok read_us=abc",  # bad int
+        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok",  # missing read_us & bus_err
+        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok read_us=0",  # missing bus_err (CARBON-R11-3)
+        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok read_us= bus_err=0",  # empty val
+        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=o read_us=0 bus_err=0",  # truncated bus
+        "OK en=2 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok read_us=0 bus_err=0",  # invalid en
+        "OK en=0 reason=fault mode=wor cap_ma=155 age_ms=1000000 bus=ok read_us=0 bus_err=0",  # truncated mode
+        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok read_us=abc bus_err=0",  # bad int
+        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok read_us=0 bus_err=abc",  # bad bus_err
     ):
         with pytest.raises(GloveError):
             GloveClient(_CannedLink({"Q": bad_q})).query()
@@ -2838,7 +2840,7 @@ def test_neon_r9_1_and_carbon_r9_2_recorder_stale_reset_empty_episode_and_second
 
     glove.heartbeat = flaky_tail_hb
     rec.record(0.04)
-    assert rec._consecutive_stale == 0 and rec._first_stale_ms is None
+    assert rec._consecutive_stale == 0
     # One more real failed tick right after confirmed bus=ok must be tolerated (bus_err=1, not abort).
     glove.heartbeat = orig_hb
     sg.bus.fail_reads = 1
@@ -2850,9 +2852,8 @@ def test_neon_r9_1_and_carbon_r9_2_recorder_stale_reset_empty_episode_and_second
     clock.advance_ms(P.CONTROL_PERIOD_MS)
     link.poll()
     rec._consecutive_stale = 2
-    rec._first_stale_ms = 0
     rec.record(0.03)
-    assert rec._consecutive_stale == 0 and rec._first_stale_ms is None
+    assert rec._consecutive_stale == 0
 
     # 3) CARBON-R9-2: short record(0.015) whose 1..2 loop ticks are transiently stale must still capture
     #    a fresh joint sample once the bus recovers so ReplayPolicy accepts the saved episode.
@@ -3024,3 +3025,137 @@ def test_opus_r10_1_2_3_z_parity_bus_err_saturation_and_path_a_b_recorder() -> N
     l2.poll()
     with pytest.raises(GloveError, match="bus|stale"):
         rec.sample_joints()
+
+
+def test_r11_tail_recovery_pending_off_bus_err_and_required_bus_err():
+    """CARBON-R11-1..3:
+    1) Recorder.record() tail check tolerates -0.2 ms OS sleep slack on 2-tick tail glitches (A1),
+       Path B separated single-tick tail misses (A2), and short-duration async 1-tick misses (A3),
+       while still aborting on 3-tick tail outages and stalled bus_err=0 mocks.
+    2) Pending off_[j] torque-off retries increment bus_err to 3 (both boot-hub-off and 1-miss -> X -> dead bus)
+       so Recorder.sample_joints() aborts cleanly instead of looping forever.
+    3) GloveClient.check()/query() reject Q replies missing bus_err."""
+    from app import main as cli
+    from app.link import ManualClock, SimLink
+    from app.recorder import Recorder
+    from app.sim import SimGlove
+
+    # A1: 2-tick glitch at tail of record(0.10) with realistic -0.2 ms OS sleep early wake (9.8 ms).
+    c1 = ManualClock(5_000_000_000)
+    s1 = SimGlove(cli.demo_operator)
+    l1 = SimLink(s1, c1)
+    g1 = GloveClient(l1, c1)
+    c1.advance_ms(0.1)
+    injected = [False]
+
+    def os_sleep_early_wake(s: float) -> None:
+        dt_ms = max(0.1, s * 1000.0 - 0.2)
+        if not injected[0] and (c1.now_ns / 1e6) + dt_ms >= 5100.0:
+            injected[0] = True
+            s1.bus.fail_reads = 2  # 5100, 5110 ms fail; 5120 ms recovers
+        c1.advance_ms(dt_ms)
+        l1.poll()
+
+    rec1 = Recorder(g1, clock=c1, sleep=os_sleep_early_wake)
+    rec1.record(0.10)
+    assert len(rec1.joint) > 0 and g1.query()["bus"] == "ok"
+
+    # A2: Separated single-tick misses (Path B: bus_err NEVER > 1) at tail with 20 ms host scheduling steps.
+    c2 = ManualClock(5_000_000_000)
+    s2 = SimGlove(cli.demo_operator)
+    l2 = SimLink(s2, c2)
+    g2 = GloveClient(l2, c2)
+    c2.advance_ms(1.0)
+    max_b2 = [0]
+
+    def path_b_tail_sleep(s: float) -> None:
+        if c2.now_ns // 1_000_000 >= 5091:
+            c2.advance_ms(10)
+            l2.poll()
+            max_b2[0] = max(max_b2[0], s2.controller.bus_errors)
+            s2.bus.fail_reads = 1
+            c2.advance_ms(10)
+            l2.poll()
+            max_b2[0] = max(max_b2[0], s2.controller.bus_errors)
+        else:
+            c2.advance_ms(s * 1000.0)
+            l2.poll()
+
+    rec2 = Recorder(g2, clock=c2, sleep=path_b_tail_sleep)
+    rec2.record(0.10)
+    assert len(rec2.joint) > 0 and max_b2[0] == 1
+
+    # A3: Short record(0.005) where 1 async tick misses (bus_err=1) right before fallback sample capture.
+    c3 = ManualClock(5_000_000_000)
+    s3 = SimGlove(cli.demo_operator)
+    l3 = SimLink(s3, c3)
+    g3 = GloveClient(l3, c3)
+    orig_q, q_calls = g3.query, [0]
+
+    def async_q():
+        q_calls[0] += 1
+        if q_calls[0] == 1:
+            res = orig_q()
+            s3.bus.fail_reads = 1
+            c3.advance_ms(10)
+            l3.poll()
+            return res
+        if q_calls[0] == 3:
+            c3.advance_ms(10)
+            l3.poll()
+            res = orig_q()
+            s3.bus.fail_reads = 1
+            c3.advance_ms(10)
+            l3.poll()
+            return res
+        return orig_q()
+
+    g3.query = async_q
+    rec3 = Recorder(g3, clock=c3, sleep=lambda s: (c3.advance_ms(max(s, 0.001) * 1000), l3.poll()))
+    rec3.record(0.005)
+    g3.query = orig_q
+    assert len(rec3.joint) >= 1 and g3.query()["bus"] == "ok"
+
+    # Tail negative control: sustained 3-tick outage at tail MUST still abort.
+    c4 = ManualClock(5_000_000_000)
+    s4 = SimGlove(cli.demo_operator)
+    l4 = SimLink(s4, c4)
+    g4 = GloveClient(l4, c4)
+    cut4 = [False]
+
+    def cut_at_tail(s: float) -> None:
+        dt_ms = max(0.1, s * 1000.0)
+        if not cut4[0] and (c4.now_ns / 1e6) + dt_ms >= 5100.0:
+            cut4[0] = True
+            s4.bus.fail_reads = 3
+        c4.advance_ms(dt_ms)
+        l4.poll()
+
+    with pytest.raises(GloveError, match="servo bus went down"):
+        Recorder(g4, clock=c4, sleep=cut_at_tail).record(0.10)
+
+    # CARBON-R11-2: Pending off_[j] on dead bus increments bus_err -> 3 so sample_joints() aborts cleanly.
+    c5, s5, l5, g5 = _rig(cli.demo_operator)
+    g5.enable()
+    s5.bus.power = False
+    c5.advance_ms(P.CONTROL_PERIOD_MS)
+    l5.poll()
+    assert g5.query()["bus_err"] == "1"
+    g5.stop()  # latches off_[j] on dead bus
+    rec5 = Recorder(g5, clock=c5)
+    aborted = False
+    for _ in range(5):
+        c5.advance_ms(P.CONTROL_PERIOD_MS)
+        l5.poll()
+        try:
+            rec5.sample_joints()
+        except GloveError:
+            aborted = True
+            break
+    assert aborted and g5.query()["bus_err"] == "3"
+
+    # CARBON-R11-3: GloveClient.check() refuses pre-R11 Q reply missing bus_err.
+    good_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS)
+    old_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0"
+    with pytest.raises(GloveError, match="bus_err"):
+        GloveClient(_CannedLink({"L": good_l, "Q": old_q})).check()

@@ -292,6 +292,8 @@ class SimController:
             pending = pending or self.off[j]
         self.fresh = False
         if pending:
+            if self.bus_errors < BUS_ERROR_LIMIT:
+                self.bus_errors += 1
             return
         if self._read_angles(((now_ms - self.last_read_ms) & 0xFFFFFFFF) / 1000.0):  # rate over the time since the last good read
             self.last_read_ms = now_ms

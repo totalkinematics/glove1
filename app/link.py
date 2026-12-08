@@ -23,7 +23,7 @@ ZERO_TRIM_LIMIT_COUNTS = round(P.ZERO_TRIM_LIMIT_DEG * P.SERVO_COUNTS_PER_REV / 
 ENABLE_TIMEOUT_S = 2.0
 _FLUSH_POISON_ERR_PREFIXES = (b"ERR bad byte in line", b"ERR line too long")
 _LATE_POISON_ERR_PREFIX = b"ERR bad byte in line"
-_QUERY_REQUIRED_KEYS = frozenset({"en", "reason", "mode", "cap_ma", "age_ms", "bus", "read_us"})
+_QUERY_REQUIRED_KEYS = frozenset({"en", "reason", "mode", "cap_ma", "age_ms", "bus", "read_us", "bus_err"})
 
 
 def _is_flush_poison_err(raw: bytes) -> bool:
@@ -291,11 +291,9 @@ class GloveClient:
             raise GloveError(f"Q: missing required fields {missing} in {body!r}")
         if out["en"] not in ("0", "1") or out["mode"] not in ("worn", "execution") or out["bus"] not in ("ok", "down"):
             raise GloveError(f"Q: malformed status fields in {body!r}")
-        for num_key in ("cap_ma", "age_ms", "read_us"):
+        for num_key in ("cap_ma", "age_ms", "read_us", "bus_err"):
             if not out[num_key].isdigit():
                 raise GloveError(f"Q: non-integer {num_key}={out[num_key]!r} in {body!r}")
-        if "bus_err" in out and not out["bus_err"].isdigit():
-            raise GloveError(f"Q: non-integer bus_err={out['bus_err']!r} in {body!r}")
         return out
 
     def limits(self) -> dict[str, tuple[float, float]]:
