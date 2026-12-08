@@ -663,10 +663,16 @@ def test_thumb_saddle_and_ip_link_slots_walls_and_3d_ties_clear_all_parts(size):
             moved_crank = crank.rotate((0, 0, 0), (0, 0, 1), 180.0).rotate((0, 0, 0), (1, 0, 0), -(g["crank0"] - ip)).translate((g["face"], g["y"], g["z"]))
             assert tie.intersect(moved_crank).val().Volume() < 1e-6, (size, xc, "crank_ip", ip)
 
-    # Outer +X wall of thumb_saddle bed >= MIN_WALL, plus NEON-R9-1/NEON-R9-3 single-source checks
-    w_bed_x = parts.box(bx1 - P.MIN_WALL, bx1, bed_bot + 0.1, bed_y - 0.1, body[0] - 2.5, body[1] + 2.5)
-    assert ts.intersect(w_bed_x).val().Volume() == pytest.approx(w_bed_x.val().Volume(), rel=1e-2), (size, "bed +X")
-    # Verify +X and +Z integral flush bed guard lips match P.THUMB_IP_BED_GUARD_X / P.THUMB_IP_BED_GUARD_Z
+    # Outer +X wall of thumb_saddle bed >= MIN_WALL, plus CARBON-R9-2 / NEON-R9-1 solid guard-lip & empty-air probes
+    w_bed_x = parts.box(bx1 - P.MIN_WALL, bx1 + P.THUMB_IP_BED_GUARD_X - 0.05, bed_bot + 0.1, bed_y - 0.1, body[0] - 2.5, body[1] + 2.5)
+    assert ts.intersect(w_bed_x).val().Volume() == pytest.approx(w_bed_x.val().Volume(), rel=1e-2), (size, "bed +X wall + guard lip")
+    air_bed_x = parts.box(bx1 + P.THUMB_IP_BED_GUARD_X + 0.05, bx1 + P.THUMB_IP_BED_GUARD_X + 2.0, bed_bot + 0.1, bed_y - 0.1, body[0] - 2.5, body[1] + P.THUMB_IP_BED_GUARD_Z)
+    assert ts.intersect(air_bed_x).val().Volume() < 1e-6, (size, "air past +X bed guard lip")
+    w_bed_z = parts.box(bx0 + 0.05, bx1 + P.THUMB_IP_BED_GUARD_X - 0.05, bed_bot + 0.1, bed_y - 0.1, body[1] + 2.9 + P.MIN_WALL, body[1] + P.THUMB_IP_BED_GUARD_Z - 0.05)
+    assert ts.intersect(w_bed_z).val().Volume() == pytest.approx(w_bed_z.val().Volume(), rel=1e-2), (size, "bed +Z distal guard lip")
+    air_bed_z = parts.box(bx0 + 0.05, bx1 + P.THUMB_IP_BED_GUARD_X + 1.0, bed_bot + 0.1, bed_y - 0.1, body[1] + P.THUMB_IP_BED_GUARD_Z + 0.05, body[1] + P.THUMB_IP_BED_GUARD_Z + 2.0)
+    assert ts.intersect(air_bed_z).val().Volume() < 1e-6, (size, "air past +Z bed guard lip")
+    # Verify +X and +Z integral flush bed guard lips bounding-box extents match P.THUMB_IP_BED_GUARD_X / P.THUMB_IP_BED_GUARD_Z
     bb_bed = ts.intersect(parts.box(-60.0, 60.0, bed_bot + 0.1, bed_y - 0.1, -60.0, 80.0)).val().BoundingBox()
     assert bb_bed.xmax == pytest.approx(bx1 + P.THUMB_IP_BED_GUARD_X, abs=0.05), (size, bb_bed.xmax)
     assert bb_bed.zmax == pytest.approx(body[1] + P.THUMB_IP_BED_GUARD_Z, abs=0.05), (size, bb_bed.zmax)
@@ -975,10 +981,21 @@ def test_ring_b_clearance_docs_match_live_reachable_scene_measurement():
                     cands = [{"ring_abd": abd, "ring_mcp": mcp, "ring_pip": pip}]
                     if abd > 0:
                         cands.append({"index_abd": 15.0, "middle_abd": min(10.0, abd), "ring_abd": abd, "ring_mcp": mcp, "ring_pip": pip})
+                        if abd > 10.0:
+                            for m_mcp in (0.0, 20.0, 40.0):
+                                m_hi = K.abd_range("middle", m_mcp)[1]
+                                for m_pip in (0.0, 20.0, 40.0):
+                                    if m_mcp == 0.0 and m_pip == 0.0:
+                                        continue
+                                    cands.append({
+                                        "index_abd": 15.0, "middle_abd": min(m_hi, abd),
+                                        "middle_mcp": m_mcp, "middle_pip": m_pip,
+                                        "ring_abd": abd, "ring_mcp": mcp, "ring_pip": pip,
+                                    })
                     elif abd < 0:
                         cands.append({"index_abd": max(-15.0, abd), "middle_abd": max(-10.0, abd), "ring_abd": abd, "ring_mcp": mcp, "ring_pip": pip})
                     for q in cands:
-                        if not in_firmware_limits(size, q) or not scene.feasible(q):
+                        if not scene.admissible(q):
                             continue
                         p0, p1 = A.rods(size, q)["ring_rod_B"]
                         for xf in (check._rod_barrel_xform(p0, p1), check._rod_barrel_xform(p1, p0)):
@@ -991,8 +1008,20 @@ def test_ring_b_clearance_docs_match_live_reachable_scene_measurement():
                     "ring_mcp": -10.0,
                     "ring_pip": 57.91 if size == "M" else 52.39,
                 },
+                {
+                    "index_abd": 15.0, "middle_abd": 10.0,
+                    "middle_mcp": 20.0, "middle_pip": 30.0 if size == "M" else 40.0,
+                    "ring_abd": 15.0 if size == "M" else 14.511,
+                    "ring_mcp": -10.0,
+                    "ring_pip": 58.75 if size == "M" else 60.0,
+                },
+                {
+                    "index_abd": 15.0, "middle_abd": 10.0,
+                    "middle_mcp": 20.0, "middle_pip": 40.0,
+                    "ring_abd": 14.261, "ring_mcp": -10.0, "ring_pip": 60.0,
+                },
             ):
-                if in_firmware_limits(size, q_ref) and scene.feasible(q_ref):
+                if scene.admissible(q_ref):
                     p0, p1 = A.rods(size, q_ref)["ring_rod_B"]
                     for xf in (check._rod_barrel_xform(p0, p1), check._rod_barrel_xform(p1, p0)):
                         scene._rod_barrel_mgr.set_transform("barrel", xf)
@@ -2409,12 +2438,26 @@ def test_m6_rack_clearances_pinned_in_parameters_and_decisions():
     min_adj_by_size: dict[str, float] = {}
     min_ring_bar = math.inf
     adj_witness_by_size = {
-        "M": {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 99.755, "ring_abd": 15.0, "index_abd": 14.96, "ring_mcp": 2.675, "ring_pip": 99.824},
-        "L": {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 98.572, "ring_abd": 14.946, "index_abd": 14.96, "ring_mcp": 2.34, "ring_pip": 82.077},
+        "M": (
+            {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 99.755, "ring_abd": 15.0, "index_abd": 14.96, "ring_mcp": 2.675, "ring_pip": 99.824},
+            {"index_abd": 15.0, "middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 100.0, "ring_abd": 15.0, "ring_mcp": 1.634, "ring_pip": 100.0},
+        ),
+        "L": (
+            {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 98.572, "ring_abd": 14.946, "index_abd": 14.96, "ring_mcp": 2.34, "ring_pip": 82.077},
+            {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 98.542, "ring_abd": 14.975, "index_abd": 14.96, "ring_mcp": 2.410, "ring_pip": 81.973},
+        ),
     }
     ring_bar_witness_by_size = {
-        "M": {"index_abd": 15.0, "middle_abd": 10.0, "ring_abd": 13.08, "ring_mcp": -10.0, "ring_pip": 57.91},
-        "L": {"index_abd": 15.0, "middle_abd": 10.0, "ring_abd": 13.17, "ring_mcp": -10.0, "ring_pip": 52.39},
+        "M": (
+            {"index_abd": 15.0, "middle_abd": 10.0, "ring_abd": 13.08, "ring_mcp": -10.0, "ring_pip": 57.91},
+            {"index_abd": 15.0, "middle_abd": 10.0, "middle_mcp": 20.0, "middle_pip": 30.0, "ring_abd": 15.0, "ring_mcp": -10.0, "ring_pip": 58.75},
+            {"index_abd": 15.0, "middle_abd": 10.0, "middle_mcp": 20.0, "middle_pip": 40.0, "ring_abd": 14.261, "ring_mcp": -10.0, "ring_pip": 60.0},
+        ),
+        "L": (
+            {"index_abd": 15.0, "middle_abd": 10.0, "ring_abd": 13.17, "ring_mcp": -10.0, "ring_pip": 52.39},
+            {"index_abd": 15.0, "middle_abd": 10.0, "middle_mcp": 20.0, "middle_pip": 40.0, "ring_abd": 14.511, "ring_mcp": -10.0, "ring_pip": 60.0},
+            {"index_abd": 15.0, "middle_abd": 10.0, "middle_mcp": 20.0, "middle_pip": 40.0, "ring_abd": 14.261, "ring_mcp": -10.0, "ring_pip": 60.0},
+        ),
     }
     for size in P.SIZES:
         sc = check.Scene(size)
@@ -2464,11 +2507,11 @@ def test_m6_rack_clearances_pinned_in_parameters_and_decisions():
                             if check.hand_gap(size, q) >= 0 and sc.feasible(q) and in_firmware_limits(size, q):
                                 min_adj_sz = gap
                                 break
-        q_aw = adj_witness_by_size[size]
-        assert sc.feasible(q_aw) and in_firmware_limits(size, q_aw), (size, q_aw)
-        min_adj_sz = min(min_adj_sz, sc.inter_finger_rod_gaps(q_aw)[("middle_rod_C_arm", "ring_rod_B_arm")])
+        for q_aw in adj_witness_by_size[size]:
+            assert sc.admissible(q_aw), (size, q_aw)
+            min_adj_sz = min(min_adj_sz, sc.inter_finger_rod_gaps(q_aw)[("middle_rod_C_arm", "ring_rod_B_arm")])
         min_adj_by_size[size] = min_adj_sz
-        # 3. ring_rod_B Ø5.0 mm crank barrel vs servo_middle_mcp over dense ring grid + OPUS-R8-3 witness
+        # 3. ring_rod_B Ø5.0 mm crank barrel vs servo_middle_mcp over dense ring grid (incl flexed middle) + witnesses
         srv_mid = trimesh.collision.CollisionManager()
         srv_mid.add_object("servo_middle_mcp", sc.meshes["servo_middle_mcp"], sc.pose(None)["servo_middle_mcp"])
         for mcp in np.arange(P.FINGER_MCP[0], P.FINGER_MCP[1] + 0.01, 5.0):
@@ -2479,21 +2522,34 @@ def test_m6_rack_clearances_pinned_in_parameters_and_decisions():
                     cands = [{"ring_abd": abd, "ring_mcp": float(mcp), "ring_pip": float(pip)}]
                     if abd > 0:
                         cands.append({"index_abd": 15.0, "middle_abd": min(10.0, abd), "ring_abd": abd, "ring_mcp": float(mcp), "ring_pip": float(pip)})
+                        if abd > 10.0:
+                            for m_mcp in (0.0, 20.0, 40.0):
+                                m_hi = K.abd_range("middle", m_mcp)[1]
+                                for m_pip in (0.0, 20.0, 40.0):
+                                    if m_mcp == 0.0 and m_pip == 0.0:
+                                        continue
+                                    cands.append({
+                                        "index_abd": 15.0, "middle_abd": min(m_hi, abd),
+                                        "middle_mcp": m_mcp, "middle_pip": m_pip,
+                                        "ring_abd": abd, "ring_mcp": float(mcp), "ring_pip": float(pip),
+                                    })
                     elif abd < 0:
                         cands.append({"index_abd": max(-15.0, abd), "middle_abd": max(-10.0, abd), "ring_abd": abd, "ring_mcp": float(mcp), "ring_pip": float(pip)})
                     for q in cands:
-                        if not in_firmware_limits(size, q) or not sc.feasible(q):
+                        if not sc.admissible(q):
                             continue
                         p0, p1 = A.rods(size, q)["ring_rod_B"]
                         for xf in (check._rod_barrel_xform(p0, p1), check._rod_barrel_xform(p1, p0)):
                             sc._rod_barrel_mgr.set_transform("barrel", xf)
                             min_ring_bar = min(min_ring_bar, float(srv_mid.min_distance_other(sc._rod_barrel_mgr)))
-        q_rbw = ring_bar_witness_by_size[size]
-        assert sc.feasible(q_rbw) and in_firmware_limits(size, q_rbw), (size, q_rbw)
-        p0, p1 = A.rods(size, q_rbw)["ring_rod_B"]
-        for xf in (check._rod_barrel_xform(p0, p1), check._rod_barrel_xform(p1, p0)):
-            sc._rod_barrel_mgr.set_transform("barrel", xf)
-            min_ring_bar = min(min_ring_bar, float(srv_mid.min_distance_other(sc._rod_barrel_mgr)))
+        for q_rbw in ring_bar_witness_by_size[size]:
+            assert sc.admissible(q_rbw), (size, q_rbw)
+            p0, p1 = A.rods(size, q_rbw)["ring_rod_B"]
+            for xf in (check._rod_barrel_xform(p0, p1), check._rod_barrel_xform(p1, p0)):
+                sc._rod_barrel_mgr.set_transform("barrel", xf)
+                min_ring_bar = min(min_ring_bar, float(srv_mid.min_distance_other(sc._rod_barrel_mgr)))
+        # Verify ring_rod_B Ø7.0 mm crank ball clears servo_middle_mcp >= ROD_CLEARANCE at full flexion (W3-MAJ1.6)
+        assert sc.inter_finger_rod_gaps({"ring_abd": 0.0, "ring_mcp": 90.0, "ring_pip": 100.0})[("ring_rod_B_crank", "servo_middle_mcp")] >= P.ROD_CLEARANCE
 
     assert min_intra >= P.ROD_CLEARANCE, min_intra
     assert all(v >= P.ROD_CLEARANCE for v in min_adj_by_size.values()), min_adj_by_size

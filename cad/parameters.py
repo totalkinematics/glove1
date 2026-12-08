@@ -182,22 +182,22 @@ HUB_R = 4.5
 PLATE_LINK_T = 2.5  # every arm part is a flat plate this thick
 LINK1_X, IDLER_X, COUPLER_X, LINK2_X = 3.0, -3.0, 0.0, 0.0  # lateral plane of each plate; the mast is at 0
 CRANK_B, CRANK_C = 14.5, 22.0  # rack crank radius (MCP row, PIP row)
-CRANK_B_HORN_PHASE_DEG = 0.0  # 0/90/180/270 deg horn holes on crank_b keep M2x6 heads+washers >= 2.94 mm clear of rod_B Ø5 mm barrel across all admissible M & L poses within HAND_RANGE (NEON-R6-2, OPUS-R6-1, OPUS-R7-1, OPUS-R9-2)
+CRANK_B_HORN_PHASE_DEG = 0.0  # 0/90/180/270 deg horn holes on crank_b keep M2x6 heads+washers >= 3.00 mm clear of rod_B Ø5 mm barrel across all admissible M & L poses within HAND_RANGE (NEON-R6-2, OPUS-R6-1, OPUS-R7-1, OPUS-R9-2, W3-MAJ1)
 HORN_HEAD_D, HORN_HEAD_H, HORN_WASHER_OD, HORN_WASHER_T = 4.0, 1.6, 5.0, 0.3  # ISO 7045 M2 pan head + DIN 125 M2 flat washer (docs/assembly.md)
 ARM_B, ARM_C = 8.95, 22.0  # driven arm radii: scaled with CRANK_B/CRANK_C to lift ring_rod_B's Ø5.0 mm barrel >= ROD_CLEARANCE above servo_middle_mcp while keeping P.JOINTS unchanged and adjacent driven balls well separated (CARBON-R4-1, OPUS-R7-1/CARBON-R7-1)
 CRANK_T, BALL_STANDOFF = 3.0, 3.0  # crank thickness; consistent ball-centre standoff across all 16 ball studs (cranks, link1, idler, saddles, thumb_swivel)
-STUD_BOSS_T, BALL_STUD_SHANK_MAX = 2.5, 2.5  # +X stud bosses on link1/idler/thumb_swivel (5.0 mm), cranks (3.0 mm), saddles (3.0 mm) all >= BALL_STUD_SHANK_MAX (2.5 mm): 0.0 mm bare thread protrusion across all 16 studs (NEON-R4-2, CARBON-R4-2)
+STUD_BOSS_T, BALL_STUD_SHANK_MAX = 2.5, 2.5  # +X stud bosses on link1 and thumb_swivel, -X stepped r=2.15 mm stud boss on idler (all 5.0 mm), cranks (3.0 mm), saddles (3.0 mm) all >= BALL_STUD_SHANK_MAX (2.5 mm): 0.0 mm bare thread protrusion across all 16 studs (NEON-R4-2, CARBON-R4-2, W3-MIN13)
 ARM_X_B = LINK1_X + PLATE_LINK_T / 2 + STUD_BOSS_T + BALL_STANDOFF  # 9.75: link 1 outer boss face + BALL_STANDOFF
 ARM_X_C = -(abs(IDLER_X) + PLATE_LINK_T / 2 + STUD_BOSS_T + BALL_STANDOFF)  # -9.75: idler outer -X boss face - BALL_STANDOFF
-ARM_PHASE_B_DEG = 89.5  # link 1's drive arm leads link 1 by this, keeping ring_rod_B's Ø5.0 mm barrel clear of servo_middle_mcp (>= 1.06 mm), adjacent fanned driven balls >= 1.14 mm (L) / >= 1.76 mm (M) apart, and intra-finger rod/barrel/crank clearance >= 1.18 mm across all admissible poses within HAND_RANGE (CARBON-R4-1, NEON-R5-3, OPUS-R6-1, OPUS-R7-1, OPUS-R7-3, NEON-R7-3, OPUS-R8-3, OPUS-R9-2)
+ARM_PHASE_B_DEG = 88.5  # link 1's drive arm leads link 1 by this, keeping ring_rod_B's Ø5.0 mm barrel clear of servo_middle_mcp (>= 1.01 mm) including flexed-middle poses (unconstrained HAND_RANGE floor 1.013 mm M), adjacent fanned driven balls >= 1.14 mm (L) / >= 1.76 mm (M) apart, and intra-finger rod/barrel/crank clearance >= 1.15 mm across all admissible poses within HAND_RANGE (CARBON-R4-1, NEON-R5-3, OPUS-R6-1, OPUS-R7-1, OPUS-R7-3, NEON-R7-3, OPUS-R8-3, OPUS-R9-2, W3-MAJ1)
 # The idler's drive arm leads link 2 by this. The back row's rod flies over the front row's crank and its ball
 # link in the same plane; this phase, the 22.0 mm driven arm and the 22.0 mm crank keep both intra-finger (all
-# admissible solo & fanned M/L poses within HAND_RANGE >= 1.18 mm, including Ø5.0 mm barrels) and adjacent-finger
+# admissible solo & fanned M/L poses within HAND_RANGE >= 1.15 mm, including Ø5.0 mm barrels) and adjacent-finger
 # shoulder-axle driven balls (>= 1.14 mm L / >= 1.76 mm M) >= ROD_CLEARANCE apart within HAND_RANGE (NEON-R3-1,
-# CARBON-R4-1, NEON-R5-3, OPUS-R7-1, OPUS-R7-3, NEON-R7-3, OPUS-R8-3, OPUS-R9-2).
+# CARBON-R4-1, NEON-R5-3, OPUS-R7-1, OPUS-R7-3, NEON-R7-3, OPUS-R8-3, OPUS-R9-2, W3-MAJ1, W3-MIN12).
 ARM_PHASE_C_DEG = 230.5
-ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM = {"M": 1.76, "L": 1.14}  # single-constant doc/test pin for adjacent shoulder-axle driven balls (OPUS-R8-3)
-RING_ROD_B_BARREL_MIN_CLEARANCE_MM = 1.06  # single-constant doc/test pin for ring_rod_B Ø5.0 mm crank barrel vs servo_middle_mcp (OPUS-R8-3)
+ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM = {"M": 1.76, "L": 1.14}  # single-constant doc/test pin for adjacent shoulder-axle driven balls (live 1.7615 mm M / 1.1511 mm L; OPUS-R8-3, W3-MIN12)
+RING_ROD_B_BARREL_MIN_CLEARANCE_MM = 1.01  # single-constant doc/test pin for ring_rod_B Ø5.0 mm crank barrel vs servo_middle_mcp including flexed-middle poses (live admissible 1.0218 mm M / 1.1090 mm L; unconstrained HAND_RANGE floor 1.0132 mm M; OPUS-R8-3, W3-MAJ1)
 COUPLER_ARM = 14.0  # coupler pin radius on the idler arm = link 2's arm (parallelogram along link 1)
 COUPLER_PHASE_DEG = 194.5  # the coupler arms stay 33 to 145 deg off link 1 over the whole range: clear of the dead points
 ROD_D, BALL_LINK_D = 2.0, 7.0  # M2 pushrod; ball-link body diameter (nominal)

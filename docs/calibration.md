@@ -29,7 +29,7 @@ Choose `--size M` or `--size L`: the hand model that turns servo angles into the
 
 ## 4. Safety checks (before the first powered wear, and after any firmware change)
 
-These are bench checks, nothing in the glove. Passing them does not clear powered wear: until all structural blockers — `carriage`'s 2.5 x 3.5 mm neck (188–478 MPa torsion/bending and 1.35 N·m horn roll), `link 1`'s bending (40–102 MPa), `link 2`'s bending (up to 93 MPa), and C24 (finger `link2`'s 0.4 mm stud-tip walls) — are settled (`README.md`, What is left), nobody wears the glove with torque on.
+These are bench checks, nothing in the glove. Passing them does not clear powered wear: until all structural blockers — `carriage`'s 2.5 x 3.5 mm neck (188–479 MPa torsion/bending and 1.36 N·m horn roll), `link 1`'s bending (40–102 MPa), `link 2`'s bending (up to 93 MPa), and C24 (finger `link2`'s 0.4 mm stud-tip walls) — are settled (`README.md`, What is left), nobody wears the glove with torque on.
 
 ### Torque against current: a gate, on one servo before it is fitted
 

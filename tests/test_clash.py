@@ -207,6 +207,8 @@ def test_adjacent_finger_driven_balls_and_rods_clear_each_other(scene):
         ("opus_r8_adj_m", {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 99.755, "ring_abd": 15.0, "index_abd": 14.96, "ring_mcp": 2.675, "ring_pip": 99.824}),
         ("opus_r8_adj_m_grid", {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 100.0, "ring_abd": 15.0, "index_abd": 15.0, "ring_mcp": 2.5, "ring_pip": 100.0}),
         ("opus_r8_adj_l", {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 98.572, "ring_abd": 14.946, "index_abd": 14.96, "ring_mcp": 2.34, "ring_pip": 82.077}),
+        ("w3_min12_adj_m", {"index_abd": 15.0, "middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 100.0, "ring_abd": 15.0, "ring_mcp": 1.634, "ring_pip": 100.0}),
+        ("w3_min12_adj_l", {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 98.542, "ring_abd": 14.975, "index_abd": 14.96, "ring_mcp": 2.410, "ring_pip": 81.973}),
     ]
     adj_floor = P.ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM[scene.size]
     assert adj_floor >= P.ROD_CLEARANCE, (scene.size, adj_floor)
@@ -214,7 +216,7 @@ def test_adjacent_finger_driven_balls_and_rods_clear_each_other(scene):
         must_be_feasible = (
             scene.size == "M"
             or label.startswith("carbon_r4_1_")
-            or (scene.size == "L" and label == "opus_r8_adj_l")
+            or (scene.size == "L" and label in ("opus_r8_adj_l", "w3_min12_adj_l"))
         )
         if must_be_feasible:
             assert scene.admissible(q), (scene.size, label)
@@ -468,17 +470,18 @@ def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
 
 
 def test_ring_rod_b_barrel_clears_servo_middle_mcp_across_dense_grid(scene):
-    """Council R7 OPUS-R7-1 & CARBON-R7-1: ring_rod_B's circumscribed Ø5.0 mm crank-end and arm-end barrels must
-    clear servo_middle_mcp (and every non-parent servo) by >= ROD_CLEARANCE across the ENTIRE dense reachable
-    (abd, mcp, pip) ring grid on both M and L (solo and fanned, including ring_radial_hyper, ring_abd=+15 deg,
-    and ring_mcp=0 deg); sweep_pose() must not force finger crossovers; and inter_finger_rod_gaps() must measure
-    all 12 Ø5.0 mm rod barrels and bare rods against non-parent servos."""
+    """Council R7 OPUS-R7-1 & CARBON-R7-1, Deep W3 W3-MAJ1 & W3-MIN15: ring_rod_B's circumscribed Ø5.0 mm crank-end
+    and arm-end barrels (and Ø7.0 mm crank ball) must clear servo_middle_mcp (and every servo, own-parent included)
+    by >= ROD_CLEARANCE across the ENTIRE dense admissible (abd, mcp, pip) ring grid on both M and L — solo,
+    fanned, AND flexed-middle (middle_mcp in (0, 20, 40), middle_pip in (0, 20, 40)), including ring_radial_hyper,
+    ring_abd=+15 deg, and ring_mcp=0 deg; sweep_pose() must not force finger crossovers; and inter_finger_rod_gaps()
+    must measure all 12 Ø5.0 mm rod barrels and bare rods against all servo bodies + 3 mm horns (own-parent included)."""
     # 1. sweep_pose() never forces an infeasible finger crossover on radial ring or ulnar index
     for j, v in (("ring_abd", 15.0), ("index_abd", -15.0)):
         qs = sweep_pose(j, v)
         assert scene.feasible(qs), (scene.size, j, v, qs)
 
-    # 2. Explicit OPUS-R7-1, CARBON-R7-1 & OPUS-R8-3 counterexample/witness poses
+    # 2. Explicit OPUS-R7-1, CARBON-R7-1, OPUS-R8-3 & Deep W3 W3-MAJ1 flexed-middle counterexample/witness poses
     explicit = [
         ("ring_radial_hyper", {"index_abd": 12.0, "middle_abd": 10.0, "ring_abd": 12.0, "ring_mcp": -10.0, "ring_pip": 50.0}),
         ("ring_radial_pip60", {"index_abd": 12.0, "middle_abd": 10.0, "ring_abd": 11.25, "ring_mcp": -10.0, "ring_pip": 60.0}),
@@ -490,6 +493,25 @@ def test_ring_rod_b_barrel_clears_servo_middle_mcp_across_dense_grid(scene):
             "ring_abd": 13.08 if scene.size == "M" else 13.17,
             "ring_mcp": -10.0,
             "ring_pip": 57.91 if scene.size == "M" else 52.39,
+        }),
+        ("w3_maj1_flexed_min", {
+            "index_abd": 15.0, "middle_abd": 10.0,
+            "middle_mcp": 20.0, "middle_pip": 30.0 if scene.size == "M" else 40.0,
+            "ring_abd": 15.0 if scene.size == "M" else 14.511,
+            "ring_mcp": -10.0,
+            "ring_pip": 58.75 if scene.size == "M" else 60.0,
+        }),
+        ("w3_maj1_robust", {
+            "index_abd": 15.0, "middle_abd": 10.0,
+            "middle_mcp": 20.0, "middle_pip": 30.0 if scene.size == "M" else 40.0,
+            "ring_abd": 14.75 if scene.size == "M" else 14.261,
+            "ring_mcp": -10.0,
+            "ring_pip": 58.75 if scene.size == "M" else 60.0,
+        }),
+        ("w3_maj1_interior", {
+            "index_abd": 15.0, "middle_abd": 10.0,
+            "middle_mcp": 20.0, "middle_pip": 40.0,
+            "ring_abd": 14.261, "ring_mcp": -10.0, "ring_pip": 60.0,
         }),
     ]
     bar_floor = P.RING_ROD_B_BARREL_MIN_CLEARANCE_MM
@@ -503,8 +525,13 @@ def test_ring_rod_b_barrel_clears_servo_middle_mcp_across_dense_grid(scene):
         assert gaps[("ring_rod_B_crank_barrel", "servo_middle_mcp")] >= bar_floor, (
             scene.size, label, gaps[("ring_rod_B_crank_barrel", "servo_middle_mcp")], bar_floor
         )
+    # Full-flexion ring_rod_B Ø7.0 mm crank ball vs servo_middle_mcp must also stay >= ROD_CLEARANCE (W3-MAJ1.6)
+    q_ball_flex = {"ring_abd": 0.0, "ring_mcp": 90.0, "ring_pip": 100.0}
+    assert scene.admissible(q_ball_flex)
+    ball_gap = scene.inter_finger_rod_gaps(q_ball_flex)[("ring_rod_B_crank", "servo_middle_mcp")]
+    assert ball_gap >= P.ROD_CLEARANCE, (scene.size, ball_gap)
 
-    # 3. Full dense ring grid: mcp every 5 deg x abd linspace(lo, hi, 9) x pip every 10 deg (solo + fanned)
+    # 3. Full dense ring grid: mcp every 5 deg x abd linspace(lo, hi, 9) x pip every 10 deg (solo + fanned + flexed middle)
     srv_mid_mgr = trimesh.collision.CollisionManager()
     srv_mid_mgr.add_object("servo_middle_mcp", scene.meshes["servo_middle_mcp"], scene.pose(None)["servo_middle_mcp"])
     kept = 0
@@ -523,6 +550,21 @@ def test_ring_rod_b_barrel_clears_servo_middle_mcp_across_dense_grid(scene):
                         "ring_mcp": float(mcp),
                         "ring_pip": float(pip),
                     })
+                    if abd > 10.0:
+                        for m_mcp in (0.0, 20.0, 40.0):
+                            m_hi = K.abd_range("middle", m_mcp)[1]
+                            for m_pip in (0.0, 20.0, 40.0):
+                                if m_mcp == 0.0 and m_pip == 0.0:
+                                    continue
+                                cands.append({
+                                    "index_abd": 15.0,
+                                    "middle_abd": min(m_hi, abd),
+                                    "middle_mcp": m_mcp,
+                                    "middle_pip": m_pip,
+                                    "ring_abd": abd,
+                                    "ring_mcp": float(mcp),
+                                    "ring_pip": float(pip),
+                                })
                 elif abd < 0:
                     cands.append({
                         "index_abd": max(-15.0, abd),
@@ -542,7 +584,7 @@ def test_ring_rod_b_barrel_clears_servo_middle_mcp_across_dense_grid(scene):
                         if d < min_bar_gap:
                             min_bar_gap = d
                             worst_q = q
-    assert kept >= 1900, (scene.size, kept)
+    assert kept >= 2200, (scene.size, kept)
     assert min_bar_gap >= bar_floor, (scene.size, round(min_bar_gap, 4), bar_floor, worst_q)
     assert scene.clashes(worst_q) == [], (scene.size, worst_q, scene.clashes(worst_q))
 
@@ -634,10 +676,12 @@ def test_all_four_saddle_end_barrels_clear_saddles_and_are_checked_in_clashes_an
 
 
 def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_parts(scene):
-    """Council R7 NEON-R7-1 & R8 NEON-R8-3 / CARBON-R8-3: feasible opposed-thumb + flexed-finger pinch poses
-    must never violate S3 PINCH_CLEARANCE (2.0 mm) or collide with servo_thumb_ip OR its +Y cable-tie locking
-    heads, and documented opposing-fingertip clearances in parameters.py, assembly.md, and decisions.md must
-    stay conservatively pinned to the continuous feasible minima (M and L)."""
+    """Council R7 NEON-R7-1, R8 NEON-R8-3 / CARBON-R8-3, R9 CARBON-R9-1 & Deep W3 W3-MIN10: admissible
+    opposed-thumb + flexed-finger pinch poses must never violate S3 PINCH_CLEARANCE (2.0 mm) in Scene.clashes() /
+    Scene.pinch() (which check servo_thumb_ip and all unstrapped parts; cable ties/locking heads are not modelled
+    in Scene.clashes() or Scene.pinch()). This test additionally checks test-local +Y cable-tie locking-head proxy
+    boxes against opposing fingertips (>= PINCH_CLEARANCE), while full 3D tie bands are checked in B-Rep CAD unit
+    tests, and pins documented opposing-fingertip clearances in parameters.py, assembly.md, and decisions.md."""
     import re
     from pathlib import Path
     from cad import parts
@@ -860,6 +904,24 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
             assert not scene.feasible(q_r9_bad), f"widened bed guard must block R9 83-deg pinch pose: {q_r9_bad}"
             ds_bad, _ = _ip_and_head_clearances(q_r9_bad)
             assert ds_bad < P.PINCH_CLEARANCE, (q_r9_bad, ds_bad)
+    # CARBON-R9-1 over-the-lip witnesses (which beat R9's 1.5 mm +X / 4.5 mm +Z guard to 2.3222 mm M / 2.1233 mm L):
+    # the rebuilt 2.0 mm +X / 10.0 mm +Z thumb_saddle guard lips block both poses (infeasible/inadmissible), while
+    # raw servo_thumb_ip and +Y locking-head clearances remain strictly > PINCH_CLEARANCE.
+    carbon_r9_lip = {
+        "M": {
+            "thumb_opp": 72.8367, "thumb_abd": 34.4278, "thumb_mcp": 60.0, "thumb_ip": 80.0,
+            "index_mcp": 63.2197, "index_pip": 50.5649,
+            "index_abd": -0.0021, "middle_abd": -0.0021, "ring_abd": -0.0021,
+        },
+        "L": {
+            "thumb_opp": 72.6744, "thumb_abd": 34.94, "thumb_mcp": 60.0, "thumb_ip": 80.0,
+            "index_mcp": 64.6016, "index_pip": 52.2298, "index_abd": 0.0,
+        },
+    }[scene.size]
+    assert not scene.feasible(carbon_r9_lip), (scene.size, "rebuilt thumb_saddle guard must block CARBON-R9-1 over-the-lip pose")
+    assert not scene.admissible(carbon_r9_lip), (scene.size, "CARBON-R9-1 over-the-lip pose must not be admissible")
+    ds_c9, dh_c9 = _ip_and_head_clearances(carbon_r9_lip)
+    assert ds_c9 > P.PINCH_CLEARANCE and dh_c9 > P.PINCH_CLEARANCE, (scene.size, ds_c9, dh_c9)
 
 
 def test_scene_admissible_enforces_hand_range_and_pins_out_of_range_boundary_sensitivities(scene):
@@ -940,9 +1002,10 @@ def test_scene_admissible_enforces_hand_range_and_pins_out_of_range_boundary_sen
     srv_mid.add_object("servo_middle_mcp", scene.meshes["servo_middle_mcp"], scene.pose(None)["servo_middle_mcp"])
     q_ring = {
         "index_abd": 15.0, "middle_abd": 10.0,
-        "ring_abd": 13.08 if scene.size == "M" else 13.17,
+        "middle_mcp": 20.0, "middle_pip": 30.0 if scene.size == "M" else 40.0,
+        "ring_abd": 15.0 if scene.size == "M" else 14.511,
         "ring_mcp": -10.0,
-        "ring_pip": 57.91 if scene.size == "M" else 52.39,
+        "ring_pip": 58.75 if scene.size == "M" else 60.0,
     }
     lo, hi = -20.0, -10.0
     for _ in range(24):

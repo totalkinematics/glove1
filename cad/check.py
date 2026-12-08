@@ -1196,7 +1196,8 @@ class Scene:
     def inter_finger_rod_gaps(self, q: Mapping[str, float] | None = None) -> dict[tuple[str, str], float]:
         """Exact analytical clearances (mm) across DIFFERENT fingers: pushrods, ØBALL_LINK_D ball links,
         all 12 ØBALL_LINK_BARREL_D stem barrels, and all pushrod bodies (balls, barrels, and Ø2.0 mm rods)
-        against non-parent servo bodies (Audit 2026-12-07, GLOVE1-CAD-4, OPUS-R7-1, CARBON-R7-1)."""
+        against every servo body + 3 mm horn, own-parent servo included (Audit 2026-12-07, GLOVE1-CAD-4,
+        OPUS-R7-1, CARBON-R7-1, DEEP-G1-M06, W3-MIN15)."""
         r = P.BALL_LINK_D / 2.0
         r_bar = P.BALL_LINK_BARREL_D / 2.0
         rod_ends = A.rods(self.size, q)

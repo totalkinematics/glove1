@@ -514,14 +514,20 @@ def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
     assert f"`>= {al:.2f} mm` (L) / `>= {am:.2f} mm` (M)" in DOCS["decisions"]
     assert "1.85 mm" not in params_text and "1.85 mm" not in DOCS["decisions"]
 
-    # 3. OPUS-R8-3: ring_rod_B barrel clearance tied to P.RING_ROD_B_BARREL_MIN_CLEARANCE_MM
+    # 3. OPUS-R8-3 / W3-MAJ1: ring_rod_B barrel clearance tied to P.RING_ROD_B_BARREL_MIN_CLEARANCE_MM
     rb = P.RING_ROD_B_BARREL_MIN_CLEARANCE_MM
     assert f"servo_middle_mcp (>= {rb:.2f} mm)" in params_text
     assert f"clears `servo_middle_mcp` by `>= {rb:.2f} mm`" in DOCS["decisions"]
     assert f"clears `servo_middle_mcp`'s rear case by `>= {rb:.2f} mm`" in README
     assert f"clears `servo_middle_mcp`'s rear case by `>= {rb:.2f} mm`" in DOCS["assembly"]
     for label, text in (("parameters.py", params_text), ("decisions.md", DOCS["decisions"]), ("README.md", README), ("assembly.md", DOCS["assembly"])):
-        assert "1.08 mm" not in text, label
+        assert "1.08 mm" not in text and "1.06 mm" not in text, label
+
+    # 3b. Deep W3 W3-MIN13 / W3-MIN14 / W3-MIN15: stale comment/doc parity guards
+    assert "+X stud bosses on link1/idler" not in params_text
+    assert "Nothing neighbours the thumb" not in DOCS["decisions"]
+    assert "non-parent servo" not in (ROOT / "cad" / "check.py").read_text()
+    assert "non-parent servo" not in (ROOT / "tests" / "test_clash.py").read_text()
 
     # 4. OPUS-R9-2: Clearance floors are honestly scoped to HAND_RANGE (and uncoupled thumb_ip firmware [-3, +83] deg)
     assert "entire continuous feasible domain" not in params_text
