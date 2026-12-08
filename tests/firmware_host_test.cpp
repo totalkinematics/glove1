@@ -2023,6 +2023,32 @@ static void test_overrun_ticks_yield_usb_window_and_preserve_stall_timeout() {  
     CHECK(glove1::advance_tick_deadline(0xFFFFFFF8u, 0x0000003Du) == 0x00000047u);  // 69 ms overrun across wrap
     // Slow E (120 ms) before a normal 3 ms tick: no catch-up burst, yields 10 ms window.
     CHECK(glove1::advance_tick_deadline(1000, 1123) == 1133);
+    // OPUS-R30-1: run_due_tick() signed wrap-safe due check across 32-bit millis() wraparound.
+    {
+      uint32_t next = 0xFFFFFFFCu, clk = 0x00000BB8u;  // loop() blocked across the wrap (slow E)
+      int n = 0;
+      CHECK(glove1::run_due_tick(next, [&] { return clk; }, [&](uint32_t) { ++n; }) && n == 1);
+      CHECK(next == 0x00000BB8u + CONTROL_PERIOD_MS);
+    }
+    {
+      uint32_t next = 0x00000004u, clk = 0xFFFFFFFEu;  // not yet due across the wrap
+      int n = 0;
+      CHECK(!glove1::run_due_tick(next, [&] { return clk; }, [&](uint32_t) { ++n; }) && n == 0);
+      CHECK(next == 0x00000004u);
+    }
+    {
+      uint32_t next = 0xFFFFFFF8u, clk = 0xFFFFFFF8u;  // on-time 3 ms tick crossing the wrap keeps 100 Hz phase
+      int n = 0;
+      CHECK(glove1::run_due_tick(
+                next, [&] { return clk; },
+                [&](uint32_t now) {
+                  CHECK(now == 0xFFFFFFF8u);
+                  ++n;
+                  clk += 3;
+                }) &&
+            n == 1);
+      CHECK(next == 0x00000002u);
+    }
   }
 }
 

@@ -294,11 +294,12 @@ def test_carbon_r25_4_hardware_hold_examples_require_home_and_w4_order(tmp_path,
     """CARBON-R25-4: Every hardware `hold JOINT=mA` command in README.md and docs/*.md must include `--home` and
     `--port`, and docs/wiring.md step W4 must state the bench sequence (Servo bus -> firmware -> calibration section 1
     -> hold thumb_ip=5000 --seconds 30 --home home.json --port PORT, near home below +73 deg, ~155 mA)."""
+    import functools
     import json
-    import time
+    import types
 
     import app.main as cli
-    from app.link import HOME_COUNTS, SerialLink, SimLink
+    from app.link import HOME_COUNTS, ManualClock, SerialLink, SimLink
     from app.sim import SimGlove
 
     hold_examples: list[tuple[str, str]] = []
@@ -323,10 +324,18 @@ def test_carbon_r25_4_hardware_hold_examples_require_home_and_w4_order(tmp_path,
         cli.main(["hold", "thumb_ip=5000", "--port", "/dev/fake"])
     assert exc_info.value.code == 2
 
+    # CARBON-R30-1: drive `hold --seconds 0.03` on a deterministic ManualClock (zero OS sleep-wakeup flake).
     home_file = tmp_path / "home.json"
     home_file.write_text(json.dumps([HOME_COUNTS] * len(P.JOINTS)))
+    clock = ManualClock(5_000_000_000)
     sg = SimGlove(None)
-    inner = SimLink(sg, time.monotonic_ns)
+    inner = SimLink(sg, clock)
+    sleeps = [0]
+
+    def _fake_sleep(s: float) -> None:
+        sleeps[0] += 1
+        clock.advance_ms(max(s, 0.001) * 1000)
+        inner.poll()
 
     class _FakeSer(SerialLink):
         def __init__(self, *_a, **_kw) -> None:
@@ -336,9 +345,16 @@ def test_carbon_r25_4_hardware_hold_examples_require_home_and_w4_order(tmp_path,
             return inner.request(line, timeout_s=timeout_s)
 
         def close(self) -> None:
-            pass
+            inner.close()
 
     monkeypatch.setattr(cli, "SerialLink", _FakeSer)
+    monkeypatch.setattr(cli, "GloveClient", functools.partial(cli.GloveClient, clock=clock))
+    monkeypatch.setattr(
+        cli,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: clock() / 1e9, monotonic_ns=clock, sleep=_fake_sleep),
+    )
     assert cli.main(["hold", "thumb_ip=5000", "--seconds", "0.03", "--home", str(home_file), "--port", "/dev/fake"]) == 0
+    assert sleeps[0] == 3
     out = capsys.readouterr().out
     assert f"thumb_ip: {P.WORN_CURRENT_CAP_MA} mA measured at the end" in out, out

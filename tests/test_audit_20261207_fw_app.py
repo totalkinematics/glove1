@@ -37,6 +37,41 @@ def _rig(operator=None, execution_mode: bool = False, size: str = "M"):
     return clock, sim, link, glove
 
 
+def _patch_cli_clock(monkeypatch, *, start_ns: int = 5_000_000_000, patch_sim_link: bool = True):
+    """Patch app.main onto a deterministic ManualClock so CLI loops never depend on real wall time (CARBON-R30-1)."""
+    import functools
+    import types
+
+    clock = ManualClock(start_ns)
+    active_links: list[SimLink] = []
+    orig_sim_link = cli.SimLink
+
+    def register(link: SimLink) -> SimLink:
+        active_links.append(link)
+        return link
+
+    def _make_sim_link(sim=None, _clock=None):
+        return register(orig_sim_link(sim, clock))
+
+    def _fake_sleep(s: float) -> None:
+        clock.advance_ms(max(s, 0.001) * 1000)
+        for lnk in active_links:
+            if lnk.connected:
+                lnk.poll()
+
+    if patch_sim_link:
+        monkeypatch.setattr(cli, "SimLink", _make_sim_link)
+    monkeypatch.setattr(cli, "GloveClient", functools.partial(cli.GloveClient, clock=clock))
+    monkeypatch.setattr(cli, "Recorder", functools.partial(cli.Recorder, clock=clock, sleep=_fake_sleep))
+    monkeypatch.setattr(cli, "Runner", functools.partial(cli.Runner, clock=clock, sleep=_fake_sleep))
+    monkeypatch.setattr(
+        cli,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: clock() / 1e9, monotonic_ns=clock, sleep=_fake_sleep),
+    )
+    return clock, _fake_sleep, register
+
+
 # --- GLOVE1-FWA-5: Z immediate angle refresh, bus=down refusal, home --arm & info --home ----------------
 def test_fwa5_set_home_updates_angles_immediately_without_tick():
     """Z and Z <counts> must refresh angle_ immediately so present_counts() never double-counts."""
@@ -1052,18 +1087,22 @@ def test_neon2_main_record_always_closes_tracker_and_preserves_primary_error(mon
     home_file.write_text(json.dumps([2048] * N))
 
     # Case A: record succeeds, camera.close() raises -> tracker.close() still runs and camera close error propagates.
+    clock1, _, reg1 = _patch_cli_clock(monkeypatch, patch_sim_link=False)
     sim1 = SimGlove(lambda _t: {})
-    monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: SimLink(sim1))
+    monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: reg1(SimLink(sim1, clock1)))
     with pytest.raises(RuntimeError, match="camera close failed"):
         cli.main(["record", str(tmp_path / "a.npz"), "--port", "/dev/fake", "--home", str(home_file), "--camera", "--tracker", "--seconds", "0.05"])
     assert closed == ["camera", "tracker"]
 
     # Case B: record fails (bus down) AND camera.close() raises -> tracker.close() runs AND GloveError is NOT masked!
     closed.clear()
+    clock2, _, reg2 = _patch_cli_clock(monkeypatch, patch_sim_link=False)
     sim2 = SimGlove(lambda _t: {})
+    link2 = reg2(SimLink(sim2, clock2))
     sim2.bus.power = False
-    sim2.controller.tick(sim2.now_ms + P.CONTROL_PERIOD_MS)
-    monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: SimLink(sim2))
+    clock2.advance_ms(P.CONTROL_PERIOD_MS)
+    link2.poll()
+    monkeypatch.setattr(cli, "SerialLink", lambda *a, **kw: link2)
     with pytest.raises(GloveError, match="bus"):
         cli.main(["record", str(tmp_path / "b.npz"), "--port", "/dev/fake", "--home", str(home_file), "--camera", "--tracker", "--seconds", "0.05"])
     assert closed == ["camera", "tracker"]
@@ -2182,19 +2221,24 @@ def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_
     run_home = tmp_path / "home.json"
     run_home.write_text(json.dumps([2048] * N))
 
-    # 1. --port with --camera --tracker opens both, passes them to Runner, and closes both cleanly.
+    # 1. --port with --camera --tracker opens both, passes them to Runner, and closes both cleanly (deterministic ManualClock).
     events: list[str] = []
     observed: list[tuple[bool, bool]] = []
+    orig_glove_client = cli.GloveClient
+    orig_runner = cli.Runner
+    orig_time = cli.time
+    run_clock, _, reg_run = _patch_cli_clock(monkeypatch, patch_sim_link=False)
 
     class FakePort:
         def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
-            self.inner = SimLink(SimGlove(None, execution_mode=True))
+            self.inner = reg_run(SimLink(SimGlove(None, execution_mode=True), run_clock))
 
         def request(self, line, timeout_s=None):
             return self.inner.request(line, timeout_s=timeout_s)
 
         def close(self):
             events.append("link.close")
+            self.inner.close()
 
     class FakeCam:
         blocking = True
@@ -2246,15 +2290,35 @@ def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_
     assert events == ["cam.open", "cam.close", "link.close"]
 
     # 3. If camera reader thread hangs past join timeout, main.py skips concurrent camera.close() but still closes tracker & link.
+    #    Keep Runner on real time.monotonic_ns so async_cam spawns the real thread, while giving the simulated glove its
+    #    own ManualClock so OS preemption cannot trip SimController's 100 ms link timeout before join() runs.
     events.clear()
     monkeypatch.setattr(policy_mod, "CAMERA_JOIN_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(cli, "GloveClient", orig_glove_client)
+    monkeypatch.setattr(cli, "Runner", orig_runner)
+    monkeypatch.setattr(cli, "time", orig_time)
     hung_release = threading.Event()
+
+    class HungFakePort:
+        def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
+            self._clock = ManualClock(5_000_000_000)
+            self.inner = SimLink(SimGlove(None, execution_mode=True), self._clock)
+
+        def request(self, line, timeout_s=None):
+            if line.startswith("P "):
+                self._clock.advance_ms(20)
+            return self.inner.request(line, timeout_s=timeout_s)
+
+        def close(self):
+            events.append("link.close")
+            self.inner.close()
 
     class HungFakeCam(FakeCam):
         def read(self):
             hung_release.wait(timeout=2.0)
             return None
 
+    monkeypatch.setattr(cli, "SerialLink", HungFakePort)
     monkeypatch.setattr(cli, "RealSenseCamera", HungFakeCam)
     monkeypatch.setattr(cli, "ViveTracker", FakeTrk)
     try:
@@ -2265,7 +2329,8 @@ def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_
     assert "cam.close" not in events
     assert "trk.close" in events and "link.close" in events
 
-    # 4. --sim --camera --tracker wires SimCamera and SimTracker so policy observes frame + pose.
+    # 4. --sim --camera --tracker wires SimCamera and SimTracker so policy observes frame + pose (deterministic ManualClock).
+    _patch_cli_clock(monkeypatch)
     sim_obs: list[tuple[tuple | None, tuple | None]] = []
 
     class SimSpyPolicy:
@@ -2449,11 +2514,13 @@ def test_opus_r8_1_recorder_tolerates_transient_read_glitches(tmp_path, monkeypa
 
 
 # --- Council R7 fixes: OPUS-R7-3 (record --sim honors --camera and --tracker flags like run) -----------
-def test_opus_r7_3_record_sim_honors_camera_and_tracker_flags(tmp_path):
+def test_opus_r7_3_record_sim_honors_camera_and_tracker_flags(tmp_path, monkeypatch):
     """record --sim must honor --camera and --tracker exactly as run --sim and the CLI help specify:
     no flags -> joint-only (0 frames, 0 poses); --camera -> frames only; --tracker -> poses only;
     --camera --tracker -> both."""
     import numpy as np
+
+    _patch_cli_clock(monkeypatch)
 
     joints_only = tmp_path / "joints.npz"
     assert cli.main(["record", str(joints_only), "--sim", "--seconds", "0.2"]) == 0
@@ -5932,6 +5999,7 @@ def test_r17_opus3_pre_link_writability_and_save_fallbacks(tmp_path, monkeypatch
         capsys.readouterr()
 
         # 4. Runtime save fallback for `record`: if destination becomes unwritable mid-session, episode is salvaged to temp .npz.
+        _patch_cli_clock(monkeypatch)
         flaky_dir = tmp_path / "flaky_dir"
         flaky_dir.mkdir()
         target_ep = flaky_dir / "demo.npz"
@@ -5957,6 +6025,7 @@ def test_r17_opus3_pre_link_writability_and_save_fallbacks(tmp_path, monkeypatch
         assert len(pol.t) >= 1
 
         # 5. Runtime write-failure guard for `home`: prints the 13 captured counts as JSON to stderr.
+        _patch_cli_clock(monkeypatch)
         out_home = rw_dir / "runtime_fail_home.json"
         real_write_text = Path.write_text
 
@@ -6464,10 +6533,11 @@ def test_r17_deep_df5_hold_sends_x_on_enable_or_torque_error_not_ctrlc(monkeypat
 
     def run_hold_case(fail_cmd: str, exc_factory):
         sent: list[str] = []
+        hold_clock, _, reg_hold = _patch_cli_clock(monkeypatch, patch_sim_link=False)
 
         class _HoldLink:
             def __init__(self, *_a, **_kw) -> None:
-                self.inner = SimLink(SimGlove(cli.demo_operator))
+                self.inner = reg_hold(SimLink(SimGlove(cli.demo_operator), hold_clock))
 
             def request(self, line: str, timeout_s=None) -> str:
                 sent.append(line.split()[0])
@@ -6476,7 +6546,7 @@ def test_r17_deep_df5_hold_sends_x_on_enable_or_torque_error_not_ctrlc(monkeypat
                 return self.inner.request(line)
 
             def close(self) -> None:
-                pass
+                self.inner.close()
 
         monkeypatch.setattr(cli, "SerialLink", _HoldLink)
         return sent
@@ -8120,14 +8190,15 @@ def test_r20_carbon_r19_1_serial_link_close_wrapping_idempotency_and_cli_teardow
 
     def _run_teleop_case(*, fail_step: BaseException | None, fail_hand1_close: bool, fail_glove_close: bool):
         closed: list[str] = []
+        tel_clock, _, reg_tel = _patch_cli_clock(monkeypatch, patch_sim_link=False)
 
         class _TeleopFakeSerial:
             def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
                 self.port = port
                 self.inner = (
-                    SimLink(SimGlove(cli.demo_operator))
+                    reg_tel(SimLink(SimGlove(cli.demo_operator), tel_clock))
                     if port == "/dev/glove"
-                    else SimHand1(lambda: 0)
+                    else SimHand1(lambda: tel_clock() // 1_000_000)
                 )
                 self._step_seen = 0
 
@@ -8143,6 +8214,8 @@ def test_r20_carbon_r19_1_serial_link_close_wrapping_idempotency_and_cli_teardow
 
             def close(self):
                 closed.append(self.port)
+                if isinstance(self.inner, SimLink):
+                    self.inner.close()
                 if self.port == "/dev/hand1" and fail_hand1_close:
                     raise LinkError("cannot close port: hand1 EIO")
                 if self.port == "/dev/glove" and fail_glove_close:
@@ -10293,6 +10366,7 @@ def test_r26_carbon2_opus2_neon2_and_opus3_mid_handshake_resets_cli_hold_and_sta
         ("reset_worn", "no home set"),
         ("drop_after_e", "did not stay enabled"),
     ):
+        hold_clock, _, reg_h = _patch_cli_clock(monkeypatch, patch_sim_link=False)
         sg_h = SimGlove(None, execution_mode=False)
 
         def _place_h(_sg=sg_h):
@@ -10300,7 +10374,7 @@ def test_r26_carbon2_opus2_neon2_and_opus3_mid_handshake_resets_cli_hold_and_sta
                 s.position = c
 
         sg_h._place = _place_h
-        inner_h = SimLink(sg_h, time.monotonic_ns)
+        inner_h = reg_h(SimLink(sg_h, hold_clock))
         sent_h: list[str] = []
 
         class _HoldSer(SerialLink):
@@ -10315,22 +10389,23 @@ def test_r26_carbon2_opus2_neon2_and_opus3_mid_handshake_resets_cli_hold_and_sta
                     if fault_kind == "reset_exec":
                         sg_h.controller.execution = True
                         sg_h.controller.cap_ma = P.EXEC_CURRENT_CAP_MA
-                        sg_h.controller.begin(time.monotonic_ns() // 1_000_000)
+                        sg_h.controller.begin(hold_clock() // 1_000_000)
                     elif fault_kind == "reset_worn":
-                        sg_h.controller.begin(time.monotonic_ns() // 1_000_000)
+                        sg_h.controller.begin(hold_clock() // 1_000_000)
                     elif fault_kind == "drop_after_e":
                         self._after_e = True
                 res = inner_h.request(line, timeout_s=timeout_s)
                 if line == "E" and self._after_e:
                     self._after_e = False
                     sg_h.bus.power = False
-                    sg_h.controller.tick((time.monotonic_ns() // 1_000_000) + 10)
-                    sg_h.controller.tick((time.monotonic_ns() // 1_000_000) + 20)
-                    sg_h.controller.tick((time.monotonic_ns() // 1_000_000) + 30)
+                    base_ms = hold_clock() // 1_000_000
+                    sg_h.controller.tick(base_ms + 10)
+                    sg_h.controller.tick(base_ms + 20)
+                    sg_h.controller.tick(base_ms + 30)
                 return res
 
             def close(self) -> None:
-                pass
+                inner_h.close()
 
         monkeypatch.setattr(cli, "SerialLink", _HoldSer)
         with pytest.raises(GloveError, match=match_re):
@@ -10341,12 +10416,14 @@ def test_r26_carbon2_opus2_neon2_and_opus3_mid_handshake_resets_cli_hold_and_sta
         assert sg_h.bus.max_goal == 0 and "T" not in sent_h, (fault_kind, sent_h)
 
     # CLI hold --sim --home also catches a reset right before E!
+    sh_clock, _, reg_sh = _patch_cli_clock(monkeypatch, patch_sim_link=False)
     sg_sh = SimGlove(None)
     orig_simlink = cli.SimLink
 
     class _ResetSimLink(orig_simlink):
-        def __init__(self, sim, clock=time.monotonic_ns) -> None:
-            super().__init__(sg_sh, clock)
+        def __init__(self, sim, clock=None) -> None:
+            super().__init__(sg_sh, sh_clock)
+            reg_sh(self)
             self._armed = True
 
         def request(self, line: str, timeout_s=None) -> str:
@@ -10362,8 +10439,9 @@ def test_r26_carbon2_opus2_neon2_and_opus3_mid_handshake_resets_cli_hold_and_sta
     assert not sg_sh.controller.enabled and sg_sh.bus.max_goal == 0
 
     # Contrast: CLI hold Ctrl-C (KeyboardInterrupt) during torque loop STILL leaves without sending X (DF-5)!
+    ki_clock, _, reg_ki = _patch_cli_clock(monkeypatch, patch_sim_link=False)
     sg_ki = SimGlove(None)
-    inner_ki = SimLink(sg_ki, time.monotonic_ns)
+    inner_ki = reg_ki(SimLink(sg_ki, ki_clock))
     sent_ki: list[str] = []
 
     class _KiSer(SerialLink):
@@ -10378,7 +10456,7 @@ def test_r26_carbon2_opus2_neon2_and_opus3_mid_handshake_resets_cli_hold_and_sta
             return inner_ki.request(line, timeout_s=timeout_s)
 
         def close(self) -> None:
-            pass
+            inner_ki.close()
 
     monkeypatch.setattr(cli, "SerialLink", _KiSer)
     with pytest.raises(KeyboardInterrupt):
@@ -12679,4 +12757,227 @@ def test_r30_opus_r29_2_bridge_start_refuses_fresh0_starting_pose_after_q_bus_ok
             Bridge(glove, hand1).start()
         assert sum(1 for s in sim.bus.servo if s.torque) == 0, latency
         assert not sim.controller.enabled and not h1.enabled, latency
+
+
+def test_r31_carbon_r30_2_present_counts_and_info_refuse_fresh0_after_q_bus_ok(tmp_path, monkeypatch, capsys):
+    """CARBON-R30-2 (M15, M26): pin `if not state.fresh:` in GloveClient.present_counts() (app/link.py:632)
+    and cli.main(['info', ...]) (app/main.py:245) when Q just reported bus=ok and a single servo read fails
+    right before H (below BUS_ERROR_LIMIT=3)."""
+    from app.link import HOME_COUNTS, SerialLink
+    from cad import kinematics as K
+
+    # (a) M15 direct: GloveClient.present_counts() refuses fresh=0 after Q saw bus=ok and Z ? succeeded.
+    clock, sim, link, glove = _rig(lambda _t: K.HAND_HOME)
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
+    orig_req = link.request
+    injected = [False]
+
+    def _drop_before_h(line: str, timeout_s=None) -> str:
+        if line == "H" and not injected[0]:
+            injected[0] = True
+            sim.bus.fail_reads = 1
+            clock.advance_ms(P.CONTROL_PERIOD_MS)
+            link.poll()
+        return orig_req(line, timeout_s=timeout_s)
+
+    link.request = _drop_before_h  # type: ignore[method-assign]
+    with pytest.raises(GloveError, match="cannot read present servo counts"):
+        glove.present_counts()
+    assert injected[0]
+
+    # (a) M15 CLI end-to-end: `home --arm thumb` refuses fresh=0 without touching an existing home.json.
+    home_file = tmp_path / "home.json"
+    saved = [HOME_COUNTS + 10] * N
+    home_file.write_text(json.dumps(saved))
+    c_cli, s_cli, l_cli, _ = _rig(lambda _t: K.HAND_HOME)
+    c_cli.advance_ms(P.CONTROL_PERIOD_MS)
+    l_cli.poll()
+    cli_injected = [False]
+
+    class _GlitchHomeSer(SerialLink):
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def request(self, line: str, timeout_s=None) -> str:
+            if line == "H" and not cli_injected[0]:
+                cli_injected[0] = True
+                s_cli.bus.fail_reads = 1
+                c_cli.advance_ms(P.CONTROL_PERIOD_MS)
+                l_cli.poll()
+            return l_cli.request(line, timeout_s=timeout_s)
+
+        def close(self) -> None:
+            l_cli.close()
+
+    monkeypatch.setattr(cli, "SerialLink", _GlitchHomeSer)
+    with pytest.raises(GloveError, match="cannot read present servo counts"):
+        cli.main(["home", "--arm", "thumb", "--port", "/dev/fake", "--home", str(home_file)])
+    assert cli_injected[0]
+    assert json.loads(home_file.read_text()) == saved
+
+    # (b) M26: `cli.main(["info", ...])` prints the bus-down message and omits servo/operator angles on fresh=0 after Q bus=ok.
+    c_info, s_info, l_info, _ = _rig(lambda _t: K.HAND_HOME)
+    c_info.advance_ms(P.CONTROL_PERIOD_MS)
+    l_info.poll()
+    info_injected = [False]
+
+    class _GlitchInfoSer(SerialLink):
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def request(self, line: str, timeout_s=None) -> str:
+            if line == "H" and not info_injected[0]:
+                info_injected[0] = True
+                s_info.bus.fail_reads = 1
+                c_info.advance_ms(P.CONTROL_PERIOD_MS)
+                l_info.poll()
+            return l_info.request(line, timeout_s=timeout_s)
+
+        def close(self) -> None:
+            l_info.close()
+
+    monkeypatch.setattr(cli, "SerialLink", _GlitchInfoSer)
+    capsys.readouterr()
+    assert cli.main(["info", "--port", "/dev/fake"]) == 0
+    out = capsys.readouterr().out
+    assert info_injected[0]
+    assert "the servo bus does not answer" in out, out
+    assert "servo joints" not in out and "operator joints" not in out, out
+
+
+def test_r31_carbon_r30_2_pre_h_q_bus_down_short_circuit_guards(monkeypatch, capsys):
+    """CARBON-R30-2 (M02, M28, M27): pin the pre-H Q `bus != 'ok'` short-circuit guards in Bridge.start()
+    (app/teleop.py:419), GloveClient.present_counts() (app/link.py:628), and cli.main(['info', ...])
+    (app/main.py:241). Assert H (and Z in present_counts) is never sent when Q already reported bus=down,
+    under both static bus-down and transient bus-down at Q recovering before H."""
+    from app.link import SerialLink
+    from app.teleop import Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+
+    # (c) M02: Bridge.start() pre-H Q bus != "ok" short-circuit (static + transient recovery before H).
+    for recover_after_q in (False, True):
+        clock, sim, link, glove = _rig(lambda _t: K.HAND_HOME)
+        sim.bus.power = False
+        for _ in range(3):
+            clock.advance_ms(P.CONTROL_PERIOD_MS)
+            link.poll()
+        h1 = SimHand1(lambda _c=clock: _c() // 1_000_000)
+        cmds: list[str] = []
+        orig_req = link.request
+        q_count = [0]
+
+        def _spy_bridge(line: str, timeout_s=None, _o=orig_req, _c=cmds, _qc=q_count, _rec=recover_after_q, _s=sim, _clk=clock, _l=link) -> str:
+            cmd = line.split()[0]
+            _c.append(cmd)
+            res = _o(line, timeout_s=timeout_s)
+            if cmd == "Q":
+                _qc[0] += 1
+                # Bridge.start() sends Q (check pre-L), Q (check post-L), then Q (post-hand1.limits check_disabled).
+                if _rec and _qc[0] == 3:
+                    _s.bus.power = True
+                    _clk.advance_ms(P.CONTROL_PERIOD_MS)
+                    _l.poll()
+            return res
+
+        link.request = _spy_bridge  # type: ignore[method-assign]
+        with pytest.raises(GloveError, match="cannot read starting pose"):
+            Bridge(glove, Hand1(h1)).start()
+        assert "H" not in cmds and "E" not in cmds, (recover_after_q, cmds)
+        assert not sim.controller.enabled and not h1.enabled, recover_after_q
+        assert sum(1 for s in sim.bus.servo if s.torque) == 0, recover_after_q
+
+    # (d) M28: GloveClient.present_counts() pre-H Q bus != "ok" short-circuit (static + transient recovery).
+    for recover_after_q in (False, True):
+        clock, sim, link, glove = _rig(lambda _t: K.HAND_HOME)
+        sim.bus.power = False
+        for _ in range(3):
+            clock.advance_ms(P.CONTROL_PERIOD_MS)
+            link.poll()
+        cmds = []
+        orig_req = link.request
+
+        def _spy_pc(line: str, timeout_s=None, _o=orig_req, _c=cmds, _rec=recover_after_q, _s=sim, _clk=clock, _l=link) -> str:
+            cmd = line.split()[0]
+            _c.append(cmd)
+            res = _o(line, timeout_s=timeout_s)
+            if _rec and cmd == "Q":
+                _s.bus.power = True
+                _clk.advance_ms(P.CONTROL_PERIOD_MS)
+                _l.poll()
+            return res
+
+        link.request = _spy_pc  # type: ignore[method-assign]
+        with pytest.raises(GloveError, match="cannot read present servo counts"):
+            glove.present_counts()
+        assert cmds == ["Q"], (recover_after_q, cmds)
+
+    # (e) M27: cli.main(["info", ...]) pre-H Q bus != "ok" short-circuit (static + transient recovery).
+    for recover_after_q in (False, True):
+        clock, sim, link, _ = _rig(lambda _t: K.HAND_HOME)
+        sim.bus.power = False
+        for _ in range(3):
+            clock.advance_ms(P.CONTROL_PERIOD_MS)
+            link.poll()
+        cmds = []
+        saw_v = [False]
+
+        class _SpyInfoSer(SerialLink):
+            def __init__(self, *_a, **_kw) -> None:
+                pass
+
+            def request(self, line: str, timeout_s=None) -> str:
+                cmd = line.split()[0]
+                cmds.append(cmd)
+                res = link.request(line, timeout_s=timeout_s)
+                if cmd == "V":
+                    saw_v[0] = True
+                elif recover_after_q and cmd == "Q" and saw_v[0]:
+                    sim.bus.power = True
+                    clock.advance_ms(P.CONTROL_PERIOD_MS)
+                    link.poll()
+                return res
+
+            def close(self) -> None:
+                link.close()
+
+        monkeypatch.setattr(cli, "SerialLink", _SpyInfoSer)
+        capsys.readouterr()
+        assert cli.main(["info", "--port", "/dev/fake"]) == 0
+        out = capsys.readouterr().out
+        assert "H" not in cmds, (recover_after_q, cmds)
+        assert "the servo bus does not answer" in out, (recover_after_q, out)
+        assert "servo joints" not in out and "operator joints" not in out, (recover_after_q, out)
+
+
+def test_r31_carbon_r30_2_servo_currents_ulp_cap_clamp():
+    """CARBON-R30-2 (M21): pin the post-conversion 1-2 ULP IEEE-754 cap clamp in app/mapping.py:348-353
+    (`if arm_peak > cap_ma_f:`), where `peak_nm <= cap_nm` takes the non-saturated branch yet
+    `P.servo_current_ma(abs(P.servo_torque_nm(cap))) > cap` by 1-2 ULPs."""
+    import numpy as np
+
+    from app import mapping as M
+    from cad import kinematics as K
+
+    # 1. Exact single-servo witnesses at peak_nm == cap_nm (both signs) for 5 ULP-overshooting caps.
+    j_arm = K.jacobian(P.HANDS["M"], K.HAND_HOME)[:3, :3]
+    for cap in (3.0, 5.0, 6.0, 7.0, 11.0):
+        cap_nm = abs(P.servo_torque_nm(cap))
+        assert P.servo_current_ma(cap_nm) > cap, f"expected ULP overshoot witness for cap={cap}"
+        for sign in (1.0, -1.0):
+            tau_arm = j_arm.T @ np.array([sign * cap_nm, 0.0, 0.0], dtype=float)
+            tau_dict = {K.HAND_NAMES[i]: float(tau_arm[i]) for i in range(3)}
+            out = M.servo_currents(P.HANDS["M"], K.HAND_HOME, tau_dict, cap_ma=cap)
+            assert max(abs(v) for v in out) <= cap, (cap, sign, out)
+            assert out[0] == sign * cap, (cap, sign, out)
+
+    # 2. Multi-joint index-arm witnesses at exact peak_nm == cap_nm: clamp scales all arm joints proportionally <= cap.
+    for cap in (5.0, 7.0):
+        cap_nm = abs(P.servo_torque_nm(cap))
+        tau_arm = j_arm.T @ np.array([0.0, cap_nm, 0.5 * cap_nm], dtype=float)
+        tau_dict = {K.HAND_NAMES[i]: float(tau_arm[i]) for i in range(3)}
+        out = M.servo_currents(P.HANDS["M"], K.HAND_HOME, tau_dict, cap_ma=cap)
+        assert max(abs(v) for v in out) <= cap, (cap, out)
+        assert out[1] == cap and out[2] == pytest.approx(cap * 0.25, rel=1e-12)
+
 

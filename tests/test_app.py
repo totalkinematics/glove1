@@ -4,9 +4,11 @@ bridge, with force feedback from a simulated hand1's obstacle; the policy runner
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import math
 import subprocess
+import types
 
 import numpy as np
 import pytest
@@ -500,26 +502,43 @@ def test_bridge_checks_hand1s_flashed_limits_before_it_enables_anything():  # Ne
 
 
 def test_teleop_closes_both_serial_links(monkeypatch, tmp_path):  # Neon review 2026-12-02, cross-repo
-    import time
-
+    clock = ManualClock(5_000_000_000)
+    links: list[SimLink] = []
     closed = []
+
+    def _fake_sleep(s: float) -> None:
+        clock.advance_ms(max(s, 0.001) * 1000)
+        for lnk in links:
+            if lnk.connected:
+                lnk.poll()
 
     class FakeSerial:
         def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
             self.port = port
             self.timeout_s = timeout_s
-            self.inner = (SimLink(SimGlove(cli.demo_operator)) if port == "glove"
-                          else SimHand1(lambda: time.monotonic_ns() // 1_000_000))  # fmt: skip
+            if port == "glove":
+                self.inner = SimLink(SimGlove(cli.demo_operator), clock)
+                links.append(self.inner)
+            else:
+                self.inner = SimHand1(lambda: clock() // 1_000_000)
 
         def request(self, line):
             return self.inner.request(line)
 
         def close(self):
             closed.append(self.port)
+            if isinstance(self.inner, SimLink):
+                self.inner.close()
 
     home = tmp_path / "home.json"
     home.write_text(json.dumps([2048] * N))
     monkeypatch.setattr(cli, "SerialLink", FakeSerial)
+    monkeypatch.setattr(cli, "GloveClient", functools.partial(cli.GloveClient, clock=clock))
+    monkeypatch.setattr(
+        cli,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: clock() / 1e9, monotonic_ns=clock, sleep=_fake_sleep),
+    )
     assert cli.main(["teleop", "--port", "glove", "--hand1-port", "hand1", "--home", str(home), "--seconds", "0.1"]) == 0
     assert sorted(closed) == ["glove", "hand1"]
 
@@ -690,7 +709,35 @@ def test_policy_runner_rejects_a_bad_action_and_still_releases():
     assert rig.torque_on() == 0
 
 
-def test_command_line_runs_every_mode_in_simulation(tmp_path, capsys):
+def test_command_line_runs_every_mode_in_simulation(tmp_path, monkeypatch, capsys):
+    # CARBON-R30-1: drive all CLI sim modes on a deterministic ManualClock (zero real-clock / OS-preemption flakes).
+    clock = ManualClock(5_000_000_000)
+    active_links: list[SimLink] = []
+    orig_sim_link = cli.SimLink
+    sleeps = [0]
+
+    def _make_sim_link(sim=None, _clock=None):
+        link = orig_sim_link(sim, clock)
+        active_links.append(link)
+        return link
+
+    def _fake_sleep(s: float) -> None:
+        sleeps[0] += 1
+        clock.advance_ms(max(s, 0.001) * 1000)
+        for lnk in active_links:
+            if lnk.connected:
+                lnk.poll()
+
+    monkeypatch.setattr(cli, "SimLink", _make_sim_link)
+    monkeypatch.setattr(cli, "GloveClient", functools.partial(cli.GloveClient, clock=clock))
+    monkeypatch.setattr(cli, "Recorder", functools.partial(cli.Recorder, clock=clock, sleep=_fake_sleep))
+    monkeypatch.setattr(cli, "Runner", functools.partial(cli.Runner, clock=clock, sleep=_fake_sleep))
+    monkeypatch.setattr(
+        cli,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: clock() / 1e9, monotonic_ns=clock, sleep=_fake_sleep),
+    )
+
     out = tmp_path / "cli.npz"
     assert cli.main(["info", "--sim"]) == 0
     home = tmp_path / "home.json"
@@ -702,6 +749,7 @@ def test_command_line_runs_every_mode_in_simulation(tmp_path, capsys):
     assert cli.main(["teleop", "--sim", "--seconds", "0.3"]) == 0
     assert cli.main(["run", str(out), "--sim", "--execution", "--seconds", "0.5"]) == 0
     assert cli.main(["hold", "index_pip=5000", "--sim", "--seconds", "0.2"]) == 0
+    assert sleeps[0] > 0
     text = capsys.readouterr().out
     assert f"index_pip: {P.WORN_CURRENT_CAP_MA} mA measured" in text and "'bus': 'ok'" in text
     assert "joint samples" in text and "last hand1 goals" in text and f"execution cap_ma={P.EXEC_CURRENT_CAP_MA}" in text
