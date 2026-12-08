@@ -6,19 +6,19 @@ The glove puts motors on a person's hand. These are the rules that keep it from 
 
 **The number.** In worn mode no actuator is ever asked for more than **155 mA, which is 0.07 N·m**. The XL330 measures its current at the supply input, not in the motor (ROBOTIS e-manual, notes to Current Limit(38) and Goal Current(102)). Stalled at a PWM duty D, the winding carries D times the stall current and gives D times the stall torque, while the supply carries D² times the stall current. So the torque at a supply current I is 0.215 N·m × √(I / 1.47 A), which is above the straight stall line (0.146 N·m/A) at every current below stall. The caps are set from that curve (`servo_current_ma` in `cad/parameters.py`) until the bench measures the real one (`docs/calibration.md` section 4), and are raised only from that measurement.
 
-The first design set the caps from the straight line, at 478 and 683 mA, and said the true torque would be lower. By the curve it is higher: about 0.123 N·m at 478 mA, 19.8 N on a finger (14 % of 140 N, over the design line of 14 N), and 0.147 N·m at 683 mA.
+The first design set the caps from the straight line, at 478 and 683 mA, and said the true torque would be lower. By the curve it is higher: about 0.123 N·m at 478 mA, 19.1 N on a finger (14 % of 140 N, over the design line of 14 N), and 0.147 N·m at 683 mA.
 
 **Where it comes from.** ISO/TS 15066:2016, table A.2, allows 140 N of quasi-static force on hands and fingers, and at least 190 N/cm² of pressure anywhere on the hand. The glove touches a finger through its cap. `tests/test_cad.py` computes, over every pose of both hand sizes, the largest force that three servos at the cap can put on a cap through the linkage:
 
 | Case | Per actuator | Worst force on a finger | Share of 140 N |
 |---|---|---|---|
-| Worn mode cap | 0.07 N·m (155 mA) | 11.3 N | 8 % |
-| Execution mode cap (not worn) | 0.10 N·m (318 mA) | 16.1 N | 12 % |
-| Firmware bypassed, every servo stalled | 0.215 N·m (1.47 A) | 34.7 N | 25 % |
+| Worn mode cap | 0.07 N·m (155 mA) | 10.9 N | 8 % |
+| Execution mode cap (not worn) | 0.10 N·m (318 mA) | 15.6 N | 11 % |
+| Firmware bypassed, every servo stalled | 0.215 N·m (1.47 A) | 33.5 N | 24 % |
 
 These are stall forces. When the wearer pushes a joint back against a driving servo, the gearbox's friction adds to the motor's torque instead of taking from it, so the glove resists a moving finger harder than a scale reads at stall; the bench check of `docs/calibration.md` section 4 measures the stall case only.
 
-At the worn cap the pressure under the smallest cap (2 cm² of lined contact) is 5.7 N/cm², 3 % of the limit. The torque on any one of the wearer's joints is at most 0.17 N·m (abduction), 0.12 N·m (MCP and PIP) and 0.14 N·m (thumb). A finger's own grip is tens of times stronger than this: the wearer can always overpower the glove.
+At the worn cap the pressure under the smallest cap (2 cm² of lined contact) is 5.5 N/cm², 3 % of the limit. The torque on any one of the wearer's joints is at most 0.19 N·m (abduction), 0.13 N·m (MCP and PIP) and 0.14 N·m (thumb). A finger's own grip is tens of times stronger than this: the wearer can always overpower the glove.
 
 **Where it is enforced.**
 
@@ -49,7 +49,7 @@ A host that stops talking (an app that crashed or hung, or Ctrl-C) is this case.
 - Clash: no two glove parts on different links touch, except where they share a pin, a horn or a ball.
 - Pinch: no part that is not strapped to the hand comes within **2.0 mm** of a finger, the thumb or the palm. The deck is the exception against the palm: it rests on the back of the hand on its pad.
 - Parts strapped to a digit (the finger caps, the thumb saddle and the thumb's tip link) count as part of that digit. They are no wider than the finger, or lie on the sides of the thumb that face away from the fingers. Where one touches a neighbouring digit it touches as a ring would, with the wearer's own force or at most the force of S1. The thumb's IP servo, crank and coupler ride on the saddle but move against the thumb and the fingers, so the pinch check holds them 2.0 mm off the whole hand like an unstrapped part, in every pose the hand can make.
-- The controller enforces independent per-servo box limits (`P.JOINTS`, decisions F4), bounding each servo's single-axis travel and keeping counts clear of encoder wraparound. Because finger kinematics couple the `mcp` and `pip` servos across both hand sizes, independent per-servo box limits do **not** prevent coupled finger hyperextension (corners of the servo box reach `PIP -56 deg` and `MCP -76 deg`) or linkage self-clash/pinch; protection against coupled hyperextension rests on the wearer torque cap (S1) and host kinematics/policy validation.
+- The controller enforces independent per-servo box limits (`P.JOINTS`, decisions F4), bounding each servo's single-axis travel and keeping counts clear of encoder wraparound. Because finger kinematics couple the `mcp` and `pip` servos across both hand sizes, independent per-servo box limits do **not** prevent coupled finger hyperextension (corners of the servo box reach `PIP -58.4 deg` and `MCP -83.5 deg`) or linkage self-clash/pinch; protection against coupled hyperextension rests on the wearer torque cap (S1) and host kinematics/policy validation.
 
 **What is swept**, for the medium and the large hand: each of the 13 hand joints over its range; 16 grasps (fist, hook, spread, each finger alone, thumb out, thumb opposed, and others); 220 random poses; and each finger closed against its neighbour until they touch. A pose the hand model cannot make is skipped and counted, and each sweep must keep most of its poses.
 
@@ -67,7 +67,7 @@ A host that stops talking (an app that crashed or hung, or Ctrl-C) is this case.
 1. No jumper on D2. `uv run python -m app.main info --port PORT` prints `worn cap_ma=155` and `bus=ok`.
 2. The 3 A fuse is fitted.
 3. On the bench with nothing in the glove, run `uv run python -m app.main hold index_pip=5000 --seconds 30 --port PORT` and press Ctrl-C: the arm goes limp at once. Run it again and pull the USB cable instead: the arm goes limp at once.
-4. Hub on, joints released: `info` and recording never enable torque. Put the glove on. **No step with torque on is done on a hand** until all four structural blockers are settled (`README.md`, What is left): `carriage`'s 2.5 x 3.5 mm neck (188–476 MPa von Mises torsion/bending and 1.36 N·m abduction horn roll moment), `link 1`'s bending (101–165 MPa), `link 2`'s bending (up to 92 MPa), and C24's 0.4 mm stud-tip walls. Open and close the hand fully. Nothing touches a finger except the caps.
+4. Hub on, joints released: `info` and recording never enable torque. Put the glove on. **No step with torque on is done on a hand** until all four structural blockers are settled (`README.md`, What is left): `carriage`'s 2.5 x 3.5 mm neck (188–469 MPa von Mises torsion/bending and 1.33 N·m abduction horn roll moment), `link 1`'s bending (40–100 MPa), `link 2`'s bending (up to 91 MPa), and C24's 0.4 mm stud-tip walls on finger `link2`. Open and close the hand fully. Nothing touches a finger except the caps.
 5. **Before running `teleop`:** hold your hand open and flat/neutral (`K.HAND_HOME` ± 15 deg) matching `hand1`'s resting open pose. `Bridge.start()` enforces this open-hand guard by default and refuses a curled hand (`GLOVE1-FWA-14`, `CROSS-03`) because `hand1` jumps unslewed at full servo speed (458–1285 deg/s) to the first commanded pose on `E`; pass `--allow-curled` only for an intentional curled start.
 6. Keep the other hand near the hub's switch from here on.
 
