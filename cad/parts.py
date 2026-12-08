@@ -57,11 +57,11 @@ def pin(solid: cq.Workplane, y: float, z: float, d: float = P.PIN_BORE) -> cq.Wo
     return solid.cut(cyl_x(d / 2, -60, 60, y, z))
 
 
-def horn_holes_x(solid: cq.Workplane, y: float = 0.0, z: float = 0.0) -> cq.Workplane:
+def horn_holes_x(solid: cq.Workplane, y: float = 0.0, z: float = 0.0, phase_deg: float = 45.0) -> cq.Workplane:
     """Four M2 clearance holes on the horn's pitch circle plus the centre screw, along X."""
     solid = solid.cut(cyl_x(P.M2_CLEAR / 2 + 0.6, -60, 60, y, z))
     for k in range(4):
-        dy, dz = polar(S.horn_pcd / 2, 45 + 90 * k)
+        dy, dz = polar(S.horn_pcd / 2, phase_deg + 90 * k)
         solid = solid.cut(cyl_x(P.M2_CLEAR / 2, -60, 60, y + dy, z + dz))
     return solid
 
@@ -192,6 +192,8 @@ def carriage() -> cq.Workplane:
     y0, top = P.HORN_TOP_Y, P.SHOULDER_Y + P.MAST_TOP
     out = box(-P.CARRIAGE_HALF_W, P.CARRIAGE_HALF_W, y0, y0 + P.CARRIAGE_T, *P.CARRIAGE_PLATE_Z)
     out = out.union(box(-T / 2, T / 2, y0, top, P.CARRIAGE_PLATE_Z[0], P.SHOULDER_Z))  # rib over the servo
+    # Local +0.5 mm rib crown over the center horn-screw relief keeps a 1.49 mm >= MIN_WALL bridge at z=0 (NEON-R6-5)
+    out = out.union(box(-T / 2, T / 2, top, top + 0.5, P.CARRIAGE_PLATE_Z[0], 3.5))
     out = out.union(box(-T / 2, T / 2, P.MAST_DEEP_Y, top, P.MAST_DEEP_Z, P.SHOULDER_Z))  # deep web ahead of it
     out = out.union(cyl_x(P.MAST_BOSS_R, -T / 2, T / 2, P.SHOULDER_Y, P.SHOULDER_Z))
     out = out.cut(cyl_x(P.PIN_PRESS / 2, -5, 5, P.SHOULDER_Y, P.SHOULDER_Z))
@@ -245,10 +247,10 @@ def link2() -> cq.Workplane:
     return out.cut(cyl_z(P.M2_TAP / 2, z_tip - 8.0, z_tip + 1.0, P.LINK2_X, 0))  # the ball link's 12 mm M2 stud
 
 
-def crank(radius: float, tip_d: float = P.M2_TAP) -> cq.Workplane:
+def crank(radius: float, tip_d: float = P.M2_TAP, horn_phase_deg: float = 45.0) -> cq.Workplane:
     """Rack crank on a horn. Frame: horn face centre, the plate grows along +X, the arm along +Z."""
     out = bar((0, 0), (0, radius), P.LINK_W, 0.0, t=P.CRANK_T, r0=S.horn_d / 2, r1=3.5)
-    return pin(horn_holes_x(out), 0, radius, d=tip_d)
+    return pin(horn_holes_x(out, phase_deg=horn_phase_deg), 0, radius, d=tip_d)
 
 
 def saddle(size: str) -> cq.Workplane:
@@ -411,7 +413,8 @@ def thumb_ip(size: str) -> dict[str, float]:
     z = P.THUMB_IP_SERVO_Z
     line = math.degrees(math.atan2(0.0 - y, lp - z))  # heading of servo axis -> IP axis
     face = r - S.d - S.horn_t
-    return {"y": y, "z": z, "face": face, "crank_x": face - P.CRANK_T, "coupler_x": face - P.CRANK_T - T - 0.5,
+    return {"y": y, "z": z, "face": face, "crank_x": face - P.CRANK_T,
+            "coupler_x": face - P.CRANK_T - T - (0.5 + P.THUMB_IP_COUPLER_BOSS_H),
             "crank0": line + P.THUMB_IP_LEAD_DEG, "line": line, "length": math.hypot(y, lp - z)}  # fmt: skip
 
 
@@ -461,9 +464,16 @@ def thumb_saddle(size: str) -> cq.Workplane:
 
 
 def thumb_ip_coupler(size: str) -> cq.Workplane:
-    """From the IP crank to the tip link. Frame: its crank pin, +Z towards the IP joint."""
+    """From the IP crank to the tip link. Frame: its crank pin, +Z towards the IP joint.
+    The main bar stands 2.50 mm outboard of crank_ip (clearing M2x6 horn screw heads + DIN 125 washers by >= 0.60 mm
+    across thumb_ip in [-3, +83] deg, NEON-R6-1), while two 2.0 mm +X dowel bosses keep a 0.50 mm running gap to both
+    crank_ip and thumb_ip_link and grow upward from the flat -X print bed with zero overhangs."""
     g = thumb_ip(size)
-    return pin(pin(bar((0, 0), (0, g["length"]), 6.0, g["coupler_x"], r0=3.5, r1=3.5), 0, 0), 0, g["length"])
+    cx = g["coupler_x"]
+    out = bar((0, 0), (0, g["length"]), 6.0, cx, r0=3.5, r1=3.5)
+    for z_pin in (0.0, g["length"]):
+        out = out.union(cyl_x(3.5, cx + T, cx + T + P.THUMB_IP_COUPLER_BOSS_H, 0.0, z_pin))
+    return pin(pin(out, 0, 0), 0, g["length"])
 
 
 def thumb_ip_link(size: str) -> cq.Workplane:
@@ -559,7 +569,8 @@ def all_parts() -> dict[str, tuple[cq.Workplane, int, str, str]]:
         "rack_cover": (rack_cover(), 1, "PETG", "both"), "carriage": (carriage(), n, "PETG", "both"),
         "link1": (link1(), n, "PETG", "both"), "idler": (idler(), n, "PETG", "both"),
         "coupler": (coupler(), n, "PETG", "both"), "link2": (link2(), n, "PETG", "both"),
-        "crank_b": (crank(P.CRANK_B), n, "PETG", "both"), "crank_c": (crank(P.CRANK_C), n, "PETG", "both"),
+        "crank_b": (crank(P.CRANK_B, horn_phase_deg=P.CRANK_B_HORN_PHASE_DEG), n, "PETG", "both"),
+        "crank_c": (crank(P.CRANK_C), n, "PETG", "both"),
         "crank_ip": (crank(P.THUMB_IP_CRANK, tip_d=P.PIN_BORE), 1, "PETG", "both"),
         "thumb_carriage": (thumb_carriage(), 1, "PETG", "both"), "thumb_link1": (thumb_link1(), 1, "PETG", "both"),
         "thumb_link2": (thumb_link2(), 1, "PETG", "both"), "thumb_swivel": (thumb_swivel(), 1, "PETG", "both"),

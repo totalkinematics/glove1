@@ -182,6 +182,8 @@ HUB_R = 4.5
 PLATE_LINK_T = 2.5  # every arm part is a flat plate this thick
 LINK1_X, IDLER_X, COUPLER_X, LINK2_X = 3.0, -3.0, 0.0, 0.0  # lateral plane of each plate; the mast is at 0
 CRANK_B, CRANK_C = 13.0, 20.0  # rack crank radius (MCP row, PIP row)
+CRANK_B_HORN_PHASE_DEG = 0.0  # 0/90/180/270 deg horn holes on crank_b keep M2x6 heads+washers >= 0.64 mm clear of rod_B Ø5 mm barrel across all feasible M & L poses (NEON-R6-2)
+HORN_HEAD_D, HORN_HEAD_H, HORN_WASHER_OD, HORN_WASHER_T = 4.0, 1.6, 5.0, 0.3  # ISO 7045 M2 pan head + DIN 125 M2 flat washer (docs/assembly.md)
 ARM_B, ARM_C = 7.5, 20.0  # driven arm radii: shorter than/matching cranks and vertically separated so adjacent driven balls stay >= ROD_CLEARANCE apart across ALL fanned M & L poses (CARBON-R4-1)
 CRANK_T, BALL_STANDOFF = 3.0, 3.0  # crank thickness; consistent ball-centre standoff across all 16 ball studs (cranks, link1, idler, saddles, thumb_swivel)
 STUD_BOSS_T, BALL_STUD_SHANK_MAX = 2.5, 2.5  # +X stud bosses on link1/idler/thumb_swivel (5.0 mm), cranks (3.0 mm), saddles (2.5 mm) all >= BALL_STUD_SHANK_MAX (2.5 mm): 0.0 mm bare thread protrusion across all 16 studs (NEON-R4-2, CARBON-R4-2)
@@ -197,6 +199,7 @@ COUPLER_ARM = 14.0  # coupler pin radius on the idler arm = link 2's arm (parall
 COUPLER_PHASE_DEG = 194.5  # the coupler arms stay 33 to 145 deg off link 1 over the whole range: clear of the dead points
 ROD_D, BALL_LINK_D = 2.0, 7.0  # M2 pushrod; ball-link body diameter (nominal)
 BALL_LINK_STEM_LEN = 12.5  # RC M2 radial ball-link centre-to-stem-base length (nominal, 3.5 mm eye + 9.0 mm female M2 stem; measured in assembly step 0; shared by link2 & thumb_link2, NEON-R5-2/CARBON-R5-2)
+BALL_LINK_BARREL_D = 5.0  # RC M2 radial ball-link stem barrel OD (nominal, [BALL_LINK_D/2, BALL_LINK_STEM_LEN]; measured in assembly step 0, NEON-R6-2)
 ROD_CLEARANCE = 1.0  # a finger's pushrods, their ball links and the other row's crank keep this apart (tests/test_clash.py)
 
 # --- Rack: the six flexion servos, standing in two rows (decisions M6) -----------------------
@@ -207,7 +210,7 @@ COVER_Y, COVER_T = 68.0, 2.5  # rack cover underside and thickness
 COVER_POSTS = ((-63.5, -86.0), (63.5, -86.0), (-63.5, -46.0), (63.5, -46.0))
 COVER_POST = 6.0  # square post
 COVER_X, COVER_Z = (-67.0, 68.0), (-89.0, -39.0)
-ADAPTER_X = (-66.0, 66.0)  # execution-mode arm adapter under the deck
+ADAPTER_X = (-68.5, 68.5)  # execution-mode arm adapter under the deck (flush inside PLATE_X; >= 3.30 mm M3 edge wall & 100% ISO 4762 M3x10 head seat, NEON-R6-3)
 CLAMP_Z, CLAMP_LEG_X = (-32.5, -23.0), (34.5, 40.5)  # the bar that holds the three abduction servos down, its legs 0.25 mm inside the deck's rims  # (x, z), M3
 TRACKER_BOSS_H = 3.5  # tracker boss above rack_cover roof (6.0 mm stack -> 3.53 mm 1/4-20 x 3/8 in protrusion <= ISO 1222 4.5 mm)
 TRACKER_SCREW_D, TRACKER_SCREW_LEN_MM = 6.6, 9.525  # 1/4-20 clearance; 3/8 in button-head screw length
@@ -237,6 +240,7 @@ THUMB_BED_GAP = 2.5  # bed plate between the cradle and the IP servo
 THUMB_CROWN_GAP = 4.0  # dorsal strap tunnel above the thumb cap crown (clears thumb_ip_link >= 1.90 mm & 3.0 mm tip-strap overlap >= 0.58 mm to ip=-3 deg)
 THUMB_IP_SERVO_Z = 20.0  # IP servo axis along the proximal phalanx, from the MCP
 THUMB_IP_CRANK = 10.0  # crank = tip-link arm
+THUMB_IP_COUPLER_BOSS_H = 2.0  # +X dowel bosses on thumb_ip_coupler_{M,L}: shifts main bar 2.5 mm off crank_ip (>= 0.60 mm clear of M2x6 pan head + washer, NEON-R6-1) while keeping 0.50 mm hub gap
 THUMB_IP_LEAD_DEG = 130.0  # crank leads the servo-to-IP line by this at ip = 0 (50 at full flexion)
 THUMB_TIP_TAB_Z = (11.0, 23.0)  # the tip link's strap tab along the distal phalanx
 
