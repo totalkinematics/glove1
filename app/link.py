@@ -9,8 +9,9 @@ stamps everything with (decisions A2).
 from __future__ import annotations
 
 import math
+import numbers
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass
 
 from app.sim import SimGlove
@@ -24,6 +25,8 @@ ENABLE_TIMEOUT_S = 2.0
 _FLUSH_POISON_ERR_PREFIXES = (b"ERR bad byte in line", b"ERR line too long")
 _LATE_POISON_ERR_PREFIX = b"ERR bad byte in line"
 _QUERY_REQUIRED_KEYS = frozenset({"en", "reason", "mode", "cap_ma", "age_ms", "bus", "read_us", "bus_err"})
+_CAPTURE = object()
+_NON_VECTOR_TYPES = (str, bytes, bytearray, memoryview, Mapping, Set)
 
 
 def _is_flush_poison_err(raw: bytes) -> bool:
@@ -351,12 +354,22 @@ class GloveClient:
         return self._state("H")
 
     def _finite_vector(self, values, what: str) -> list[float]:
-        try:
-            vec = [float(v) for v in values]
-        except (TypeError, ValueError):
-            raise GloveError(f"{what} must be {N} finite numbers") from None
-        if len(vec) != N or not all(math.isfinite(v) for v in vec):
+        if isinstance(values, _NON_VECTOR_TYPES):
             raise GloveError(f"{what} must be {N} finite numbers")
+        try:
+            items = list(values)
+        except TypeError:
+            raise GloveError(f"{what} must be {N} finite numbers") from None
+        if len(items) != N:
+            raise GloveError(f"{what} must be {N} finite numbers")
+        vec: list[float] = []
+        for v in items:
+            if isinstance(v, bool) or not isinstance(v, numbers.Real):
+                raise GloveError(f"{what} must be {N} finite numbers")
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise GloveError(f"{what} must be {N} finite numbers")
+            vec.append(fv)
         return vec
 
     def torque(self, ma) -> State:
@@ -394,9 +407,20 @@ class GloveClient:
         angles = state.angles
         return [z + round(j.sign * a * P.SERVO_COUNTS_PER_REV / 360.0) for z, j, a in zip(zero, P.JOINTS, angles)]
 
-    def set_home(self, counts=None) -> list[int]:
-        """Take the present pose as home, or restore saved counts (docs/calibration.md)."""
-        if counts is None:
+    def set_home(self, counts=_CAPTURE) -> list[int]:
+        """Take the present pose as home (no argument), or restore saved integer counts (docs/calibration.md)."""
+        if counts is _CAPTURE:
             return self._parse_counts(self._ok("Z"))
-        vec = self._finite_vector(counts, "home counts")
-        return self._parse_counts(self._ok("Z " + " ".join(str(int(c)) for c in vec)))
+        if isinstance(counts, _NON_VECTOR_TYPES):
+            raise GloveError(f"home counts must be {N} integers")
+        try:
+            items = list(counts)
+        except TypeError:
+            raise GloveError(f"home counts must be {N} integers") from None
+        if len(items) != N or not all(isinstance(c, numbers.Integral) and not isinstance(c, bool) for c in items):
+            raise GloveError(f"home counts must be {N} integers")
+        ints = [int(c) for c in items]
+        lo, hi = HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS, HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
+        if not all(lo <= c <= hi for c in ints):
+            raise GloveError(f"home counts outside trim limit [{lo}, {hi}]: {ints!r}")
+        return self._parse_counts(self._ok("Z " + " ".join(str(c) for c in ints)))

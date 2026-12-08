@@ -3330,3 +3330,156 @@ def test_r13_opus1_sim_number_parser_bit_for_bit_parity(tmp_path):
                 fuzz += ["~ 0", "@ 20", "Q", "~ 1", "@ 20", "E"]
         cpp_f, py_f = run_both(fuzz)
         assert py_f == cpp_f, f"fuzz seed={seed} diverged"
+
+
+# --- Round 13 (CARBON-R12-1): --home JSON validation, home --arm strict zip, set_home & _finite_vector ---
+def test_r13_carbon1_home_json_validation_and_client_vector_guards(tmp_path, monkeypatch):
+    """Unvalidated --home JSON (especially null -> bare Z) must never re-zero a curled hand or silently
+    truncate arrays; GloveClient.set_home and _finite_vector must reject None, str/bytes/dict/set, bool,
+    and non-integer counts."""
+    import numpy as np
+
+    from app.link import HOME_COUNTS, ZERO_TRIM_LIMIT_COUNTS
+    from cad import kinematics as K
+
+    curled_pose = {"index_mcp": 45.0, "index_pip": 45.0, "middle_mcp": 45.0, "ring_mcp": 45.0, "thumb_opp": 45.0}
+
+    def make_curled_link():
+        clk, sim, link, glove = _rig(lambda _t: curled_pose)
+        # Ensure servos are curled regardless of SimGlove.begin() behavior.
+        held = K.servo_angles(sim.hand, K.full(curled_pose))
+        sim.deg = [held[j.name] for j in P.JOINTS]
+        sim._place()
+        clk.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+        return clk, sim, link, glove
+
+    # 1. Corrupt --home files must be rejected BEFORE touching controller home or overwriting the file.
+    bad_payloads = [
+        ("null.json", "null"),
+        ("dict.json", "{}"),
+        ("dict13.json", json.dumps({str(i): HOME_COUNTS for i in range(N)})),
+        ("str13.json", json.dumps("0" * N)),
+        ("short.json", json.dumps([HOME_COUNTS] * (N - 1))),
+        ("overlong.json", json.dumps([HOME_COUNTS] * N + [99999])),
+        ("float_half.json", json.dumps([HOME_COUNTS + 0.5] * N)),
+        ("float_int.json", json.dumps([float(HOME_COUNTS)] * N)),
+        ("bools.json", json.dumps([True] * N)),
+        ("str_ints.json", json.dumps([str(HOME_COUNTS)] * N)),
+        ("out_of_range.json", json.dumps([HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS + 1] * N)),
+        ("broken.json", "{not valid json"),
+    ]
+    for fname, raw_text in bad_payloads:
+        p = tmp_path / fname
+        p.write_text(raw_text)
+
+        # 1a. teleop (curled, NO --allow-curled!) must refuse bad --home and never re-zero or enable torque.
+        _, sim_t, link_t, _ = make_curled_link()
+        monkeypatch.setattr(cli, "SimLink", lambda *_a, _l=link_t, **_kw: _l)
+        with pytest.raises((ValueError, GloveError)):
+            cli.main(["teleop", "--sim", "--home", str(p), "--seconds", "0.05"])
+        assert sim_t.controller.zero == [HOME_COUNTS] * N, f"{fname} mutated controller.zero in teleop!"
+        assert sum(1 for s in sim_t.bus.servo if s.torque) == 0
+
+        # 1b. info must refuse bad --home and never mutate controller.zero.
+        _, sim_i, link_i, _ = make_curled_link()
+        monkeypatch.setattr(cli, "SimLink", lambda *_a, _l=link_i, **_kw: _l)
+        with pytest.raises((ValueError, GloveError)):
+            cli.main(["info", "--sim", "--home", str(p)])
+        assert sim_i.controller.zero == [HOME_COUNTS] * N, f"{fname} mutated controller.zero in info!"
+
+        # 1c. home --arm must refuse bad --home, leave controller.zero untouched, and NOT overwrite file!
+        _, sim_h, link_h, _ = make_curled_link()
+        monkeypatch.setattr(cli, "SimLink", lambda *_a, _l=link_h, **_kw: _l)
+        with pytest.raises((ValueError, GloveError)):
+            cli.main(["home", "--sim", "--arm", "index", "--home", str(p)])
+        assert sim_h.controller.zero == [HOME_COUNTS] * N, f"{fname} mutated controller.zero in home --arm!"
+        assert p.read_text() == raw_text, f"{fname} was overwritten by home --arm!"
+
+    # Positive control: valid home.json on a curled hand leaves the curled-hand guard intact.
+    valid_home = tmp_path / "valid_home.json"
+    valid_home.write_text(json.dumps([HOME_COUNTS] * N))
+    _, sim_ok, link_ok, _ = make_curled_link()
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, _l=link_ok, **_kw: _l)
+    with pytest.raises(RuntimeError, match="open your hand"):
+        cli.main(["teleop", "--sim", "--home", str(valid_home), "--seconds", "0.05"])
+    assert sim_ok.controller.zero == [HOME_COUNTS] * N and sum(1 for s in sim_ok.bus.servo if s.torque) == 0
+
+    # 2. home and home --arm create missing parent directories before writing.
+    monkeypatch.undo()
+    nested1 = tmp_path / "cal" / "sub1" / "home.json"
+    assert cli.main(["home", "--sim", "--home", str(nested1)]) == 0
+    assert json.loads(nested1.read_text()) == [HOME_COUNTS] * N
+    nested2 = tmp_path / "cal" / "sub2" / "home.json"
+    assert cli.main(["home", "--sim", "--arm", "thumb", "--home", str(nested2)]) == 0
+    assert len(json.loads(nested2.read_text())) == N
+
+    # 3. GloveClient.set_home() rejects explicit None, wrong types, bools, floats, bad lengths, out-of-range
+    #    without touching controller.zero; zero-arg set_home() still captures present pose.
+    _, sim_c, _, glove_c = make_curled_link()
+    bad_home_args = [
+        None,
+        "0123456789012",
+        b"0123456789012",
+        {i: HOME_COUNTS for i in range(N)},
+        set(range(N)),
+        [True] * N,
+        [False] * N,
+        [np.bool_(True)] * N,
+        [HOME_COUNTS + 0.5] * N,
+        [float(HOME_COUNTS)] * N,
+        [str(HOME_COUNTS)] * N,
+        [HOME_COUNTS] * (N - 1),
+        [HOME_COUNTS] * (N + 1),
+        [HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS + 1] * N,
+        123,
+    ]
+    for bad in bad_home_args:
+        with pytest.raises(GloveError):
+            glove_c.set_home(bad)
+        assert sim_c.controller.zero == [HOME_COUNTS] * N, f"set_home({bad!r}) mutated controller.zero!"
+
+    # Valid integer array (including numpy int64) works, and zero-arg set_home() still captures present pose.
+    np_counts = np.full(N, HOME_COUNTS + 5, dtype=np.int64)
+    assert glove_c.set_home(np_counts) == [HOME_COUNTS + 5] * N
+    captured = glove_c.set_home()
+    assert captured != [HOME_COUNTS + 5] * N and captured == [s.position for s in sim_c.bus.servo]
+
+    # 4. GloveClient._finite_vector via torque() and position() rejects str, bytes, dict, set, bool, np.bool_,
+    #    string elements, 2D arrays, non-finite, wrong lengths; accepts list/tuple/1D ndarray/generator.
+    _, _, _, glove_v = _rig(None)
+    glove_v.enable()
+    bad_vecs = [
+        "0123456789012",
+        b"0123456789012",
+        bytearray(b"0123456789012"),
+        {i: 0.0 for i in range(N)},
+        set(range(N)),
+        [True] * N,
+        [False] * N,
+        [np.bool_(True)] * N,
+        ["0.0"] * N,
+        np.zeros((N, 1)),
+        [float("nan")] * N,
+        [float("inf")] * N,
+        [0.0] * (N - 1),
+        [0.0] * (N + 1),
+        None,
+        42,
+    ]
+    for bad in bad_vecs:
+        with pytest.raises(GloveError):
+            glove_v.torque(bad)
+        with pytest.raises(GloveError):
+            glove_v.position(bad)
+
+    for good in (
+        [0.0] * N,
+        tuple(0 for _ in range(N)),
+        np.zeros(N, dtype=np.float64),
+        np.zeros(N, dtype=np.int64),
+        (0.0 for _ in range(N)),
+    ):
+        glove_v.torque(good)
+    glove_v.position(np.zeros(N, dtype=np.float64))
+    glove_v.stop()

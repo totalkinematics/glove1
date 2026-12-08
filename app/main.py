@@ -23,13 +23,28 @@ import math
 import time
 from pathlib import Path
 
-from app.link import GloveClient, SerialLink, SimLink
+from app.link import HOME_COUNTS, ZERO_TRIM_LIMIT_COUNTS, GloveClient, SerialLink, SimLink
 from app.policy import Runner, load_policy
 from app.recorder import RealSenseCamera, Recorder, SimCamera, SimTracker, ViveTracker
 from app.sim import SimGlove
 from app.teleop import HAND1_SERIAL_TIMEOUT_S, Bridge, Hand1, SimHand1
 from cad import kinematics as K
 from cad import parameters as P
+
+
+def _load_home_counts(path: Path) -> list[int]:
+    """Read and validate a saved home-counts JSON file before touching the controller."""
+    try:
+        raw = json.loads(path.read_text())
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid home file {path}: {exc}") from exc
+    n = len(P.JOINTS)
+    if not isinstance(raw, list) or len(raw) != n or not all(isinstance(c, int) and not isinstance(c, bool) for c in raw):
+        raise ValueError(f"home file {path} must contain a JSON list of {n} integers")
+    lo, hi = HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS, HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
+    if not all(lo <= c <= hi for c in raw):
+        raise ValueError(f"home file {path} counts outside trim limit [{lo}, {hi}]: {raw!r}")
+    return raw
 
 
 def demo_operator(t: float) -> dict[str, float]:
@@ -81,6 +96,16 @@ def main(argv: list[str] | None = None) -> int:
         if not math.isfinite(hold_ma):
             ap.error(f"hold current must be a finite number in mA, got {ma_raw!r}")
         hold_joint = name
+    if args.command == "home" and not args.home:
+        ap.error("home needs --home FILE to write")
+    if args.arm and args.command != "home":
+        ap.error("--arm is only used by home")
+    saved_home: list[int] | None = None
+    if args.command == "home":
+        if args.arm and args.home.exists():
+            saved_home = _load_home_counts(args.home)
+    elif args.home:
+        saved_home = _load_home_counts(args.home)
     torque = args.command in ("teleop", "run", "hold")
     operator = None if args.command == "run" else demo_operator  # a policy runs with nothing in the glove
     link = SimLink(SimGlove(operator, args.size, execution_mode=args.execution)) if args.sim else SerialLink(args.port)
@@ -89,18 +114,20 @@ def main(argv: list[str] | None = None) -> int:
         print(glove.version())
         glove.check(allow_execution=args.execution or not torque)  # info, home and record never enable torque
         if args.command == "home":
-            if not args.home:
-                ap.error("home needs --home FILE to write")
+            assert args.home is not None
             if args.arm:  # this arm's present pose; the other arms keep FILE's home, or mid travel
-                start = json.loads(args.home.read_text()) if args.home.exists() else [P.SERVO_COUNTS_PER_REV // 2] * len(P.JOINTS)
+                start = saved_home if saved_home is not None else [HOME_COUNTS] * len(P.JOINTS)
                 now = glove.present_counts()
-                counts = glove.set_home([n if name.startswith(args.arm) else s for name, n, s in zip(P.JOINT_NAMES, now, start)])
+                merged = [n if name.startswith(args.arm) else s for name, n, s in zip(P.JOINT_NAMES, now, start, strict=True)]
+                args.home.parent.mkdir(parents=True, exist_ok=True)
+                counts = glove.set_home(merged)
             else:
+                args.home.parent.mkdir(parents=True, exist_ok=True)
                 counts = glove.set_home()
             args.home.write_text(json.dumps(counts))
             print(f"home counts -> {args.home}")
-        elif args.home:
-            glove.set_home(json.loads(args.home.read_text()))
+        elif saved_home is not None:
+            glove.set_home(saved_home)
         if args.command == "info":
             status = glove.query()
             print(status)
