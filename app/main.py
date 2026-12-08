@@ -8,7 +8,7 @@
   uv run python -m app.main hold     JOINT=mA --seconds 10 [--execution] [--sim | --port PORT]   (docs/calibration.md section 4)
 
 --execution lets run and hold use a controller with the D2 jumper fitted (318 mA cap), on the bench with nothing in
-the glove. Without it they refuse one, and teleop always does: the glove is never worn in execution mode.
+the glove. Without it they refuse one, and record and teleop always do: the glove is never worn in execution mode.
 
 --sim runs everything against the simulated glove (and, for teleop, a simulated hand1), with no hardware.
 --size picks the hand model (M or L) used to turn servo angles into the operator's joint angles.
@@ -119,13 +119,13 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, GloveError) as exc:
         ap.error(str(exc))
     policy = load_policy(args.target) if args.command == "run" else None
-    torque = args.command in ("teleop", "run", "hold")
+    allow_execution = args.execution or args.command in ("info", "home")
     operator = None if args.command == "run" else demo_operator  # a policy runs with nothing in the glove
     link = SimLink(SimGlove(operator, args.size, execution_mode=args.execution)) if args.sim else SerialLink(args.port)
     try:
         glove = GloveClient(link)
         print(glove.version())
-        glove.check(allow_execution=args.execution or not torque)  # info, home and record never enable torque
+        glove.check(allow_execution=allow_execution)  # record and teleop are worn and always refuse execution mode (safety S1)
         if args.command == "home":
             assert args.home is not None
             if args.arm:  # this arm's present pose; the other arms keep FILE's home, or mid travel

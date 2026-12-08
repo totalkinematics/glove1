@@ -3833,3 +3833,100 @@ def test_r14_ascii_wire_parsing_overflow_cli_ordering_policy_spec_and_docs(tmp_p
         assert "0ddae41" not in (root / rel).read_text(), f"stale tkhand pin in {rel}"
 
 
+# --- Round 14 (CARBON-R13-1): Recorder enabled-torque guard & worn record execution-mode refusal --------
+def test_r14_carbon1_recorder_refuses_enabled_torque_and_cli_record_refuses_execution_mode(tmp_path, monkeypatch):
+    """Recorder.record() and sample_joints() must refuse an enabled glove (releasing torque via X instead
+    of extending active torque indefinitely with 100 Hz H keepalives), and worn CLI `record` must refuse
+    an execution-mode controller (safety S1)."""
+    from app.recorder import Recorder
+
+    # 1. Carbon's exact repro: execution-mode glove driving 318 mA left active 50 ms before Recorder.record().
+    clk, sim, link, glove = _rig(cli.demo_operator, execution_mode=True)
+    glove.enable()
+    glove.torque([float(P.EXEC_CURRENT_CAP_MA)] * N)
+    clk.advance_ms(50)
+    link.poll()
+    assert sim.controller.enabled and all(s.goal != 0 for s in sim.bus.servo)
+    rec = Recorder(glove, clock=clk, sleep=lambda s: (clk.advance_ms(max(0.001, s) * 1000), link.poll()))
+    with pytest.raises(GloveError, match="enabled"):
+        rec.record(1.0)
+    assert not sim.controller.enabled
+    assert all(s.torque == 0 and s.goal == 0 for s in sim.bus.servo)
+    assert len(rec.joint) == 0
+
+    # 2. Direct sample_joints() on an enabled worn-mode glove refuses, releases via X, and appends 0 samples.
+    clk2, sim2, link2, glove2 = _rig(cli.demo_operator, execution_mode=False)
+    glove2.enable()
+    glove2.torque([float(P.WORN_CURRENT_CAP_MA)] * N)
+    clk2.advance_ms(20)
+    link2.poll()
+    rec2 = Recorder(glove2, clock=clk2, sleep=lambda s: (clk2.advance_ms(max(0.001, s) * 1000), link2.poll()))
+    with pytest.raises(GloveError, match="enabled"):
+        rec2.sample_joints()
+    assert not sim2.controller.enabled
+    assert all(s.torque == 0 and s.goal == 0 for s in sim2.bus.servo)
+    assert len(rec2.joint) == 0
+
+    # 3. Post-loop tail check seeing en=1 (on Q or on tail H poll) aborts and sends X.
+    enabled_s = "S 20 1 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N)
+    enabled_q = f"OK en=1 reason=none mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0"
+    ok_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0"
+    stale_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=down read_us=0 bus_err=1"
+    fresh_s = "S 10 0 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N)
+
+    class _SeqLink:
+        def __init__(self, seq: list[str]) -> None:
+            self.seq = list(seq)
+            self.sent: list[str] = []
+
+        def request(self, line: str, timeout_s=None) -> str:
+            self.sent.append(line)
+            if line == "X":
+                return "OK"
+            return self.seq.pop(0)
+
+    # 3a. Tail Q reports en=1 after clean loop sample.
+    tclk = ManualClock(1_000_000_000)
+    seq_q = _SeqLink([ok_q, fresh_s, enabled_q])
+    rec_q = Recorder(GloveClient(seq_q, tclk), clock=tclk, sleep=lambda s: tclk.advance_ms(max(10.0, s * 1000)))
+    with pytest.raises(GloveError, match="enabled"):
+        rec_q.record(0.005)
+    assert "X" in seq_q.sent
+
+    # 3b. Tail Q reports bus=down (bus_err=1) and tail H poll reports enabled=1.
+    tclk2 = ManualClock(1_000_000_000)
+    seq_h = _SeqLink([ok_q, fresh_s, stale_q, enabled_s])
+    rec_h = Recorder(GloveClient(seq_h, tclk2), clock=tclk2, sleep=lambda s: tclk2.advance_ms(max(10.0, s * 1000)))
+    with pytest.raises(GloveError, match="enabled"):
+        rec_h.record(0.005)
+    assert "X" in seq_h.sent
+
+    # 3c. Even if X fails on a broken link, GloveError("enabled") is still raised cleanly.
+    with pytest.raises(GloveError, match="enabled"):
+        Recorder(GloveClient(_CannedLink({"H": enabled_s}))).sample_joints()
+
+    # 4. Worn CLI `record` must refuse an execution-mode controller (allow_execution=False), while bench `info` allows it.
+    closed: list[str] = []
+
+    class _ExecPortLink:
+        def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
+            self.port = port
+            self.inner = SimLink(SimGlove(cli.demo_operator, execution_mode=True))
+
+        def request(self, line, timeout_s=None):
+            return self.inner.request(line)
+
+        def close(self):
+            closed.append(self.port)
+
+    monkeypatch.setattr(cli, "SerialLink", _ExecPortLink)
+    out_npz = tmp_path / "exec_record.npz"
+    with pytest.raises(GloveError, match="execution"):
+        cli.main(["record", str(out_npz), "--port", "/dev/fake", "--seconds", "0.1"])
+    assert not out_npz.exists() and closed == ["/dev/fake"]
+    # Positive control: read-only bench `info` still inspects an execution-mode controller.
+    assert cli.main(["info", "--port", "/dev/fake"]) == 0
+    assert closed == ["/dev/fake", "/dev/fake"]
+
+
+

@@ -28,7 +28,7 @@ At the worn cap the pressure under the smallest cap (2 cm² of lined contact) is
 
 The host software is not one of the layers. It sends requests; the controller decides.
 
-**Execution mode** raises the cap to 318 mA. It is selected by a jumper from pin D2 to GND, read once at boot. Never wear the glove with the jumper fitted. `V` and `Q` report the mode, and the app refuses to enable a controller in execution mode unless it is told to by name: `teleop` always refuses it, and `run` and `hold` accept it only with `--execution`, for the bench with nothing in the glove (`GloveClient.check`, `test_worn_workflows_refuse_an_execution_mode_glove`). That check is a guard against a forgotten jumper, not a safety layer: the controller's cap is what holds.
+**Execution mode** raises the cap to 318 mA. It is selected by a jumper from pin D2 to GND, read once at boot. Never wear the glove with the jumper fitted. `V` and `Q` report the mode, and the app refuses to enable or record with a controller in execution mode unless it is told to by name: `record` and `teleop` always refuse it, and `run` and `hold` accept it only with `--execution`, for the bench with nothing in the glove (`GloveClient.check`, `test_worn_workflows_refuse_an_execution_mode_glove`). That check is a guard against a forgotten jumper, not a safety layer: the controller's cap is what holds.
 
 **Tests.** `tests/firmware_host_test.cpp` sends 2000 random and extreme torque and position commands in each mode and checks that the largest current ever written equals the cap and that no servo had to refuse one. `tests/test_app.py` does the same through the app.
 
