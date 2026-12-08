@@ -8738,3 +8738,272 @@ def test_r20_opus_r19_1_array_like_tensors_and_0d_ndarrays_in_finite_validators_
         assert sum(1 for s in sg.bus.servo if s.torque) == 0, f"{label} left torque on"
         assert sg.controller.reason == "stop", f"{label} did not release cleanly"
 
+
+# --- Round 21 fixes: NEON-R20-1 (Recorder tail settle wrap/reset guard) & NEON-R20-2 (ReplayPolicy overflow) ---
+def test_r21_neon_r20_1_recorder_tail_settle_guards_reset_and_backward_wraparound():
+    """NEON-R20-1: Recorder.record() tail settle loop must guard ((s.glove_ms - first_stale_ms) & 0xFFFFFFFF)
+    with < 0x80000000 and detect controller reset (backward glove_ms jump / reason=fault / homed=0 loss) so a
+    reboot onto a dead bus NEVER wraps to ~4.29e9 ms and falsely returns success, while genuine forward 32-bit
+    rollover across 0xFFFFFFF0 -> 0x00000020 on separated transient misses still succeeds."""
+    from app.link import GloveClient, ManualClock, SimLink
+    from app.recorder import Recorder
+    from app.sim import SimGlove
+
+    # 1. Exact Neon R20 repro on real SimGlove/SimController (homed before record, resets onto dead bus at tail).
+    for call_set_home in (True, False):
+        clock = ManualClock(10_000_000_000)
+        sim = SimGlove(None)
+        link = SimLink(sim, clock)
+        glove = GloveClient(link, clock)
+        if call_set_home:
+            glove.set_home()
+        step = [0]
+
+        def sleep_reboot_dead(s: float, _step=step, _sim=sim, _clock=clock, _link=link) -> None:
+            _step[0] += 1
+            if _step[0] == 2:
+                _sim.bus.fail_reads = 1
+                _clock.advance_ms(10)
+                _link.poll()
+            elif _step[0] == 3:
+                _sim.bus.power = False
+                _clock.now_ns = 50_000_000
+                _link._last_ms = 50
+                _sim.begin(50)
+            else:
+                _clock.advance_ms(max(s * 1000.0, 10.0))
+                _link.poll()
+
+        rec = Recorder(glove, clock=clock, sleep=sleep_reboot_dead)
+        with pytest.raises(GloveError):
+            rec.record(0.02)
+        q_after = glove.query()
+        assert q_after["bus"] == "down" and q_after["reason"] == "fault" and q_after["homed"] == "0"
+
+    # 2. Tiny backward glove_ms jump (-1 ms -> 0xFFFFFFFF) on a dead-bus controller must NOT falsely break.
+    clock_b = ManualClock(10_000_000_000)
+    sim_b = SimGlove(None)
+    link_b = SimLink(sim_b, clock_b)
+    glove_b = GloveClient(link_b, clock_b)
+    step_b = [0]
+
+    def sleep_tiny_back(s: float) -> None:
+        step_b[0] += 1
+        if step_b[0] == 2:
+            sim_b.bus.fail_reads = 1
+            clock_b.advance_ms(10)
+            link_b.poll()
+        elif step_b[0] == 3:
+            sim_b.bus.power = False
+            clock_b.now_ns -= 1_000_000  # -1 ms -> unsigned delta 0xFFFFFFFF
+        else:
+            clock_b.advance_ms(max(s * 1000.0, 10.0))
+            link_b.poll()
+
+    with pytest.raises(GloveError):
+        Recorder(glove_b, clock=clock_b, sleep=sleep_tiny_back).record(0.02)
+
+    # 3. Forward jump onto a dead-bus faulted controller (uptime 10 ms -> reboot at 80 ms, elapsed=50 ms >= 40 ms,
+    #    reason=fault, bus=down, bus_err=1) must NOT falsely break even when unhomed.
+    clock_f = ManualClock(10_000_000)
+    sim_f = SimGlove(None)
+    link_f = SimLink(sim_f, clock_f)
+    glove_f = GloveClient(link_f, clock_f)
+    step_f = [0]
+
+    def sleep_fwd_fault(s: float) -> None:
+        step_f[0] += 1
+        if step_f[0] == 2:
+            sim_f.bus.fail_reads = 1
+            clock_f.advance_ms(10)
+            link_f.poll()
+        elif step_f[0] == 3:
+            sim_f.bus.power = False
+            clock_f.now_ns = 80_000_000
+            link_f._last_ms = 80
+            sim_f.begin(80)
+        else:
+            clock_f.advance_ms(max(s * 1000.0, 10.0))
+            link_f.poll()
+
+    with pytest.raises(GloveError):
+        Recorder(glove_f, clock=clock_f, sleep=sleep_fwd_fault).record(0.02)
+
+    # 4. Homed controller rebooting onto a LIVE bus (homed drops 1 -> 0) during recording or tail settle MUST abort.
+    for reboot_at_step in (2, 3):
+        clock_l = ManualClock(10_000_000_000)
+        sim_l = SimGlove(None)
+        link_l = SimLink(sim_l, clock_l)
+        glove_l = GloveClient(link_l, clock_l)
+        glove_l.set_home()
+        step_l = [0]
+
+        def sleep_reboot_live(s: float, _step=step_l, _sim=sim_l, _clock=clock_l, _link=link_l, _at=reboot_at_step) -> None:
+            _step[0] += 1
+            if _at == 3 and _step[0] == 2:
+                _sim.bus.fail_reads = 1
+                _clock.advance_ms(10)
+                _link.poll()
+            elif _step[0] == _at:
+                _clock.now_ns = 50_000_000
+                _link._last_ms = 50
+                _sim.begin(50)  # live bus reboot: bus=ok, homed=0
+            else:
+                _clock.advance_ms(max(s * 1000.0, 10.0))
+                _link.poll()
+
+        with pytest.raises(GloveError, match="home|reset"):
+            Recorder(glove_l, clock=clock_l, sleep=sleep_reboot_live).record(0.02)
+
+    # 5. Positive control: genuine 32-bit unsigned rollover forward across 0xFFFFFFF0 -> 0x00000020 (48 ms)
+    #    with separated single-tick transient misses (bus_err=1, reason=boot, homed=1) still succeeds cleanly.
+    roll_start_ms = 0xFFFFFFDC  # 20 ms before 0xFFFFFFF0
+    clock_r = ManualClock(roll_start_ms * 1_000_000)
+    sim_r = SimGlove(None)
+    link_r = SimLink(sim_r, clock_r)
+    glove_r = GloveClient(link_r, clock_r)
+    glove_r.set_home()
+    step_r = [0]
+
+    def sleep_rollover(s: float) -> None:
+        step_r[0] += 1
+        if step_r[0] == 2:
+            # First stale miss lands right at 0xFFFFFFF0 (20 ms past start).
+            sim_r.bus.fail_reads = 1
+            clock_r.advance_ms(10)
+            link_r.poll()
+            assert (clock_r() // 1_000_000) & 0xFFFFFFFF == 0xFFFFFFF0
+        elif step_r[0] == 3:
+            # 3 good ticks across wraparound (0xFFFFFFFA, 0x00000004, 0x0000000E), then an isolated 1-tick miss
+            # at 0x00000018 and host query at 0x00000020 (48 ms forward across 32-bit rollover).
+            for _ in range(3):
+                clock_r.advance_ms(10)
+                link_r.poll()
+            sim_r.bus.fail_reads = 1
+            clock_r.advance_ms(10)
+            link_r.poll()
+            clock_r.advance_ms(8)
+            assert (clock_r() // 1_000_000) & 0xFFFFFFFF == 0x00000020
+            assert sim_r.controller.bus_errors == 1
+        else:
+            clock_r.advance_ms(max(s * 1000.0, 10.0))
+            link_r.poll()
+
+    rec_r = Recorder(glove_r, clock=clock_r, sleep=sleep_rollover)
+    rec_r.record(0.02)
+    assert len(rec_r.joint) >= 2 and glove_r.query()["homed"] == "1"
+
+
+def test_r21_neon_r20_2_replay_policy_overflow_safe_interpolation_and_servo_deg_bounds(tmp_path):
+    """NEON-R20-2: ReplayPolicy.__init__() rejects extreme servo_deg (>= 2e7 deg, including +-1e308), and
+    ReplayPolicy.act() uses overflow-safe convex interpolation so subnormal/tiny dt (e.g. t_joint=[0.0, 1e-305]
+    with normal [0.0, 10.0] angles) and wide values never overflow to inf and match np.interp on duplicates."""
+    import os
+    import subprocess
+    import sys
+    import warnings
+    from pathlib import Path
+
+    import numpy as np
+
+    from app.policy import ReplayPolicy
+
+    names = np.array(P.JOINT_NAMES)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+
+        # 1. Tiny float dt = 1e-305 (t_s = [0.0, 1e-314]) with ordinary [0.0, 10.0] angles -> exact finite 5.0.
+        p_tiny = tmp_path / "tiny_float_dt.npz"
+        np.savez(
+            p_tiny,
+            t_joint=np.array([0.0, 1e-305], np.float64),
+            servo_deg=np.array([[0.0] * N, [10.0] * N], np.float64),
+            joint_names=names,
+        )
+        rp_tiny = ReplayPolicy(p_tiny)
+        out_mid = rp_tiny.act({"t": 5e-315})
+        assert out_mid.shape == (N,) and out_mid.dtype == np.float64 and np.all(np.isfinite(out_mid))
+        assert np.allclose(out_mid, 5.0)
+        assert np.allclose(rp_tiny.act({"t": -1.0}), 0.0)
+        assert np.allclose(rp_tiny.act({"t": 0.0}), 0.0)
+        assert np.allclose(rp_tiny.act({"t": 1e-314}), 10.0)
+        assert np.allclose(rp_tiny.act({"t": 1.0}), 10.0)
+
+        # Subnormal smallest positive step: t_joint = [0.0, 1e-310] -> t_s = [0.0, 1e-319].
+        p_sub = tmp_path / "subnormal_dt.npz"
+        np.savez(
+            p_sub,
+            t_joint=np.array([0.0, 1e-310], np.float64),
+            servo_deg=np.array([[-15.0] * N, [25.0] * N], np.float64),
+            joint_names=names,
+        )
+        rp_sub = ReplayPolicy(p_sub)
+        out_sub = rp_sub.act({"t": 5e-320})
+        assert np.all(np.isfinite(out_sub)) and np.allclose(out_sub, 5.0)
+
+        # 2. Extreme servo_deg (+-1e308 and exact controller bound +-2e7) rejected pre-link in ReplayPolicy.__init__().
+        for fname, vals in (
+            ("huge_deg.npz", [[-1e308] * N, [1e308] * N]),
+            ("pos_bound.npz", [[0.0] * N, [2.0e7] * N]),
+            ("neg_bound.npz", [[-2.0e7] * N, [0.0] * N]),
+        ):
+            p_bad = tmp_path / fname
+            np.savez(
+                p_bad,
+                t_joint=np.array([0, 10_000_000], np.int64),
+                servo_deg=np.array(vals, np.float64),
+                joint_names=names,
+            )
+            with pytest.raises(ValueError, match="episode"):
+                ReplayPolicy(p_bad)
+
+        # CLI `run` exits 2 pre-link on huge_deg.npz with no traceback.
+        repo_root = str(Path(__file__).resolve().parents[1])
+        env = dict(os.environ, PYTHONPATH=repo_root, PYTHONDONTWRITEBYTECODE="1")
+        proc = subprocess.run(
+            [sys.executable, "-m", "app.main", "run", str(tmp_path / "huge_deg.npz"), "--sim", "--seconds", "0.1"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 2 and "cannot load policy" in proc.stderr and "Traceback" not in proc.stderr
+
+        # Just below bound (+-19_999_999.99) is accepted and interpolates cleanly without overflow.
+        p_near = tmp_path / "near_bound.npz"
+        np.savez(
+            p_near,
+            t_joint=np.array([0, 10_000_000], np.int64),
+            servo_deg=np.array([[-19_999_999.99] * N, [19_999_999.99] * N], np.float64),
+            joint_names=names,
+        )
+        rp_near = ReplayPolicy(p_near)
+        out_near = rp_near.act({"t": 0.005})
+        assert np.all(np.isfinite(out_near)) and np.allclose(out_near, 0.0, atol=1e-6)
+
+        # Defense-in-depth: convex interpolation in act() itself stays finite even if servo_deg were +-1e308.
+        rp_near.servo_deg = np.array([[-1e308] * N, [1e308] * N], np.float64)
+        out_ext = rp_near.act({"t": 0.005})
+        assert np.all(np.isfinite(out_ext)) and np.allclose(out_ext, 0.0)
+
+        # 3. Exact np.interp parity across duplicate timestamps (start, middle, end, all-equal, single-sample).
+        dup_cases = [
+            ([0, 0, 1_000_000_000], [10.0, 20.0, 30.0], [-0.5, 0.0, 0.25, 0.5, 1.0, 2.0]),
+            ([0, 1_000_000_000, 1_000_000_000, 2_000_000_000], [10.0, 20.0, 30.0, 40.0], [-0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0]),
+            ([0, 1_000_000_000, 1_000_000_000], [10.0, 20.0, 30.0], [-0.5, 0.0, 0.5, 1.0, 2.0]),
+            ([0, 0], [10.0, 20.0], [-0.5, 0.0, 0.5]),
+            ([0], [15.0], [-0.5, 0.0, 0.5]),
+        ]
+        for idx_c, (ts_ns, ys, queries) in enumerate(dup_cases):
+            p_dup = tmp_path / f"dup_{idx_c}.npz"
+            servo_arr = np.array([[y + 0.1 * j for j in range(N)] for y in ys], np.float64)
+            np.savez(p_dup, t_joint=np.array(ts_ns, np.int64), servo_deg=servo_arr, joint_names=names)
+            rp_dup = ReplayPolicy(p_dup)
+            xp = np.array(ts_ns, np.float64) / 1e9
+            for q_t in queries:
+                got = rp_dup.act({"t": q_t})
+                want = np.array([np.interp(q_t, xp, servo_arr[:, j]) for j in range(N)])
+                assert got.shape == (N,) and np.allclose(got, want, rtol=1e-15, atol=1e-15), (idx_c, q_t, got, want)
+                got[0] = 9999.0  # returned array must be a fresh copy, never aliasing self.servo_deg
+                assert np.allclose(rp_dup.act({"t": q_t}), want, rtol=1e-15, atol=1e-15)
+
+    assert caught == [], [str(w.message) for w in caught]
+

@@ -11,7 +11,7 @@ Home is the pose in which every servo angle is zero: the medium hand's fingers s
 3. Run `uv run python -m app.main home --arm index --home home.json --port PORT` (then `middle`, `ring`, `thumb`). The app takes that arm's present counts as its home, keeps the other arms' home from `home.json` (mid travel if there is no file yet), sends all 13 to the controller and writes them back. Without `--arm` it takes all 13 at once.
 4. The controller refuses a home more than 50 deg (569 counts) from mid travel on any joint. If it does, that part went on its horn more than 45 deg from where Wizard left the servo: refit it one hole position nearer (assembly step 2.2).
 
-Pass `--home home.json` to every later command.
+Pass `--home home.json` to every later command, except where a check below says otherwise.
 
 ## 2. Hand size
 
@@ -51,7 +51,7 @@ On the bench, nothing in the glove. Unclip the rod from G03's crank (index PIP r
 | Cap | `hold` | at most 356 g: the controller and the servo hold the cap |
 | Host silent | `hold`, then Ctrl-C: the app stops without sending `X` | the scale falls to zero at once (the controller lets go within 120 ms); `info` shows `'reason': 'link'` |
 | Host stops reading | Enable torque (`E`), send `H` at 50 Hz for about 2 s without reading from USB, then drain, send `Q`, and stop (`X`) | torque stays on with no `reason=link` release while `H` keeps arriving (verifying `UsbTxSink`'s EP3 `BK1RDY` gate never blocks `loop()`), replies resume cleanly after a NUL+CR/LF (`\x00\r\n`) poison recovery separator once reading resumes, and `Q` shows `en=1` with a small `age_ms` (at most 30 ms) |
-| USB pulled (gate) | `hold`, then pull the USB cable; then the same holding the controller's reset button instead | the scale falls to zero within about 100 ms; after reconnecting, `info` shows `'reason': 'boot'` and `'homed': '0'`. The controller dies with its USB power (`docs/wiring.md` W3), so only the servo's bus watchdog acts here — and the reset drops home from controller RAM, so reconnect and pass `--home home.json` again before the Range check below. If the scale still reads, a servo whose watchdog has run out keeps its current: do not wear the glove (safety S2) |
+| USB pulled (gate) | `hold`, then pull the USB cable; then the same holding the controller's reset button instead | the scale falls to zero within about 100 ms; after reconnecting, `uv run python -m app.main info --port PORT` (without `--home`, since `info --home home.json` restores home before querying) shows `'reason': 'boot'` and `'homed': '0'`. The controller dies with its USB power (`docs/wiring.md` W3), so only the servo's bus watchdog acts here — and the reset drops home from controller RAM, so pass `--home home.json` again before the Range check below. If the scale still reads, a servo whose watchdog has run out keeps its current: do not wear the glove (safety S2) |
 | Range | `hold` (with `--home home.json` restored after the USB-pull reset), and turn the crank by hand past G03's upper limit (`L` lists it) | no push beyond the limit |
 
 ## 5. Still to calibrate on hardware

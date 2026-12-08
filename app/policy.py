@@ -94,6 +94,8 @@ class ReplayPolicy:
             raise ValueError(f"episode {episode} has no joint samples, or servo_deg is {servo_deg.shape}, not (n, {len(P.JOINTS)})")
         if not np.all(np.isfinite(servo_deg)):
             raise ValueError(f"episode {episode} servo_deg contains non-finite values")
+        if not np.all(np.abs(servo_deg) < 2.0e7):
+            raise ValueError(f"episode {episode} servo_deg exceeds controller angle bound (< 2e7 deg)")
         if raw_t.dtype.kind in ("i", "u"):
             if len(raw_t) > 1 and not np.all(raw_t[1:] >= raw_t[:-1]):
                 raise ValueError(f"episode {episode} timestamps t_joint must be finite and non-decreasing")
@@ -125,7 +127,22 @@ class ReplayPolicy:
         if not isinstance(observation, Mapping) or "t" not in observation:
             raise ValueError("observation must be a mapping containing 't'")
         t_val = finite_real(observation["t"], "observation time t")
-        return np.array([np.interp(t_val, self.t, self.servo_deg[:, j]) for j in range(self.servo_deg.shape[1])])
+        if t_val < self.t[0]:
+            return self.servo_deg[0].copy()
+        if t_val >= self.t[-1]:
+            return self.servo_deg[-1].copy()
+        idx = int(np.searchsorted(self.t, t_val, side="right"))
+        t0 = float(self.t[idx - 1])
+        t1 = float(self.t[idx])
+        dt = t1 - t0
+        if not (dt > 0.0):
+            return self.servo_deg[idx].copy()
+        alpha = (t_val - t0) / dt
+        if not (alpha > 0.0):
+            return self.servo_deg[idx - 1].copy()
+        if alpha >= 1.0:
+            return self.servo_deg[idx].copy()
+        return (1.0 - alpha) * self.servo_deg[idx - 1] + alpha * self.servo_deg[idx]
 
 
 def load_policy(spec: str):

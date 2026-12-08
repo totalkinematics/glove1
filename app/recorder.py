@@ -235,6 +235,7 @@ class Recorder:
         self.clock, self.sleep = clock, sleep
         self.require_home = require_home
         self._cam_thread: threading.Thread | None = None
+        self._record_require_homed: bool = False
         self.reset()
 
     @property
@@ -256,26 +257,31 @@ class Recorder:
             pass
         raise GloveError("joints are enabled: release the glove (X) before recording")
 
-    def _check_stale_or_abort(self, msg: str) -> tuple[bool, int]:
+    def _check_stale_or_abort(self, msg: str, *, require_homed: bool = False) -> tuple[bool, int, dict[str, str]]:
         """Consult the controller's authoritative saturating `bus_err` count on a stale sample (OPUS-R10-2, CARBON-R11-2/3).
-        Returns `(recovered, bus_err)` where `recovered` is True when `bus == 'ok'`, and raises GloveError once
-        consecutive failed firmware ticks reach `MAX_CONSECUTIVE_STALE`."""
+        Returns `(recovered, bus_err, query)` where `recovered` is True when `bus == 'ok'`, and raises GloveError once
+        consecutive failed firmware ticks reach `MAX_CONSECUTIVE_STALE` or if a homed controller resets."""
         q = self.glove.query()
         if q.get("en") != "0":
             self._abort_enabled()
+        if require_homed and q.get("homed") != "1":
+            raise GloveError("controller reset during recording (home lost)")
         if q["bus"] == "ok":
-            return True, 0
+            return True, 0, q
         err_ticks = int(q["bus_err"])
         if err_ticks >= MAX_CONSECUTIVE_STALE:
             raise GloveError(msg)
-        return False, err_ticks
+        return False, err_ticks, q
 
     def sample_joints(self) -> None:
         s = self.glove.heartbeat()  # also keeps the link alive: recording never drives the joints
         if s.enabled:
             self._abort_enabled()
         if not s.fresh:
-            self._check_stale_or_abort("servo bus went down during recording (stale joint sample)")
+            self._check_stale_or_abort(
+                "servo bus went down during recording (stale joint sample)",
+                require_homed=self._record_require_homed,
+            )
             return  # tolerate 1..2 transient missed firmware ticks without logging frozen angles (OPUS-R8-1/R10-2)
         self._append_joint(s)
 
@@ -291,12 +297,14 @@ class Recorder:
         q_init = self.glove.query()
         if q_init.get("en") != "0":
             self._abort_enabled()
+        require_home = isinstance(self.glove.link, SerialLink) if self.require_home is None else self.require_home
         self.glove.check(
             allow_execution=False,
-            require_home=isinstance(self.glove.link, SerialLink) if self.require_home is None else self.require_home,
+            require_home=require_home,
         )  # recording is worn: refuse execution mode, mismatched limits, or unhomed hardware (safety S1, DF-M1)
         if q_init.get("bus") != "ok":
             raise GloveError("servo bus is down (hub switched off?): refusing to record empty joint samples")
+        was_homed = require_home or q_init.get("homed") == "1"
         joint_start = len(self.joint)
         start = self.clock()
         end_ns = start + seconds_f * 1e9
@@ -338,6 +346,7 @@ class Recorder:
             cam_thread.start()
 
         cam_hung = False
+        self._record_require_homed = was_homed
         try:
             while (now := self.clock()) < end_ns:
                 with cam_lock:
@@ -369,6 +378,8 @@ class Recorder:
             q_tail = self.glove.query()
             if q_tail.get("en") != "0":
                 self._abort_enabled()
+            if was_homed and q_tail.get("homed") != "1":
+                raise GloveError("controller reset during recording (home lost)")
             if q_tail["bus"] != "ok" and int(q_tail["bus_err"]) >= MAX_CONSECUTIVE_STALE:
                 raise GloveError("servo bus went down during recording")
             if q_tail["bus"] != "ok" or len(self.joint) == joint_start:
@@ -382,10 +393,19 @@ class Recorder:
                     if s.enabled:
                         self._abort_enabled()
                     if s.fresh:
+                        if was_homed:
+                            q_fresh = self.glove.query()
+                            if q_fresh.get("en") != "0":
+                                self._abort_enabled()
+                            if q_fresh.get("homed") != "1":
+                                raise GloveError("controller reset during recording (home lost)")
                         if len(self.joint) == joint_start:
                             self._append_joint(s)
                         break
-                    recovered, err_ticks = self._check_stale_or_abort("servo bus went down during recording")
+                    recovered, err_ticks, q_poll = self._check_stale_or_abort(
+                        "servo bus went down during recording",
+                        require_homed=was_homed,
+                    )
                     if recovered:
                         if len(self.joint) > joint_start:
                             break
@@ -393,14 +413,21 @@ class Recorder:
                         continue
                     if first_stale_ms is None:
                         first_stale_ms = s.glove_ms
-                    elif (
-                        len(self.joint) > joint_start
-                        and err_ticks > 0
-                        and ((s.glove_ms - first_stale_ms) & 0xFFFFFFFF) >= recovery_span_ms
-                    ):
-                        # At least MAX_CONSECUTIVE_STALE ticks elapsed on the controller clock yet bus_err < 3:
-                        # at least one good firmware tick occurred in between (separated transient misses only).
-                        break
+                    else:
+                        elapsed_ms = (s.glove_ms - first_stale_ms) & 0xFFFFFFFF
+                        if elapsed_ms >= 0x80000000:
+                            # Signed backward glove_ms jump (e.g. controller reboot): re-anchor and keep polling;
+                            # never let 32-bit unsigned wraparound satisfy recovery_span_ms (NEON-R20-1).
+                            first_stale_ms = s.glove_ms
+                        elif (
+                            len(self.joint) > joint_start
+                            and err_ticks > 0
+                            and q_poll.get("reason") != "fault"
+                            and elapsed_ms >= recovery_span_ms
+                        ):
+                            # At least MAX_CONSECUTIVE_STALE ticks elapsed on the controller clock yet bus_err < 3:
+                            # at least one good firmware tick occurred in between (separated transient misses only).
+                            break
                 else:
                     msg = (
                         "servo bus went down during recording (no fresh joint samples)"
@@ -409,6 +436,7 @@ class Recorder:
                     )
                     raise GloveError(msg)
         finally:
+            self._record_require_homed = False
             if cam_thread is not None:
                 cam_stop.set()
                 cam_thread.join(timeout=CAMERA_JOIN_TIMEOUT_S)

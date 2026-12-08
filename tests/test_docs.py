@@ -260,3 +260,31 @@ def test_command_line_limit_matches_between_controller_sim_and_wiring():  # Coun
         "docs/wiring.md Commands must state that an overlong line does not refresh the 100 ms link timer"
     )
 
+
+def test_usb_pulled_bench_gate_and_info_homed_cli_parity(tmp_path, capsys):  # Council R20, OPUS-R20-1
+    """docs/calibration.md's USB-pulled bench gate expects 'homed': '0', so it must explicitly tell the
+    operator to run `info` without `--home` (and qualify section 1's standing `--home` instruction), matching
+    actual `app.main info --sim` ('homed': '0') vs `info --sim --home FILE` ('homed': '1') and docs/safety.md S5."""
+    import json
+
+    import app.main as cli
+    from app.link import HOME_COUNTS
+
+    cal = DOCS["calibration"]
+    safety_s5 = DOCS["safety"].split("## S5.", 1)[1]
+    usb_row = next(line for line in cal.splitlines() if line.startswith("| USB pulled"))
+    assert "'reason': 'boot'" in usb_row and "'homed': '0'" in usb_row
+    assert "without `--home`" in usb_row, f"USB-pulled gate must specify without `--home`: {usb_row!r}"
+    assert "except where a check below says otherwise" in cal
+    assert "info --home home.json" in safety_s5 and "'homed': '1'" in safety_s5
+
+    # Verify CLI behavior matches both docs/calibration.md:54 (without --home -> homed=0) and docs/safety.md:67 (with --home -> homed=1).
+    assert cli.main(["info", "--sim"]) == 0
+    out_no_home = capsys.readouterr().out
+    assert "'reason': 'boot'" in out_no_home and "'homed': '0'" in out_no_home, out_no_home
+
+    home_file = tmp_path / "home.json"
+    home_file.write_text(json.dumps([HOME_COUNTS] * len(P.JOINTS)))
+    assert cli.main(["info", "--sim", "--home", str(home_file)]) == 0
+    out_with_home = capsys.readouterr().out
+    assert "'reason': 'boot'" in out_with_home and "'homed': '1'" in out_with_home, out_with_home
