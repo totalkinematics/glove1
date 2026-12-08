@@ -215,8 +215,9 @@ class SerialLink:
             raise LinkError(f"reply to {line[:1]!r} cut short: {raw[:40]!r}")
         if b"\x00" in raw:  # ReplyTx aborted this reply mid-line with the NUL+CR/LF poison separator (CARBON-R8-1)
             raise LinkError(f"reply to {line[:1]!r} aborted mid-line: {raw[:40]!r}")
-        reply = raw.decode(errors="replace").strip()
-        if not reply:
+        line_bytes = raw[:-2] if raw.endswith(b"\r\n") else raw[:-1]
+        reply = line_bytes.decode("ascii", errors="replace")
+        if not reply.strip():
             raise LinkError(f"no reply to {line[:1]!r}")
         if "\x00" not in line or not _is_late_poison_err(raw):
             self._owed_poison_errs = 0  # FIFO wire: a genuine reply to `line` means all earlier poison ERRs are gone
@@ -250,8 +251,8 @@ class GloveClient:
             reply = self.link.request(line)
         if "\x00" in reply:
             raise GloveError(f"{line[:1]}: reply aborted mid-line: {reply[:40]!r}")
-        if not reply.isascii():
-            raise GloveError(f"{line[:1]}: non-ASCII reply: {reply[:40]!r}")
+        if not reply.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reply):
+            raise GloveError(f"{line[:1]}: non-ASCII or control reply: {reply[:40]!r}")
         return reply
 
     def _ok(self, line: str) -> str:

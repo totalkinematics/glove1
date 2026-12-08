@@ -4004,5 +4004,146 @@ def test_r14_carbon3_sim_hand1_and_sim_link_request_parity():
     assert link.request("V").startswith("OK glove1 ")
 
 
+# --- Round 15 (NEON-R14-1, OPUS-R14-2): Strict ASCII printable reply validation in Hand1 & SerialLink ---
+def test_r15_hand1_strict_ascii_wire_reply_validation(monkeypatch):
+    """Hand1 must reject non-ASCII / U+FFFD / NUL / control bytes, loose OK prefixes, unvalidated Q headers
+    (en, known reason, uint32 since_ms), and underscored/Unicode floats in L and Q — including over SerialLink."""
+    import serial
+
+    from app.link import SerialLink
+    from app.mapping import HAND1, HAND1_NAMES
+    from app.teleop import Hand1
+
+    n = len(HAND1_NAMES)
+    zeros = dict.fromkeys(HAND1_NAMES, 0.0)
+
+    class _ReplyLink:
+        def __init__(self, reply: str) -> None:
+            self.reply = reply
+
+        def request(self, _line: str) -> str:
+            return self.reply
+
+    # 1. Exact reply forms and strict printable ASCII for E, X, P.
+    for bad_e in ("OK ERROR", "OK E extra", "OK E ", "OK E\x00", "OK E\ufffd", "OK E\x07", "OK E\x0b", "OK E\x7f", "OK\tE"):
+        with pytest.raises(RuntimeError, match="hand1 E"):
+            Hand1(_ReplyLink(bad_e)).enable()
+    Hand1(_ReplyLink("OK E")).enable()
+
+    for bad_x in ("OK XTRA", "OK X extra", "OK X ", "OK X\x00", "OK X\ufffd", "OK X\x07", "OK X\x0b", "OK X\x7f"):
+        with pytest.raises(RuntimeError, match="hand1 X"):
+            Hand1(_ReplyLink(bad_x)).stop()
+    Hand1(_ReplyLink("OK X")).stop()
+
+    for bad_p in (
+        "OK P",
+        "OK PITCH",
+        "OK P\x00",
+        "OK P\ufffd",
+        "OK P clamped=",
+        "OK P clamped=abc",
+        "OK P clamped=1_0",
+        "OK P clamped=\u0661",
+        "OK P clamped=\u00b2",
+        "OK P clamped=-1",
+        "OK P clamped=19",
+        "OK P clamped=0 extra",
+        "OK P clamped=0\x07",
+        "OK P clamped=0\ufffd",
+    ):
+        with pytest.raises(RuntimeError, match="hand1 P"):
+            Hand1(_ReplyLink(bad_p)).command(zeros)
+    Hand1(_ReplyLink("OK P clamped=0")).command(zeros)
+    Hand1(_ReplyLink(f"OK P clamped={n}")).command(zeros)
+
+    # 2. High bytes (0x80..0xFF -> U+FFFD) and control bytes (0x07, 0x0b, 0x1f, extra \r) over SerialLink.
+    class _RawPort:
+        def __init__(self, *_a, **_kw) -> None:
+            self.timeout = 0.05
+            self.write_timeout = 0.05
+            self.raw_reply = b""
+
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def reset_output_buffer(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def readline(self) -> bytes:
+            return self.raw_reply
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(serial, "Serial", _RawPort)
+    slink = SerialLink("/dev/fake", timeout_s=0.05)
+    h = Hand1(slink)
+    for raw_e in (b"OK E\x80\r\n", b"OK E\xff\r\n", b"OK E\x07\r\n", b"OK E\x0b\r\n", b"OK E\x1f\r\n", b"OK E\r\r\n"):
+        slink._port.raw_reply = raw_e
+        with pytest.raises(RuntimeError, match="hand1 E"):
+            h.enable()
+    for raw_x in (b"OK X\x80\r\n", b"OK X\x07\r\n", b"OK X\x0b\r\n", b"OK X\r\r\n"):
+        slink._port.raw_reply = raw_x
+        with pytest.raises(RuntimeError, match="hand1 X"):
+            h.stop()
+    for raw_p in (b"OK P\x80\r\n", b"OK P clamped=0\x80\r\n", b"OK P clamped=0\x0b\r\n", b"OK P clamped=0\x07\r\n"):
+        slink._port.raw_reply = raw_p
+        with pytest.raises(RuntimeError, match="hand1 P"):
+            h.command(zeros)
+    # GloveClient also rejects control bytes surviving SerialLink line-ending stripping (e.g. \x0b, \x07).
+    g = GloveClient(slink)
+    for raw_g in (b"OK\x0b\r\n", b"OK\x07\r\n", b"OK\x80\r\n", b"OK\r\r\n"):
+        slink._port.raw_reply = raw_g
+        with pytest.raises(GloveError):
+            g.stop()
+
+    # 3. Hand1.limits() rejects underscored/Unicode floats, control/non-ASCII chars, reversed bounds, and truncated rows.
+    good_l = "L" + ";".join(f" {code} {name} {lo:.2f} {hi:.2f} 0.00" for name, (code, lo, hi) in HAND1.items())
+    assert Hand1(_ReplyLink(good_l)).limits() == HAND1
+    for bad_l in (
+        good_l.replace("-15.00", "-1_5.00"),
+        good_l.replace("15.00", "\u0661\u0665.00"),
+        good_l.replace("0.00", "\u00b2", 1),
+        good_l + "\x07",
+        good_l + "\ufffd",
+        good_l.replace("-15.00 15.00", "15.00 -15.00"),  # lo >= hi
+        "L J01 index_mcp_abd -15.00 15.00 0.00",  # truncated (< 18 joints)
+    ):
+        with pytest.raises(RuntimeError, match="hand1 L"):
+            Hand1(_ReplyLink(bad_l)).limits()
+
+    # 4. Hand1.loads() validates Q header (en in 0/1, known reason, uint32 since_ms) and strict ASCII floats.
+    vals_ok = " ".join(["0.00"] * n)
+    assert Hand1(_ReplyLink(f"Q 1 none 0 {vals_ok} | {vals_ok}")).loads() == zeros
+    for reason in ("boot", "host", "timeout", "rail", "board"):
+        with pytest.raises(RuntimeError, match=f"hand1 is not enabled: {reason}"):
+            Hand1(_ReplyLink(f"Q 0 {reason} 42 {vals_ok} | {vals_ok}")).loads()
+    for bad_q in (
+        f"Q 2 none 0 {vals_ok} | {vals_ok}",
+        f"Q x none 0 {vals_ok} | {vals_ok}",
+        f"Q 1 bogus 0 {vals_ok} | {vals_ok}",
+        f"Q 0 bogus 0 {vals_ok} | {vals_ok}",
+        f"Q 1 none\x00 0 {vals_ok} | {vals_ok}",
+        f"Q 1 n\u00f3ne 0 {vals_ok} | {vals_ok}",
+        f"Q 1 none\x07 0 {vals_ok} | {vals_ok}",
+        f"Q 1 none abc {vals_ok} | {vals_ok}",
+        f"Q 1 none -1 {vals_ok} | {vals_ok}",
+        f"Q 1 none 1_0 {vals_ok} | {vals_ok}",
+        f"Q 1 none \u0660 {vals_ok} | {vals_ok}",
+        f"Q 1 none 4294967296 {vals_ok} | {vals_ok}",
+        f"Q 1 none 0 1_0 " + " ".join(["0.00"] * (n - 1)) + f" | {vals_ok}",
+        f"Q 1 none 0 \u0661.00 " + " ".join(["0.00"] * (n - 1)) + f" | {vals_ok}",
+        f"Q 1 none 0 {vals_ok} | 1_0 " + " ".join(["0.00"] * (n - 1)),
+        f"Q 1 none 0 {vals_ok} | \u0661.00 " + " ".join(["0.00"] * (n - 1)),
+        f"Q 1 none 0 {vals_ok} | {vals_ok}\ufffd",
+    ):
+        with pytest.raises(RuntimeError, match="hand1 Q"):
+            Hand1(_ReplyLink(bad_q)).loads()
+
+
+
 
 

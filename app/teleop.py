@@ -20,7 +20,7 @@ import math
 import re
 from collections.abc import Mapping
 
-from app.link import GloveClient, GloveError, State
+from app.link import _ASCII_FLOAT_RE, _ASCII_UINT_RE, GloveClient, GloveError, State
 from app.mapping import HAND1, HAND1_NAMES, feedback_torques, servo_currents, to_hand1
 from app.sim import fixed2
 from cad import kinematics as K
@@ -37,6 +37,7 @@ HAND1_EST_DEG_PER_S = {"index_mcp_abd": 763.9, "index_mcp_flex": 1010.6, "index_
 ARM_JOINTS = [[i for i, n in enumerate(P.JOINT_NAMES) if n.startswith(arm)] for arm in (*P.FINGERS, "thumb")]
 _HAND1_SEP_RE = re.compile(r"[ \t,]+")
 _HAND1_FLOAT_CHARS = frozenset("0123456789+-.eE")
+_HAND1_REASONS = frozenset({"boot", "none", "host", "timeout", "rail", "board"})
 
 
 def _parse_hand1_float(token: str) -> float | None:
@@ -59,55 +60,80 @@ class Hand1:
         self.link = link
         self._settled = [False] * len(HAND1_NAMES)  # per joint: its estimate has reached its target since E
 
-    def _ok(self, line: str, prefixes: tuple[str, ...]) -> str:  # each command's own reply, so a stray line is no answer
+    def _ok(self, line: str, prefixes: tuple[str, ...] = (), *, exact: str | None = None) -> str:  # each command's own reply, so a stray line is no answer
         reply = self.link.request(line)
-        if not reply.startswith(prefixes):
+        if "\x00" in reply or not reply.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reply):
+            raise RuntimeError(f"hand1 {line[:1]}: invalid reply {reply[:60]!r}")
+        if exact is not None:
+            if reply != exact:
+                raise RuntimeError(f"hand1 {line[:1]}: {reply}")
+        elif not reply.startswith(prefixes):
             raise RuntimeError(f"hand1 {line[:1]}: {reply}")
         return reply
 
     def enable(self) -> None:
         self._settled = [False] * len(HAND1_NAMES)  # E from off jumps the target: the estimate's travel is no load
-        self._ok("E", ("OK E",))
+        self._ok("E", exact="OK E")
 
     def stop(self) -> None:
-        self._ok("X", ("OK X",))
+        self._ok("X", exact="OK X")
 
     def command(self, goals: Mapping[str, float]) -> None:
-        self._ok("P " + " ".join(f"{goals[n]:.2f}" for n in HAND1_NAMES), ("OK P",))
+        reply = self._ok("P " + " ".join(f"{goals[n]:.2f}" for n in HAND1_NAMES), ("OK P clamped=",))
+        clamped_raw = reply[len("OK P clamped=") :]
+        if not _ASCII_UINT_RE.fullmatch(clamped_raw) or int(clamped_raw) > len(HAND1_NAMES):
+            raise RuntimeError(f"hand1 P: malformed reply {reply[:60]!r}")
 
     def limits(self) -> dict[str, tuple[str, float, float]]:
         """The joint table flashed on hand1, as app.mapping.HAND1 holds it: name -> (code, lo, hi), in hand1's joint
         order, which is the order P's angles go in. hand1's L answers `L <code> <name> <lo> <hi> <home>; ...` (tkhand
         firmware/src/controller.cpp)."""
         reply = self._ok("L", ("L ",))
-        out = {}
+        out: dict[str, tuple[str, float, float]] = {}
         for row in reply[1:].split(";"):
             tokens = row.split()
+            if len(tokens) != 5 or not all(_ASCII_FLOAT_RE.fullmatch(v) for v in tokens[2:]):
+                raise RuntimeError(f"hand1 L: malformed reply {reply[:60]!r}")
             try:
-                if len(tokens) != 5:
-                    raise ValueError(row)
                 code, name, lo, hi, home = tokens[0], tokens[1], *(float(v) for v in tokens[2:])
-                if name in out or not all(math.isfinite(v) for v in (lo, hi, home)):
-                    raise ValueError(row)
             except ValueError:
                 raise RuntimeError(f"hand1 L: malformed reply {reply[:60]!r}") from None
+            if name in out or not (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(home) and lo < hi):
+                raise RuntimeError(f"hand1 L: malformed reply {reply[:60]!r}")
             out[name] = (code, lo, hi)
+        if len(out) != len(HAND1_NAMES):
+            raise RuntimeError(f"hand1 L: malformed reply {reply[:60]!r}")
         return out
 
     def loads(self) -> dict[str, float]:
         reply = self._ok("Q", ("Q ",))
         halves = reply.split("|")
+        if len(halves) != 2:
+            raise RuntimeError(f"hand1 Q: malformed reply {reply[:60]!r}")
         head = halves[0].split()
-        if len(head) >= 3 and head[1] != "1":  # hand1 stopped itself (timeout, host, rail, board): stop, not drive a limp hand
-            raise RuntimeError(f"hand1 is not enabled: {head[2]}")
+        est_tokens = halves[1].split()
+        n = len(HAND1_NAMES)
+        if (
+            len(head) != 4 + n
+            or head[0] != "Q"
+            or head[1] not in ("0", "1")
+            or head[2] not in _HAND1_REASONS
+            or not _ASCII_UINT_RE.fullmatch(head[3])
+            or int(head[3]) > 0xFFFFFFFF
+            or len(est_tokens) != n
+            or not all(_ASCII_FLOAT_RE.fullmatch(v) for v in head[4:])
+            or not all(_ASCII_FLOAT_RE.fullmatch(v) for v in est_tokens)
+        ):
+            raise RuntimeError(f"hand1 Q: malformed reply {reply[:60]!r}")
         try:  # a reply cut short by a timeout, or carrying nan, is not a load on fewer joints
             target = [float(v) for v in head[4:]]
-            estimate = [float(v) for v in halves[1].split()] if len(halves) == 2 else []
+            estimate = [float(v) for v in est_tokens]
         except ValueError:
-            target = estimate = []
-        n = len(HAND1_NAMES)
-        if len(target) != n or len(estimate) != n or not all(math.isfinite(v) for v in target + estimate):
+            raise RuntimeError(f"hand1 Q: malformed reply {reply[:60]!r}") from None
+        if not all(math.isfinite(v) for v in target + estimate):
             raise RuntimeError(f"hand1 Q: malformed reply {reply[:60]!r}")
+        if head[1] != "1":  # hand1 stopped itself (timeout, host, rail, board): stop, not drive a limp hand
+            raise RuntimeError(f"hand1 is not enabled: {head[2]}")
         self._settled = [s or abs(t - e) < 0.005 for s, t, e in zip(self._settled, target, estimate)]  # Q prints 2 decimals
         return {name: self.STIFFNESS_NM_PER_DEG * (t - e) if s else 0.0
                 for name, t, e, s in zip(HAND1_NAMES, target, estimate, self._settled)}  # fmt: skip
