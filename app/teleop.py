@@ -17,9 +17,11 @@ load, and the feedback, are zero. Only SimHand1's `blocked` makes them otherwise
 from __future__ import annotations
 
 import math
+import numbers
 import re
 import struct
 from collections.abc import Mapping
+from decimal import Decimal
 
 from app.link import _ASCII_FLOAT_RE, _ASCII_UINT_RE, GloveClient, GloveError, LinkError, State
 from app.mapping import HAND1, HAND1_NAMES, feedback_torques, servo_currents, to_hand1
@@ -83,7 +85,23 @@ class Hand1:
         self._ok("X", exact="OK X")
 
     def command(self, goals: Mapping[str, float]) -> None:
-        reply = self._ok("P " + " ".join(f"{goals[n]:.2f}" for n in HAND1_NAMES), ("OK P clamped=",))
+        if not isinstance(goals, Mapping):
+            raise ValueError("hand1 P: goals must be a mapping")
+        vals: list[float] = []
+        for n in HAND1_NAMES:
+            if n not in goals:
+                raise ValueError(f"hand1 P: missing goal {n!r}")
+            v = goals[n]
+            if isinstance(v, bool) or not isinstance(v, (numbers.Real, Decimal)):
+                raise ValueError(f"hand1 P: goal for {n!r} must be a finite real number, got {v!r}")
+            try:
+                fv = float(v)
+            except (OverflowError, TypeError, ValueError):
+                raise ValueError(f"hand1 P: goal for {n!r} must be a finite real number, got {v!r}") from None
+            if not math.isfinite(fv):
+                raise ValueError(f"hand1 P: goal for {n!r} must be finite, got {v!r}")
+            vals.append(fv)
+        reply = self._ok("P " + " ".join(f"{v:.2f}" for v in vals), ("OK P clamped=",))
         clamped_raw = reply[len("OK P clamped=") :]
         if not _ASCII_UINT_RE.fullmatch(clamped_raw) or int(clamped_raw) > len(HAND1_NAMES):
             raise RuntimeError(f"hand1 P: malformed reply {reply[:60]!r}")

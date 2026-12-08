@@ -4501,6 +4501,156 @@ def test_r15_opus1_cli_run_policy_load_errors_exit_2_without_traceback(tmp_path,
         assert "cannot load policy" in proc.stderr and "Traceback" not in proc.stderr, (spec, proc.stderr)
 
 
+# --- Round 15 (CARBON-R14-1): Hand1.command(goals) pre-TX validation & full CARBON-R14-1 probes -----------
+def test_r15_carbon1_hand1_command_pre_tx_validation_and_probes():
+    """Hand1.command(goals) must validate every HAND1_NAMES goal BEFORE calling link.request() (zero serial I/O
+    on bad input), rejecting non-mappings, missing keys, bool, non-Real/non-Decimal, OverflowError/TypeError/ValueError
+    from float(v), and non-finite values with ValueError, while accepting finite numbers.Real and Decimal.
+    Also pins every CARBON-R14-1 adversarial probe on enable/stop/command/limits/loads."""
+    import numbers
+    from decimal import Decimal
+    from fractions import Fraction
+
+    import numpy as np
+
+    from app.mapping import HAND1, HAND1_NAMES
+    from app.teleop import Hand1
+
+    class _SpyLink:
+        def __init__(self, reply: str = "OK P clamped=0") -> None:
+            self.reply = reply
+            self.calls: list[str] = []
+
+        def request(self, line: str) -> str:
+            self.calls.append(line)
+            return self.reply
+
+    class _BadReal(numbers.Real):
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        def __float__(self) -> float:
+            raise self._exc
+
+        def __abs__(self): return self
+        def __add__(self, other): return self
+        def __ceil__(self): return 0
+        def __eq__(self, other): return False
+        def __floor__(self): return 0
+        def __floordiv__(self, other): return 0
+        def __le__(self, other): return False
+        def __lt__(self, other): return False
+        def __mod__(self, other): return 0
+        def __mul__(self, other): return self
+        def __neg__(self): return self
+        def __pos__(self): return self
+        def __pow__(self, exponent): return self
+        def __radd__(self, other): return self
+        def __rfloordiv__(self, other): return 0
+        def __rmod__(self, other): return 0
+        def __rmul__(self, other): return self
+        def __round__(self, ndigits=None): return 0
+        def __rpow__(self, base): return self
+        def __rtruediv__(self, other): return self
+        def __truediv__(self, other): return self
+        def __trunc__(self): return 0
+
+    n = len(HAND1_NAMES)
+    base = dict.fromkeys(HAND1_NAMES, 0.0)
+
+    # 1. Invalid inputs to Hand1.command(goals) raise ValueError with ZERO link.request() calls.
+    spy = _SpyLink()
+    h = Hand1(spy)
+
+    # Non-mapping goals
+    for bad_goals in (None, [0.0] * n, "0.0", 42):
+        with pytest.raises(ValueError):
+            h.command(bad_goals)  # type: ignore[arg-type]
+
+    # Missing keys (empty dict, single missing key at start and end)
+    for bad_goals in (
+        {},
+        {k: 0.0 for k in HAND1_NAMES[1:]},
+        {k: 0.0 for k in HAND1_NAMES[:-1]},
+    ):
+        with pytest.raises(ValueError):
+            h.command(bad_goals)
+
+    # Bad per-joint values: bool, np.bool_, non-Real/Decimal, huge ints/Fractions/Decimals, NaN/Inf, failing __float__
+    bad_values = (
+        True,
+        False,
+        np.bool_(True),
+        "0.0",
+        None,
+        1 + 0j,
+        object(),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        np.nan,
+        np.inf,
+        -np.inf,
+        10**400,
+        -(10**400),
+        Fraction(10**400, 1),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        Decimal("1e400"),
+        Decimal("-1e400"),
+        _BadReal(OverflowError("boom")),
+        _BadReal(TypeError("boom")),
+        _BadReal(ValueError("boom")),
+    )
+    for target_key in (HAND1_NAMES[0], HAND1_NAMES[-1]):
+        for bad_val in bad_values:
+            g = dict(base)
+            g[target_key] = bad_val  # type: ignore[assignment]
+            with pytest.raises(ValueError):
+                h.command(g)
+
+    assert spy.calls == [], f"serial I/O occurred on invalid goals: {spy.calls}"
+
+    # 2. Valid finite numbers.Real and Decimal values are accepted and formatted cleanly.
+    mixed = dict(base)
+    mixed[HAND1_NAMES[0]] = 5
+    mixed[HAND1_NAMES[1]] = 1.25
+    mixed[HAND1_NAMES[2]] = Decimal("-2.50")
+    mixed[HAND1_NAMES[3]] = Fraction(3, 4)
+    mixed[HAND1_NAMES[4]] = np.float64(4.5)
+    mixed[HAND1_NAMES[5]] = np.int64(-3)
+    h.command(mixed)
+    assert len(spy.calls) == 1
+    assert spy.calls[0].startswith("P 5.00 1.25 -2.50 0.75 4.50 -3.00 ")
+
+    # 3. Exact CARBON-R14-1 adversarial wire reply probes (enable, stop, command, limits, loads).
+    with pytest.raises(RuntimeError):
+        Hand1(_SpyLink("OK E \ufffd garbage")).enable()
+    with pytest.raises(RuntimeError):
+        Hand1(_SpyLink("OK X\x00corrupt")).stop()
+    with pytest.raises(RuntimeError):
+        Hand1(_SpyLink("OK P")).command(base)
+    zeros_str = " ".join(["0.00"] * n)
+    with pytest.raises(RuntimeError):
+        Hand1(_SpyLink(f"Q 1 \ufffd not_an_int {zeros_str} | {zeros_str}")).loads()
+    with pytest.raises(RuntimeError):
+        Hand1(_SpyLink("Q 1 \ufffd bad_age " + " ".join(["1_0.00"] + ["0.00"] * (n - 1)) + f" | {zeros_str}")).loads()
+    with pytest.raises(RuntimeError):
+        Hand1(_SpyLink("Q 1 none 0 " + " ".join(["1_0.00"] + ["0.00"] * (n - 1)) + f" | {zeros_str}")).loads()
+    good_l = "L" + ";".join(f" {code} {name} {lo:.2f} {hi:.2f} 0.00" for name, (code, lo, hi) in HAND1.items())
+    for bad_l in (
+        good_l.replace("-15.00", "-1_5.00"),
+        good_l.replace("-15.00 15.00", "15.00 -15.00"),
+        good_l.replace("-15.00 15.00", "15.00 15.00"),
+        good_l + "\ufffd",
+    ):
+        with pytest.raises(RuntimeError):
+            Hand1(_SpyLink(bad_l)).limits()
+
+
+
 
 
 
