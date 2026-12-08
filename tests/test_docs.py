@@ -124,9 +124,121 @@ def test_assembly_and_calibration_dimensions_match_the_kinematics():
         assert f"{size}: " + ", ".join(f"{f} {hand.lengths[f][0]:.0f}" for f in P.FINGERS) + " mm" in c
     assert f"{P.ZERO_TRIM_LIMIT_DEG:.0f} deg" in c and f"{P.ZERO_TRIM_LIMIT_DEG:.0f} deg" in a
     for f in ("index", "middle"):  # how far each crank leans off upright at home, so it can be fitted there
-        assert f"{K.RODS[f, 'B'].home - 90:.1f} deg" in a and f"{90 - K.RODS[f, 'C'].home:.1f} deg" in a
+        lb = abs(K.RODS[f, "B"].home - 90.0)
+        lc = abs(90.0 - K.RODS[f, "C"].home)
+        assert f"{lb:.1f} deg" in a and f"{lc:.1f} deg" in a
+    lean_dir_b = "forward" if K.RODS["index", "B"].home < 90.0 else "back"
+    assert f"front-row cranks lean {abs(K.RODS['index', 'B'].home - 90.0):.1f} deg (middle {abs(K.RODS['middle', 'B'].home - 90.0):.1f} deg) {lean_dir_b}" in a
+    all_leans = [abs(r.home - 90.0) for r in K.RODS.values()]
+    assert f"cranks lean {min(all_leans):.1f} to {max(all_leans):.1f} deg off upright" in DOCS["decisions"]
+    elbows = [K.point(K.arm_frames(K.ARMS[f], *K.HOME_ARM[f])["link1"], 0, 0, P.LINK1) for f in P.FINGERS]
+    el_y = [float(p[1] - P.SERVO_Y) for p in elbows]
+    el_z = [float(p[2] - P.PLATE_Z[1]) for p in elbows]
+    assert f"The elbows then stand {round(min(el_y))} to {round(max(el_y))} mm above the plate and {round(min(el_z))} to {round(max(el_z))} mm ahead of its edge." in a
     for nominal in ("shaft_from_end", "horn_pcd", "BALL_LINK_D"):
         assert nominal in a
+
+
+def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
+    """NEON-R4-4 / CARBON-R4-3: pin all six previously drifted numerical families dynamically to live CAD/kinematics
+    so future geometry edits can never silently desync docs/safety.md, docs/decisions.md, docs/calibration.md, or README.md."""
+    import itertools
+    import math
+    import numpy as np
+    from cad import parts
+    from tests.test_cad import all_poses, finger_poses, force_matrix, thumb_poses
+
+    # 1. Wearer joint torque upper bounds at worn cap (rounded UP to 0.01 N.m so safety.md never understates)
+    mx = {"abd": 0.0, "mcp": 0.0, "pip": 0.0, "thumb": 0.0}
+    for h in P.HANDS.values():
+        for q in all_poses():
+            r = np.sum(np.abs(K.jacobian(h, q)), axis=0) * P.WORN_TORQUE_CAP_NM
+            for i, n in enumerate(K.HAND_NAMES):
+                k = "thumb" if n.startswith("thumb_") else n.rsplit("_", 1)[1]
+                mx[k] = max(mx[k], float(r[i]))
+    c_abd = math.ceil(mx["abd"] * 100) / 100
+    c_mp = math.ceil(max(mx["mcp"], mx["pip"]) * 100) / 100
+    c_th = math.ceil(mx["thumb"] * 100) / 100
+    assert (
+        f"at most {c_abd:.2f} N·m (abduction), {c_mp:.2f} N·m (MCP and PIP) and {c_th:.2f} N·m (thumb)"
+        in DOCS["safety"]
+    ), (mx, c_abd, c_mp, c_th)
+
+    # 2. Per-servo box-limit coupled hyperextension corners (PIP & MCP) in safety.md and decisions.md
+    min_pip = min_mcp = 0.0
+    home = {j.name: 0.0 for j in P.JOINTS}
+    for h in P.HANDS.values():
+        for f in P.FINGERS:
+            ja = next(j for j in P.JOINTS if j.name == f"{f}_abd")
+            jm = next(j for j in P.JOINTS if j.name == f"{f}_mcp")
+            jp = next(j for j in P.JOINTS if j.name == f"{f}_pip")
+            for sa in np.linspace(ja.lo, ja.hi, 5):
+                for sm in np.linspace(jm.lo, jm.hi, 17):
+                    for sp in np.linspace(jp.lo, jp.hi, 17):
+                        try:
+                            q = K.hand_angles(h, {**home, ja.name: float(sa), jm.name: float(sm), jp.name: float(sp)})
+                        except K.Unreachable:
+                            continue
+                        min_pip = min(min_pip, q[f"{f}_pip"])
+                        min_mcp = min(min_mcp, q[f"{f}_mcp"])
+    assert f"`PIP {min_pip:.1f} deg` and `MCP {min_mcp:.1f} deg`" in DOCS["safety"]
+    assert f"`PIP` down to `{min_pip:.1f} deg`, `MCP` down to `{min_mcp:.1f} deg`" in DOCS["decisions"]
+
+    # 3. Thumb IP servo +Y outer bulk and -X back linkage standoff (M & L) in decisions.md M8
+    y_outer_m = parts.thumb_ip("M")["y"] + P.XL330.w / 2 - P.HANDS["M"].radii["thumb"][1]
+    x_back_m = abs(parts.thumb_ip("M")["coupler_x"]) - P.HANDS["M"].radii["thumb"][1]
+    x_back_l = abs(parts.thumb_ip("L")["coupler_x"]) - P.HANDS["L"].radii["thumb"][1]
+    assert f"adds {y_outer_m:.1f} mm off the skin (`+Y`" in DOCS["decisions"]
+    assert f"within {x_back_m:.1f} mm of the skin on M ({x_back_l:.1f} mm on L)" in DOCS["decisions"]
+
+    # 4. Finger arm plate stack width (distal plates vs link1 shoulder drive-arm stud boss) in decisions.md M5
+    distal_w = abs(P.IDLER_X - P.PLATE_LINK_T / 2) + (P.LINK1_X + P.PLATE_LINK_T / 2)
+    boss_w = abs(P.IDLER_X - P.PLATE_LINK_T / 2) + (P.LINK1_X + P.PLATE_LINK_T / 2 + P.STUD_BOSS_T)
+    assert f"{distal_w:.1f} mm overall across the distal elbow-to-cap plates ({boss_w:.1f} mm across `link1`'s shoulder drive-arm stud boss)" in DOCS["decisions"]
+
+    # 5. Live carriage neck VM, abduction horn roll, link1 bending, and link2 bending in README, safety, calibration
+    z_n = (P.CARRIAGE_PLATE_Z[1] + P.MAST_DEEP_Z) / 2
+    ns = parts.carriage().intersect(parts.box(-20, 20, -20, 80, z_n - 0.05, z_n + 0.05)).val().BoundingBox()
+    a_s, b_s, ny = max(ns.xlen, ns.ylen), min(ns.xlen, ns.ylen), (ns.ymin + ns.ymax) / 2
+    rat = a_s / b_s
+    c1 = (1 / 3 - 64 / (math.pi**5 * rat) * sum(math.tanh((2 * n + 1) * math.pi * rat / 2) / (2 * n + 1) ** 5 for n in range(20))) / (
+        1 - 8 / (math.pi**2) * sum(1 / ((2 * n + 1) ** 2 * math.cosh((2 * n + 1) * math.pi * rat / 2)) for n in range(20))
+    )
+    l1s = parts.link1().intersect(parts.box(-20, 20, -30, 30, P.LINK1 / 2 - 0.05, P.LINK1 / 2 + 0.05)).val().BoundingBox()
+    l1_sec = l1s.ylen * l1s.xlen**2 / 6.0
+    hL = P.HANDS["L"]
+    qf = K.full({"middle_mcp": 90.0, "middle_pip": 100.0})
+    mf = force_matrix(hL, qf, "middle")
+    ball = K.hand_balls(hL, qf)["middle"]
+
+    def _neck_metrics(vec):
+        F = mf @ (np.array(vec) * P.WORN_TORQUE_CAP_NM)
+        mom = np.cross(ball - np.array([0.0, ny, P.LANE_Z["middle"] + z_n]), F)
+        vm = math.hypot(abs(mom[1]) / (a_s * b_s**2 / 6.0), math.sqrt(3.0) * abs(mom[2]) / (c1 * a_s * b_s**2))
+        hm = abs(float(np.cross(ball - np.array([0.0, P.HORN_TOP_Y, P.LANE_Z["middle"]]), F)[2])) / 1000.0
+        sig1 = abs(float(F[0])) * (P.LINK1 - P.HUB_R) / l1_sec
+        return vm, hm, sig1
+
+    vm_abd, _, sig1_abd = _neck_metrics([1.0, 0.0, 0.0])
+    vm_all3, hm_all3, sig1_all3 = _neck_metrics([-1.0, -1.0, 1.0])
+    face = 0.0
+    for h in P.HANDS.values():
+        for arm, poses in [*((f, finger_poses(f, 7)) for f in P.FINGERS), ("thumb", thumb_poses(4))]:
+            for q in poses:
+                m_arm = force_matrix(h, q, arm)
+                l2 = K.arm_frames(K.ARMS[arm], *K.arm_angles(h, K.full(q))[arm])["link2"]
+                for c in itertools.product((-1, 1), repeat=3):
+                    face = max(face, abs(float((m_arm @ np.array(c)) @ l2[:3, 0])))
+    sig2_all3 = face * P.WORN_TORQUE_CAP_NM * (P.LINK2 - P.HUB_R) / (P.LINK_W * P.PLATE_LINK_T**2 / 6.0)
+    for text, label in ((README, "README"), (DOCS["safety"], "safety"), (DOCS["calibration"], "calibration")):
+        assert f"{round(vm_abd)}–{round(vm_all3)} MPa" in text or (f"**{round(vm_abd)} MPa**" in text and f"**{round(vm_all3)} MPa**" in text), label
+        assert f"{hm_all3:.2f} N·m" in text, label
+        assert f"{round(sig1_abd)}–{round(sig1_all3)} MPa" in text, label
+        assert f"up to {round(sig2_all3)} MPa" in text, label
+
+    # 6. README print count matches live manifest.csv
+    n_parts = len(parts.all_parts())
+    assert f"{n_parts} watertight prints" in README
 
 
 def test_the_readme_states_the_mass_on_the_hand():
