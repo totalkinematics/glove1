@@ -189,12 +189,14 @@ CRANK_T, BALL_STANDOFF = 3.0, 3.0  # crank thickness; consistent ball-centre sta
 STUD_BOSS_T, BALL_STUD_SHANK_MAX = 2.5, 2.5  # +X stud bosses on link1/idler/thumb_swivel (5.0 mm), cranks (3.0 mm), saddles (3.0 mm) all >= BALL_STUD_SHANK_MAX (2.5 mm): 0.0 mm bare thread protrusion across all 16 studs (NEON-R4-2, CARBON-R4-2)
 ARM_X_B = LINK1_X + PLATE_LINK_T / 2 + STUD_BOSS_T + BALL_STANDOFF  # 9.75: link 1 outer boss face + BALL_STANDOFF
 ARM_X_C = -(abs(IDLER_X) + PLATE_LINK_T / 2 + STUD_BOSS_T + BALL_STANDOFF)  # -9.75: idler outer -X boss face - BALL_STANDOFF
-ARM_PHASE_B_DEG = 89.5  # link 1's drive arm leads link 1 by this, keeping ring_rod_B's Ø5.0 mm barrel clear of servo_middle_mcp (>= 1.08 mm), adjacent fanned driven balls >= 1.85 mm apart, and intra-finger rod/barrel/crank clearance >= 1.18 mm (CARBON-R4-1, NEON-R5-3, OPUS-R6-1, OPUS-R7-1, OPUS-R7-3, NEON-R7-3)
+ARM_PHASE_B_DEG = 89.5  # link 1's drive arm leads link 1 by this, keeping ring_rod_B's Ø5.0 mm barrel clear of servo_middle_mcp (>= 1.06 mm), adjacent fanned driven balls >= 1.14 mm (L) / >= 1.76 mm (M) apart, and intra-finger rod/barrel/crank clearance >= 1.18 mm (CARBON-R4-1, NEON-R5-3, OPUS-R6-1, OPUS-R7-1, OPUS-R7-3, NEON-R7-3, OPUS-R8-3)
 # The idler's drive arm leads link 2 by this. The back row's rod flies over the front row's crank and its ball
 # link in the same plane; this phase, the 22.0 mm driven arm and the 22.0 mm crank keep both intra-finger (all solo &
-# fanned M/L poses >= 1.18 mm, including Ø5.0 mm barrels) and adjacent-finger shoulder-axle driven balls (>= 1.85 mm)
-# >= ROD_CLEARANCE apart over the whole range (NEON-R3-1, CARBON-R4-1, NEON-R5-3, OPUS-R7-1, OPUS-R7-3, NEON-R7-3).
+# fanned M/L poses >= 1.18 mm, including Ø5.0 mm barrels) and adjacent-finger shoulder-axle driven balls (>= 1.14 mm L / >= 1.76 mm M)
+# >= ROD_CLEARANCE apart over the whole range (NEON-R3-1, CARBON-R4-1, NEON-R5-3, OPUS-R7-1, OPUS-R7-3, NEON-R7-3, OPUS-R8-3).
 ARM_PHASE_C_DEG = 230.5
+ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM = {"M": 1.76, "L": 1.14}  # single-constant doc/test pin for adjacent shoulder-axle driven balls (OPUS-R8-3)
+RING_ROD_B_BARREL_MIN_CLEARANCE_MM = 1.06  # single-constant doc/test pin for ring_rod_B Ø5.0 mm crank barrel vs servo_middle_mcp (OPUS-R8-3)
 COUPLER_ARM = 14.0  # coupler pin radius on the idler arm = link 2's arm (parallelogram along link 1)
 COUPLER_PHASE_DEG = 194.5  # the coupler arms stay 33 to 145 deg off link 1 over the whole range: clear of the dead points
 ROD_D, BALL_LINK_D = 2.0, 7.0  # M2 pushrod; ball-link body diameter (nominal)
@@ -239,7 +241,8 @@ THUMB_SADDLE_START, THUMB_SADDLE_LEN = 6.0, 14.0
 THUMB_BED_GAP = 2.5  # bed plate between the cradle and the IP servo
 THUMB_CROWN_GAP = 4.0  # dorsal strap tunnel above the thumb cap crown (clears thumb_ip_link >= 1.90 mm & 3.0 mm tip-strap overlap >= 0.58 mm to ip=-3 deg)
 THUMB_IP_SERVO_Z = 20.0  # IP servo axis along the proximal phalanx, from the MCP (short end distal +Z, long end proximal -Z; NEON-R7-1)
-THUMB_IP_SERVO_X_SHIFT = -3.0  # recess IP servo -3.0 mm off the finger-facing +X thumb edge so opposing fingertips stay >= 2.59 mm M / >= 2.47 mm L (> PINCH_CLEARANCE) clear in all feasible pinch poses (NEON-R7-1, NEON-R8-3, CARBON-R8-3)
+THUMB_IP_SERVO_X_SHIFT = -3.0  # recess IP servo -3.0 mm off the finger-facing +X thumb edge so opposing fingertips stay >= 2.44 mm M / >= 2.47 mm L (> PINCH_CLEARANCE) clear across the verified pinch sweeps and witnesses (NEON-R7-1, NEON-R8-3, CARBON-R8-3, OPUS-R8-2)
+PINCH_MIN_CLEARANCE_MM = {"M": 2.44, "L": 2.47}  # single-constant doc/test pin for servo_thumb_ip opposing-fingertip clearance across verified pinch sweeps and Opus R8 witnesses (OPUS-R8-2)
 THUMB_IP_CRANK = 10.0  # crank = tip-link arm
 THUMB_IP_COUPLER_BOSS_H = 2.0  # +X dowel bosses on thumb_ip_coupler_{M,L}: shifts main bar 2.5 mm off crank_ip (>= 0.60 mm clear of M2x6 pan head + washer, NEON-R6-1) while keeping 0.50 mm hub gap
 THUMB_IP_LEAD_DEG = 130.0  # crank leads the servo-to-IP line by this at ip = 0 (50 at full flexion)

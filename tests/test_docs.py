@@ -411,3 +411,37 @@ def test_tk1_is_written_in_lower_case():
 @pytest.mark.parametrize("command", re.findall(r"^uv run python (\S+\.py)", README, re.M))
 def test_readme_commands_point_at_real_files(command):
     assert (ROOT / command).exists()
+
+
+def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
+    """OPUS-R8-2, OPUS-R8-3 & OPUS-R8-5: single-constant pins for documented pinch clearance, adjacent driven-ball
+    clearance, ring_rod_B barrel clearance, and honest README test-suite runtime."""
+    params_text = (ROOT / "cad" / "parameters.py").read_text()
+
+    # 1. OPUS-R8-2: Pinch clearances tied to P.PINCH_MIN_CLEARANCE_MM
+    pm, pl = P.PINCH_MIN_CLEARANCE_MM["M"], P.PINCH_MIN_CLEARANCE_MM["L"]
+    assert f"opposing fingertips stay >= {pm:.2f} mm M / >= {pl:.2f} mm L" in params_text
+    for name in ("assembly", "decisions"):
+        assert f"opposing fingertips stay `>= {pm:.2f} mm` M / `>= {pl:.2f} mm` L" in DOCS[name], name
+        assert "2.59 mm" not in DOCS[name] and "3.3 mm" not in DOCS[name], name
+    assert "2.59 mm" not in params_text and "3.3 mm" not in params_text
+
+    # 2. OPUS-R8-3: Adjacent driven-ball clearances tied to P.ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM
+    am, al = P.ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM["M"], P.ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM["L"]
+    assert f">= {al:.2f} mm (L) / >= {am:.2f} mm (M)" in params_text
+    assert f">= {al:.2f} mm L / >= {am:.2f} mm M" in params_text
+    assert f"`>= {al:.2f} mm` (L) / `>= {am:.2f} mm` (M)" in DOCS["decisions"]
+    assert "1.85 mm" not in params_text and "1.85 mm" not in DOCS["decisions"]
+
+    # 3. OPUS-R8-3: ring_rod_B barrel clearance tied to P.RING_ROD_B_BARREL_MIN_CLEARANCE_MM
+    rb = P.RING_ROD_B_BARREL_MIN_CLEARANCE_MM
+    assert f"servo_middle_mcp (>= {rb:.2f} mm)" in params_text
+    assert f"clears `servo_middle_mcp` by `>= {rb:.2f} mm`" in DOCS["decisions"]
+    assert f"clears `servo_middle_mcp`'s rear case by `>= {rb:.2f} mm`" in README
+    assert f"clears `servo_middle_mcp`'s rear case by `>= {rb:.2f} mm`" in DOCS["assembly"]
+    for label, text in (("parameters.py", params_text), ("decisions.md", DOCS["decisions"]), ("README.md", README), ("assembly.md", DOCS["assembly"])):
+        assert "1.08 mm" not in text, label
+
+    # 4. OPUS-R8-5: README does not claim the entire suite takes "about a minute"
+    assert "about a minute" not in README
+    assert "several minutes" in README

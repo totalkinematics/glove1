@@ -121,9 +121,10 @@ def test_bom_csvs_are_strict_rfc4180_and_loader_rejects_bad_column_counts(tmp_pa
 
 
 def test_bom_loader_and_cli_reject_nan_inf_subcent_and_invalid_ceiling(tmp_path):
-    """DEEP-G1-M09: T.load() must raise ValueError (never uncaught InvalidOperation) on NaN/Inf/sub-cent
-    prices, invalid headers, empty CSVs, bad numbers, non-positive values, bad URLs, or empty fields; and
-    bom/total.py CLI must exit cleanly with code 2 (no traceback) on invalid --ceiling inputs."""
+    """DEEP-G1-M09 & OPUS-R8-1: T.load() must raise ValueError (never uncaught InvalidOperation) on NaN/Inf/sub-cent
+    prices, exponent/oversized numbers, underscores, Unicode digits, invalid headers, empty CSVs, bad numbers,
+    non-positive values, bad URLs, or empty fields; Line.total must guard InvalidOperation; and bom/total.py CLI
+    must exit cleanly with code 2 (no traceback) on invalid --ceiling or --csv inputs."""
     import pytest
 
     header = ",".join(T.COLUMNS) + "\n"
@@ -133,11 +134,19 @@ def test_bom_loader_and_cli_reject_nan_inf_subcent_and_invalid_ceiling(tmp_path)
         ("inf_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,Infinity,Estimate: x\n", "finite"),
         ("huge_price_1e27", header + "Widget,1,Mechanical,Acme,https://example.com/w,1e27,Estimate: x\n", "out of range"),
         ("huge_price_1e100", header + "Widget,1,Mechanical,Acme,https://example.com/w,1e100,Estimate: x\n", "out of range"),
+        ("huge_price_1e400", header + "Widget,1,Mechanical,Acme,https://example.com/w,1e400,Estimate: x\n", "out of range"),
         ("neg_huge_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,-1e100,Estimate: x\n", "out of range"),
         ("huge_line_total", header + "Widget,100,Mechanical,Acme,https://example.com/w,1e25,Estimate: x\n", "out of range"),
+        ("price_29digits", header + f"Widget,1,Mechanical,Acme,https://example.com/w,{'9' * 29},Estimate: x\n", "out of range"),
+        ("qty_29digits", header + f"Widget,1{'0' * 28},Mechanical,Acme,https://example.com/w,5.00,Estimate: x\n", "out of range"),
+        ("exp_price_1e2", header + "Widget,1,Mechanical,Acme,https://example.com/w,1e2,Estimate: x\n", "out of range"),
+        ("underscore_qty", header + "Widget,1_0,Mechanical,Acme,https://example.com/w,5.00,Estimate: x\n", "ASCII"),
+        ("underscore_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,1_0.00,Estimate: x\n", "ASCII"),
+        ("unicode_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,\u0661\u0660.\u0660\u0660,Estimate: x\n", "ASCII"),
+        ("unicode_qty", header + "Widget,\u0661\u0660,Mechanical,Acme,https://example.com/w,5.00,Estimate: x\n", "ASCII"),
         ("subcent_price", header + "Widget,100,Mechanical,Acme,https://example.com/w,5.004,Estimate: x\n", "sub-cent"),
-        ("alpha_qty", header + "Widget,abc,Mechanical,Acme,https://example.com/w,5.00,Estimate: x\n", "not a number"),
-        ("alpha_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,abc,Estimate: x\n", "not a number"),
+        ("alpha_qty", header + "Widget,abc,Mechanical,Acme,https://example.com/w,5.00,Estimate: x\n", "ASCII|not a number"),
+        ("alpha_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,abc,Estimate: x\n", "ASCII|not a number"),
         ("zero_qty", header + "Widget,0,Mechanical,Acme,https://example.com/w,5.00,Estimate: x\n", "positive"),
         ("neg_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,-5.00,Estimate: x\n", "positive"),
         ("http_link", header + "Widget,1,Mechanical,Acme,http://example.com/w,5.00,Estimate: x\n", "https"),
@@ -152,14 +161,25 @@ def test_bom_loader_and_cli_reject_nan_inf_subcent_and_invalid_ceiling(tmp_path)
         with pytest.raises(ValueError, match=match):
             T.load(p)
 
+    # OPUS-R8-1: Line.total directly guards decimal.InvalidOperation -> ValueError
+    huge_line = T.Line("Widget", 10**28, "Mechanical", "Acme", "https://example.com/w", Decimal("1.00"), "Estimate: x")
+    with pytest.raises(ValueError, match="out of range"):
+        _ = huge_line.total
+
     # CLI --csv happy path
     good = tmp_path / "good.csv"
     good.write_text(header + "Widget,2,Mechanical,Acme,https://example.com/w,12.50,Estimate: test\n")
     ok_csv = run_total("--csv", str(good), "--ceiling", "30.00")
     assert ok_csv.returncode == 0 and "TOTAL $25.00 USD" in ok_csv.stdout
 
+    # CLI invalid --csv inputs must exit 2 (distinct from exit 1 = over ceiling) with zero traceback
+    for label in ("huge_price_1e400", "price_29digits", "qty_29digits", "underscore_qty", "unicode_price"):
+        res = run_total("--csv", str(tmp_path / f"{label}.csv"))
+        assert res.returncode == 2, (label, res.returncode, res.stderr)
+        assert "Traceback" not in res.stderr, (label, res.stderr)
+
     # CLI invalid --ceiling inputs must exit 2 via argparse with zero raw Python traceback
-    for bad_c in ("abc", "NaN", "Infinity", "-5", "0", "100.005", "1e27", "1e100"):
+    for bad_c in ("abc", "NaN", "Infinity", "-5", "0", "100.005", "1e2", "1e26", "1e27", "1e100", "1e400", "\u0661\u0660\u0660", "1_000"):
         res = run_total("--ceiling", bad_c)
         assert res.returncode == 2, (bad_c, res.returncode, res.stderr)
         assert "Traceback" not in res.stderr, (bad_c, res.stderr)

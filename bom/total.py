@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import re
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ BOM_CSV, EXCLUDED_CSV = HERE / "bom.csv", HERE / "excluded.csv"
 COLUMNS = ("Part", "Qty", "Category", "Supplier", "Link", "Unit Price", "Note")
 CEILING = Decimal("800.00")
 CENT = Decimal("0.01")
+QTY_RE = re.compile(r"^[0-9]{1,6}$", re.ASCII)
+USD_RE = re.compile(r"^[0-9]{1,7}(?:\.[0-9]{1,2})?$", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -38,7 +41,53 @@ class Line:
 
     @property
     def total(self) -> Decimal:
-        return (self.unit_price * self.qty).quantize(CENT)
+        try:
+            return (self.unit_price * self.qty).quantize(CENT)
+        except InvalidOperation as exc:
+            raise ValueError(f"{self.part}: line total out of range for cent precision") from exc
+
+
+def _parse_qty(raw: str) -> int:
+    """Parse a positive integer quantity using strict ASCII digits (OPUS-R8-1)."""
+    s = raw.strip()
+    if not QTY_RE.fullmatch(s):
+        if re.fullmatch(r"[0-9]{7,}", s, re.ASCII):
+            raise ValueError(f"quantity out of range (expected 1-6 ASCII digits): {raw!r}")
+        if re.fullmatch(r"-[0-9]+", s, re.ASCII):
+            raise ValueError(f"quantity must be positive: {raw!r}")
+        raise ValueError(f"quantity is not a valid ASCII integer: {raw!r}")
+    qty = int(s)
+    if qty <= 0:
+        raise ValueError(f"quantity must be positive: {raw!r}")
+    return qty
+
+
+def _parse_usd_decimal(raw: str) -> Decimal:
+    """Parse a positive finite ASCII USD amount with at most cent precision (DEEP-G1-M09, OPUS-R8-1)."""
+    s = raw.strip()
+    if not USD_RE.fullmatch(s):
+        if re.fullmatch(r"[0-9]{1,7}\.[0-9]{3,}", s, re.ASCII):
+            raise ValueError(f"USD amount has sub-cent precision: {raw!r}")
+        if s.lower().lstrip("+-") in ("nan", "snan", "inf", "infinity"):
+            raise ValueError(f"USD amount must be a finite number: {raw!r}")
+        if (
+            re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?[eE][+-]?[0-9]+", s, re.ASCII)
+            or re.fullmatch(r"[+-]?[0-9]{8,}(?:\.[0-9]+)?", s, re.ASCII)
+        ):
+            raise ValueError(f"USD amount out of range (expected <= 7 integer digits, no exponent): {raw!r}")
+        if re.fullmatch(r"-[0-9]{1,7}(?:\.[0-9]{1,2})?", s, re.ASCII):
+            raise ValueError(f"USD amount must be positive: {raw!r}")
+        raise ValueError(f"invalid ASCII USD amount: {raw!r}")
+    try:
+        val = Decimal(s)
+        q = val.quantize(CENT)
+    except InvalidOperation as exc:
+        raise ValueError(f"USD amount out of range for cent precision: {raw!r}") from exc
+    if not val.is_finite() or val <= 0:
+        raise ValueError(f"USD amount must be finite and positive: {raw!r}")
+    if val != q:
+        raise ValueError(f"USD amount has sub-cent precision: {raw!r}")
+    return q
 
 
 def load(path: Path = BOM_CSV) -> list[Line]:
@@ -53,20 +102,13 @@ def load(path: Path = BOM_CSV) -> list[Line]:
             if None in row or any(v is None for v in row.values()):
                 raise ValueError(f"{where}: expected {len(COLUMNS)} columns")
             try:
-                qty, raw_price = int(row["Qty"]), Decimal(row["Unit Price"].strip())
-            except (ValueError, InvalidOperation) as exc:
-                raise ValueError(f"{where}: quantity or unit price is not a number") from exc
-            if not raw_price.is_finite():
-                raise ValueError(f"{where}: unit price must be a finite number")
-            try:
-                price = raw_price.quantize(CENT)
-            except InvalidOperation as exc:
-                raise ValueError(f"{where}: unit price out of range for cent precision: {raw_price}") from exc
-            if raw_price != price:
-                raise ValueError(f"{where}: unit price has sub-cent precision: {raw_price}")
+                qty = _parse_qty(row["Qty"])
+                price = _parse_usd_decimal(row["Unit Price"])
+            except ValueError as exc:
+                raise ValueError(f"{where}: {exc}") from exc
             url = urlparse(row["Link"].strip())
-            if qty <= 0 or price <= 0 or url.scheme != "https" or not url.netloc:
-                raise ValueError(f"{where}: needs a positive quantity, a positive price and an https link")
+            if url.scheme != "https" or not url.netloc:
+                raise ValueError(f"{where}: needs an https link")
             try:
                 (price * qty).quantize(CENT)
             except InvalidOperation as exc:
@@ -85,20 +127,11 @@ def total(lines: list[Line]) -> Decimal:
 
 
 def _parse_usd(raw: str) -> Decimal:
-    """Parse a positive finite USD amount with at most cent precision for CLI flags (DEEP-G1-M09)."""
+    """Parse a positive finite ASCII USD amount with at most cent precision for CLI flags (DEEP-G1-M09, OPUS-R8-1)."""
     try:
-        val = Decimal(raw.strip())
-    except InvalidOperation as exc:
-        raise argparse.ArgumentTypeError(f"invalid USD amount: {raw!r}") from exc
-    if not val.is_finite() or val <= 0:
-        raise argparse.ArgumentTypeError(f"USD amount must be finite and positive: {raw!r}")
-    try:
-        q = val.quantize(CENT)
-    except InvalidOperation as exc:
-        raise argparse.ArgumentTypeError(f"USD amount out of range: {raw!r}") from exc
-    if val != q:
-        raise argparse.ArgumentTypeError(f"USD amount has sub-cent precision: {raw!r}")
-    return q
+        return _parse_usd_decimal(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -106,7 +139,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--csv", type=Path, default=BOM_CSV, help="BOM file (default: bom/bom.csv)")
     ap.add_argument("--ceiling", type=_parse_usd, default=CEILING, help="ceiling in USD (default: 800.00)")
     args = ap.parse_args(argv)
-    lines = load(args.csv)
+    try:
+        lines = load(args.csv)
+    except (ValueError, OSError) as exc:
+        ap.error(str(exc))
     width = max(len(line.part) for line in lines)
     subtotal: dict[str, Decimal] = defaultdict(lambda: Decimal("0.00"))
     for line in lines:

@@ -253,9 +253,20 @@ def _project_solid_cylinder(x: np.ndarray, p0: np.ndarray, u: np.ndarray, length
     return p0 + z_cl * u + w
 
 
+_FIB_S2_HEMI = tuple(
+    np.array([
+        math.sqrt(max(0.0, 1.0 - ((_i + 0.5) / 32.0) ** 2)) * math.cos(2.0 * math.pi * _i / ((1.0 + math.sqrt(5.0)) / 2.0)),
+        math.sqrt(max(0.0, 1.0 - ((_i + 0.5) / 32.0) ** 2)) * math.sin(2.0 * math.pi * _i / ((1.0 + math.sqrt(5.0)) / 2.0)),
+        (_i + 0.5) / 32.0,
+    ])
+    for _i in range(32)
+)
+
+
 def _cylinder_box_gap(p0: np.ndarray, p1: np.ndarray, radius: float, box_extents) -> float:
     """Exact signed clearance (mm; negative on penetration) between a SOLID flat-ended circular cylinder on [p0, p1]
-    of radius `radius` (including both flat end-cap disks and interior) and an axis-aligned box (DEEP-G1-M06)."""
+    of radius `radius` (including both flat end-cap disks and interior) and an axis-aligned box
+    (DEEP-G1-M06, OPUS-R8-4: certified primal-dual AP + res.success-checked L-BFGS-B + adaptive-restart FISTA + S^2 dual)."""
     p0 = np.asarray(p0, dtype=float)
     p1 = np.asarray(p1, dtype=float)
     axis = p1 - p0
@@ -271,34 +282,6 @@ def _cylinder_box_gap(p0: np.ndarray, p1: np.ndarray, radius: float, box_extents
     b_half = 0.5 * (b_hi - b_lo)
     c_mid = 0.5 * (p0 + p1)
 
-    # Fast exact primal-dual alternating projections for separated convex sets B (box) and C (solid cylinder):
-    # for any x in B, y = proj_C(x) with n = (x - y)/||x - y||, exact dual lower bound is
-    # lb = min_{b in B}(b.n) - (y.n) <= dist(B, C) <= ||x - y|| = ub.
-    x = np.clip(c_mid, b_lo, b_hi)
-    for _ in range(16):
-        y = _project_solid_cylinder(x, p0, u, length, radius)
-        diff = x - y
-        ub = float(np.linalg.norm(diff))
-        if ub > 1e-9:
-            nh = diff / ub
-            lb = float(b_mid @ nh - b_half @ np.abs(nh) - y @ nh)
-            if ub - lb <= 1e-9:
-                return ub
-        x = np.clip(y, b_lo, b_hi)
-
-    # Exact convex minimization fallback (grazing angles or intersection) of f(x) = ||x - proj_C(x)||^2 over x in B
-    def _obj_and_grad(xv: np.ndarray) -> tuple[float, np.ndarray]:
-        diff = xv - _project_solid_cylinder(xv, p0, u, length, radius)
-        return float(diff @ diff), 2.0 * diff
-
-    bounds = [(float(b_lo[0]), float(b_hi[0])), (float(b_lo[1]), float(b_hi[1])), (float(b_lo[2]), float(b_hi[2]))]
-    res = minimize(_obj_and_grad, x, method="L-BFGS-B", jac=True, bounds=bounds, options={"ftol": 1e-22, "gtol": 1e-14})
-    d_sq = float(res.fun)
-    if d_sq > 1e-18:
-        return math.sqrt(d_sq)
-
-    # Solid cylinder intersects box: exact minimum penetration depth via separating-axis support function
-    # g(n) = |c_mid.n - b_mid.n| - (0.5*length*|u.n| + radius*sqrt(max(0, 1 - (u.n)^2)) + b_half.|n|) <= 0
     def _axis_gap(n: np.ndarray) -> float:
         nn = float(np.linalg.norm(n))
         if nn <= 1e-12:
@@ -309,30 +292,121 @@ def _cylinder_box_gap(p0: np.ndarray, p1: np.ndarray, radius: float, box_extents
         e_b = float(b_half @ np.abs(nh))
         return abs(float((c_mid - b_mid) @ nh)) - (e_c + e_b)
 
-    axes = [np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]), u]
+    # 1. Fast certified primal-dual alternating projections: returns ONLY when dual lb <= dist <= ub certifies gap <= 1e-9
+    x = np.clip(c_mid, b_lo, b_hi)
+    best_ub = math.inf
+    best_lb = -math.inf
+    best_x = x
+    for _ in range(16):
+        y = _project_solid_cylinder(x, p0, u, length, radius)
+        diff = x - y
+        ub = float(np.linalg.norm(diff))
+        if ub < best_ub:
+            best_ub, best_x = ub, x
+        if ub <= 1e-9:
+            break
+        lb = _axis_gap(diff)
+        if lb > best_lb:
+            best_lb = lb
+        if best_ub - best_lb <= 1e-9:
+            return best_lb
+        x = np.clip(y, b_lo, b_hi)
+
+    # 2. Multi-start convex L-BFGS-B checking res.success AND primal-dual certificate (never trusts uncertified res.fun)
+    def _obj_and_grad(xv: np.ndarray) -> tuple[float, np.ndarray]:
+        diff = xv - _project_solid_cylinder(xv, p0, u, length, radius)
+        return float(diff @ diff), 2.0 * diff
+
+    if best_ub > 1e-9:
+        bounds = [(float(b_lo[0]), float(b_hi[0])), (float(b_lo[1]), float(b_hi[1])), (float(b_lo[2]), float(b_hi[2]))]
+        for seed in (best_x, np.clip(p0, b_lo, b_hi), np.clip(p1, b_lo, b_hi)):
+            res = minimize(_obj_and_grad, seed, method="L-BFGS-B", jac=True, bounds=bounds,
+                           options={"ftol": 1e-22, "gtol": 1e-14})
+            xv = np.clip(np.asarray(res.x, dtype=float), b_lo, b_hi)
+            yv = _project_solid_cylinder(xv, p0, u, length, radius)
+            diff = xv - yv
+            ub = float(np.linalg.norm(diff))
+            if ub < best_ub:
+                best_ub, best_x = ub, xv
+            if ub <= 1e-9:
+                break
+            lb = _axis_gap(diff)
+            if lb > best_lb:
+                best_lb = lb
+            if res.success and best_ub - best_lb <= 1e-9:
+                return best_lb
+
+    # 3. Adaptive-restart FISTA on 1-Lipschitz C^1 objective 0.5*||x - proj_C(x)||^2 over B (zero line-search stalls)
+    if best_ub > 1e-9 and best_ub - best_lb > 1e-9:
+        xk = best_x.copy()
+        zk = xk.copy()
+        tk = 1.0
+        for _ in range(400):
+            yk = _project_solid_cylinder(zk, p0, u, length, radius)
+            x_next = np.clip(yk, b_lo, b_hi)
+            yn = _project_solid_cylinder(x_next, p0, u, length, radius)
+            diff = x_next - yn
+            ub = float(np.linalg.norm(diff))
+            if ub < best_ub:
+                best_ub, best_x = ub, x_next
+            if ub <= 1e-9:
+                break
+            lb = _axis_gap(diff)
+            if lb > best_lb:
+                best_lb = lb
+            if best_ub - best_lb <= 1e-9:
+                return best_lb
+            if float((zk - x_next) @ (x_next - xk)) > 0.0:
+                tk = 1.0
+                zk = x_next
+            else:
+                t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * tk * tk))
+                zk = x_next + ((tk - 1.0) / t_next) * (x_next - xk)
+                tk = t_next
+            xk = x_next
+
+    if best_ub > 1e-9 and best_lb > 0.0 and best_ub - best_lb <= 1e-6:
+        return best_lb
+
+    # 4. Exact separating-axis / penetration-depth maximization on S^2 (never overestimates: every axis_gap(n) <= dist)
+    axes = [
+        np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]), u,
+        best_x - _project_solid_cylinder(best_x, p0, u, length, radius),
+        *_FIB_S2_HEMI,
+    ]
     for e in axes[:3]:
         axes.append(np.cross(u, e))
-    # Also include radial directions from cylinder axis to box corners & closest face centres
     for sx in (-1.0, 1.0):
         for sy in (-1.0, 1.0):
             for sz in (-1.0, 1.0):
                 corner = b_mid + np.array([sx * b_half[0], sy * b_half[1], sz * b_half[2]])
                 v = corner - p0
                 axes.append(v - float(v @ u) * u)
-    best_g = max(_axis_gap(ax) for ax in axes)
-    # Refine around the best axis on S^2 so oblique penetrations return the exact minimum translation depth
-    best_ax = max(axes, key=_axis_gap)
-    bn = float(np.linalg.norm(best_ax))
-    if bn > 1e-12:
-        n0 = best_ax / bn
+    scored: list[tuple[float, np.ndarray]] = []
+    for ax in axes:
+        nn = float(np.linalg.norm(ax))
+        if nn > 1e-12:
+            nh = ax / nn
+            scored.append((_axis_gap(nh), nh))
+    scored.sort(key=lambda t: t[0], reverse=True)
+    best_g = max(scored[0][0], best_lb)
+    chosen: list[np.ndarray] = []
+    for _, nh in scored:
+        if all(abs(float(nh @ ch)) < 0.95 for ch in chosen):
+            chosen.append(nh)
+            if len(chosen) == 3:
+                break
+    for n0 in chosen:
         ref = np.array([1.0, 0.0, 0.0]) if abs(n0[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
         t1 = np.cross(n0, ref)
         t1 /= float(np.linalg.norm(t1))
         t2 = np.cross(n0, t1)
         res_s = minimize(lambda uv: -_axis_gap(n0 + uv[0] * t1 + uv[1] * t2), np.zeros(2), method="Nelder-Mead",
-                         options={"xatol": 1e-5, "fatol": 1e-7, "maxiter": 200})
+                         options={"xatol": 1e-7, "fatol": 1e-9, "maxiter": 300})
         best_g = max(best_g, -float(res_s.fun))
-    return min(best_g, 0.0)
+    if best_ub <= 1e-9:
+        return min(best_g, 0.0)
+    return min(best_g, best_ub) if best_g > 0.0 else min(best_g, 0.0)
 
 
 def _point_z_cyl_signed_dist(p: np.ndarray, z0: float, z1: float, radius: float) -> float:
@@ -342,16 +416,6 @@ def _point_z_cyl_signed_dist(p: np.ndarray, z0: float, z1: float, radius: float)
     if dr > 0.0 or dz > 0.0:
         return math.hypot(max(dr, 0.0), dz)
     return max(dr, z0 - float(p[2]), float(p[2]) - z1)
-
-
-_FIB_S2_HEMI = tuple(
-    np.array([
-        math.sqrt(max(0.0, 1.0 - ((_i + 0.5) / 32.0) ** 2)) * math.cos(2.0 * math.pi * _i / ((1.0 + math.sqrt(5.0)) / 2.0)),
-        math.sqrt(max(0.0, 1.0 - ((_i + 0.5) / 32.0) ** 2)) * math.sin(2.0 * math.pi * _i / ((1.0 + math.sqrt(5.0)) / 2.0)),
-        (_i + 0.5) / 32.0,
-    ])
-    for _i in range(32)
-)
 
 
 def _segment_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float, z1: float, cyl_r: float) -> float:
@@ -467,14 +531,21 @@ def _cylinder_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float
     # 1. Fast primal-dual alternating projections: returns ONLY when mathematically certified (ub - lb <= 1e-9)
     x = _proj_z_cyl(c_mid)
     y = _project_solid_cylinder(x, p0, u, length, radius)
+    best_ub = math.inf
+    best_lb = -math.inf
+    best_p = x
     for _ in range(20):
         diff = x - y
         ub = float(np.linalg.norm(diff))
-        if ub > 1e-9:
-            nh = diff / ub
-            lb = float(zc_mid @ nh - (zc_half * abs(float(nh[2])) + cyl_r * math.hypot(float(nh[0]), float(nh[1]))) - y @ nh)
-            if ub - lb <= 1e-9:
-                return ub
+        if ub < best_ub:
+            best_ub, best_p = ub, x
+        if ub <= 1e-9:
+            break
+        lb = _axis_gap(diff)
+        if lb > best_lb:
+            best_lb = lb
+        if best_ub - best_lb <= 1e-9:
+            return best_lb
         x_new = _proj_z_cyl(y)
         y_new = _project_solid_cylinder(x_new, p0, u, length, radius)
         if float(np.linalg.norm(x_new - x)) + float(np.linalg.norm(y_new - y)) < 1e-12:
@@ -482,7 +553,7 @@ def _cylinder_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float
             break
         x, y = x_new, y_new
 
-    # 2. Exact multi-start convex L-BFGS-B minimization of f(rho, theta, z) = ||p - proj_C1(p)||^2 over C2
+    # 2. Exact multi-start convex L-BFGS-B checking res.success + dual certificate
     def _obj_and_grad(v: np.ndarray) -> tuple[float, np.ndarray]:
         rho, th, z = float(v[0]), float(v[1]), float(v[2])
         ct, st = math.cos(th), math.sin(th)
@@ -505,34 +576,64 @@ def _cylinder_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float
             th = math.atan2(float(pt[1]), float(pt[0]))
         return np.array([rho, th, z])
 
-    bounds = [(0.0, float(cyl_r)), (None, None), (float(z0), float(z1))]
-    best_sq = math.inf
-    best_p = x
-    for seed_pt in (x, _proj_z_cyl(p0), _proj_z_cyl(p1), _proj_z_cyl(c_mid)):
-        res = minimize(_obj_and_grad, _to_cyl(seed_pt), method="L-BFGS-B", jac=True, bounds=bounds,
-                       options={"ftol": 1e-24, "gtol": 1e-14, "maxiter": 200})
-        if float(res.fun) < best_sq:
-            best_sq = float(res.fun)
-            rho, th, z = float(res.x[0]), float(res.x[1]), float(res.x[2])
-            best_p = np.array([rho * math.cos(th), rho * math.sin(th), z])
-            if best_sq <= 1e-18:
+    if best_ub > 1e-9:
+        bounds = [(0.0, float(cyl_r)), (None, None), (float(z0), float(z1))]
+        for seed_pt in (best_p, _proj_z_cyl(p0), _proj_z_cyl(p1), _proj_z_cyl(c_mid)):
+            res = minimize(_obj_and_grad, _to_cyl(seed_pt), method="L-BFGS-B", jac=True, bounds=bounds,
+                           options={"ftol": 1e-24, "gtol": 1e-14, "maxiter": 200})
+            rho = min(max(float(res.x[0]), 0.0), float(cyl_r))
+            th = float(res.x[1])
+            z = min(max(float(res.x[2]), float(z0)), float(z1))
+            pv = np.array([rho * math.cos(th), rho * math.sin(th), z])
+            qv = _project_solid_cylinder(pv, p0, u, length, radius)
+            diff = pv - qv
+            ub = float(np.linalg.norm(diff))
+            if ub < best_ub:
+                best_ub, best_p = ub, pv
+            if ub <= 1e-9:
                 break
+            lb = _axis_gap(diff)
+            if lb > best_lb:
+                best_lb = lb
+            if res.success and best_ub - best_lb <= 1e-9:
+                return best_lb
 
-    if best_sq > 1e-18:
-        q = _project_solid_cylinder(best_p, p0, u, length, radius)
-        diff = best_p - q
-        ub = float(np.linalg.norm(diff))
-        if ub > 1e-9:
-            nh = diff / ub
-            lb = _axis_gap(nh)
-            if ub - lb <= 1e-6:
-                return ub
-            if lb > 0.0:
-                return lb
+    # 3. Adaptive-restart Cartesian FISTA fallback (zero polar singularity or line-search stalls)
+    if best_ub > 1e-9 and best_ub - best_lb > 1e-9:
+        xk = best_p.copy()
+        zk = xk.copy()
+        tk = 1.0
+        for _ in range(400):
+            yk = _project_solid_cylinder(zk, p0, u, length, radius)
+            x_next = _proj_z_cyl(yk)
+            yn = _project_solid_cylinder(x_next, p0, u, length, radius)
+            diff = x_next - yn
+            ub = float(np.linalg.norm(diff))
+            if ub < best_ub:
+                best_ub, best_p = ub, x_next
+            if ub <= 1e-9:
+                break
+            lb = _axis_gap(diff)
+            if lb > best_lb:
+                best_lb = lb
+            if best_ub - best_lb <= 1e-9:
+                return best_lb
+            if float((zk - x_next) @ (x_next - xk)) > 0.0:
+                tk = 1.0
+                zk = x_next
+            else:
+                t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * tk * tk))
+                zk = x_next + ((tk - 1.0) / t_next) * (x_next - xk)
+                tk = t_next
+            xk = x_next
 
-    # 3. Overlapping (or touching): exact minimum translation depth on S^2 via analytical + Fibonacci seeds + Nelder-Mead
+    if best_ub > 1e-9 and best_lb > 0.0 and best_ub - best_lb <= 1e-6:
+        return best_lb
+
+    # 4. Overlapping (or uncertified grazing): exact dual maximization on S^2 via analytical + Fibonacci + Nelder-Mead
     axes = [
         ez, u, np.cross(u, ez),
+        best_p - _project_solid_cylinder(best_p, p0, u, length, radius),
         np.array([c_mid[0], c_mid[1], 0.0]), c_mid - zc_mid,
         np.array([p0[0], p0[1], 0.0]), np.array([p1[0], p1[1], 0.0]),
         p0 - np.array([0.0, 0.0, z0]), p0 - np.array([0.0, 0.0, z1]),
@@ -546,7 +647,7 @@ def _cylinder_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float
             nh = ax / nn
             scored.append((_axis_gap(nh), nh))
     scored.sort(key=lambda t: t[0], reverse=True)
-    best_g = scored[0][0]
+    best_g = max(scored[0][0], best_lb)
     chosen: list[np.ndarray] = []
     for _, nh in scored:
         if all(abs(float(nh @ ch)) < 0.95 for ch in chosen):
@@ -561,7 +662,9 @@ def _cylinder_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float
         res_s = minimize(lambda uv: -_axis_gap(n0 + uv[0] * t1 + uv[1] * t2), np.zeros(2), method="Nelder-Mead",
                          options={"xatol": 1e-7, "fatol": 1e-9, "maxiter": 300})
         best_g = max(best_g, -float(res_s.fun))
-    return min(best_g, 0.0)
+    if best_ub <= 1e-9:
+        return min(best_g, 0.0)
+    return min(best_g, best_ub) if best_g > 0.0 else min(best_g, 0.0)
 
 
 def digit(name: str) -> str:

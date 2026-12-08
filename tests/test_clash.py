@@ -199,7 +199,7 @@ def test_adjacent_finger_driven_balls_and_rods_clear_each_other(scene):
     """Audit 2026-12-07 (NEON-R3-1, CARBON-R4-1): adjacent fingers' shoulder-axle driven ball links
     (index_rod_C_arm <-> middle_rod_B_arm and middle_rod_C_arm <-> ring_rod_B_arm) must have
     zero hard collisions and keep >= ROD_CLEARANCE across ALL feasible fanned & pairwise poses on M and L."""
-    # Exact NEON-R3-1 and CARBON-R4-1 counterexample poses
+    # Exact NEON-R3-1, CARBON-R4-1, and OPUS-R8-3 counterexample & witness poses
     explicit = [
         ("middle_hook_ring_flex_mcp>=0", {"middle_abd": 0.0, "middle_mcp": 10.0, "middle_pip": 100.0, "ring_abd": 6.0, "ring_mcp": 50.0, "ring_pip": 30.0}),
         ("middle_hook_ext_ring_flex", {"middle_abd": 0.0, "middle_mcp": -10.0, "middle_pip": 100.0, "ring_abd": 5.25, "ring_mcp": 35.0, "ring_pip": 30.0}),
@@ -207,9 +207,19 @@ def test_adjacent_finger_driven_balls_and_rods_clear_each_other(scene):
         ("carbon_r4_1_fanned_mcp20", {"index_abd": 15.0, "middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 100.0, "ring_abd": 15.0, "ring_mcp": 20.0, "ring_pip": 100.0}),
         ("carbon_r4_1_fanned_mcp15", {"index_abd": 15.0, "middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 100.0, "ring_abd": 15.0, "ring_mcp": 15.3, "ring_pip": 100.0}),
         ("carbon_r4_1_fanned_no_hyper", {"index_abd": 15.0, "middle_abd": 10.0, "middle_mcp": 0.0, "middle_pip": 100.0, "ring_abd": 15.0, "ring_mcp": 20.0, "ring_pip": 100.0}),
+        ("opus_r8_adj_m", {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 99.755, "ring_abd": 15.0, "index_abd": 14.96, "ring_mcp": 2.675, "ring_pip": 99.824}),
+        ("opus_r8_adj_m_grid", {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 100.0, "ring_abd": 15.0, "index_abd": 15.0, "ring_mcp": 2.5, "ring_pip": 100.0}),
+        ("opus_r8_adj_l", {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 98.572, "ring_abd": 14.946, "index_abd": 14.96, "ring_mcp": 2.34, "ring_pip": 82.077}),
     ]
+    adj_floor = P.ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM[scene.size]
+    assert adj_floor >= P.ROD_CLEARANCE, (scene.size, adj_floor)
     for label, q in explicit:
-        if scene.size == "M" or label.startswith("carbon_r4_1_"):
+        must_be_feasible = (
+            scene.size == "M"
+            or label.startswith("carbon_r4_1_")
+            or (scene.size == "L" and label == "opus_r8_adj_l")
+        )
+        if must_be_feasible:
             assert scene.feasible(q) and in_firmware_limits(scene.size, q), (scene.size, label)
         elif not scene.feasible(q) or not in_firmware_limits(scene.size, q):
             continue
@@ -217,6 +227,7 @@ def test_adjacent_finger_driven_balls_and_rods_clear_each_other(scene):
         gaps = scene.inter_finger_rod_gaps(q)
         for pair in (("index_rod_C_arm", "middle_rod_B_arm"), ("middle_rod_C_arm", "ring_rod_B_arm")):
             assert gaps[pair] >= P.ROD_CLEARANCE, (scene.size, label, pair, gaps[pair])
+            assert gaps[pair] >= adj_floor, (scene.size, label, pair, gaps[pair], adj_floor)
 
     # Pairwise sweep across adjacent finger corners with the third finger fanned out so full radial/ulnar spread is feasible
     kept = 0
@@ -235,10 +246,10 @@ def test_adjacent_finger_driven_balls_and_rods_clear_each_other(scene):
                 for pip in (0.0, 50.0, 100.0):
                     ang = K.arm_ik(K.ARMS[fa], K.saddle_ball(K.finger_frames(hand, fa, abd, mcp, pip)["middle"], P.SADDLE_RHO, P.SADDLE_ETA_DEG))
                     states_a.append((abd, mcp, pip, K.driven_ball(K.ARMS[fa], K.RODS[fa, "C"], *ang)))
-        for mcp in (-10.0, 0.0, 15.0, 20.0, 35.0, 50.0, 90.0):
+        for mcp in (-10.0, 0.0, 2.5, 5.0, 10.0, 15.0, 20.0, 35.0, 50.0, 90.0):
             lo, hi = K.abd_range(fb, mcp)
             for abd in sorted({lo, 0.0, hi}):
-                for pip in (0.0, 30.0, 50.0, 100.0):
+                for pip in (0.0, 30.0, 50.0, 82.0, 100.0):
                     ang = K.arm_ik(K.ARMS[fb], K.saddle_ball(K.finger_frames(hand, fb, abd, mcp, pip)["middle"], P.SADDLE_RHO, P.SADDLE_ETA_DEG))
                     states_b.append((abd, mcp, pip, K.driven_ball(K.ARMS[fb], K.RODS[fb, "B"], *ang)))
         for abda, mcpa, pipa, arm_c in states_a:
@@ -263,7 +274,7 @@ def test_adjacent_finger_driven_balls_and_rods_clear_each_other(scene):
     checked_3d = 0
     for gap, pair_key, q in tightest:
         if scene.feasible(q) and in_firmware_limits(scene.size, q):
-            assert gap >= P.ROD_CLEARANCE, (scene.size, pair_key, round(gap, 3), q)
+            assert gap >= adj_floor, (scene.size, pair_key, round(gap, 4), adj_floor, q)
             assert scene.clashes(q) == [], (scene.size, pair_key, q, scene.clashes(q))
             checked_3d += 1
             if checked_3d >= 8:
@@ -470,22 +481,30 @@ def test_ring_rod_b_barrel_clears_servo_middle_mcp_across_dense_grid(scene):
         qs = sweep_pose(j, v)
         assert scene.feasible(qs), (scene.size, j, v, qs)
 
-    # 2. Explicit OPUS-R7-1 & CARBON-R7-1 counterexample poses
+    # 2. Explicit OPUS-R7-1, CARBON-R7-1 & OPUS-R8-3 counterexample/witness poses
     explicit = [
         ("ring_radial_hyper", {"index_abd": 12.0, "middle_abd": 10.0, "ring_abd": 12.0, "ring_mcp": -10.0, "ring_pip": 50.0}),
         ("ring_radial_pip60", {"index_abd": 12.0, "middle_abd": 10.0, "ring_abd": 11.25, "ring_mcp": -10.0, "ring_pip": 60.0}),
         ("flat_mcp0_pip55", {"index_abd": 15.0, "middle_abd": 10.0, "ring_abd": 12.0, "ring_mcp": 0.0, "ring_pip": 55.0}),
         ("mcp15_abd15_pip80", {"index_abd": 15.0, "middle_abd": 10.0, "ring_abd": 15.0, "ring_mcp": 15.0, "ring_pip": 80.0}),
         ("worst_ring_bar", {"index_abd": 15.0, "middle_abd": 10.0, "ring_abd": 13.0 if scene.size == "M" else 12.5, "ring_mcp": -10.0, "ring_pip": 55.0}),
+        ("opus_r8_ring_bar_refined", {
+            "index_abd": 15.0, "middle_abd": 10.0,
+            "ring_abd": 13.08 if scene.size == "M" else 13.17,
+            "ring_mcp": -10.0,
+            "ring_pip": 57.91 if scene.size == "M" else 52.39,
+        }),
     ]
+    bar_floor = P.RING_ROD_B_BARREL_MIN_CLEARANCE_MM
+    assert bar_floor >= P.ROD_CLEARANCE, bar_floor
     for label, q in explicit:
         assert scene.feasible(q) and in_firmware_limits(scene.size, q), (scene.size, label)
         assert scene.clashes(q) == [], (scene.size, label, scene.clashes(q))
         gaps = scene.inter_finger_rod_gaps(q)
         assert ("ring_rod_B_crank_barrel", "servo_middle_mcp") in gaps, "inter_finger_rod_gaps() omits rod barrels"
         assert ("ring_rod_B", "servo_middle_mcp") in gaps, "inter_finger_rod_gaps() omits bare pushrod segments"
-        assert gaps[("ring_rod_B_crank_barrel", "servo_middle_mcp")] >= P.ROD_CLEARANCE, (
-            scene.size, label, gaps[("ring_rod_B_crank_barrel", "servo_middle_mcp")]
+        assert gaps[("ring_rod_B_crank_barrel", "servo_middle_mcp")] >= bar_floor, (
+            scene.size, label, gaps[("ring_rod_B_crank_barrel", "servo_middle_mcp")], bar_floor
         )
 
     # 3. Full dense ring grid: mcp every 5 deg x abd linspace(lo, hi, 9) x pip every 10 deg (solo + fanned)
@@ -527,7 +546,7 @@ def test_ring_rod_b_barrel_clears_servo_middle_mcp_across_dense_grid(scene):
                             min_bar_gap = d
                             worst_q = q
     assert kept >= 1900, (scene.size, kept)
-    assert min_bar_gap >= P.ROD_CLEARANCE, (scene.size, round(min_bar_gap, 4), worst_q)
+    assert min_bar_gap >= bar_floor, (scene.size, round(min_bar_gap, 4), bar_floor, worst_q)
     assert scene.clashes(worst_q) == [], (scene.size, worst_q, scene.clashes(worst_q))
 
 
@@ -654,10 +673,21 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
                 d_hd = min(d_hd, float(hmgr.min_distance_single(hd, poses["thumb_saddle"])))
         return d_srv, d_hd
 
-    # 1. Exact NEON-R7-1 & NEON-R8-3 / CARBON-R8-3 continuous-minimum witness poses (both M and L)
+    # 1. Exact NEON-R7-1, NEON-R8-3 / CARBON-R8-3 & OPUS-R8-2 witness poses (both M and L)
     cont_witness_by_size = {
         "M": {"thumb_opp": 80.0, "thumb_abd": 35.761, "thumb_mcp": 53.246, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 21.840},
         "L": {"thumb_opp": 80.0, "thumb_abd": 37.535, "thumb_mcp": 53.931, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 26.768},
+    }
+    opus_r8_witness_by_size = {
+        "M": {
+            "thumb_opp": 60.08, "thumb_abd": 4.91, "thumb_mcp": 22.67, "thumb_ip": 0.0,
+            "index_abd": -7.5, "middle_abd": -7.5, "ring_abd": -7.5,
+            "index_mcp": 45.0, "index_pip": 78.69,
+        },
+        "L": {
+            "thumb_opp": 80.0, "thumb_abd": 39.98, "thumb_mcp": 58.74, "thumb_ip": 0.51,
+            "middle_mcp": 90.0, "middle_pip": 26.87,
+        },
     }
     head_witness_by_size = {
         "M": {"thumb_opp": 80.0, "thumb_abd": 31.242, "thumb_mcp": 60.0, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 25.332},
@@ -669,21 +699,24 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         ("mid_pinch_2", {"thumb_opp": 80.0, "thumb_abd": 45.0, "thumb_mcp": 60.0, "thumb_ip": 80.0, "middle_mcp": 90.0, "middle_pip": 20.0}),
         ("mid_pinch_3", {"thumb_opp": 80.0, "thumb_abd": 30.0, "thumb_mcp": 30.0, "thumb_ip": 0.0, "middle_mcp": 85.0, "middle_pip": 30.0}),
         ("cont_min_srv", cont_witness_by_size[scene.size]),
+        ("opus_r8_pinch", opus_r8_witness_by_size[scene.size]),
         ("cont_min_head", head_witness_by_size[scene.size]),
     ]
+    pinch_floor = P.PINCH_MIN_CLEARANCE_MM[scene.size]
+    assert pinch_floor > P.PINCH_CLEARANCE, (scene.size, pinch_floor)
     kept_w = 0
     min_srv_gap, min_head_gap = math.inf, math.inf
     for label, q in witnesses:
         if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
-            assert label not in ("cont_min_srv", "cont_min_head"), (scene.size, label)
+            assert label not in ("cont_min_srv", "opus_r8_pinch", "cont_min_head"), (scene.size, label)
             continue
         kept_w += 1
         assert clean(scene, q) == [], (scene.size, label, clean(scene, q))
         ds, dh = _ip_and_head_clearances(q)
         min_srv_gap = min(min_srv_gap, ds)
         min_head_gap = min(min_head_gap, dh)
-        assert ds >= P.PINCH_CLEARANCE and dh >= P.PINCH_CLEARANCE, (scene.size, label, ds, dh)
-    assert kept_w >= 5, (scene.size, kept_w)
+        assert ds >= pinch_floor and dh >= P.PINCH_CLEARANCE, (scene.size, label, ds, dh, pinch_floor)
+    assert kept_w >= 6, (scene.size, kept_w)
 
     # 2. Dense opposed-thumb (opp in [50, 80]) x flexed index/middle/ring sweep (including +Y locking heads)
     kept = 0
@@ -721,9 +754,11 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
     ):
         text = (root / rel).read_text()
         assert "stay >= 3.3 mm" not in text and "stay `>= 3.3 mm`" not in text, f"stale 3.3 mm claim in {rel}"
+        assert "stay >= 2.59 mm" not in text and "stay `>= 2.59 mm`" not in text, f"stale 2.59 mm claim in {rel}"
         m = re.search(pat, text)
         assert m, f"{rel} missing conservative M/L servo_thumb_ip pinch clearance"
         doc_val = float(m.group(idx))
+        assert doc_val == pytest.approx(pinch_floor, abs=1e-9), (rel, scene.size, doc_val, pinch_floor)
         assert min_srv_gap - 0.02 <= doc_val <= min_srv_gap + 1e-6, (rel, scene.size, doc_val, min_srv_gap)
 
     # 3. Revert-killer: relocating servo_thumb_ip back to the old distal flush (+X=r, short_end=-Z) pose MUST fail pinch()
@@ -848,12 +883,102 @@ def test_exact_segment_cylinder_box_and_horn_gap_helpers():
     assert check._segment_z_cyl_gap(np.array([0.0, 0.0, -3.0]), np.array([0.0, 0.0, 0.0]), 0.0, -3.0, 0.0, 8.0) == pytest.approx(-1.5, abs=1e-12)
     assert check._segment_z_cyl_gap(np.array([0.0, 0.0, -3.01]), np.array([4.0, 0.0, 0.01]), 0.1, -3.0, 0.0, 8.0) == pytest.approx(-1.6, abs=1e-12)
 
-    # 6. NEON-R8-2 & CARBON-R8-2: shallow-angle overlapping tilted cylinders & grazing randomized stress test
+    # 6. NEON-R8-2, CARBON-R8-2 & OPUS-R8-4: shallow-angle overlapping tilted cylinders, Opus exact reproducers,
+    #    box L-BFGS-B stall reproducer, and seeded 200-case grazing brute-force SDF property tests for BOTH helpers
     for ang_deg, ctr in ((2.0, [10.6, 0.0, 1.5]), (5.0, [10.7, 0.0, 2.0])):
         u = np.array([math.sin(math.radians(ang_deg)), 0.0, math.cos(math.radians(ang_deg))])
         c = np.array(ctr)
         got = check._cylinder_z_cyl_gap(c - 4.5 * u, c + 4.5 * u, 2.5, -3.0, 0.0, 8.0)
         assert got < -0.05, (ang_deg, ctr, got)
+
+    # Exact OPUS-R8-4 overlapping _cylinder_z_cyl_gap reproducers (both must return <= 0)
+    opus_z1 = check._cylinder_z_cyl_gap(
+        np.array([-4.816892605976359, 5.92775504285978, 4.132264881230924]),
+        np.array([-4.539826075058609, 5.914701705038351, 0.06025788422813916]),
+        2.5, -3.0, 0.0, 8.0,
+    )
+    opus_z2 = check._cylinder_z_cyl_gap(
+        np.array([5.332619702203946, 7.666020528658521, -6.319537795728089]),
+        np.array([10.319222202906257, 7.673047241155512, 3.2267606990708684]),
+        2.5, -3.0, 0.0, 8.0,
+    )
+    assert opus_z1 <= 0.0 and opus_z2 <= 0.0, (opus_z1, opus_z2)
+
+    # Exact grazing _cylinder_box_gap L-BFGS-B ABNORMAL-termination reproducer (true gap ~0.021243 mm)
+    got_box_stall = check._cylinder_box_gap(
+        np.array([-0.8312109996230159, 12.079200443505865, -22.449088088705118]),
+        np.array([1.4603386686352318, 12.021177192144929, -14.81126423663069]),
+        2.5, A.SERVO_BOX,
+    )
+    assert got_box_stall == pytest.approx(0.021243372, abs=1e-6), got_box_stall
+
+    # Seeded 200-case grazing property tests for BOTH _cylinder_box_gap and _cylinder_z_cyl_gap vs brute-force SDF
+    # (every sample point lies on the solid cylinder, so brute_force_sdf >= true_dist; helper <= brute_force_sdf + 1e-6)
+    def _sample_cyl(p0: np.ndarray, p1: np.ndarray, r: float) -> np.ndarray:
+        ax = p1 - p0
+        L = float(np.linalg.norm(ax))
+        u = ax / L if L > 1e-12 else np.array([0.0, 0.0, 1.0])
+        ref = np.array([1.0, 0.0, 0.0]) if abs(u[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        t1 = np.cross(u, ref)
+        t1 /= float(np.linalg.norm(t1))
+        t2 = np.cross(u, t1)
+        th = np.linspace(0.0, 2.0 * math.pi, 48, endpoint=False)
+        ring = np.cos(th)[:, None] * t1 + np.sin(th)[:, None] * t2
+        zs = np.linspace(0.0, L, 33)
+        pts = [p0 + z * u + r * ring for z in zs]
+        for z in (0.0, L):
+            pts.append((p0 + z * u)[None, :])
+            for rr in np.linspace(0.0, r, 6)[1:]:
+                pts.append(p0 + z * u + rr * ring)
+        return np.vstack(pts)
+
+    rng_g = np.random.default_rng(20261208)
+    b_lo = np.array([A.SERVO_BOX[0][0], A.SERVO_BOX[1][0], A.SERVO_BOX[2][0]])
+    b_hi = np.array([A.SERVO_BOX[0][1], A.SERVO_BOX[1][1], A.SERVO_BOX[2][1]])
+    b_mid = 0.5 * (b_lo + b_hi)
+    for idx in range(200):
+        face = int(rng_g.integers(0, 3))
+        sign = -1.0 if rng_g.random() < 0.5 else 1.0
+        r = 2.5
+        L = float(rng_g.uniform(4.0, 12.0))
+        u = rng_g.normal(size=3)
+        u[face] *= float(rng_g.uniform(0.0, 0.15))
+        u /= float(np.linalg.norm(u))
+        c = b_mid.copy()
+        for ax in range(3):
+            if ax == face:
+                c[ax] = (b_hi[ax] if sign > 0 else b_lo[ax]) + sign * (r + float(rng_g.uniform(-0.3, 0.3)))
+            else:
+                c[ax] = float(rng_g.uniform(b_lo[ax] - 3.0, b_hi[ax] + 3.0))
+        p0, p1 = c - 0.5 * L * u, c + 0.5 * L * u
+        got = check._cylinder_box_gap(p0, p1, r, A.SERVO_BOX)
+        pts = _sample_cyl(p0, p1, r)
+        d_out = np.linalg.norm(np.maximum(0.0, np.maximum(b_lo - pts, pts - b_hi)), axis=1)
+        inside = np.all((pts >= b_lo) & (pts <= b_hi), axis=1)
+        d_in = -np.min(np.minimum(pts - b_lo, b_hi - pts), axis=1)
+        brute_sdf = float(np.min(np.where(inside, d_in, d_out)))
+        assert got <= brute_sdf + 1e-6, f"box grazing trial {idx}: got={got:.6f} > brute_sdf={brute_sdf:.6f}"
+        if brute_sdf < -1e-6:
+            assert got <= 0.0, f"box grazing trial {idx}: FALSE SAFE got={got:.6f} with brute_sdf={brute_sdf:.6f}"
+
+    for idx in range(200):
+        ang = float(rng_g.uniform(0.1, 15.0))
+        az = float(rng_g.uniform(0.0, 2.0 * math.pi))
+        u = np.array([math.sin(math.radians(ang)) * math.cos(az), math.sin(math.radians(ang)) * math.sin(az), math.cos(math.radians(ang))])
+        r = 2.5
+        L = float(rng_g.uniform(4.0, 12.0))
+        rad = 8.0 + r + float(rng_g.uniform(-0.4, 0.4))
+        c = np.array([rad * math.cos(az), rad * math.sin(az), float(rng_g.uniform(-4.0, 4.0))])
+        p0, p1 = c - 0.5 * L * u, c + 0.5 * L * u
+        got = check._cylinder_z_cyl_gap(p0, p1, r, -3.0, 0.0, 8.0)
+        pts = _sample_cyl(p0, p1, r)
+        dr = np.hypot(pts[:, 0], pts[:, 1]) - 8.0
+        dz = np.maximum(0.0, np.maximum(-3.0 - pts[:, 2], pts[:, 2] - 0.0))
+        out = (dr > 0.0) | (dz > 0.0)
+        brute_sdf = float(np.min(np.where(out, np.hypot(np.maximum(dr, 0.0), dz), np.maximum(dr, np.maximum(-3.0 - pts[:, 2], pts[:, 2] - 0.0)))))
+        assert got <= brute_sdf + 1e-6, f"zcyl grazing trial {idx}: got={got:.6f} > brute_sdf={brute_sdf:.6f}"
+        if brute_sdf < -1e-6:
+            assert got <= 0.0, f"zcyl grazing trial {idx}: FALSE SAFE got={got:.6f} with brute_sdf={brute_sdf:.6f}"
 
     # Deterministic 100-trial grazing/oblique fuzz against dense S^2 dual + 128-gon FCL (0 false-safe, 0 overestimates)
     rng = np.random.default_rng(20261208)
