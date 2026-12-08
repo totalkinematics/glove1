@@ -50,6 +50,8 @@ def load(path: Path = BOM_CSV) -> list[Line]:
         lines = []
         for n, row in enumerate(reader, start=2):
             where = f"{path.name}:{n}"
+            if None in row or any(v is None for v in row.values()):
+                raise ValueError(f"{where}: expected {len(COLUMNS)} columns")
             try:
                 qty, price = int(row["Qty"]), Decimal(row["Unit Price"].strip()).quantize(CENT)
             except (ValueError, InvalidOperation) as exc:

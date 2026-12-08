@@ -263,24 +263,30 @@ def saddle(size: str) -> cq.Workplane:
     z0, z1 = P.SADDLE_START, P.SADDLE_START + P.SADDLE_LEN
     out = cap(r, z0, z1)
     by, bz = polar(P.SADDLE_RHO, P.SADDLE_ETA_DEG)
-    fx = P.BALL_STANDOFF  # inner fin face sits BALL_STANDOFF from the ball centre (same stud SKU as cranks/arms)
-    foot_y = math.sqrt(r_out**2 - (fx + T) ** 2) - 0.8
+    fx = P.BALL_STANDOFF  # inner stud-boss face sits BALL_STANDOFF from the ball centre (same stud SKU as cranks/arms)
+    # Step the fin posts and truss +0.9 mm outboard (x=[3.9, 6.0], t=2.1 mm >= MIN_WALL, <= ring_r - 1.5) behind the
+    # r=3.0 mm M2 ball-stud boss (x=[3.0, 6.0], 3.0 mm >= BALL_STUD_SHANK_MAX tapped depth) so finger link2's Ø5.0 mm
+    # ball-link stem barrel clears its own saddle by >= 0.34 mm across all feasible M & L poses (OPUS-R7-2, CARBON-R7-2).
+    fx_truss, t_truss, r_boss = fx + 0.9, 2.1, 3.0
+    fx_out = fx_truss + t_truss
+    foot_y = math.sqrt(r_out**2 - fx_out**2) - 0.8
     # Anchor the fin on the cap's two solid 2 mm end rings (z=[z0,z0+2] and [z1-2,z1]) and bridge above the +X
     # strap slot + dorsal crown strap corridor so both 10 mm strap slots stay 100% open across all Z-slices.
     y_slot_clear = -1.0 * math.sin(slot_ang) + (r_out + 2.2) * math.cos(slot_ang)
-    y_crown_clear = math.sqrt((r_out + 1.8) ** 2 - fx**2)
+    y_crown_clear = math.sqrt((r_out + 1.8) ** 2 - fx_truss**2)
     y_bridge = max(y_slot_clear, y_crown_clear) + 2.5
-    front_post = box(fx, fx + T, foot_y, y_bridge + 1.0, z0, z0 + 2.0)
-    rear_post = box(fx, fx + T, foot_y, y_bridge + 1.0, z1 - 2.0, z1)
-    truss = bar((y_bridge, z0 + 1.5), (by, bz), 5.0, fx, r0=2.0, r1=3.5).union(
-        bar((y_bridge, z1 - 1.5), (by, bz), 5.0, fx, r0=2.0, r1=3.5)
-    ).intersect(box(fx - 1, fx + T + 1, -50, 50, -50, z1))
-    out = out.union(front_post).union(rear_post).union(truss)
+    front_post = box(fx_truss, fx_out, foot_y, y_bridge + 1.0, z0, z0 + 2.0)
+    rear_post = box(fx_truss, fx_out, foot_y, y_bridge + 1.0, z1 - 2.0, z1)
+    truss = bar((y_bridge, z0 + 1.5), (by, bz), 5.0, fx_truss, t=t_truss, r0=2.0, r1=r_boss).union(
+        bar((y_bridge, z1 - 1.5), (by, bz), 5.0, fx_truss, t=t_truss, r0=2.0, r1=r_boss)
+    ).intersect(box(fx_truss - 1, fx_out + 1, -50, 50, -50, z1))
+    boss = cyl_x(r_boss, fx, fx_out, by, bz)
+    out = out.union(front_post).union(rear_post).union(truss).union(boss)
     out = out.cut(cyl_z(r_in, -20.0, z1 + 5.0))
     for side in (1, -1):
         slot = box(-1.0, 1.0, r_in - 1.0, r_out + 2.2, z0 + 2.0, z1 - 2.0).rotate((0, 0, 0), (0, 0, 1), side * (half - 14.0))
         out = out.cut(slot)
-    return out.cut(cyl_x(P.M2_TAP / 2, fx - 1, fx + T + 1, by, bz))
+    return out.cut(cyl_x(P.M2_TAP / 2, fx - 1, fx_out + 1, by, bz))
 
 
 # --- Thumb arm ----------------------------------------------------------------------------

@@ -138,6 +138,61 @@ def rod_barrel(p0: np.ndarray, p1: np.ndarray, diameter: float = P.BALL_LINK_BAR
     return m
 
 
+def _segment_box_gap(p0: np.ndarray, p1: np.ndarray, radius: float, box_extents, n: int = 33) -> float:
+    """Signed clearance (mm; negative on overlap) between a radius-`radius` swept segment [p0, p1] and an axis-aligned box."""
+    (bx0, bx1), (by0, by1), (bz0, bz1) = box_extents
+    ts = np.linspace(0.0, 1.0, n)
+    pts = p0[None, :] + ts[:, None] * (p1 - p0)[None, :]
+    dx = np.maximum(0.0, np.maximum(bx0 - pts[:, 0], pts[:, 0] - bx1))
+    dy = np.maximum(0.0, np.maximum(by0 - pts[:, 1], pts[:, 1] - by1))
+    dz = np.maximum(0.0, np.maximum(bz0 - pts[:, 2], pts[:, 2] - bz1))
+    dist = np.sqrt(dx * dx + dy * dy + dz * dz)
+    inside = (dx == 0.0) & (dy == 0.0) & (dz == 0.0)
+    if np.any(inside):
+        pen = np.minimum(
+            np.minimum(pts[inside, 0] - bx0, bx1 - pts[inside, 0]),
+            np.minimum(
+                np.minimum(pts[inside, 1] - by0, by1 - pts[inside, 1]),
+                np.minimum(pts[inside, 2] - bz0, bz1 - pts[inside, 2]),
+            ),
+        )
+        dist[inside] = -pen
+    return float(np.min(dist) - radius)
+
+
+def _cylinder_box_gap(p0: np.ndarray, p1: np.ndarray, radius: float, box_extents, n_z: int = 25, n_th: int = 32) -> float:
+    """Exact signed clearance (mm; negative on penetration) between a flat-ended circular cylinder on [p0, p1] of
+    radius `radius` and an axis-aligned box (OPUS-R7-1 / CARBON-R7-1)."""
+    axis = p1 - p0
+    length = float(np.linalg.norm(axis))
+    u = axis / length
+    ref = np.array([1.0, 0.0, 0.0]) if abs(u[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    e1 = np.cross(u, ref)
+    e1 /= float(np.linalg.norm(e1))
+    e2 = np.cross(u, e1)
+    (bx0, bx1), (by0, by1), (bz0, bz1) = box_extents
+    ts = np.linspace(0.0, length, n_z)
+    th = np.linspace(0.0, math.tau, n_th, endpoint=False)
+    centers = p0[None, :] + ts[:, None] * u[None, :]
+    rim = radius * (np.cos(th)[:, None] * e1[None, :] + np.sin(th)[:, None] * e2[None, :])
+    pts = (centers[:, None, :] + rim[None, :, :]).reshape(-1, 3)
+    dx = np.maximum(0.0, np.maximum(bx0 - pts[:, 0], pts[:, 0] - bx1))
+    dy = np.maximum(0.0, np.maximum(by0 - pts[:, 1], pts[:, 1] - by1))
+    dz = np.maximum(0.0, np.maximum(bz0 - pts[:, 2], pts[:, 2] - bz1))
+    dist = np.sqrt(dx * dx + dy * dy + dz * dz)
+    inside = (dx == 0.0) & (dy == 0.0) & (dz == 0.0)
+    if np.any(inside):
+        pen = np.minimum(
+            np.minimum(pts[inside, 0] - bx0, bx1 - pts[inside, 0]),
+            np.minimum(
+                np.minimum(pts[inside, 1] - by0, by1 - pts[inside, 1]),
+                np.minimum(pts[inside, 2] - bz0, bz1 - pts[inside, 2]),
+            ),
+        )
+        dist[inside] = -pen
+    return float(np.min(dist))
+
+
 def digit(name: str) -> str:
     return name.split("_")[0]
 
@@ -374,7 +429,13 @@ class Scene:
         self._screw_mgr = trimesh.collision.CollisionManager()
         for sname, (smesh, _, _, _) in self.horn_screws.items():
             self._screw_mgr.add_object(sname, smesh)
-        # Pre-built collision managers for thumb_swivel free-DoF φ-band sweep (OPUS-R5-3)
+        # Pre-built collision managers for thumb_swivel free-DoF φ-band sweep (OPUS-R5-3) and all 4 saddle-end Ø5.0 mm barrels (OPUS-R7-2, CARBON-R7-2)
+        self._finger_barrel_z = (P.LINK2 - P.BALL_LINK_STEM_LEN, P.LINK2 - P.BALL_LINK_D / 2.0)
+        self._finger_link2_barrel = _circumscribed_cylinder(
+            radius=P.BALL_LINK_BARREL_D / 2.0,
+            height=self._finger_barrel_z[1] - self._finger_barrel_z[0],
+        )
+        self._finger_link2_barrel.apply_translation((0.0, 0.0, sum(self._finger_barrel_z) / 2.0))
         self._thumb_barrel_z = (P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.3, P.THUMB_LINK2 - P.BALL_LINK_D / 2)
         self._thumb_barrel = self._make_thumb_barrel(P.BALL_LINK_BARREL_D)
         self._thumb_bar_mgr = trimesh.collision.CollisionManager()
@@ -387,6 +448,7 @@ class Scene:
         for i in self.instances:
             if i.name not in ("thumb_swivel", "thumb_link2"):
                 self._thumb_other_mgr.add_object(i.name, self.meshes[i.name])
+        self._last_frames: dict[str, np.ndarray] = {}
         # Cached circumscribed hand-segment capsules (fixed per hand size) shared across pinch(), feasible(),
         # self_digit_clashes(), stud_shank_clashes(), and thumb_swivel_band() so BVHs are built once (OPUS-R6-1).
         self._hand_caps: dict[str, trimesh.Trimesh] = {}
@@ -418,6 +480,7 @@ class Scene:
 
     def pose(self, q: Mapping[str, float] | None) -> dict[str, np.ndarray]:
         frames = A.link_frames(self.size, q)
+        self._last_frames = frames
         out = {i.name: frames[i.link] @ i.local for i in self.instances}
         for name, m in out.items():
             self.manager.set_transform(name, m)
@@ -499,6 +562,27 @@ class Scene:
         hits |= {tuple(sorted(p)) for p in names}
         _, names = sballs.in_collision_internal(return_names=True)
         hits |= {tuple(sorted(p)) for p in names}
+        # All 4 saddle-end Ø5.0 mm ball-link stem barrels (3 finger link2 tips + thumb_link2 tip; OPUS-R7-2, CARBON-R7-2).
+        # Exempt ONLY each barrel's own link2 (and its own tangent saddle ball) — NEVER its own saddle or thumb_swivel!
+        frames = self._last_frames
+        sbarrels = trimesh.collision.CollisionManager()
+        for f in P.FINGERS:
+            sbarrels.add_object(f"{f}_link2_barrel", self._finger_link2_barrel, frames[f"{f}_link2"])
+        sbarrels.add_object("thumb_link2_barrel", self._thumb_barrel, frames["thumb_link2"])
+        _, names = self.manager.in_collision_other(sbarrels, return_names=True)
+        for part, bar_name in names:
+            if part != bar_name.removesuffix("_barrel"):
+                hits.add(tuple(sorted((part, bar_name))))
+        _, names = rods.in_collision_other(sbarrels, return_names=True)
+        hits |= {tuple(sorted(p)) for p in names}
+        _, names = self._screw_mgr.in_collision_other(sbarrels, return_names=True)
+        hits |= {tuple(sorted(p)) for p in names}
+        _, names = sballs.in_collision_other(sbarrels, return_names=True)
+        for ball_name, bar_name in names:
+            if ball_name.removesuffix("_saddle_ball") != bar_name.removesuffix("_link2_barrel"):
+                hits.add(tuple(sorted((ball_name, bar_name))))
+        _, names = sbarrels.in_collision_internal(return_names=True)
+        hits |= {tuple(sorted(p)) for p in names}
         return sorted(hits)
 
     def rod_gaps(self, finger: str, q: Mapping[str, float] | None = None) -> dict[str, float]:
@@ -572,11 +656,22 @@ class Scene:
 
     def inter_finger_rod_gaps(self, q: Mapping[str, float] | None = None) -> dict[tuple[str, str], float]:
         """Exact analytical clearances (mm) across DIFFERENT fingers: pushrods, ØBALL_LINK_D ball links,
-        and crank ball links against non-parent rack servo bodies (Audit 2026-12-07, GLOVE1-CAD-4)."""
-        r = P.BALL_LINK_D / 2
+        all 12 ØBALL_LINK_BARREL_D stem barrels, and all pushrod bodies (balls, barrels, and Ø2.0 mm rods)
+        against non-parent servo bodies (Audit 2026-12-07, GLOVE1-CAD-4, OPUS-R7-1, CARBON-R7-1)."""
+        r = P.BALL_LINK_D / 2.0
+        r_bar = P.BALL_LINK_BARREL_D / 2.0
         rod_ends = A.rods(self.size, q)
         rod_caps = {name: rod_capsule(p0, p1) for name, (p0, p1) in rod_ends.items()}
         balls = {f"{name}_{end}": p for name, (p0, p1) in rod_ends.items() for end, p in (("crank", p0), ("arm", p1))}
+        barrel_segs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        barrel_caps: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
+        for name, (p0, p1) in rod_ends.items():
+            u = (p1 - p0) / float(np.linalg.norm(p1 - p0))
+            for end, orig, dir_u in (("crank", p0, u), ("arm", p1, -u)):
+                b0, b1 = orig + dir_u * r, orig + dir_u * P.BALL_LINK_STEM_LEN
+                bkey = f"{name}_{end}_barrel"
+                barrel_segs[bkey] = (b0, b1)
+                barrel_caps[bkey] = (b0, b1, r_bar)
         out: dict[tuple[str, str], float] = {}
         rnames = sorted(rod_ends)
         for i, a in enumerate(rnames):
@@ -587,12 +682,23 @@ class Scene:
                 out[(a, b)] = round(segment_gap(rod_caps[a], rod_caps[b]), 4)
                 for ea, pa in (("crank", rod_ends[a][0]), ("arm", rod_ends[a][1])):
                     out[(f"{a}_{ea}", b)] = round(point_gap(pa, rod_caps[b]) - r, 4)
+                    out[(f"{a}_{ea}_barrel", b)] = round(segment_gap(barrel_caps[f"{a}_{ea}_barrel"], rod_caps[b]), 4)
                 for eb, pb in (("crank", rod_ends[b][0]), ("arm", rod_ends[b][1])):
                     out[(a, f"{b}_{eb}")] = round(point_gap(pb, rod_caps[a]) - r, 4)
+                    out[(a, f"{b}_{eb}_barrel")] = round(segment_gap(rod_caps[a], barrel_caps[f"{b}_{eb}_barrel"]), 4)
                 for ea, pa in (("crank", rod_ends[a][0]), ("arm", rod_ends[a][1])):
                     for eb, pb in (("crank", rod_ends[b][0]), ("arm", rod_ends[b][1])):
                         out[(f"{a}_{ea}", f"{b}_{eb}")] = round(float(np.linalg.norm(pa - pb)) - 2 * r, 4)
-        # Crank balls against all rack/abduction servo boxes on other fingers (or other row of same finger)
+                        out[(f"{a}_{ea}_barrel", f"{b}_{eb}_barrel")] = round(
+                            segment_gap(barrel_caps[f"{a}_{ea}_barrel"], barrel_caps[f"{b}_{eb}_barrel"]), 4
+                        )
+                        out[(f"{a}_{ea}_barrel", f"{b}_{eb}")] = round(
+                            point_gap(pb, barrel_caps[f"{a}_{ea}_barrel"]) - r, 4
+                        )
+                        out[(f"{a}_{ea}", f"{b}_{eb}_barrel")] = round(
+                            point_gap(pa, barrel_caps[f"{b}_{eb}_barrel"]) - r, 4
+                        )
+        # Pushrod balls, Ø5.0 mm stem barrels, and bare Ø2.0 mm rods against non-parent servo boxes
         poses = self.pose(q)
         (bx0, bx1), (by0, by1), (bz0, bz1) = A.SERVO_BOX
         for inst in self.instances:
@@ -611,6 +717,23 @@ class Scene:
                 dz = max(bz0 - lp[2], 0.0, lp[2] - bz1)
                 dist = math.sqrt(dx * dx + dy * dy + dz * dz)
                 out[(bname, inst.name)] = round(dist - r, 4)
+            for bkey, (b0, b1) in barrel_segs.items():
+                f_b, _, rest = bkey.partition("_rod_")
+                row_b, _, end_rest = rest.partition("_")
+                parent = f"servo_{f_b}_{'mcp' if row_b == 'B' else 'pip'}"
+                if end_rest == "crank_barrel" and inst.name == parent:
+                    continue
+                lb0 = (inv_m @ np.append(b0, 1.0))[:3]
+                lb1 = (inv_m @ np.append(b1, 1.0))[:3]
+                out[(bkey, inst.name)] = round(_cylinder_box_gap(lb0, lb1, r_bar, A.SERVO_BOX), 4)
+            for rname, (ra, rb, rr) in rod_caps.items():
+                f_r, _, row_r = rname.partition("_rod_")
+                parent = f"servo_{f_r}_{'mcp' if row_r == 'B' else 'pip'}"
+                if inst.name == parent:
+                    continue
+                lra = (inv_m @ np.append(ra, 1.0))[:3]
+                lrb = (inv_m @ np.append(rb, 1.0))[:3]
+                out[(rname, inst.name)] = round(_segment_box_gap(lra, lrb, rr, A.SERVO_BOX), 4)
         return out
 
     def intra_link_overlaps(self, q: Mapping[str, float] | None = None, tol_mm3: float = 0.05) -> list[tuple[str, str, float]]:
@@ -655,9 +778,9 @@ class Scene:
         return True
 
     def pinch(self, q: Mapping[str, float] | None = None) -> list[tuple[str, str, float]]:
-        """(glove part, hand part, gap in mm) wherever a part that is not strapped to the hand comes within
-        PINCH_CLEARANCE of it (the deck rests on the back of the hand, on its pad). Pushrods are left out:
-        they run above the servo tops, more than 30 mm over the hand."""
+        """(glove part, hand part, gap in mm) wherever a part that is not strapped to the hand (including all
+        horn screws, all 4 saddle balls, all 4 saddle-end Ø5.0 mm barrels, and all 12 pushrod Ø5.0 mm barrels)
+        comes within PINCH_CLEARANCE of it (the deck rests on the back of the hand, on its pad)."""
         poses = self.pose(q)
         for manager in (self.fixed, self.fixed_no_deck):
             for name in manager._objs:
@@ -668,6 +791,14 @@ class Scene:
         sballs = trimesh.collision.CollisionManager()
         for arm, pos in self.saddle_balls(q).items():
             sballs.add_object(f"{arm}_saddle_ball", self.ball, K.trans(*pos))
+        # All 4 saddle-end Ø5.0 mm barrels + all 12 pushrod Ø5.0 mm barrels (OPUS-R7-1/R7-2, CARBON-R7-1/R7-2)
+        frames = self._last_frames
+        for f in P.FINGERS:
+            sballs.add_object(f"{f}_link2_barrel", self._finger_link2_barrel, frames[f"{f}_link2"])
+        sballs.add_object("thumb_link2_barrel", self._thumb_barrel, frames["thumb_link2"])
+        for rname, (p0, p1) in A.rods(self.size, q).items():
+            sballs.add_object(f"{rname}_crank_barrel", self._rod_barrel_unit, _rod_barrel_xform(p0, p1))
+            sballs.add_object(f"{rname}_arm_barrel", self._rod_barrel_unit, _rod_barrel_xform(p1, p0))
         out = []
         for hand_part in ("palm", *caps):
             hmgr = self._hand_part_mgrs[hand_part]

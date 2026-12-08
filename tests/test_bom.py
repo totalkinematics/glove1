@@ -83,3 +83,39 @@ def test_bom_covers_what_the_design_needs():
     # four horn screws each: two washers on carriages & thumb links, one on cranks & thumb carriage; plus 4 thumb spherical-joint thrust washers (2 Axis 1, 2 Axis 3)
     washers = 4 * (2 * (len(P.FINGERS) + 2) + len(K.RODS) + 1 + 1) + 4
     assert pieces(one(r"M2 flat washer")) >= washers and f"{washers} needed" in one(r"M2 flat washer").note
+
+
+def test_bom_csvs_are_strict_rfc4180_and_loader_rejects_bad_column_counts(tmp_path):
+    """Council R7 CARBON-R7-4: every row of bom/bom.csv and bom/excluded.csv must parse to exactly len(T.COLUMNS)
+    RFC-4180 fields (no unquoted commas silently overflowing into DictReader's None key), preserving full Note text,
+    and T.load() must raise ValueError on both overflow and short rows."""
+    import csv
+    import pytest
+
+    for path in (T.BOM_CSV, T.EXCLUDED_CSV):
+        with open(path, newline="") as fh:
+            rows = list(csv.reader(fh))
+        assert tuple(rows[0]) == T.COLUMNS, path.name
+        for lineno, row in enumerate(rows[1:], start=2):
+            assert len(row) == len(T.COLUMNS), f"{path.name}:{lineno}: {len(row)} cols != {len(T.COLUMNS)}"
+
+    # Previously truncated Note tails must survive T.load() intact
+    assert "It has no USB interface" in one(r"Power Hub").note
+    assert "fuse holder" in one(r"fuse holder").part.lower() and "Decisions E3" in one(r"fuse holder").note
+    screw_note = one(r"socket-head screw kit").note
+    assert "M2x12" in screw_note and "M2x16" in screw_note and "M3x10" in screw_note
+    d405_note = one(r"D405", lines=EXCLUDED).note
+    assert "open decision" in d405_note and "Decisions O3" in d405_note
+
+    # Strict validation: T.load() rejects unquoted-comma overflow (8 cols) and missing-column short row (6 cols)
+    header = ",".join(T.COLUMNS) + "\n"
+    overflow = tmp_path / "overflow.csv"
+    overflow.write_text(header + "Widget,1,Mechanical,Acme,https://example.com/w,5.00,Estimate: foo, bar\n")
+    with pytest.raises(ValueError, match="columns"):
+        T.load(overflow)
+
+    short = tmp_path / "short.csv"
+    short.write_text(header + "Widget,1,Mechanical,Acme,https://example.com/w,5.00\n")
+    with pytest.raises(ValueError, match="columns"):
+        T.load(short)
+

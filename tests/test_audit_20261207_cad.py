@@ -903,7 +903,7 @@ def test_carriage_neck_and_link1_stay_below_petg_strength_at_worn_cap():
     strict=True,
     raises=AssertionError,
     reason="owner's decision (Audit 2026-12-07, GLOVE1-CAD-4): rack X spacing puts index_B/middle_B and "
-    "middle_C/ring_C Ø7 mm ball links 7.000 mm apart (0.00 mm clearance in curl/fist) and ring_B 0.61 mm from middle_mcp",
+    "middle_C/ring_C Ø7 mm ball links 7.000 mm apart (0.00 mm clearance in curl/fist)",
 )
 @pytest.mark.parametrize("size", P.SIZES)
 def test_inter_finger_ball_links_and_servos_keep_rod_clearance(size):
@@ -930,28 +930,44 @@ def test_inter_finger_ball_links_and_servos_keep_rod_clearance(size):
 
 
 def test_ring_b_clearance_docs_match_live_reachable_scene_measurement():
-    """OPUS-4 / NEON-R4-4: README.md, docs/assembly.md, and docs/decisions.md must state the exact live CAD-measured
-    worst reachable clearance between ring_B crank ball and servo_middle_mcp (0.61 mm at ring_radial_hyper)."""
+    """OPUS-4 / NEON-R4-4 / OPUS-R7-1: README.md, docs/assembly.md, and docs/decisions.md must state the exact live
+    CAD-measured worst reachable clearance of ring_rod_B's Ø5.0 mm stem barrel to servo_middle_mcp across dense M & L
+    grids (including radial-ring hyperextension and flat-MCP poses), and it must clear by >= ROD_CLEARANCE."""
     import re
+    import trimesh
     from tests.test_clash import in_firmware_limits
 
-    q_worst = {"index_abd": 12.0, "middle_abd": 10.0, "ring_abd": 12.0, "ring_mcp": -10.0, "ring_pip": 50.0}
-    measured: dict[str, float] = {}
+    worst_bar: dict[str, float] = {}
     for size in P.SIZES:
         scene = check.Scene(size)
-        assert scene.feasible(q_worst), f"pose not feasible on {size}"
-        assert in_firmware_limits(size, q_worst), f"pose outside firmware limits on {size}"
-        measured[size] = scene.inter_finger_rod_gaps(q_worst)[("ring_rod_B_crank", "servo_middle_mcp")]
-        assert 0.40 <= measured[size] <= 0.70, (size, measured[size])
+        srv_mid = trimesh.collision.CollisionManager()
+        srv_mid.add_object("servo_middle_mcp", scene.meshes["servo_middle_mcp"], scene.pose(None)["servo_middle_mcp"])
+        min_g = math.inf
+        for mcp in (-10.0, -5.0, 0.0, 5.0, 10.0, 20.0):
+            lo, hi = K.abd_range("ring", mcp)
+            for abd in sorted({float(a) for a in np.linspace(lo, hi, 9)} | ({12.0, 13.0} if hi >= 13.0 else set())):
+                for pip in (20.0, 40.0, 50.0, 55.0, 60.0, 70.0, 80.0, 100.0):
+                    cands = [{"ring_abd": abd, "ring_mcp": mcp, "ring_pip": pip}]
+                    if abd > 0:
+                        cands.append({"index_abd": 15.0, "middle_abd": min(10.0, abd), "ring_abd": abd, "ring_mcp": mcp, "ring_pip": pip})
+                    for q in cands:
+                        if not in_firmware_limits(size, q) or not scene.feasible(q):
+                            continue
+                        p0, p1 = A.rods(size, q)["ring_rod_B"]
+                        scene._rod_barrel_mgr.set_transform("barrel", check._rod_barrel_xform(p0, p1))
+                        min_g = min(min_g, float(srv_mid.min_distance_other(scene._rod_barrel_mgr)))
+                        break
+        assert min_g >= P.ROD_CLEARANCE, (size, min_g)
+        worst_bar[size] = min_g
 
-    target_gap = min(measured.values())
-    pat = re.compile(r"`ring_B` clears `servo_middle_mcp`(?:'s rear case)? by (\d+\.\d+) mm")
+    target_gap = min(worst_bar.values())
+    pat = re.compile(r"`ring_rod_B`'s Ø5\.0 mm stem barrel clears `servo_middle_mcp`(?:'s rear case)? by `>= (\d+\.\d+) mm`")
     for rel in ("README.md", "docs/assembly.md", "docs/decisions.md"):
         text = (ROOT / rel).read_text()
         m = pat.search(text)
-        assert m, f"{rel} missing ring_B <-> servo_middle_mcp clearance note"
+        assert m, f"{rel} missing ring_rod_B barrel <-> servo_middle_mcp clearance note"
         doc_val = float(m.group(1))
-        assert doc_val == pytest.approx(target_gap, abs=0.01), (rel, doc_val, target_gap)
+        assert target_gap - 0.02 <= doc_val <= target_gap + 1e-6, (rel, doc_val, target_gap)
 
 
 def _blocked_servo_rear_pockets() -> list[tuple[str, float]]:
@@ -2198,13 +2214,14 @@ def test_check_capsules_and_cylinders_are_circumscribed_conservative():
     assert dh >= P.HORN_HEAD_D / 2 - 1e-9, f"_horn_screws_x head under-reports by {P.HORN_HEAD_D / 2 - dh:.5f} mm"
 
     # 4. Sync docs/assembly.md crank_b barrel clearance bound against circumscribed cylinders at worst L pose,
-    #    and verify M ring hyperextension (0, -10, 50..70) clears servo_middle_mcp with circumscribed Ø5.0 mm barrel!
+    #    and verify M/L ring hyperextension (both abd=0 and fanned radial) clears servo_middle_mcp with circumscribed Ø5.0 mm barrel!
     scM = check.Scene("M")
     for pip in (50.0, 60.0, 70.0):
         assert scM.clashes({"ring_mcp": -10.0, "ring_pip": pip}) == [], (pip, scM.clashes({"ring_mcp": -10.0, "ring_pip": pip}))
+    assert scM.clashes({"index_abd": 12.0, "middle_abd": 10.0, "ring_abd": 12.0, "ring_mcp": -10.0, "ring_pip": 50.0}) == []
     scL = check.Scene("L")
-    q_cb = {"index_abd": 10.0, "middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 55.0}
-    cb_gap = scL.horn_screw_barrel_gaps(q_cb)["middle_crank_b"][0]
+    q_cb = {"index_abd": 15.0, "index_mcp": -10.0, "index_pip": 60.0}
+    cb_gap = scL.horn_screw_barrel_gaps(q_cb)["index_crank_b"][0]
     assembly = (ROOT / "docs" / "assembly.md").read_text()
     m_cb = re.search(r"clearing `rod_B`'s nominal Ø5\.0 mm stem barrel by >= (\d+\.\d+) mm", assembly)
     assert m_cb, "docs/assembly.md must state crank_b barrel clearance"
@@ -2279,6 +2296,119 @@ def test_thumb_swivel_collinear_guard_and_full_180_phi_max():
     # No thumb_link2, thumb_ball_barrel, or thumb_saddle clashes across full +-180 deg at collinear pose
     local_hits = [c for c in b_L["clashes"] if c[1] in ("thumb_link2", "thumb_ball_barrel", "thumb_saddle")]
     assert local_hits == [], local_hits
+
+
+# --- Council R7 fixes: OPUS-R7-1..3, CARBON-R7-1..4 ---
+def test_m6_rack_clearances_pinned_in_parameters_and_decisions():
+    """Council R7 OPUS-R7-3 & OPUS-R7-1: recompute live M6 intra-finger rod/crank min, adjacent-finger driven-ball
+    min, and ring_rod_B Ø5.0 mm crank-barrel clearance to servo_middle_mcp across dense M & L grids, and regex-pin
+    EVERY figure in BOTH cad/parameters.py comments AND docs/decisions.md M6 (conservative rounding, zero stale figures)."""
+    import re
+    import trimesh
+    from tests.test_clash import in_firmware_limits, sweep_pose
+
+    min_intra = math.inf
+    min_adj = math.inf
+    min_ring_bar = math.inf
+    for size in P.SIZES:
+        sc = check.Scene(size)
+        hand = P.HANDS[size]
+        # 1. Intra-finger dense grid (exact mirror of test_clash.py)
+        for f in P.FINGERS:
+            for mcp in np.arange(P.FINGER_MCP[0], P.FINGER_MCP[1] + 0.01, 5.0):
+                lo, hi = K.abd_range(f, float(mcp))
+                for abd in np.linspace(lo, hi, 5):
+                    for pip in np.arange(P.FINGER_PIP[0], P.FINGER_PIP[1] + 0.01, 10.0):
+                        q_solo = {f"{f}_abd": float(abd), f"{f}_mcp": float(mcp), f"{f}_pip": float(pip)}
+                        q_sw = None
+                        if abd:
+                            q_sw = sweep_pose(f"{f}_abd", float(abd))
+                            q_sw.update({f"{f}_mcp": float(mcp), f"{f}_pip": float(pip)})
+                        g = min(sc.rod_gaps(f, q_solo).values())
+                        if g < min_intra and (
+                            (check.hand_gap(size, q_solo) >= 0 and in_firmware_limits(size, q_solo))
+                            or (q_sw is not None and check.hand_gap(size, q_sw) >= 0 and in_firmware_limits(size, q_sw))
+                        ):
+                            min_intra = g
+        # 2. Adjacent-finger shoulder-axle driven balls (exact mirror of test_clash.py)
+        for fa, fb, fan_others in (
+            ("index", "middle", ({"ring_abd": 0.0}, {"ring_abd": -15.0})),
+            ("middle", "ring", ({"index_abd": 0.0}, {"index_abd": 15.0})),
+        ):
+            sa, sb = [], []
+            for mcp in (-10.0, 0.0, 10.0, 20.0, 50.0, 90.0):
+                la, ha = K.abd_range(fa, mcp)
+                for abd in sorted({la, 0.0, ha}):
+                    for pip in (0.0, 50.0, 100.0):
+                        ang = K.arm_ik(K.ARMS[fa], K.saddle_ball(K.finger_frames(hand, fa, abd, mcp, pip)["middle"], P.SADDLE_RHO, P.SADDLE_ETA_DEG))
+                        sa.append((abd, mcp, pip, K.driven_ball(K.ARMS[fa], K.RODS[fa, "C"], *ang)))
+            for mcp in (-10.0, 0.0, 15.0, 20.0, 35.0, 50.0, 90.0):
+                lb, hb = K.abd_range(fb, mcp)
+                for abd in sorted({lb, 0.0, hb}):
+                    for pip in (0.0, 30.0, 50.0, 100.0):
+                        ang = K.arm_ik(K.ARMS[fb], K.saddle_ball(K.finger_frames(hand, fb, abd, mcp, pip)["middle"], P.SADDLE_RHO, P.SADDLE_ETA_DEG))
+                        sb.append((abd, mcp, pip, K.driven_ball(K.ARMS[fb], K.RODS[fb, "B"], *ang)))
+            for abda, mcpa, pipa, arm_c in sa:
+                for abdb, mcpb, pipb, arm_b in sb:
+                    gap = float(np.linalg.norm(arm_c - arm_b)) - P.BALL_LINK_D
+                    if gap < min_adj:
+                        for fan in fan_others:
+                            q = {**fan, f"{fa}_abd": abda, f"{fa}_mcp": mcpa, f"{fa}_pip": pipa, f"{fb}_abd": abdb, f"{fb}_mcp": mcpb, f"{fb}_pip": pipb}
+                            if check.hand_gap(size, q) >= 0 and sc.feasible(q) and in_firmware_limits(size, q):
+                                min_adj = gap
+                                break
+        # 3. ring_rod_B Ø5.0 mm crank barrel vs servo_middle_mcp over dense ring grid
+        srv_mid = trimesh.collision.CollisionManager()
+        srv_mid.add_object("servo_middle_mcp", sc.meshes["servo_middle_mcp"], sc.pose(None)["servo_middle_mcp"])
+        for mcp in np.arange(P.FINGER_MCP[0], P.FINGER_MCP[1] + 0.01, 5.0):
+            lo, hi = K.abd_range("ring", float(mcp))
+            abds = sorted({float(a) for a in np.linspace(lo, hi, 9)} | ({12.0, 13.0} if hi >= 13.0 else set()))
+            for abd in abds:
+                for pip in (0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 55.0, 60.0, 70.0, 80.0, 90.0, 100.0):
+                    cands = [{"ring_abd": abd, "ring_mcp": float(mcp), "ring_pip": float(pip)}]
+                    if abd > 0:
+                        cands.append({"index_abd": 15.0, "middle_abd": min(10.0, abd), "ring_abd": abd, "ring_mcp": float(mcp), "ring_pip": float(pip)})
+                    elif abd < 0:
+                        cands.append({"index_abd": max(-15.0, abd), "middle_abd": max(-10.0, abd), "ring_abd": abd, "ring_mcp": float(mcp), "ring_pip": float(pip)})
+                    for q in cands:
+                        if not in_firmware_limits(size, q) or not sc.feasible(q):
+                            continue
+                        p0, p1 = A.rods(size, q)["ring_rod_B"]
+                        sc._rod_barrel_mgr.set_transform("barrel", check._rod_barrel_xform(p0, p1))
+                        min_ring_bar = min(min_ring_bar, float(srv_mid.min_distance_other(sc._rod_barrel_mgr)))
+                        break
+
+    assert min_intra >= P.ROD_CLEARANCE, min_intra
+    assert min_adj >= P.ROD_CLEARANCE, min_adj
+    assert min_ring_bar >= P.ROD_CLEARANCE, min_ring_bar
+
+    params_text = (ROOT / "cad" / "parameters.py").read_text()
+    decisions_text = (ROOT / "docs" / "decisions.md").read_text()
+    m6_line = next(line for line in decisions_text.splitlines() if line.startswith("| M6 |"))
+
+    # Pin docs/decisions.md M6 (conservative lower bounds: doc_val <= live and within 0.02 mm)
+    m_dec_intra = re.search(r"at least 1 mm clear \(`>= (\d+\.\d+) mm`", m6_line)
+    m_dec_adj = re.search(r"driven balls keep `>= (\d+\.\d+) mm`", m6_line)
+    m_dec_rb = re.search(r"`ring_rod_B`'s Ø5\.0 mm stem barrel clears `servo_middle_mcp` by `>= (\d+\.\d+) mm`", m6_line)
+    assert all((m_dec_intra, m_dec_adj, m_dec_rb)), f"M6 line missing conservative rack figures: {m6_line}"
+    assert min_intra - 0.02 <= float(m_dec_intra.group(1)) <= min_intra + 1e-6, (m_dec_intra.group(1), min_intra)
+    assert min_adj - 0.02 <= float(m_dec_adj.group(1)) <= min_adj + 1e-6, (m_dec_adj.group(1), min_adj)
+    assert min_ring_bar - 0.02 <= float(m_dec_rb.group(1)) <= min_ring_bar + 1e-6, (m_dec_rb.group(1), min_ring_bar)
+
+    # Pin cad/parameters.py ARM_PHASE_B_DEG & ARM_PHASE_C_DEG comments (zero stale pre-fix figures!)
+    assert "1.38 mm" not in params_text and "1.74 mm" not in params_text and "+0.09 mm" not in params_text
+    m_p_rb = re.search(r"ring_rod_B's Ø5(?:\.0)? mm barrel clear of servo_middle_mcp \(>= (\d+\.\d+) mm\)", params_text)
+    m_p_adj = re.search(r"adjacent fanned driven balls >= (\d+\.\d+) mm", params_text)
+    m_p_intra = re.search(r"intra-finger rod/crank clearance >= (\d+\.\d+) mm", params_text)
+    m_p_c_intra = re.search(r"all solo &[\s\n#]+fanned M/L poses >= (\d+\.\d+) mm", params_text)
+    m_p_c_adj = re.search(r"adjacent-finger shoulder-axle driven balls \(>= (\d+\.\d+) mm\)", params_text)
+    assert all((m_p_rb, m_p_adj, m_p_intra, m_p_c_intra, m_p_c_adj)), "cad/parameters.py M6 comments missing pinned figures"
+    assert min_ring_bar - 0.02 <= float(m_p_rb.group(1)) <= min_ring_bar + 1e-6, (m_p_rb.group(1), min_ring_bar)
+    assert min_adj - 0.02 <= float(m_p_adj.group(1)) <= min_adj + 1e-6, (m_p_adj.group(1), min_adj)
+    assert min_intra - 0.02 <= float(m_p_intra.group(1)) <= min_intra + 1e-6, (m_p_intra.group(1), min_intra)
+    assert min_intra - 0.02 <= float(m_p_c_intra.group(1)) <= min_intra + 1e-6, (m_p_c_intra.group(1), min_intra)
+    assert min_adj - 0.02 <= float(m_p_c_adj.group(1)) <= min_adj + 1e-6, (m_p_c_adj.group(1), min_adj)
+
 
 
 

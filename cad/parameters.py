@@ -181,19 +181,19 @@ LINK_W = 7.0  # link width in its plane
 HUB_R = 4.5
 PLATE_LINK_T = 2.5  # every arm part is a flat plate this thick
 LINK1_X, IDLER_X, COUPLER_X, LINK2_X = 3.0, -3.0, 0.0, 0.0  # lateral plane of each plate; the mast is at 0
-CRANK_B, CRANK_C = 13.0, 20.0  # rack crank radius (MCP row, PIP row)
-CRANK_B_HORN_PHASE_DEG = 0.0  # 0/90/180/270 deg horn holes on crank_b keep M2x6 heads+washers >= 0.95 mm clear of rod_B Ø5 mm barrel across all feasible M & L poses (NEON-R6-2, OPUS-R6-1)
+CRANK_B, CRANK_C = 14.5, 22.0  # rack crank radius (MCP row, PIP row)
+CRANK_B_HORN_PHASE_DEG = 0.0  # 0/90/180/270 deg horn holes on crank_b keep M2x6 heads+washers >= 2.89 mm clear of rod_B Ø5 mm barrel across all feasible M & L poses (NEON-R6-2, OPUS-R6-1, OPUS-R7-1)
 HORN_HEAD_D, HORN_HEAD_H, HORN_WASHER_OD, HORN_WASHER_T = 4.0, 1.6, 5.0, 0.3  # ISO 7045 M2 pan head + DIN 125 M2 flat washer (docs/assembly.md)
-ARM_B, ARM_C = 7.5, 20.0  # driven arm radii: shorter than/matching cranks and vertically separated so adjacent driven balls stay >= ROD_CLEARANCE apart across ALL fanned M & L poses (CARBON-R4-1)
+ARM_B, ARM_C = 8.95, 22.0  # driven arm radii: scaled with CRANK_B/CRANK_C to lift ring_rod_B's Ø5.0 mm barrel >= ROD_CLEARANCE above servo_middle_mcp while keeping P.JOINTS unchanged and adjacent driven balls well separated (CARBON-R4-1, OPUS-R7-1/CARBON-R7-1)
 CRANK_T, BALL_STANDOFF = 3.0, 3.0  # crank thickness; consistent ball-centre standoff across all 16 ball studs (cranks, link1, idler, saddles, thumb_swivel)
-STUD_BOSS_T, BALL_STUD_SHANK_MAX = 2.5, 2.5  # +X stud bosses on link1/idler/thumb_swivel (5.0 mm), cranks (3.0 mm), saddles (2.5 mm) all >= BALL_STUD_SHANK_MAX (2.5 mm): 0.0 mm bare thread protrusion across all 16 studs (NEON-R4-2, CARBON-R4-2)
+STUD_BOSS_T, BALL_STUD_SHANK_MAX = 2.5, 2.5  # +X stud bosses on link1/idler/thumb_swivel (5.0 mm), cranks (3.0 mm), saddles (3.0 mm) all >= BALL_STUD_SHANK_MAX (2.5 mm): 0.0 mm bare thread protrusion across all 16 studs (NEON-R4-2, CARBON-R4-2)
 ARM_X_B = LINK1_X + PLATE_LINK_T / 2 + STUD_BOSS_T + BALL_STANDOFF  # 9.75: link 1 outer boss face + BALL_STANDOFF
 ARM_X_C = -(abs(IDLER_X) + PLATE_LINK_T / 2 + BALL_STANDOFF)  # -7.25: idler outer face - BALL_STANDOFF (its stud boss grows inboard +X)
-ARM_PHASE_B_DEG = 100.0  # link 1's drive arm leads link 1 by this, keeping ring_rod_B's Ø5 mm barrel clear of servo_middle_mcp (+0.09 mm), adjacent fanned driven balls >= 1.76 mm apart, and intra-finger rod/crank clearance >= 1.26 mm (CARBON-R4-1, NEON-R5-3, OPUS-R6-1)
+ARM_PHASE_B_DEG = 90.0  # link 1's drive arm leads link 1 by this, keeping ring_rod_B's Ø5.0 mm barrel clear of servo_middle_mcp (>= 1.03 mm), adjacent fanned driven balls >= 2.56 mm apart, and intra-finger rod/crank clearance >= 1.17 mm (CARBON-R4-1, NEON-R5-3, OPUS-R6-1, OPUS-R7-1, OPUS-R7-3)
 # The idler's drive arm leads link 2 by this. The back row's rod flies over the front row's crank and its ball
-# link in the same plane; this phase, the 20.0 mm driven arm and the 20 mm crank keep both intra-finger (all solo &
-# fanned M/L poses >= 1.38 mm) and adjacent-finger shoulder-axle driven balls (>= 1.74 mm) >= ROD_CLEARANCE apart
-# over the whole range (NEON-R3-1, CARBON-R4-1, NEON-R5-3).
+# link in the same plane; this phase, the 22.0 mm driven arm and the 22.0 mm crank keep both intra-finger (all solo &
+# fanned M/L poses >= 1.17 mm) and adjacent-finger shoulder-axle driven balls (>= 2.56 mm) >= ROD_CLEARANCE apart
+# over the whole range (NEON-R3-1, CARBON-R4-1, NEON-R5-3, OPUS-R7-1, OPUS-R7-3).
 ARM_PHASE_C_DEG = 226.0
 COUPLER_ARM = 14.0  # coupler pin radius on the idler arm = link 2's arm (parallelogram along link 1)
 COUPLER_PHASE_DEG = 194.5  # the coupler arms stay 33 to 145 deg off link 1 over the whole range: clear of the dead points
@@ -206,7 +206,7 @@ ROD_CLEARANCE = 1.0  # a finger's pushrods, their ball links and the other row's
 ROW_Z = {"B": -50.0, "C": -76.0}  # shaft z of the MCP row and the PIP row
 # finger -> (horn face x, direction the horn faces: +1 = +X). The body lies behind the horn.
 RACK = {"index": (29.0, -1), "middle_B": (10.0, 1), "middle_C": (-10.0, -1), "ring": (-29.0, 1)}
-COVER_Y, COVER_T = 68.0, 2.5  # rack cover underside and thickness
+COVER_Y, COVER_T = 70.0, 2.5  # rack cover underside and thickness (clears 22.0 mm PIP cranks/balls by >= 1.93 mm and rod_C Ø5 mm barrels by >= 2.16 mm)
 COVER_POSTS = ((-63.5, -86.0), (63.5, -86.0), (-63.5, -46.0), (63.5, -46.0))
 COVER_POST = 6.0  # square post
 COVER_X, COVER_Z = (-67.0, 68.0), (-89.0, -39.0)

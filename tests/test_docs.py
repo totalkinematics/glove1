@@ -252,6 +252,78 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
         assert -90.0 - 1e-6 <= doc_mcp <= min_mcp + 0.05, (label, "MCP headline", doc_mcp, min_mcp)
         assert min_mcp - 0.02 <= doc_mcp_witness <= min_mcp + 0.02, (label, "MCP witness", doc_mcp_witness, min_mcp)
 
+    # 2b. Coupled thumb servo-box excursions inside P.JOINTS (CARBON-R7-3): compute exact analytic floors and
+    #     continuous grid + Nelder-Mead + direct least_squares boundary witnesses on both M and L, then pin docs!
+    jy = next(j for j in P.JOINTS if j.name == "thumb_yaw")
+    js = next(j for j in P.JOINTS if j.name == "thumb_shoulder")
+    je = next(j for j in P.JOINTS if j.name == "thumb_elbow")
+    tbnds = ((jy.lo, jy.hi), (js.lo, js.hi), (je.lo, je.hi))
+    thumb_mcp_floor = P.THUMB_ETA_DEG - 180.0
+    thumb_min_mcp: dict[str, float] = {}
+    thumb_min_abd: dict[str, float] = {}
+    thumb_abd_floor: dict[str, float] = {}
+    for sz, h in P.HANDS.items():
+        l1_t = h.lengths["thumb"][0]
+        bx_t = K.thumb_ball_x(h)
+        cmc_pt = np.array(h.cmc)
+        thumb_abd_floor[sz] = -(math.degrees(math.asin(P.THUMB_RHO / l1_t)) + P.THUMB_SPLAY0)
+        mcps_t, abds_t = [], []
+        for sy in np.linspace(jy.lo, jy.hi, 17):
+            for ss in np.linspace(js.lo, js.hi, 17):
+                for se in np.linspace(je.lo, je.hi, 17):
+                    try:
+                        q = K.hand_angles(h, {**home, "thumb_yaw": float(sy), "thumb_shoulder": float(ss), "thumb_elbow": float(se)})
+                    except K.Unreachable:
+                        continue
+                    mcps_t.append((q["thumb_mcp"], (float(sy), float(ss), float(se))))
+                    abds_t.append((q["thumb_abd"], (float(sy), float(ss), float(se))))
+        mcps_t.sort(key=lambda t: t[0])
+        abds_t.sort(key=lambda t: t[0])
+        for key, seeds, dst in (("thumb_mcp", mcps_t[:6], thumb_min_mcp), ("thumb_abd", abds_t[:6], thumb_min_abd)):
+            def _tobj(x, _k=key, _h=h):
+                xc = [min(max(float(x[i]), tbnds[i][0]), tbnds[i][1]) for i in range(3)]
+                try:
+                    return K.hand_angles(_h, {**home, "thumb_yaw": xc[0], "thumb_shoulder": xc[1], "thumb_elbow": xc[2]})[_k]
+                except K.Unreachable:
+                    return 1e6
+
+            best_v = seeds[0][0]
+            for v0, x0 in seeds:
+                res = minimize(_tobj, x0, method="Nelder-Mead", options={"xatol": 1e-6, "fatol": 1e-6, "maxiter": 2000})
+                best_v = min(best_v, v0, _tobj(res.x))
+            dst[sz] = best_v
+        # Direct boundary solve onto radial -> 0+, pz -> sqrt(l1^2 - rho^2) for thumb_abd analytic floor
+        pz_opt = math.sqrt(l1_t * l1_t - P.THUMB_RHO * P.THUMB_RHO)
+        y0_t, a0_t, b0_t = K.HOME_ARM["thumb"]
+
+        def _abd_edge(x, _cmc=cmc_pt, _bx=bx_t, _pz=pz_opt):
+            alpha = float(x[1]) + a0_t
+            ball = K.arm_frames(K.ARMS["thumb"], float(x[0]) + y0_t, alpha, alpha + float(x[2]) + (b0_t - a0_t))["ball"]
+            p = ball - _cmc
+            return [math.hypot(p[0], p[1]) - (abs(_bx) + 1e-7), p[2] - _pz, 0.0]
+
+        for _, seed_x in abds_t[:3]:
+            ls_t = least_squares(_abd_edge, seed_x, bounds=([jy.lo, js.lo, je.lo], [jy.hi, js.hi, je.hi]))
+            try:
+                q_te = K.hand_angles(h, {**home, "thumb_yaw": float(ls_t.x[0]), "thumb_shoulder": float(ls_t.x[1]), "thumb_elbow": float(ls_t.x[2])})
+                thumb_min_abd[sz] = min(thumb_min_abd[sz], q_te["thumb_abd"])
+            except K.Unreachable:
+                pass
+        assert thumb_min_mcp[sz] <= thumb_mcp_floor + 0.05, (sz, thumb_min_mcp[sz], thumb_mcp_floor)
+        assert thumb_min_abd[sz] <= thumb_abd_floor[sz] + 0.05, (sz, thumb_min_abd[sz], thumb_abd_floor[sz])
+
+    pat_thumb_box = re.compile(
+        r"coupled thumb excursions \(`thumb_mcp` down to `(-?\d+\.\d+) deg`[^`]*`THUMB_ETA_DEG - 180 deg`[^`]*and "
+        r"`thumb_abd` down to `(-?\d+\.\d+) deg` M / `(-?\d+\.\d+) deg` L"
+    )
+    for label, text in (("safety.md", DOCS["safety"]), ("decisions.md", DOCS["decisions"])):
+        mt = pat_thumb_box.search(text)
+        assert mt, f"{label} missing refined coupled thumb servo-box excursions (CARBON-R7-3)"
+        doc_tmcp, doc_tabd_m, doc_tabd_l = float(mt.group(1)), float(mt.group(2)), float(mt.group(3))
+        assert thumb_mcp_floor - 0.1 <= doc_tmcp <= thumb_mcp_floor + 0.05, (label, "thumb_mcp", doc_tmcp, thumb_mcp_floor)
+        assert thumb_abd_floor["M"] - 0.1 <= doc_tabd_m <= thumb_min_abd["M"] + 0.05, (label, "thumb_abd M", doc_tabd_m, thumb_min_abd["M"])
+        assert thumb_abd_floor["L"] - 0.1 <= doc_tabd_l <= thumb_min_abd["L"] + 0.05, (label, "thumb_abd L", doc_tabd_l, thumb_min_abd["L"])
+
     # 3. Thumb IP servo +Y outer bulk and -X back linkage standoff (M & L) in decisions.md M8
     y_outer_m = parts.thumb_ip("M")["y"] + P.XL330.w / 2 - P.HANDS["M"].radii["thumb"][1]
     x_back_m = abs(parts.thumb_ip("M")["coupler_x"]) - P.HANDS["M"].radii["thumb"][1]

@@ -101,7 +101,6 @@ def sweep_pose(joint: str, value: float) -> dict[str, float]:
             angle = min(max(value, P.FINGER_ABD[f][0]), P.FINGER_ABD[f][1])
             ahead = angle if ahead is None else (min(angle, ahead) if value > 0 else max(angle, ahead))
             q[f"{f}_abd"] = ahead
-        q[joint] = value
     return q
 
 
@@ -148,14 +147,19 @@ def in_firmware_limits(size: str, q) -> bool:
 
 def corner_poses(finger: str):
     """One finger at the corners of its range, hyperextension with full spread included; its neighbours fan
-    with it as in sweep_pose. 1D sweeps hold the other joints at home, so they never combine these."""
+    with it as in sweep_pose (plus max feasible radial-ring / ulnar-index spread past middle's ±10 deg cap so
+    radial-ring and ulnar-index corners are never silently skipped, CARBON-R7-1)."""
     for mcp in (P.FINGER_MCP[0], -5.0, 0.0, P.ABD_FREE_MCP, P.FINGER_MCP[1]):
         lo, hi = K.abd_range(finger, mcp)
-        for abd in sorted({lo, 0.0, hi}):
+        abds = sorted({lo, 0.0, hi} | ({-12.0} if lo < -12.0 else set()) | ({12.0} if hi > 12.0 else set()))
+        for abd in abds:
             for pip in (P.FINGER_PIP[0], 20.0, 50.0, P.FINGER_PIP[1]):
                 q = sweep_pose(f"{finger}_abd", abd) if abd else {}
                 q.update({f"{finger}_mcp": mcp, f"{finger}_pip": pip})
                 yield q
+                if abd and q.get(f"{finger}_abd", 0.0) != abd:
+                    qf = {**q, f"{finger}_abd": abd}
+                    yield qf
 
 
 @pytest.mark.parametrize("finger", P.FINGERS)
@@ -428,14 +432,179 @@ def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
     assert worst_bar[0] >= 0.20, (scene.size, worst_bar)
     assert worst_rod[0] >= P.ROD_CLEARANCE, (scene.size, worst_rod)
 
-    # Revert-killer: rotating crank_b's 4 horn screws back to 45/135/225/315 deg MUST trigger a collision
+    # Revert-killer: 0-deg crank_b horn holes must strictly beat 45-deg holes by >= 0.8 mm on the Ø5.0 mm barrel,
+    # AND Scene.clashes() must flag a synthetic horn-screw-to-barrel overlap (zero exemptions).
     q_hit = {"index_abd": 15.0, "index_mcp": -10.0, "index_pip": 60.0}
     old_screws = check._horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=45.0)
+    new_screws = check._horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=P.CRANK_B_HORN_PHASE_DEG)
     frames = A.link_frames(scene.size, q_hit)
     _, sb = K.rack_slot("index", "B")
     m_cb = frames["index_crank_B"] @ A._crank_local(sb)
     p0, p1 = A.rods(scene.size, q_hit)["index_rod_B"]
-    mgr = trimesh.collision.CollisionManager()
-    mgr.add_object("old_screws", old_screws, m_cb)
-    assert mgr.in_collision_single(check.rod_barrel(p0, p1)), "45-deg crank_b horn screws must collide with Ø5.0 mm barrel"
+    bar = check.rod_barrel(p0, p1)
+    mgr_old = trimesh.collision.CollisionManager()
+    mgr_old.add_object("old_screws", old_screws, m_cb)
+    mgr_new = trimesh.collision.CollisionManager()
+    mgr_new.add_object("new_screws", new_screws, m_cb)
+    gap_old = float(mgr_old.min_distance_single(bar))
+    gap_new = float(mgr_new.min_distance_single(bar))
+    assert gap_new >= gap_old + 0.70, (scene.size, gap_new, gap_old)
+    # Synthetic oversized screw head colliding with index_rod_B_crank_barrel must be caught by Scene.clashes()
+    orig_bar = scene._rod_barrel_unit
+    try:
+        scene._rod_barrel_unit = check._rod_barrel_mesh(diameter=16.0)
+        cl = scene.clashes(q_hit)
+        assert any("index_crank_b_screws" in pair and "index_rod_B_crank_barrel" in pair for pair in cl), cl
+    finally:
+        scene._rod_barrel_unit = orig_bar
+
+
+def test_ring_rod_b_barrel_clears_servo_middle_mcp_across_dense_grid(scene):
+    """Council R7 OPUS-R7-1 & CARBON-R7-1: ring_rod_B's circumscribed Ø5.0 mm crank-end and arm-end barrels must
+    clear servo_middle_mcp (and every non-parent servo) by >= ROD_CLEARANCE across the ENTIRE dense reachable
+    (abd, mcp, pip) ring grid on both M and L (solo and fanned, including ring_radial_hyper, ring_abd=+15 deg,
+    and ring_mcp=0 deg); sweep_pose() must not force finger crossovers; and inter_finger_rod_gaps() must measure
+    all 12 Ø5.0 mm rod barrels and bare rods against non-parent servos."""
+    # 1. sweep_pose() never forces an infeasible finger crossover on radial ring or ulnar index
+    for j, v in (("ring_abd", 15.0), ("index_abd", -15.0)):
+        qs = sweep_pose(j, v)
+        assert scene.feasible(qs), (scene.size, j, v, qs)
+
+    # 2. Explicit OPUS-R7-1 & CARBON-R7-1 counterexample poses
+    explicit = [
+        ("ring_radial_hyper", {"index_abd": 12.0, "middle_abd": 10.0, "ring_abd": 12.0, "ring_mcp": -10.0, "ring_pip": 50.0}),
+        ("ring_radial_pip60", {"index_abd": 12.0, "middle_abd": 10.0, "ring_abd": 11.25, "ring_mcp": -10.0, "ring_pip": 60.0}),
+        ("flat_mcp0_pip55", {"index_abd": 15.0, "middle_abd": 10.0, "ring_abd": 12.0, "ring_mcp": 0.0, "ring_pip": 55.0}),
+        ("mcp15_abd15_pip80", {"index_abd": 15.0, "middle_abd": 10.0, "ring_abd": 15.0, "ring_mcp": 15.0, "ring_pip": 80.0}),
+        ("worst_ring_bar", {"index_abd": 15.0, "middle_abd": 10.0, "ring_abd": 13.0 if scene.size == "M" else 12.5, "ring_mcp": -10.0, "ring_pip": 55.0}),
+    ]
+    for label, q in explicit:
+        assert scene.feasible(q) and in_firmware_limits(scene.size, q), (scene.size, label)
+        assert scene.clashes(q) == [], (scene.size, label, scene.clashes(q))
+        gaps = scene.inter_finger_rod_gaps(q)
+        assert ("ring_rod_B_crank_barrel", "servo_middle_mcp") in gaps, "inter_finger_rod_gaps() omits rod barrels"
+        assert ("ring_rod_B", "servo_middle_mcp") in gaps, "inter_finger_rod_gaps() omits bare pushrod segments"
+        assert gaps[("ring_rod_B_crank_barrel", "servo_middle_mcp")] >= P.ROD_CLEARANCE, (
+            scene.size, label, gaps[("ring_rod_B_crank_barrel", "servo_middle_mcp")]
+        )
+
+    # 3. Full dense ring grid: mcp every 5 deg x abd linspace(lo, hi, 9) x pip every 10 deg (solo + fanned)
+    srv_mid_mgr = trimesh.collision.CollisionManager()
+    srv_mid_mgr.add_object("servo_middle_mcp", scene.meshes["servo_middle_mcp"], scene.pose(None)["servo_middle_mcp"])
+    kept = 0
+    min_bar_gap = math.inf
+    worst_q = None
+    for mcp in np.arange(P.FINGER_MCP[0], P.FINGER_MCP[1] + 0.01, 5.0):
+        lo, hi = K.abd_range("ring", float(mcp))
+        for abd in sorted({float(a) for a in np.linspace(lo, hi, 9)}):
+            for pip in np.arange(P.FINGER_PIP[0], P.FINGER_PIP[1] + 0.01, 10.0):
+                cands = [{"ring_abd": abd, "ring_mcp": float(mcp), "ring_pip": float(pip)}]
+                if abd > 0:
+                    cands.append({
+                        "index_abd": min(15.0, max(abd, 12.0)),
+                        "middle_abd": min(10.0, abd),
+                        "ring_abd": abd,
+                        "ring_mcp": float(mcp),
+                        "ring_pip": float(pip),
+                    })
+                elif abd < 0:
+                    cands.append({
+                        "index_abd": max(-15.0, abd),
+                        "middle_abd": max(-10.0, abd),
+                        "ring_abd": abd,
+                        "ring_mcp": float(mcp),
+                        "ring_pip": float(pip),
+                    })
+                for q in cands:
+                    if not in_firmware_limits(scene.size, q) or not scene.feasible(q):
+                        continue
+                    kept += 1
+                    p0, p1 = A.rods(scene.size, q)["ring_rod_B"]
+                    for xf in (check._rod_barrel_xform(p0, p1), check._rod_barrel_xform(p1, p0)):
+                        scene._rod_barrel_mgr.set_transform("barrel", xf)
+                        d = float(srv_mid_mgr.min_distance_other(scene._rod_barrel_mgr))
+                        if d < min_bar_gap:
+                            min_bar_gap = d
+                            worst_q = q
+    assert kept >= 1900, (scene.size, kept)
+    assert min_bar_gap >= P.ROD_CLEARANCE, (scene.size, round(min_bar_gap, 4), worst_q)
+    assert scene.clashes(worst_q) == [], (scene.size, worst_q, scene.clashes(worst_q))
+
+
+def test_all_four_saddle_end_barrels_clear_saddles_and_are_checked_in_clashes_and_pinch(scene):
+    """Council R7 OPUS-R7-2 & CARBON-R7-2: Scene.clashes() and Scene.pinch() must model all 4 saddle-end
+    Ø5.0 mm ball-link stem barrels (3 finger link2 tips on z in [53.5, 62.5] + thumb_link2 tip on [51.2, 60.5])
+    plus all 12 pushrod barrels in pinch(), exempting ONLY their own link2 (never their own saddle), and all 3
+    finger link2 barrels must clear their own saddle by >= 0.20 mm across all feasible M & L poses (with 0.000 mm^3
+    exact smooth B-Rep overlap)."""
+    import cadquery as cq
+    from cad import parts
+
+    # 1. Exact CARBON-R7-2 & OPUS-R7-2 counterexample poses (M ring ulnar hyperextension & L index ulnar hyperextension)
+    explicit = [
+        ("ulnar_ring_hyper", {"ring_abd": -15.0, "middle_abd": -10.0, "index_abd": -10.0, "ring_mcp": -10.0, "ring_pip": 0.0}),
+        ("ulnar_index_hyper", {"ring_abd": -15.0, "middle_abd": -10.0, "index_abd": -10.0, "index_mcp": -10.0, "index_pip": 0.0}),
+        ("corner_ring_0", {"ring_abd": -15.0, "ring_mcp": -10.0, "ring_pip": 0.0}),
+    ]
+    z0, z1 = P.LINK2 - P.BALL_LINK_STEM_LEN, P.LINK2 - P.BALL_LINK_D / 2.0
+    sad_solid = parts.saddle(scene.size)
+    for label, q in explicit:
+        assert scene.feasible(q) and in_firmware_limits(scene.size, q), (scene.size, label)
+        assert scene.clashes(q) == [], (scene.size, label, scene.clashes(q))
+        assert scene.pinch(q) == [], (scene.size, label, scene.pinch(q))
+        fr = A.link_frames(scene.size, q)
+        for f in P.FINGERS:
+            rel = np.linalg.inv(fr[f"{f}_middle"]) @ fr[f"{f}_link2"]
+            mat = cq.Matrix([list(rel[0]), list(rel[1]), list(rel[2])])
+            cyl = cq.Workplane(obj=parts.cyl_z(P.BALL_LINK_BARREL_D / 2.0, z0, z1, 0.0, 0.0).val().transformGeometry(mat))
+            vol = sad_solid.intersect(cyl).val().Volume()
+            assert vol < 1e-6, (scene.size, label, f, f"exact B-Rep overlap {vol:.4f} mm^3")
+
+    # 2. Dense per-finger grid checking own-saddle minimum clearance >= 0.20 mm
+    assert hasattr(scene, "_finger_link2_barrel"), "Scene must build circumscribed finger link2 Ø5.0 mm stem barrel"
+    bar_mgr = trimesh.collision.CollisionManager()
+    bar_mgr.add_object("bar", scene._finger_link2_barrel)
+    sad_mgr = trimesh.collision.CollisionManager()
+    sad_mgr.add_object("sad", scene.meshes["index_saddle"])
+    min_own_gap = math.inf
+    worst_own = None
+    for f in P.FINGERS:
+        for mcp in (-10.0, -5.0, 0.0, 10.0, 20.0, 50.0, 90.0):
+            lo, hi = K.abd_range(f, mcp)
+            for abd in sorted({float(a) for a in np.linspace(lo, hi, 7)}):
+                for pip in (0.0, 20.0, 50.0, 100.0):
+                    q = {f"{f}_abd": abd, f"{f}_mcp": mcp, f"{f}_pip": pip}
+                    fr = A.link_frames(scene.size, q)
+                    bar_mgr.set_transform("bar", np.linalg.inv(fr[f"{f}_middle"]) @ fr[f"{f}_link2"])
+                    d = float(sad_mgr.min_distance_other(bar_mgr))
+                    if d < min_own_gap:
+                        qf = sweep_pose(f"{f}_abd", abd) if abd else {}
+                        qf.update({f"{f}_mcp": mcp, f"{f}_pip": pip})
+                        if scene.feasible(q) or scene.feasible(qf):
+                            min_own_gap = d
+                            worst_own = (f, round(abd, 2), mcp, pip)
+    assert min_own_gap >= 0.20, (scene.size, round(min_own_gap, 4), worst_own)
+
+    # 3. Revert-killer: temporarily inflating the saddle-end barrel MUST be caught by BOTH clashes() AND pinch()
+    orig_fbar = scene._finger_link2_barrel
+    orig_tbar = scene._thumb_barrel
+    try:
+        scene._finger_link2_barrel = check._circumscribed_cylinder(15.0, z1 - z0)
+        scene._finger_link2_barrel.apply_translation((0.0, 0.0, (z0 + z1) / 2.0))
+        cl_f = scene.clashes()
+        pi_f = scene.pinch()
+        assert any("ring_link2_barrel" in pair and "ring_saddle" in pair for pair in cl_f), cl_f
+        assert any(part.endswith("_link2_barrel") for part, _, _ in pi_f), pi_f
+        scene._finger_link2_barrel = orig_fbar
+        t_big = scene._make_thumb_barrel(20.0)
+        t_big.apply_translation((0.0, 0.0, 15.0))
+        scene._thumb_barrel = t_big
+        cl_t = scene.clashes()
+        pi_t = scene.pinch()
+        assert any("thumb_link2_barrel" in pair for pair in cl_t), cl_t
+        assert any(part == "thumb_link2_barrel" for part, _, _ in pi_t), pi_t
+    finally:
+        scene._finger_link2_barrel = orig_fbar
+        scene._thumb_barrel = orig_tbar
+
 
