@@ -279,7 +279,7 @@ class GloveClient:
             values = [float(t) for t in tokens[4:]]
         except ValueError:
             raise GloveError(f"{line[:1]}: {reply}") from None
-        if glove_ms < 0 or not all(math.isfinite(v) for v in values):
+        if not (0 <= glove_ms <= 0xFFFFFFFF) or not all(math.isfinite(v) for v in values):
             raise GloveError(f"{line[:1]}: invalid state value in {reply}")
         return State((t0 + t1) // 2, glove_ms, tokens[2] == "1", tuple(values[:N]), tuple(values[N:]), fresh=tokens[3] == "1")
 

@@ -4384,6 +4384,35 @@ int main() {
     assert sim_replies == cpp_replies
 
 
+# --- Round 15 (NEON-R14-3): Bound glove_ms to uint32 in GloveClient._state() ----------------------------
+def test_r15_glove_client_bounds_glove_ms_to_uint32(tmp_path):
+    """GloveClient._state() must enforce 0 <= glove_ms <= 0xFFFFFFFF (matching firmware uint32_t now_ms)
+    so a corrupted 20-digit timestamp raises GloveError immediately instead of OverflowError in Recorder.save()."""
+    import numpy as np
+
+    from app.recorder import Recorder
+
+    ang_cur = " ".join(["0.00"] * N) + " " + " ".join(["0"] * N)
+
+    # Boundary valid uint32 values (0 and 0xFFFFFFFF) succeed and save cleanly without OverflowError.
+    for valid_ms in (0, 0xFFFFFFFF):
+        reply = f"S {valid_ms} 0 1 {ang_cur}"
+        g = GloveClient(_CannedLink({"H": reply}))
+        st = g.heartbeat()
+        assert st.glove_ms == valid_ms
+        rec = Recorder(g)
+        rec.sample_joints()
+        out = rec.save(tmp_path / f"ms_{valid_ms}.npz")
+        assert int(np.load(out)["glove_ms"][0]) == valid_ms
+
+    # Values > 0xFFFFFFFF (including Neon R14's 20-digit 10**19 timestamp) raise GloveError immediately.
+    for bad_ms in (0x100000000, 2**63, 10**19, 99999999999999999999):
+        reply = f"S {bad_ms} 0 1 {ang_cur}"
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"H": reply})).heartbeat()
+
+
+
 
 
 
