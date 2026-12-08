@@ -40,6 +40,7 @@ from cad import parameters as P
 HAND1_SLEW_DEG_PER_S, HAND1_TIMEOUT_MS, HAND1_PERIOD_MS = 360.0, 300, 10  # hand1 rules E3 and E5
 HAND1_SERIAL_BAUD = 115200
 HAND1_LINE_MAX_LEN = 256  # tkhand firmware/config.h LINE_MAX_LEN
+HAND1_SYNC_TAG_MAX_LEN = 64  # hand1 firmware/src/controller.h SYNC_TAG_MAX_LEN
 HAND1_RAIL_MIN_V, HAND1_RAIL_NOMINAL_V, HAND1_RAIL_LOW_PERIODS = 4.5, 5.5, 3  # hand1 rule E11
 HAND1_SERIAL_TIMEOUT_S = 0.05  # matches hand1 app/client.py SerialLink (well inside glove1's 100 ms link timeout)
 START_HOME_TOL_DEG = 15.0  # max operator-joint distance from K.HAND_HOME to start teleop without --allow-curled
@@ -48,8 +49,8 @@ START_HOME_TOL_DEG = 15.0  # max operator-joint distance from K.HAND_HOME to sta
 HAND1_EST_DEG_PER_S = {"index_mcp_abd": 763.9, "index_mcp_flex": 1010.6, "index_pip_flex": 1103.5, "middle_mcp_abd": 734.7, "middle_mcp_flex": 963.2, "middle_pip_flex": 1053.8, "ring_mcp_abd": 763.9, "ring_mcp_flex": 1008.5, "ring_pip_flex": 1102.3, "pinky_mcp_abd": 908.1, "pinky_mcp_flex": 1173.4, "pinky_pip_flex": 1284.6, "thumb_cmc_rot": 458.3, "thumb_cmc_abd": 824.3, "thumb_mcp_flex": 908.3, "wrist_pitch": 205.6, "wrist_yaw": 114.1, "forearm_roll": 364.9}
 ARM_JOINTS = [[i for i, n in enumerate(P.JOINT_NAMES) if n.startswith(arm)] for arm in (*P.FINGERS, "thumb")]
 _HAND1_SEP_RE = re.compile(r"[ \t,]+")
-_HAND1_ALNUM_RE = re.compile(r"\A[0-9A-Za-z]+\Z", re.ASCII)
-_HAND1_REASONS = frozenset({"boot", "none", "host", "timeout", "rail", "board"})
+_HAND1_ALNUM_RE = re.compile(rf"\A[0-9A-Za-z]{{1,{HAND1_SYNC_TAG_MAX_LEN}}}\Z", re.ASCII)
+_HAND1_STOP_REASONS = frozenset({"boot", "host", "timeout", "rail", "board"})
 
 
 def _parse_hand1_float(token: str) -> float | None:
@@ -159,8 +160,7 @@ class Hand1:
         if (
             len(head) != 4 + n
             or head[0] != "Q"
-            or head[1] not in ("0", "1")
-            or head[2] not in _HAND1_REASONS
+            or not ((head[1] == "1" and head[2] == "none") or (head[1] == "0" and head[2] in _HAND1_STOP_REASONS))
             or not _ASCII_UINT_RE.fullmatch(head[3])
             or int(head[3]) > 0xFFFFFFFF
             or len(est_tokens) != n

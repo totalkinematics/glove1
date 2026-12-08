@@ -28,7 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from app.link import HOME_COUNTS, ZERO_TRIM_LIMIT_COUNTS, GloveClient, GloveError, SerialLink, SimLink
+from app.link import HOME_COUNTS, ZERO_TRIM_LIMIT_COUNTS, GloveClient, GloveError, SerialLink, SimLink, _validate_port
 from app.policy import Runner, load_policy
 from app.recorder import RealSenseCamera, Recorder, SimCamera, SimTracker, ViveTracker, validate_episode_output_path
 from app.sim import SimGlove
@@ -39,6 +39,8 @@ from cad import parameters as P
 
 def _load_home_counts(path: Path) -> list[int]:
     """Read and validate a saved home-counts JSON file before touching the controller."""
+    if "\x00" in str(path):
+        raise ValueError(f"home path {str(path)!r} contains embedded NUL byte")
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -55,6 +57,8 @@ def _load_home_counts(path: Path) -> list[int]:
 def _validate_home_output_path(path: str | Path) -> Path:
     """Validate a `home --home` output path (structure and writability) before opening hardware links."""
     raw = str(path)
+    if "\x00" in raw:
+        raise ValueError(f"home path {raw!r} contains embedded NUL byte")
     if not raw or raw.endswith(("/", "\\")) or raw in (".", "..") or raw.endswith(("/.", "\\.", "/..", "\\..")):
         raise ValueError(f"home path {raw!r} must be a file path, not a directory")
     p = Path(path)
@@ -163,6 +167,12 @@ def main(argv: list[str] | None = None) -> int:
     home_path: Path | None = None
     record_out: Path | None = None
     try:
+        if not args.sim:
+            assert args.port is not None
+            _validate_port(args.port)
+            if args.command == "teleop":
+                assert args.hand1_port is not None
+                _validate_port(args.hand1_port)
         if args.command == "home":
             assert args.home is not None
             home_path = _validate_home_output_path(args.home)
@@ -170,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
                 saved_home = _load_home_counts(home_path)
         elif args.home is not None:
             raw_home = args.home
+            if "\x00" in raw_home:
+                raise ValueError(f"home path {raw_home!r} contains embedded NUL byte")
             if not raw_home or raw_home.endswith(("/", "\\")) or raw_home in (".", "..") or raw_home.endswith(("/.", "\\.", "/..", "\\..")):
                 raise ValueError(f"home path {raw_home!r} must be a file path, not a directory")
             saved_home = _load_home_counts(Path(raw_home))
@@ -188,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     allow_execution = args.execution or args.command in ("info", "home")
     operator = None if args.command == "run" else demo_operator  # a policy runs with nothing in the glove
     link = SimLink(SimGlove(operator, args.size, execution_mode=args.execution)) if args.sim else SerialLink(args.port)
+    link_err: BaseException | None = None
     try:
         glove = GloveClient(link)
         print(glove.version())
@@ -297,6 +310,7 @@ def main(argv: list[str] | None = None) -> int:
             hand1_link = (SimHand1(lambda: time.monotonic_ns() // 1_000_000) if args.sim
                           else SerialLink(args.hand1_port, 115200, timeout_s=HAND1_SERIAL_TIMEOUT_S))  # fmt: skip
             goals: dict[str, float] | None = None
+            teleop_err: BaseException | None = None
             try:  # hand1's port is freed whatever happens, as the glove's is below
                 bridge = Bridge(
                     glove, Hand1(hand1_link), args.size, gain, allow_curled=args.allow_curled, require_home=not args.sim
@@ -325,8 +339,17 @@ def main(argv: list[str] | None = None) -> int:
                     raise
                 else:
                     bridge.stop()
+            except BaseException as exc:
+                teleop_err = exc
+                raise
             finally:
-                hand1_link.close()
+                hand1_close_err: BaseException | None = None
+                try:
+                    hand1_link.close()
+                except BaseException as exc:
+                    hand1_close_err = exc
+                if teleop_err is None and hand1_close_err is not None:
+                    raise hand1_close_err
             if goals is not None:
                 print("last hand1 goals:", {k: round(v, 1) for k, v in goals.items()})
         elif args.command == "hold":  # one joint's current for the bench checks; the others at zero
@@ -394,8 +417,17 @@ def main(argv: list[str] | None = None) -> int:
                     raise close_err
             final = [round(a, 1) for a in states[-1].angles] if states else []
             print(f"{len(states)} steps; final servo angles {final}")
+    except BaseException as exc:
+        link_err = exc
+        raise
     finally:
-        link.close()
+        link_close_err: BaseException | None = None
+        try:
+            link.close()
+        except BaseException as exc:
+            link_close_err = exc
+        if link_err is None and link_close_err is not None:
+            raise link_close_err
     return 0
 
 

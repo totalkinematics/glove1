@@ -4460,6 +4460,9 @@ int main() {
         "V",
         "V 42",
         "V abc9Z",
+        "V " + "a" * 64,
+        "V " + "a" * 65,
+        "V " + "a" * 100,
         "V bad-1",
         "V a b",
         "P " + " ".join(["0"] * (n + 5)),
@@ -7946,4 +7949,467 @@ def test_r19_opus_r18_2_hand1_limits_magnitude_bound_and_feedback_torques_overfl
 
     with pytest.raises(ValueError, match="overflowed"):
         feedback_torques({h: 1.0e7 for h in HAND1_NAMES}, 1.0e305)
+
+
+# --- Round 20: Blind Neon R19 (NEON-R19-1..3) & Blind Carbon R19 (CARBON-R19-1..5) ---
+def test_r20_carbon_r19_1_serial_link_close_wrapping_idempotency_and_cli_teardown(monkeypatch, tmp_path):
+    """CARBON-R19-1: SerialLink.close() must wrap serial/OS/termios errors in LinkError, be idempotent,
+    reject subsequent request() calls with LinkError, and app/main.py teardown must never mask primary
+    exceptions (GloveError, LinkError, ValueError, KeyboardInterrupt) while still raising LinkError on
+    close() failure after an otherwise clean run."""
+    import json
+    import serial
+    import termios
+
+    from app import main as cli
+    from app.link import GloveError, LinkError, SerialLink, SimLink
+    from app.sim import SimGlove
+    from app.teleop import SimHand1
+
+    # 1. SerialLink.close() wrapping (OSError, termios.error, SerialException), idempotency, and closed request().
+    for exc_factory in (
+        lambda: OSError(5, "Input/output error on close"),
+        lambda: termios.error(9, "Bad file descriptor"),
+        lambda: serial.SerialException("port vanished on close"),
+    ):
+        close_calls = [0]
+
+        class _CloseFailPort:
+            def __init__(self, port, baud, timeout=None, write_timeout=None):
+                self.timeout = timeout
+                self.write_timeout = write_timeout
+
+            def reset_input_buffer(self):
+                pass
+
+            def reset_output_buffer(self):
+                pass
+
+            def write(self, data):
+                return len(data)
+
+            def readline(self):
+                return b"OK\r\n"
+
+            def close(self):
+                close_calls[0] += 1
+                raise exc_factory()
+
+        monkeypatch.setattr(serial, "Serial", _CloseFailPort)
+        link = SerialLink("/dev/fake")
+        with pytest.raises(LinkError, match="cannot close port"):
+            link.close()
+        assert close_calls[0] == 1
+        # Idempotent: second close() is a no-op and does not invoke underlying close() again.
+        link.close()
+        assert close_calls[0] == 1
+        # Request after close() fails with LinkError (while invalid line still raises ValueError).
+        with pytest.raises(LinkError, match="closed"):
+            link.request("Q")
+        with pytest.raises(ValueError):
+            link.request("")
+
+    # Clean close() is also idempotent and marks link closed for request().
+    clean_close_calls = [0]
+
+    class _CleanClosePort:
+        def __init__(self, port, baud, timeout=None, write_timeout=None):
+            self.timeout = timeout
+            self.write_timeout = write_timeout
+
+        def close(self):
+            clean_close_calls[0] += 1
+
+    monkeypatch.setattr(serial, "Serial", _CleanClosePort)
+    clean_link = SerialLink("/dev/fake")
+    clean_link.close()
+    clean_link.close()
+    assert clean_close_calls[0] == 1
+    with pytest.raises(LinkError, match="closed"):
+        clean_link.request("V")
+
+    # 2. app/main.py outer link.close(): never masks GloveError / KeyboardInterrupt, raises LinkError on clean run.
+    class _UnpluggedInfoPort:
+        mode = "glove_error"
+        close_calls = 0
+
+        def __init__(self, port, baud, timeout=None, write_timeout=None):
+            self.timeout = timeout
+            self.write_timeout = write_timeout
+            self._sync: list[bytes] = []
+            self._sim = SimLink(SimGlove(cli.demo_operator))
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def write(self, data):
+            if data.startswith(b"\x00\nV ") and data.endswith(b"\n"):
+                seq = data[len(b"\x00\nV ") : -1]
+                self._sync.append(
+                    f"OK glove1 0.1.0 XL330-M077-T worn cap_ma={P.WORN_CURRENT_CAP_MA} ".encode("ascii") + seq + b"\r\n"
+                )
+            else:
+                self._cmd = data[:-1].decode("ascii")
+            return len(data)
+
+        def readline(self):
+            if self._sync:
+                return self._sync.pop(0)
+            if self.mode == "glove_error":
+                return b"ERR disabled: fault\r\n"
+            if self.mode == "kbint":
+                raise KeyboardInterrupt("user Ctrl-C")
+            return (self._sim.request(self._cmd) + "\r\n").encode("ascii")
+
+        def close(self):
+            _UnpluggedInfoPort.close_calls += 1
+            raise OSError(5, "Input/output error on close")
+
+    monkeypatch.setattr(serial, "Serial", _UnpluggedInfoPort)
+    _UnpluggedInfoPort.mode = "glove_error"
+    _UnpluggedInfoPort.close_calls = 0
+    with pytest.raises(GloveError):
+        cli.main(["info", "--port", "/dev/fake"])
+    assert _UnpluggedInfoPort.close_calls == 1
+
+    _UnpluggedInfoPort.mode = "kbint"
+    _UnpluggedInfoPort.close_calls = 0
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["info", "--port", "/dev/fake"])
+    assert _UnpluggedInfoPort.close_calls == 1
+
+    _UnpluggedInfoPort.mode = "clean"
+    _UnpluggedInfoPort.close_calls = 0
+    with pytest.raises(LinkError, match="cannot close port"):
+        cli.main(["info", "--port", "/dev/fake"])
+    assert _UnpluggedInfoPort.close_calls == 1
+
+    # 3. app/main.py teleop teardown: hand1_link.close() and link.close() preserve primary errors and propagate
+    #    LinkError on clean-run close failure.
+    home = tmp_path / "home.json"
+    home.write_text(json.dumps([2048] * N))
+
+    def _run_teleop_case(*, fail_step: BaseException | None, fail_hand1_close: bool, fail_glove_close: bool):
+        closed: list[str] = []
+
+        class _TeleopFakeSerial:
+            def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
+                self.port = port
+                self.inner = (
+                    SimLink(SimGlove(cli.demo_operator))
+                    if port == "/dev/glove"
+                    else SimHand1(lambda: 0)
+                )
+                self._step_seen = 0
+
+            def request(self, line, timeout_s=None):
+                if self.port == "/dev/glove" and line.startswith("T "):
+                    self._step_seen += 1
+                    if fail_step is not None and self._step_seen == 1:
+                        raise fail_step
+                return self.inner.request(line)
+
+            def mark_dirty(self):
+                pass
+
+            def close(self):
+                closed.append(self.port)
+                if self.port == "/dev/hand1" and fail_hand1_close:
+                    raise LinkError("cannot close port: hand1 EIO")
+                if self.port == "/dev/glove" and fail_glove_close:
+                    raise LinkError("cannot close port: glove EIO")
+
+        monkeypatch.setattr(cli, "SerialLink", _TeleopFakeSerial)
+        return closed
+
+    closed = _run_teleop_case(fail_step=GloveError("primary glove fault"), fail_hand1_close=True, fail_glove_close=True)
+    with pytest.raises(GloveError, match="primary glove fault"):
+        cli.main(["teleop", "--port", "/dev/glove", "--hand1-port", "/dev/hand1", "--home", str(home), "--seconds", "0.05"])
+    assert closed == ["/dev/hand1", "/dev/glove"]
+
+    closed = _run_teleop_case(fail_step=KeyboardInterrupt("teleop Ctrl-C"), fail_hand1_close=True, fail_glove_close=True)
+    with pytest.raises(KeyboardInterrupt, match="teleop Ctrl-C"):
+        cli.main(["teleop", "--port", "/dev/glove", "--hand1-port", "/dev/hand1", "--home", str(home), "--seconds", "0.05"])
+    assert closed == ["/dev/hand1", "/dev/glove"]
+
+    closed = _run_teleop_case(fail_step=None, fail_hand1_close=True, fail_glove_close=True)
+    with pytest.raises(LinkError, match="hand1 EIO"):
+        cli.main(["teleop", "--port", "/dev/glove", "--hand1-port", "/dev/hand1", "--home", str(home), "--seconds", "0.02"])
+    assert closed == ["/dev/hand1", "/dev/glove"]
+
+    closed = _run_teleop_case(fail_step=None, fail_hand1_close=False, fail_glove_close=True)
+    with pytest.raises(LinkError, match="glove EIO"):
+        cli.main(["teleop", "--port", "/dev/glove", "--hand1-port", "/dev/hand1", "--home", str(home), "--seconds", "0.02"])
+    assert closed == ["/dev/hand1", "/dev/glove"]
+
+
+def test_r20_carbon_r19_2_cli_pre_link_port_validation(monkeypatch, tmp_path, capsys):
+    """CARBON-R19-2: app/main.py must validate --port and --hand1-port via _validate_port before opening
+    any SerialLink or sending Z home, exiting cleanly with SystemExit(2)."""
+    import json
+
+    from app import main as cli
+
+    home = tmp_path / "home.json"
+    home.write_text(json.dumps([2048] * N))
+    opened: list[str] = []
+    sent: list[str] = []
+
+    class _SpySerialLink:
+        def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
+            opened.append(port)
+
+        def request(self, line, timeout_s=None):
+            sent.append(line)
+            return "OK"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "SerialLink", _SpySerialLink)
+
+    for bad_port in ("   ", "\t\t", "/dev/tty\x00", "/dev/tty\n", "/dev/tty\r", "/dev/tty\x7f"):
+        for argv in (
+            ["info", "--port", bad_port],
+            ["teleop", "--port", "/dev/glove", "--hand1-port", bad_port, "--home", str(home)],
+            ["teleop", "--port", bad_port, "--hand1-port", "/dev/hand1", "--home", str(home)],
+        ):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main(argv)
+            assert excinfo.value.code == 2
+            err = capsys.readouterr().err
+            assert "Traceback" not in err and "port" in err
+    assert opened == [] and sent == []
+
+
+def test_r20_carbon_r19_3_replay_policy_act_validates_observation_t(tmp_path):
+    """CARBON-R19-3: ReplayPolicy.act() must validate observation mapping, presence of 't', and finite real
+    observation['t'] via finite_real (rejecting bool, np.bool_, timedelta64, datetime64, NaN, +-inf, etc.)."""
+    from decimal import Decimal
+
+    import numpy as np
+
+    from app.policy import ReplayPolicy
+
+    ep = tmp_path / "ep.npz"
+    np.savez(
+        ep,
+        t_joint=np.array([0, 1_000_000_000], dtype=np.int64),
+        servo_deg=np.vstack([np.zeros(N), np.full(N, 12.5)]),
+        joint_names=np.array(P.JOINT_NAMES),
+    )
+    pol = ReplayPolicy(ep)
+
+    for bad_obs in (None, [0.0], "0.5", {}, {"servo_deg": np.zeros(N)}):
+        with pytest.raises(ValueError):
+            pol.act(bad_obs)  # type: ignore[arg-type]
+
+    for bad_t in (
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        np.timedelta64(1, "s"),
+        np.datetime64("NaT", "ns"),
+        "0.5",
+        [0.0, 1.0],
+        None,
+        10**400,
+        Decimal("NaN"),
+        Decimal("Infinity"),
+    ):
+        with pytest.raises(ValueError, match="observation time t"):
+            pol.act({"t": bad_t})
+
+    for good_t, expected in (
+        (0, 0.0),
+        (0.5, 6.25),
+        (np.int64(1), 12.5),
+        (np.float32(0.5), 6.25),
+        (Decimal("0.5"), 6.25),
+    ):
+        out = pol.act({"t": good_t})
+        assert out.shape == (N,) and np.allclose(out, expected)
+
+
+def test_r20_neon_r19_1_carbon_r19_4_sim_hand1_sync_tag_max_len():
+    """NEON-R19-1 / CARBON-R19-4: SimHand1 must bound V <seq> to 1..64 ASCII alphanumeric characters
+    (HAND1_SYNC_TAG_MAX_LEN = 64), matching compiled hand1 C++ firmware."""
+    from app.teleop import HAND1_SYNC_TAG_MAX_LEN, SimHand1
+
+    assert HAND1_SYNC_TAG_MAX_LEN == 64
+    sh = SimHand1(lambda: 0)
+    tag1 = "a"
+    tag64 = "a" * 64
+    tag65 = "a" * 65
+    tag100 = "Z9" * 50
+    assert sh.request(f"V {tag1}") == f"V hand1 0.1.0 {tag1}"
+    assert sh.request(f"V {tag64}") == f"V hand1 0.1.0 {tag64}"
+    assert sh.request(f"V {tag65}") == "ERR unknown command or wrong arguments"
+    assert sh.request(f"V {tag100}") == "ERR unknown command or wrong arguments"
+
+
+def test_r20_neon_r19_2_glove_client_limits_magnitude_bound_and_mark_dirty():
+    """NEON-R19-2: GloveClient.limits() must enforce abs(v) < 2.0e7 and call mark_dirty() via
+    _protocol_error() on out-of-range bounds (matching Hand1.limits(), Hand1.loads(), and GloveClient._state())."""
+    from app.link import GloveClient, GloveError
+
+    class _ReplySpyLink:
+        def __init__(self, reply: str):
+            self.reply = reply
+            self.dirty_calls = 0
+
+        def request(self, line: str, timeout_s: float | None = None) -> str:
+            assert line == "L"
+            return self.reply
+
+        def mark_dirty(self) -> None:
+            self.dirty_calls += 1
+
+    def _build_glove_l(override_name: str, lo: float, hi: float) -> str:
+        items = []
+        for j in P.JOINTS:
+            if j.name == override_name:
+                items.append(f"{j.name}={lo}:{hi}")
+            else:
+                items.append(f"{j.name}={j.lo:.2f}:{j.hi:.2f}")
+        return "OK " + " ".join(items)
+
+    first = P.JOINTS[0].name
+    ok_spy = _ReplySpyLink(_build_glove_l(first, -19999999.99, 19999999.99))
+    lim = GloveClient(ok_spy).limits()
+    assert lim[first] == (-19999999.99, 19999999.99) and ok_spy.dirty_calls == 0
+
+    for bad_lo, bad_hi in (
+        (-2.0e7, 90.0),
+        (0.0, 2.0e7),
+        (-2.0e7, 2.0e7),
+        (-3.0e7, 90.0),
+        (0.0, 3.0e7),
+        (-1.0e300, 1.0e300),
+    ):
+        spy = _ReplySpyLink(_build_glove_l(first, bad_lo, bad_hi))
+        with pytest.raises(GloveError, match="L: invalid limit bounds"):
+            GloveClient(spy).limits()
+        assert spy.dirty_calls == 1
+
+        spy_check = _ReplySpyLink(_build_glove_l(first, bad_lo, bad_hi))
+        with pytest.raises(GloveError, match="L: invalid limit bounds"):
+            GloveClient(spy_check).check()
+        assert spy_check.dirty_calls == 1
+
+
+def test_r20_carbon_r19_5_reject_contradictory_en_reason_pairs():
+    """CARBON-R19-5: Hand1.loads() and GloveClient.query() must enforce firmware en/reason invariants
+    (en==1 iff reason=='none'; en==0 requires a known stop reason) and arm mark_dirty() on violation."""
+    from app.link import GloveClient, GloveError
+    from app.mapping import HAND1_NAMES
+    from app.teleop import Hand1
+
+    class _CannedDirtyLink:
+        def __init__(self, reply: str):
+            self.reply = reply
+            self.dirty_calls = 0
+
+        def request(self, line: str, timeout_s: float | None = None) -> str:
+            return self.reply
+
+        def mark_dirty(self) -> None:
+            self.dirty_calls += 1
+
+    # 1. Hand1.loads()
+    zeros = " ".join(["0.00"] * len(HAND1_NAMES))
+    c_en = _CannedDirtyLink(f"Q 1 none 0 {zeros} | {zeros}")
+    assert Hand1(c_en).loads() == dict.fromkeys(HAND1_NAMES, 0.0) and c_en.dirty_calls == 0
+
+    for stop_reason in ("boot", "host", "timeout", "rail", "board"):
+        c_dis = _CannedDirtyLink(f"Q 0 {stop_reason} 0 {zeros} | {zeros}")
+        with pytest.raises(RuntimeError, match=f"hand1 is not enabled: {stop_reason}"):
+            Hand1(c_dis).loads()
+        assert c_dis.dirty_calls == 0  # legitimate disabled state must NOT mark link dirty
+
+    for bad_en, bad_reason in (
+        ("1", "boot"),
+        ("1", "host"),
+        ("1", "timeout"),
+        ("1", "rail"),
+        ("1", "board"),
+        ("1", "bogus"),
+        ("0", "none"),
+        ("0", "bogus"),
+    ):
+        c_bad = _CannedDirtyLink(f"Q {bad_en} {bad_reason} 0 {zeros} | {zeros}")
+        with pytest.raises(RuntimeError, match="hand1 Q: malformed reply"):
+            Hand1(c_bad).loads()
+        assert c_bad.dirty_calls == 1
+
+    # 2. GloveClient.query()
+    def _gq(en: str, reason: str) -> str:
+        return (
+            f"OK en={en} reason={reason} mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} "
+            "age_ms=0 bus=ok read_us=0 bus_err=0 homed=1"
+        )
+
+    c_g_en = _CannedDirtyLink(_gq("1", "none"))
+    assert GloveClient(c_g_en).query()["reason"] == "none" and c_g_en.dirty_calls == 0
+
+    for stop_reason in ("boot", "stop", "link", "bus", "fault"):
+        c_g_dis = _CannedDirtyLink(_gq("0", stop_reason))
+        q = GloveClient(c_g_dis).query()
+        assert q["en"] == "0" and q["reason"] == stop_reason and c_g_dis.dirty_calls == 0
+
+    for bad_en, bad_reason in (
+        ("1", "boot"),
+        ("1", "stop"),
+        ("1", "link"),
+        ("1", "bus"),
+        ("1", "fault"),
+        ("1", "bogus"),
+        ("0", "none"),
+        ("0", "bogus"),
+        ("0", "host"),
+    ):
+        c_g_bad = _CannedDirtyLink(_gq(bad_en, bad_reason))
+        with pytest.raises(GloveError, match="Q: malformed status fields"):
+            GloveClient(c_g_bad).query()
+        assert c_g_bad.dirty_calls == 1
+
+
+def test_r20_neon_r19_3_reject_embedded_nul_in_output_and_home_paths(tmp_path, capsys):
+    """NEON-R19-3: validate_episode_output_path, _validate_home_output_path, and --home read path
+    must reject paths containing embedded NUL bytes upfront with ValueError / SystemExit(2)."""
+    from pathlib import Path
+
+    from app import main as cli
+    from app.recorder import validate_episode_output_path
+
+    bad_ep_str = str(tmp_path / "a\x00b.npz")
+    bad_ep_nosuf = str(tmp_path / "a\x00b")
+    bad_home_str = str(tmp_path / "a\x00b.json")
+
+    for bad_ep in (bad_ep_str, Path(bad_ep_str), bad_ep_nosuf, Path(bad_ep_nosuf)):
+        with pytest.raises(ValueError, match="NUL"):
+            validate_episode_output_path(bad_ep)
+
+    for bad_home in (bad_home_str, Path(bad_home_str)):
+        with pytest.raises(ValueError, match="NUL"):
+            cli._validate_home_output_path(bad_home)
+
+    for argv in (
+        ["home", "--sim", "--home", bad_home_str],
+        ["info", "--sim", "--home", bad_home_str],
+        ["record", bad_ep_str, "--sim", "--seconds", "0.1"],
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            cli.main(argv)
+        assert excinfo.value.code == 2
+        err = capsys.readouterr().err
+        assert "Traceback" not in err and "NUL" in err
+
 

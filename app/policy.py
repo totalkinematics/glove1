@@ -15,7 +15,7 @@ import threading
 import time
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import numpy as np
@@ -121,8 +121,11 @@ class ReplayPolicy:
         self.t = t_s
         self.servo_deg = servo_deg
 
-    def act(self, observation: dict) -> np.ndarray:
-        return np.array([np.interp(observation["t"], self.t, self.servo_deg[:, j]) for j in range(self.servo_deg.shape[1])])
+    def act(self, observation: Mapping[str, object]) -> np.ndarray:
+        if not isinstance(observation, Mapping) or "t" not in observation:
+            raise ValueError("observation must be a mapping containing 't'")
+        t_val = finite_real(observation["t"], "observation time t")
+        return np.array([np.interp(t_val, self.t, self.servo_deg[:, j]) for j in range(self.servo_deg.shape[1])])
 
 
 def load_policy(spec: str):

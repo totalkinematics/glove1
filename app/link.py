@@ -26,6 +26,7 @@ ZERO_TRIM_LIMIT_COUNTS = round(P.ZERO_TRIM_LIMIT_DEG * P.SERVO_COUNTS_PER_REV / 
 # E configures all 13 servos and may commit up to 4 XL330 EEPROM writes per servo (2.14-2.79 s worst case; DF-3).
 ENABLE_TIMEOUT_S = 3.5
 _QUERY_REQUIRED_KEYS = frozenset({"en", "reason", "mode", "cap_ma", "age_ms", "bus", "read_us", "bus_err", "homed"})
+_GLOVE_STOP_REASONS = frozenset({"boot", "stop", "link", "bus", "fault"})
 _CAPTURE = object()
 _MAX_BAUD = 0x7FFFFFFF  # C signed 32-bit int max for macOS pyserial IOSSIOSPEED
 _MAX_TIMEOUT_S = 3600.0
@@ -174,6 +175,7 @@ class SerialLink:
     _dirty_tx: bool = True
     _first_flush: bool = False
     _sync_seq: int = 0
+    _closed: bool = False
 
     def __init__(self, port: str, baud: int = P.USB_BAUD, timeout_s: float = 0.5) -> None:  # E configures 13 servos
         port = _validate_port(port)
@@ -193,6 +195,7 @@ class SerialLink:
         self._dirty_tx = True  # resync any stale device-side partial line or unread reply on port open (DF-2)
         self._first_flush = True
         self._sync_seq = _fresh_sync_seq()
+        self._closed = False
         try:  # a write that cannot go out times out as a read does, rather than block the caller's release
             self._port = serial.Serial(port, baud, timeout=timeout_val, write_timeout=timeout_val)
         except self._serial_error as e:
@@ -300,6 +303,8 @@ class SerialLink:
     def request(self, line: str, timeout_s: float | None = None) -> str:
         wire = _validate_request_line(line)
         req_timeout = None if timeout_s is None else _validate_timeout_s(timeout_s)
+        if self._closed or self._port is None:
+            raise LinkError("serial link is closed")
         try:
             if self._dirty_tx:
                 try:
@@ -348,7 +353,19 @@ class SerialLink:
         return reply
 
     def close(self) -> None:
-        self._port.close()
+        if self._closed:
+            return
+        port = getattr(self, "_port", None)
+        if port is None:
+            self._closed = True
+            return
+        try:
+            port.close()
+        except self._serial_error as e:
+            raise LinkError(f"cannot close port: {e}") from e
+        finally:
+            self._closed = True
+            self._port = None
 
 
 @dataclass(frozen=True)
@@ -435,8 +452,11 @@ class GloveClient:
         if not (_QUERY_REQUIRED_KEYS <= out.keys()):
             missing = sorted(_QUERY_REQUIRED_KEYS - out.keys())
             raise self._protocol_error(f"Q: missing required fields {missing} in {body!r}")
+        en = out["en"]
+        reason = out["reason"]
         if (
-            out["en"] not in ("0", "1")
+            en not in ("0", "1")
+            or not ((en == "1" and reason == "none") or (en == "0" and reason in _GLOVE_STOP_REASONS))
             or out["mode"] not in ("worn", "execution")
             or out["bus"] not in ("ok", "down")
             or out["homed"] not in ("0", "1")
@@ -463,7 +483,7 @@ class GloveClient:
                 lo, hi = float(parts[0]), float(parts[1])
             except ValueError:
                 raise self._protocol_error(f"L: non-numeric limit {item!r}") from None
-            if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+            if not (math.isfinite(lo) and math.isfinite(hi) and abs(lo) < 2.0e7 and abs(hi) < 2.0e7 and lo < hi):
                 raise self._protocol_error(f"L: invalid limit bounds {item!r}")
             out[name] = (lo, hi)
         if len(out) != N:

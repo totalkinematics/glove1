@@ -192,6 +192,8 @@ def validate_episode_output_path(path: str | Path) -> Path:
     """Validate and normalize an episode output path to `.npz`, rejecting directories, non-regular files,
     invalid ancestors, and unwritable targets or ancestor directories."""
     raw = str(path)
+    if "\x00" in raw:
+        raise ValueError(f"episode output path {raw!r} contains embedded NUL byte")
     if not raw or raw.endswith(("/", "\\")) or raw in (".", "..") or raw.endswith(("/.", "\\.", "/..", "\\..")):
         raise ValueError(f"episode output path {raw!r} must be a file path, not a directory")
     p = Path(path)

@@ -134,6 +134,7 @@ def test_hand1_table_matches_the_hand1_checkout():
         HAND1_RAIL_MIN_V,
         HAND1_SERIAL_BAUD,
         HAND1_SLEW_DEG_PER_S,
+        HAND1_SYNC_TAG_MAX_LEN,
         HAND1_TIMEOUT_MS,
     )
 
@@ -145,3 +146,9 @@ def test_hand1_table_matches_the_hand1_checkout():
     assert hand1.RAIL_MIN_V == HAND1_RAIL_MIN_V
     assert hand1.RAIL_LOW_PERIODS == HAND1_RAIL_LOW_PERIODS
     assert hand1.LINE_MAX_LEN == HAND1_LINE_MAX_LEN
+    import re
+
+    controller_h = (HAND1_REPO / "firmware" / "src" / "controller.h").read_text()
+    m = re.search(r"SYNC_TAG_MAX_LEN\s*=\s*(\d+)\s*;", controller_h)
+    assert m is not None, "SYNC_TAG_MAX_LEN missing from hand1 controller.h"
+    assert int(m.group(1)) == HAND1_SYNC_TAG_MAX_LEN
