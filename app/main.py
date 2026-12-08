@@ -3,7 +3,7 @@
   uv run python -m app.main info     [--sim | --port PORT]
   uv run python -m app.main home     --home FILE [--arm ARM] [--sim | --port PORT]     (docs/calibration.md)
   uv run python -m app.main record   OUT.npz --seconds 10 [--sim | --port PORT] [--camera] [--tracker]
-  uv run python -m app.main teleop   --hand1-port PORT [--sim | --port PORT] [--gain 1.0] [--seconds 60]
+  uv run python -m app.main teleop   --hand1-port PORT [--sim | --port PORT] [--gain 1.0] [--allow-curled] [--seconds 60]
   uv run python -m app.main run      POLICY --seconds 10 [--execution] [--sim | --port PORT] [--camera] [--tracker]
   uv run python -m app.main hold     JOINT=mA --seconds 10 [--execution] [--sim | --port PORT]   (docs/calibration.md section 4)
 

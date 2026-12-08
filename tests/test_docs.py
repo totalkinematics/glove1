@@ -176,3 +176,26 @@ def test_state_line_fields_match_between_controller_wiring_and_decisions_f6():  
     ordered_terms = ["controller time", "enabled", "fresh", "13 angles", "13 measured currents"]
     positions = [f6_line.index(term) for term in ordered_terms]
     assert positions == sorted(positions), f"F6 state-line field order mismatch: {positions}"
+
+
+def test_carbon_r8_3_usb_to_dynamixel_dependency_and_cli_synopsis_parity():  # Council R8, CARBON-R8-3
+    """README.md and docs/wiring.md must distinguish firmware.ino's zero third-party deps from usb_to_dynamixel's
+    Dynamixel2Arduino dependency, and app/main.py's module synopsis must document every CLI flag including --allow-curled."""
+    import app.main as cli
+
+    readme_l = README.lower()
+    wiring_l = DOCS["wiring"].lower()
+    assert "usb_to_dynamixel" in readme_l and "dynamixel2arduino" in readme_l
+    assert "zero third-party" in readme_l or "no third-party" in readme_l
+    assert "usb_to_dynamixel" in wiring_l and "dynamixel2arduino" in wiring_l
+    assert "src/dxl2.h" in wiring_l
+
+    main_src = (ROOT / "app" / "main.py").read_text()
+    doc = cli.__doc__ or ""
+    cli_flags = set(re.findall(r'add_argument\(\s*"(--[a-z0-9-]+)"', main_src))
+    assert cli_flags, "failed to parse CLI flags from app/main.py"
+    missing = sorted(flag for flag in cli_flags if flag not in doc)
+    assert not missing, f"app/main.py docstring missing CLI flags: {missing}"
+    teleop_line = next(line for line in doc.splitlines() if "app.main teleop" in line)
+    assert "[--allow-curled]" in teleop_line
+

@@ -57,7 +57,7 @@ arduino-cli compile -b OpenRB-150:samd:OpenRB-150 firmware
 arduino-cli upload -b OpenRB-150:samd:OpenRB-150 -p PORT firmware
 ```
 
-The rules (cap, range, link loss, protocol) are in `firmware/src/controller.cpp` and the self-contained DYNAMIXEL Protocol 2.0 transport is in `firmware/src/dxl2.h`; both are compiled and tested on the host, with no `Dynamixel2Arduino` library dependency (only the `OpenRB-150:samd` board package is needed; `usb_to_dynamixel` in that package is only for initial servo ID setup per `docs/wiring.md`). The sketch compiles for the board (OpenRB-150:samd 0.2.1, zero warnings, on 2026-12-07); `tests/test_firmware.py` compiles it whenever the board package is installed and skips that check otherwise. It has not yet run on a board.
+The rules (cap, range, link loss, protocol) are in `firmware/src/controller.cpp` and the self-contained DYNAMIXEL Protocol 2.0 transport is in `firmware/src/dxl2.h`; both are compiled and tested on the host, and `firmware/firmware.ino` has zero third-party library dependencies (only the `OpenRB-150:samd` board package is needed to build and flash the glove's sketch). If you later re-compile and upload ROBOTIS's stock `usb_to_dynamixel` example (`usb_to_dynamixel.ino`) to talk to DYNAMIXEL Wizard (e.g., to replace a servo per `docs/wiring.md`), that example sketch requires the `Dynamixel2Arduino` library. The sketch compiles for the board (OpenRB-150:samd 0.2.1, zero warnings, on 2026-12-07); `tests/test_firmware.py` compiles it whenever the board package is installed and skips that check otherwise. It has not yet run on a board.
 
 ## What the tests hold
 

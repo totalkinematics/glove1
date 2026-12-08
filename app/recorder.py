@@ -141,16 +141,25 @@ class ViveTracker:
         import openvr
 
         self._vr, self._openvr = openvr.init(openvr.VRApplication_Other), openvr
-        index = next((i for i in range(openvr.k_unMaxTrackedDeviceCount)
-                      if self._vr.getTrackedDeviceClass(i) == openvr.TrackedDeviceClass_GenericTracker), None)  # fmt: skip
-        if index is None:
-            self.close()
-            raise RuntimeError("no SteamVR generic tracker found")
+        try:
+            index = next((i for i in range(openvr.k_unMaxTrackedDeviceCount)
+                          if self._vr.getTrackedDeviceClass(i) == openvr.TrackedDeviceClass_GenericTracker), None)  # fmt: skip
+            if index is None:
+                raise RuntimeError("no SteamVR generic tracker found")
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
         self._index = index
 
     def read(self) -> tuple[float, ...] | None:
-        poses = self._vr.getDeviceToAbsoluteTrackingPose(self._openvr.TrackingUniverseStanding, 0.0,
-                                                         self._openvr.k_unMaxTrackedDeviceCount)  # fmt: skip
+        vr = self._vr
+        if vr is None:
+            return None
+        poses = vr.getDeviceToAbsoluteTrackingPose(self._openvr.TrackingUniverseStanding, 0.0,
+                                                   self._openvr.k_unMaxTrackedDeviceCount)  # fmt: skip
         pose = poses[self._index]
         if not (pose.bDeviceIsConnected and pose.bPoseIsValid):
             return None
@@ -160,8 +169,8 @@ class ViveTracker:
         return (*(float(v) for v in m[:, 3]), *quaternion(m[:, :3]))
 
     def close(self) -> None:
-        if self._vr is not None:
-            self._vr = None
+        vr, self._vr = self._vr, None
+        if vr is not None:
             self._openvr.shutdown()
 
     def __enter__(self) -> ViveTracker:

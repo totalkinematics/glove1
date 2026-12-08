@@ -8,7 +8,8 @@
 // checks (safety S3). ReplyTx buffers complete CR/LF-terminated replies in a bounded FIFO ring,
 // writes at most one chunk (<= MAX_CHUNK = 63 bytes, avoiding multi-packet loops and AutoZLP) per
 // pump() call when the sink reports ready, drops stalled replies after STALL_TIMEOUT_MS, and
-// latches a recovery CR/LF separator if a line was dropped mid-transmission.
+// latches a poisoned NUL+CR/LF ('\0', '\r', '\n') recovery separator if a line was dropped
+// mid-transmission so the host immediately rejects any truncated prefix instead of parsing it.
 #pragma once
 
 #include <stddef.h>
@@ -54,6 +55,9 @@ class ReplyTx {
   // Power-of-2 ring (fast bitwise wrap on Cortex-M0+ without hardware divide); holds >= 3 maximal
   // 511-byte replies (~6.25% of SAMD21G18's 32 KB SRAM).
   static const size_t CAPACITY = 2048;
+  // Poison + CR/LF recovery separator ('\0', '\r', '\n') emitted when a reply is dropped mid-line
+  // (CARBON-R8-1): NUL never occurs in valid ASCII replies, so the host rejects any truncated prefix.
+  static const uint8_t ABORT_SEP_LEN = 3;
   static_assert(CAPACITY >= 2 * (MAX_REPLY_LEN + 2) + 2, "ReplyTx ring must hold at least 2 full replies");
   static_assert((CAPACITY & (CAPACITY - 1)) == 0, "ReplyTx CAPACITY must be a power of 2");
 
@@ -65,8 +69,8 @@ class ReplyTx {
 
   // Queue one reply line (without trailing CR/LF) in FIFO order. If the ring lacks space, whole
   // oldest queued lines are dropped first so newer replies (such as OK to X) are never lost behind
-  // a stalled backlog; if a dropped line was already partially on the wire, a recovery CR/LF
-  // separator is latched to terminate it cleanly before the next line begins.
+  // a stalled backlog; if a dropped line was already partially on the wire, a poisoned NUL+CR/LF
+  // recovery separator ('\0', '\r', '\n') is latched to poison and terminate it before the next line.
   // Note: SAMD21's USB peripheral autonomously serves host Bulk IN tokens and clears BK1RDY while
   // the CPU is busy inside tick() or E, so healthy hosts always make progress on the next pump()
   // without artificially crediting CPU time (which would defeat STALL_TIMEOUT_MS on overrun ticks).
@@ -92,8 +96,8 @@ class ReplyTx {
   // Write at most ONE non-blocking chunk (<= MAX_CHUNK bytes) per call when sink.availableForWrite() > 0.
   // Because SAMD21 CDC flushes Bank 1 on every Serial.write(), issuing at most one write per pass
   // guarantees a second write can never hit BK1RDY == 1 and enter USBCore.cpp's 70 ms wait loop.
-  // Opportunistically drains any pending recovery CR/LF as soon as TX space opens. Drops queued
-  // replies if no byte has been accepted for STALL_TIMEOUT_MS.
+  // Opportunistically drains any pending poisoned NUL+CR/LF recovery separator as soon as TX space
+  // opens. Drops queued replies if no byte has been accepted for STALL_TIMEOUT_MS.
   template <class Sink>
   void pump(Sink &sink, uint32_t now_ms) {
     if (sep_pending_ == 0 && count_ == 0) return;
@@ -103,8 +107,8 @@ class ReplyTx {
 
     if (avail > 0) {
       if (sep_pending_ > 0) {
-        static const uint8_t SEP[2] = {'\r', '\n'};
-        const size_t offset = 2U - sep_pending_;
+        static const uint8_t SEP[ABORT_SEP_LEN] = {'\0', '\r', '\n'};
+        const size_t offset = ABORT_SEP_LEN - sep_pending_;
         size_t chunk = (size_t)sep_pending_;
         if ((size_t)avail < chunk) chunk = (size_t)avail;
         if (MAX_CHUNK < chunk) chunk = MAX_CHUNK;
@@ -146,7 +150,7 @@ class ReplyTx {
 
   void drop_oldest_line() {
     if (count_ == 0) return;
-    if (mid_line_ && sep_pending_ == 0) sep_pending_ = 2;
+    if (mid_line_ && sep_pending_ == 0) sep_pending_ = ABORT_SEP_LEN;
     while (count_ > 0) {
       const char c = buf_[head_];
       head_ = (head_ + 1) & (CAPACITY - 1);

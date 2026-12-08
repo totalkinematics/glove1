@@ -248,6 +248,7 @@ void Controller::tick(uint32_t now_ms) {
 }
 
 void Controller::state_line(uint32_t now_ms, char *reply, size_t cap) const {
+  if (!reply || cap == 0) return;
   char *p = reply, *end = reply + cap - 1;
   put(p, end, "S ");
   put_uint(p, end, (unsigned long)now_ms);
@@ -281,6 +282,11 @@ bool Controller::feed(char c, uint32_t now_ms, char *reply, size_t cap) {
   line_len_ = 0;
   overlong_ = false;
   bad_byte_ = false;
+  char scratch[1];
+  if (!reply || cap == 0) {
+    reply = scratch;
+    cap = 1;
+  }
   if (overlong) {
     check_link_timeout(bus_.now_ms(now_ms));
     char *p = reply;
@@ -301,6 +307,12 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
   // Enforce link timeout before accepting any late command so a delayed line past LINK_TIMEOUT_MS
   // cannot refresh last_cmd_ms_ and suppress release (Council R6, NEON-R6-2, safety S2).
   check_link_timeout(bus_.now_ms(now_ms));
+  char scratch[1];
+  if (!reply || cap == 0) {
+    reply = scratch;
+    cap = 1;
+  }
+  if (!line) line = "";
   char *p = reply, *end = reply + cap - 1;
   while (blank(*line)) line++;
   const char cmd = *line;

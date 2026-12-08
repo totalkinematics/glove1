@@ -214,8 +214,12 @@ class Bridge:
 
     def __init__(self, glove: GloveClient, hand1: Hand1, size: str = "M", feedback_gain: float = 1.0,
                  allow_curled: bool = False, start_tol_deg: float = START_HOME_TOL_DEG) -> None:  # fmt: skip
-        self.glove, self.hand1, self.hand, self.gain = glove, hand1, P.HANDS[size], feedback_gain
-        self.allow_curled, self.start_tol_deg = allow_curled, start_tol_deg
+        if isinstance(feedback_gain, bool) or not (math.isfinite(feedback_gain) and feedback_gain >= 0.0):
+            raise ValueError(f"feedback_gain {feedback_gain!r} must be a non-negative finite number")
+        if isinstance(start_tol_deg, bool) or not (math.isfinite(start_tol_deg) and start_tol_deg >= 0.0):
+            raise ValueError(f"start_tol_deg {start_tol_deg!r} must be a non-negative finite number")
+        self.glove, self.hand1, self.hand, self.gain = glove, hand1, P.HANDS[size], float(feedback_gain)
+        self.allow_curled, self.start_tol_deg = allow_curled, float(start_tol_deg)
         self.currents = [0.0] * len(P.JOINTS)
         self.cap_ma = float(P.WORN_CURRENT_CAP_MA)
         self._glove_enabled = False

@@ -215,10 +215,18 @@ def test_docs_match_custom_dxl2_transport():  # Council R5, NEON-R5-1, OPUS-R5-2
     ):
         assert needle in bench, f"missing {needle!r} from README Needs hardware checklist"
 
-    # Calibration section 4 bench table must cover the non-blocking USB TX gate ("Host stops reading").
+    # Calibration section 4 bench table must cover the non-blocking USB TX gate ("Host stops reading") and poison separator.
     cal = (ROOT / "docs" / "calibration.md").read_text().lower()
-    for needle in ("host stops reading", "bk1rdy", "usbtxsink"):
+    for needle in ("host stops reading", "bk1rdy", "usbtxsink", "nul+cr/lf", r"\x00\r\n"):
         assert needle in cal, f"missing {needle!r} from docs/calibration.md bench checks"
+
+    # Poison recovery separator parity across firmware/src/serial_tx.hpp, app/link.py, and docs/wiring.md (CARBON-R8-1).
+    serial_tx = (FW / "src" / "serial_tx.hpp").read_text()
+    link_py = (ROOT / "app" / "link.py").read_text()
+    wiring = (ROOT / "docs" / "wiring.md").read_text().lower()
+    assert "'\\0', '\\r', '\\n'" in serial_tx
+    assert 'b"\\x00" in raw' in link_py
+    assert "nul+cr/lf" in wiring and r"\x00\r\n" in wiring
 
     # Decision E1 must document the transport replacement and its bench verification items.
     e1 = next(line for line in decisions.splitlines() if line.startswith("| E1 |")).lower()

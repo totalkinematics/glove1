@@ -1438,7 +1438,7 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
     CHECK(!tx.pending() && tx.dropped() >= 1);
   }
 
-  // 3. Partial-line stall drop emits recovery "\r\n" separator before the next reply ("OK") on recovery.
+  // 3. Partial-line stall drop emits poisoned "\0\r\n" recovery separator before the next reply ("OK") on recovery.
   {
     glove1::ReplyTx tx;
     FakeUsbSink sink;
@@ -1449,20 +1449,20 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
     tx.pump(sink, 1000);  // first 63 bytes enter Bank 1 -> mid_line_ == true
     CHECK(sink.wire_len == 63 && sink.bank_busy && tx.pending());
 
-    // Host hangs for STALL_TIMEOUT_MS -> remainder of long_reply drops and sep_pending_ latches to 2 ("\r\n").
+    // Host hangs for STALL_TIMEOUT_MS -> remainder of long_reply drops and sep_pending_ latches to 3 ("\0\r\n").
     tx.pump(sink, 1000 + glove1::ReplyTx::STALL_TIMEOUT_MS);
-    CHECK(!tx.pending() && tx.dropped() == 1 && tx.sep_pending() == 2);
+    CHECK(!tx.pending() && tx.dropped() == 1 && tx.sep_pending() == 3);
 
-    // Host recovers and sends X -> "OK" queued; wire receives "\r\n" FIRST (terminating the 63 B prefix), then "OK\r\n"!
+    // Host recovers and sends X -> "OK" queued; wire receives "\0\r\n" FIRST (poisoning the 63 B prefix), then "OK\r\n"!
     tx.send_line("OK", 1070);
     sink.host_drain();
-    tx.pump(sink, 1070);  // sends "\r\n" (one USB packet)
+    tx.pump(sink, 1070);  // sends "\0\r\n" (one USB packet)
     CHECK(tx.sep_pending() == 0 && tx.pending() && sink.bank_busy);
     sink.host_drain();
     tx.pump(sink, 1071);  // sends "OK\r\n"
     CHECK(!tx.pending() && tx.sep_pending() == 0);
-    CHECK(sink.wire_len == 63 + 2 + 4);
-    CHECK(!memcmp(sink.wire + 63, "\r\nOK\r\n", 6));
+    CHECK(sink.wire_len == 63 + 3 + 4);
+    CHECK(!memcmp(sink.wire + 63, "\0\r\nOK\r\n", 7));
     CHECK(sink.blocked_violations == 0);
   }
 
@@ -1502,7 +1502,7 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
     CHECK(!tx.pending() && tx.dropped() == 1);
   }
 
-  // 5. Ring overflow drops oldest whole lines first while preserving newest reply and recovery CR/LF.
+  // 5. Ring overflow drops oldest whole lines first while preserving newest reply and poisoned NUL+CR/LF separator.
   {
     glove1::ReplyTx tx;
     FakeUsbSink sink;
@@ -1512,13 +1512,13 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
     tx.send_line(big, 2000);
     tx.pump(sink, 2000);  // 63 bytes of line 0 sent -> mid_line_ = true
     CHECK(sink.bank_busy);
-    // Queue 4 more 501-byte lines + OK -> 438 + 2004 + 4 = 2446 > CAPACITY (2048 B), forcing oldest mid-line drop + sep_pending_ = 2.
+    // Queue 4 more 501-byte lines + OK -> 438 + 2004 + 4 = 2446 > CAPACITY (2048 B), forcing oldest mid-line drop + sep_pending_ = 3.
     tx.send_line(big, 2001);
     tx.send_line(big, 2002);
     tx.send_line(big, 2003);
     tx.send_line(big, 2004);
     tx.send_line("OK", 2005);
-    CHECK(tx.dropped() >= 1 && tx.sep_pending() == 2);
+    CHECK(tx.dropped() >= 1 && tx.sep_pending() == 3);
     sink.clear_wire();
     sink.host_drain();
     int guard = 0;
@@ -1527,8 +1527,8 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
       sink.host_drain();
     }
     CHECK(!tx.pending() && tx.sep_pending() == 0);
-    CHECK(!strncmp(sink.wire, "\r\n", 2));
-    CHECK(sink.wire_len >= 6 && !strcmp(sink.wire + sink.wire_len - 4, "OK\r\n"));
+    CHECK(sink.wire_len >= 7 && !memcmp(sink.wire, "\0\r\n", 3));
+    CHECK(!memcmp(sink.wire + sink.wire_len - 4, "OK\r\n", 4));
   }
 }
 
@@ -1641,7 +1641,7 @@ static void test_overrun_ticks_yield_usb_window_and_preserve_stall_timeout() {  
       clk += 1;
     }
     const uint32_t elapsed = clk - t_start;
-    CHECK(!tx.pending() && tx.dropped() == 1 && tx.sep_pending() == 2);
+    CHECK(!tx.pending() && tx.dropped() == 1 && tx.sep_pending() == 3);
     CHECK(elapsed <= glove1::ReplyTx::STALL_TIMEOUT_MS + (uint32_t)offline * 6 + CONTROL_PERIOD_MS + 5);
   }
 
@@ -1798,6 +1798,173 @@ static void test_late_command_past_link_timeout_cannot_suppress_release() {  // 
   }
 }
 
+static void test_reply_tx_poisons_mid_line_drops_for_all_replies() {  // Council R8, CARBON-R8-1
+  struct RawSink {
+    uint8_t wire[4096] = {};
+    size_t wire_len = 0;
+    bool bank_busy = false;
+    int max_avail = 63;
+
+    int availableForWrite() const { return bank_busy ? 0 : max_avail; }
+    size_t write(const uint8_t *data, size_t len) {
+      if (bank_busy || len == 0 || len > 63) return 0;
+      for (size_t i = 0; i < len && wire_len < sizeof wire; ++i) wire[wire_len++] = data[i];
+      bank_busy = true;
+      return len;
+    }
+    void drain() { bank_busy = false; }
+    void clear() { wire_len = 0; }
+  };
+
+  auto advance_head_to = [](glove1::ReplyTx &tx, RawSink &sink, size_t target_head, uint32_t now_ms) {
+    char pad[64];
+    size_t sent = 0;
+    while (sent < target_head) {
+      const size_t rem = target_head - sent;
+      size_t line_bytes = rem >= 63 ? 63 : rem;
+      if (line_bytes < 2) {
+        // Wrap around once more to hit an exact 1-byte offset cleanly.
+        line_bytes = 63;
+        target_head += glove1::ReplyTx::CAPACITY;
+      }
+      const size_t payload = line_bytes - 2;
+      memset(pad, 'p', payload);
+      pad[payload] = 0;
+      tx.send_line(pad, now_ms);
+      while (tx.pending()) {
+        tx.pump(sink, now_ms);
+        sink.drain();
+      }
+      sent += line_bytes;
+    }
+    sink.clear();
+  };
+
+  auto verify_mid_line_poison = [&](const char *payload, size_t start_head, size_t expected_prefix_len) {
+    glove1::ReplyTx tx;
+    RawSink sink;
+    advance_head_to(tx, sink, start_head, 1000);
+    tx.send_line(payload, 1000);
+    tx.pump(sink, 1000);  // first chunk enters Bank 1 -> mid_line_ == true
+    CHECK(sink.wire_len == expected_prefix_len && sink.bank_busy && tx.pending());
+
+    // Stall past STALL_TIMEOUT_MS -> tail dropped, sep_pending_ latches to 3 ('\0', '\r', '\n').
+    tx.pump(sink, 1000 + glove1::ReplyTx::STALL_TIMEOUT_MS);
+    CHECK(!tx.pending() && tx.dropped() == 1 && tx.sep_pending() == 3);
+
+    // Host drains Bank 1 and sends follow-up "OK": wire must receive "\0\r\n" before "OK\r\n".
+    tx.send_line("OK", 1070);
+    sink.drain();
+    tx.pump(sink, 1070);
+    CHECK(tx.sep_pending() == 0 && tx.pending() && sink.bank_busy);
+    sink.drain();
+    tx.pump(sink, 1071);
+    CHECK(!tx.pending() && tx.sep_pending() == 0);
+    CHECK(sink.wire_len == expected_prefix_len + 3 + 4);
+    CHECK(!memcmp(sink.wire, payload, expected_prefix_len));
+    CHECK(!memcmp(sink.wire + expected_prefix_len, "\0\r\nOK\r\n", 7));
+  };
+
+  // Real controller S, Z, Q, L, and OK replies truncated at exact forgery boundaries (CARBON-R8-1).
+  Rig r;
+  CHECK(r.c.begin(r.now) && r.cmd("E"));
+  // Set G13 measured current to -155 mA and non-zero angles so S line is >= 127 bytes and splits at -15|-5.
+  for (int j = 0; j < NUM_JOINTS; ++j) r.bus.servo[j].position = glove1::HOME_COUNTS - JOINTS[j].sign * 200;
+  char t_cmd[256] = "T";
+  for (int j = 0; j < NUM_JOINTS; ++j) strcat(t_cmd, j == NUM_JOINTS - 1 ? " -155.0" : " 0.0");
+  CHECK(r.cmd(t_cmd));
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("H") && strlen(reply) > 100);
+  verify_mid_line_poison(reply, 0, 63);  // S line mid-line drop
+
+  CHECK(r.cmd("X"));
+  verify_mid_line_poison(reply, glove1::ReplyTx::CAPACITY - 2, 2);  // OK split right before "\r\n"
+
+  // Z reply (70 bytes): wrap at head_ == CAPACITY - 67 so prefix is 67? Wait: max chunk is 63; head_ == CAPACITY - 66 -> 63 B prefix.
+  char z_cmd[256] = "Z";
+  for (int j = 0; j < NUM_JOINTS; ++j) strcat(z_cmd, " 2348");
+  CHECK(r.cmd(z_cmd) && strlen(reply) == 67);  // "OK" + 13 * " 2348" = 67 bytes (+ "\r\n" = 69)
+  verify_mid_line_poison(reply, glove1::ReplyTx::CAPACITY - 66, 63);  // Z truncated mid-G13 count
+
+  CHECK(r.cmd("Q") && strlen(reply) > 63);
+  verify_mid_line_poison(reply, 0, 63);  // Q truncated before read_us
+
+  CHECK(r.cmd("L") && strlen(reply) > 200);
+  verify_mid_line_poison(reply, glove1::ReplyTx::CAPACITY - 48, 48);  // L truncated after 2 joints
+
+  // Incremental 1-byte-at-a-time drain of the 3-byte poison separator ("\0", "\r", "\n") before next reply.
+  {
+    glove1::ReplyTx tx;
+    RawSink sink;
+    tx.send_line("OK 2348 2348 2348 2348 2348 2348 2348 2348 2348 2348 2348 2348 2348", 1000);
+    tx.pump(sink, 1000);
+    tx.pump(sink, 1000 + glove1::ReplyTx::STALL_TIMEOUT_MS);
+    CHECK(tx.sep_pending() == 3);
+    tx.send_line("OK", 1070);
+    sink.max_avail = 1;
+    sink.clear();
+    for (int i = 0; i < 3; ++i) {
+      sink.drain();
+      tx.pump(sink, 1070 + (uint32_t)i);
+      CHECK(tx.sep_pending() == (uint8_t)(2 - i));
+    }
+    CHECK(sink.wire_len == 3 && !memcmp(sink.wire, "\0\r\n", 3));
+    sink.max_avail = 63;
+    sink.drain();
+    tx.pump(sink, 1075);
+    CHECK(!tx.pending() && sink.wire_len == 7 && !memcmp(sink.wire, "\0\r\nOK\r\n", 7));
+  }
+}
+
+static void test_controller_null_and_zero_capacity_reply_guards() {  // Council R8, CARBON-R8-2
+  Rig r;
+  CHECK(r.c.begin(r.now));
+
+  // 1. handle() with (nullptr, 0) and (nullptr, 64): no UBSan pointer-wraparound, side effects still run.
+  CHECK(r.c.handle("E", r.now, nullptr, 0));
+  CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS);
+  CHECK(r.c.handle("H", r.now, nullptr, 0));  // exercises state_line()
+  CHECK(r.c.handle("Q", r.now, nullptr, 64));
+  CHECK(r.c.handle("X", r.now, nullptr, 0));
+  CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "stop"));
+
+  // 2. Heap 1-byte buffer passed as (buf + 1, 0): zero remaining capacity -> ASan catches any OOB write!
+  char *buf = new char[1];
+  buf[0] = 'Z';
+  CHECK(r.c.handle("V", r.now, buf + 1, 0));
+  CHECK(r.c.handle("E", r.now, buf + 1, 0) && r.c.enabled());
+  CHECK(r.c.handle("H", r.now, buf + 1, 0));
+  CHECK(r.c.handle("X", r.now, buf + 1, 0) && !r.c.enabled());
+  CHECK(buf[0] == 'Z');
+
+  // 3. handle() with nullptr line and 1-byte valid buffer writes only NUL terminator safely.
+  CHECK(!r.c.handle(nullptr, r.now, buf, 1));
+  CHECK(buf[0] == '\0');
+  buf[0] = 'Z';
+
+  // 4. feed() normal, overlong, and NUL-byte error paths with (nullptr, 0) and (buf + 1, 0) + link timeout check!
+  CHECK(r.c.handle("E", r.now, nullptr, 0) && r.c.enabled());
+  r.now += LINK_TIMEOUT_MS + 5;
+  for (int i = 0; i < 512; ++i) CHECK(!r.c.feed('a', r.now, buf + 1, 0));
+  CHECK(r.c.feed('\n', r.now, buf + 1, 0));
+  CHECK(!r.c.enabled() && !strcmp(r.c.reason(), "link") && buf[0] == 'Z');
+
+  CHECK(r.c.handle("E", r.now, nullptr, 0) && r.c.enabled());
+  r.now += LINK_TIMEOUT_MS + 5;
+  CHECK(!r.c.feed('H', r.now, nullptr, 0));
+  CHECK(!r.c.feed('\0', r.now, nullptr, 0));
+  CHECK(r.c.feed('\n', r.now, nullptr, 0));
+  CHECK(!r.c.enabled() && !strcmp(r.c.reason(), "link"));
+
+  CHECK(!r.c.feed('E', r.now, buf + 1, 0));
+  CHECK(r.c.feed('\n', r.now, buf + 1, 0) && r.c.enabled());
+  CHECK(!r.c.feed('X', r.now, nullptr, 0));
+  CHECK(r.c.feed('\n', r.now, nullptr, 0) && !r.c.enabled());
+  CHECK(buf[0] == 'Z');
+
+  delete[] buf;
+}
+
 int main() {
   test_dxl2_transport_hardening();
   test_dxl2_skips_echoed_and_non_status_frames();
@@ -1815,6 +1982,8 @@ int main() {
   test_failed_read_and_unconfirmed_release_clear_fresh_immediately();
   test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing();
   test_overrun_ticks_yield_usb_window_and_preserve_stall_timeout();
+  test_reply_tx_poisons_mid_line_drops_for_all_replies();
+  test_controller_null_and_zero_capacity_reply_guards();
   test_state_line_surfaces_fresh_flag_on_bus_outage_and_recovery();
   test_late_command_past_link_timeout_cannot_suppress_release();
   test_begin_configures_every_servo();

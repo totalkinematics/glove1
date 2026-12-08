@@ -2402,9 +2402,339 @@ def test_opus_r7_3_record_sim_honors_camera_and_tracker_flags(tmp_path):
         assert len(d["t_tracker"]) > 0 and d["pose"].shape[1:] == (7,)
 
 
+# --- Council R8 fixes: CARBON-R8-1 (ReplyTx mid-line poison marker & SerialLink/GloveClient hardening) ---
+def test_carbon_r8_1_mid_line_dropped_replies_poisoned_and_rejected_end_to_end(tmp_path, monkeypatch):
+    """End-to-end C++ (Controller + ReplyTx under ASan+UBSan) -> Python (SerialLink + GloveClient):
+    mid-line dropped S, Z, Q, L, and OK (X) replies must emit '\\x00\\r\\n' and raise LinkError,
+    while a standalone post-drain '\\x00\\r\\n' separator is skipped so recovery Q/X succeeds."""
+    import subprocess
+    from pathlib import Path
+
+    import serial
+
+    from app.link import LinkError, SerialLink
+    from tests.test_firmware import CXX, FW, _sanitizer_flags
+
+    if not CXX:
+        pytest.skip("no host C++ compiler")
+
+    probe = tmp_path / "reply_tx_poison_probe.cpp"
+    probe.write_text(
+        '#include <stdio.h>\n'
+        '#include <string.h>\n'
+        '#include "fake_bus.hpp"\n'
+        '#include "src/serial_tx.hpp"\n'
+        'struct Sink {\n'
+        '  uint8_t wire[4096];\n'
+        '  size_t len = 0;\n'
+        '  bool busy = false;\n'
+        '  int availableForWrite() const { return busy ? 0 : 63; }\n'
+        '  size_t write(const uint8_t *d, size_t n) {\n'
+        '    if (busy || n == 0 || n > 63) return 0;\n'
+        '    for (size_t i = 0; i < n && len < sizeof wire; ++i) wire[len++] = d[i];\n'
+        '    busy = true;\n'
+        '    return n;\n'
+        '  }\n'
+        '};\n'
+        'static void advance_head(glove1::ReplyTx &tx, Sink &s, size_t target) {\n'
+        '  char pad[64];\n'
+        '  size_t sent = 0;\n'
+        '  while (sent < target) {\n'
+        '    size_t rem = target - sent;\n'
+        '    size_t lb = rem >= 63 ? 63 : rem;\n'
+        '    if (lb < 2) { lb = 63; target += glove1::ReplyTx::CAPACITY; }\n'
+        '    memset(pad, \'p\', lb - 2);\n'
+        '    pad[lb - 2] = 0;\n'
+        '    tx.send_line(pad, 1000);\n'
+        '    while (tx.pending()) { tx.pump(s, 1000); s.busy = false; }\n'
+        '    sent += lb;\n'
+        '  }\n'
+        '  s.len = 0;\n'
+        '}\n'
+        'static void dump_case(const char *tag, const char *payload, size_t head, int chunks_before_stall) {\n'
+        '  glove1::ReplyTx tx;\n'
+        '  Sink s;\n'
+        '  advance_head(tx, s, head);\n'
+        '  tx.send_line(payload, 1000);\n'
+        '  for (int i = 0; i < chunks_before_stall; ++i) { tx.pump(s, 1000 + (uint32_t)i); if (i + 1 < chunks_before_stall) s.busy = false; }\n'
+        '  tx.pump(s, 1000 + (uint32_t)chunks_before_stall + glove1::ReplyTx::STALL_TIMEOUT_MS);\n'
+        '  s.busy = false;\n'
+        '  tx.pump(s, 1070);\n'
+        '  printf("%s|", tag);\n'
+        '  for (size_t i = 0; i < s.len; ++i) printf("%02x", (unsigned)s.wire[i]);\n'
+        '  printf("\\n");\n'
+        '}\n'
+        'int main() {\n'
+        '  FakeBus bus;\n'
+        '  glove1::Controller c(bus, false);\n'
+        '  char reply[512];\n'
+        '  c.begin(1000);\n'
+        '  c.handle("E", 1000, reply, sizeof reply);\n'
+        '  for (int j = 0; j < NUM_JOINTS; ++j) bus.servo[j].position = glove1::HOME_COUNTS - JOINTS[j].sign * (j < 7 ? 200 : 50);\n'
+        '  char t_cmd[256] = "T";\n'
+        '  for (int j = 0; j < NUM_JOINTS; ++j) strcat(t_cmd, j == 0 ? " 100.0" : (j == 1 ? " 10.0" : (j == NUM_JOINTS - 1 ? " -155.0" : " 0.0")));\n'
+        '  c.handle(t_cmd, 1000, reply, sizeof reply);\n'
+        '  c.tick(1010);\n'
+        '  bus.advance(CONTROL_PERIOD_MS);\n'
+        '  c.tick(1020);\n'
+        '  c.handle("H", 1020, reply, sizeof reply);\n'
+        '  dump_case("S", reply, 0, 2);  // 126 B prefix ending in " -15" (true G13 is -155)\n'
+        '  c.handle("X", 1010, reply, sizeof reply);\n'
+        '  dump_case("X", reply, glove1::ReplyTx::CAPACITY - 2, 1);  // "OK" before "\\r\\n"\n'
+        '  char z_cmd[256] = "Z";\n'
+        '  for (int j = 0; j < NUM_JOINTS; ++j) strcat(z_cmd, " 2348");\n'
+        '  c.handle(z_cmd, 1010, reply, sizeof reply);\n'
+        '  dump_case("Z", reply, glove1::ReplyTx::CAPACITY - 66, 2);  // truncated at " 234"\n'
+        '  c.handle("Q", 1010, reply, sizeof reply);\n'
+        '  dump_case("Q", reply, glove1::ReplyTx::CAPACITY - 56, 1);  // truncated right before " read_us=0"\n'
+        '  c.handle("L", 1010, reply, sizeof reply);\n'
+        '  dump_case("L", reply, glove1::ReplyTx::CAPACITY - 48, 1);  // truncated after 2 joints\n'
+        '  return 0;\n'
+        '}\n'
+    )
+
+    exe = tmp_path / "reply_tx_poison_probe"
+    root = Path(__file__).resolve().parents[1]
+    comp = subprocess.run(
+        [CXX, "-std=c++17", *_sanitizer_flags(), "-Wall", "-Wextra", "-Werror", "-I", str(FW), "-I", str(root / "tests"),
+         str(FW / "src" / "controller.cpp"), str(probe), "-o", str(exe)],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert comp.returncode == 0, comp.stderr
+    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0 and run.stderr.strip() == "", run.stdout + run.stderr
+    wire_by_tag = {tag: bytes.fromhex(hx) for tag, hx in (row.split("|", 1) for row in run.stdout.splitlines())}
+    assert set(wire_by_tag) == {"S", "X", "Z", "Q", "L"}
+    for tag, raw in wire_by_tag.items():
+        assert raw.endswith(b"\x00\r\n"), (tag, raw)
+    # Pin exact silent-forgery cut points before the NUL+CR/LF poison marker (CARBON-R8-1).
+    assert wire_by_tag["S"][:-3].endswith(b" -15"), wire_by_tag["S"]
+    assert wire_by_tag["X"][:-3] == b"OK", wire_by_tag["X"]
+    assert wire_by_tag["Z"][:-3].endswith(b" 234"), wire_by_tag["Z"]
+    assert b"read_us" not in wire_by_tag["Q"] and wire_by_tag["Q"][:-3].endswith(b"bus=ok"), wire_by_tag["Q"]
+    assert wire_by_tag["L"][:-3].count(b"=") == 2, wire_by_tag["L"]
+
+    class WireFeedPort:
+        def __init__(self, port, baud, timeout=None, write_timeout=None) -> None:
+            self.timeout = timeout
+            self.write_timeout = write_timeout
+            self.lines: list[bytes] = []
+
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def reset_output_buffer(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def readline(self) -> bytes:
+            return self.lines.pop(0) if self.lines else b""
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(serial, "Serial", WireFeedPort)
+    link = SerialLink("/dev/fake", timeout_s=0.2)
+    glove = GloveClient(link)
+
+    for tag, call in (
+        ("S", glove.heartbeat),
+        ("X", glove.stop),
+        ("Z", glove.set_home),
+        ("Q", glove.query),
+        ("L", glove.limits),
+    ):
+        link._port.lines = wire_by_tag[tag].splitlines(keepends=True)
+        with pytest.raises(LinkError, match="aborted mid-line"):
+            call()
+
+    # Post-drain standalone poison separator b"\x00\r\n" is skipped cleanly so recovery Q and X succeed.
+    link._port.lines = [b"\x00\r\n", b"OK en=1 reason=none mode=worn cap_ma=155 age_ms=5 bus=ok read_us=3130\r\n"]
+    assert glove.query()["en"] == "1"
+    link._port.lines = [b"\x00\r\n", b"OK\r\n"]
+    glove.stop()
 
 
+def test_carbon_r8_1_client_and_link_reject_poison_newlines_and_truncated_replies(monkeypatch):
+    """Defense-in-depth: SerialLink rejects embedded CR/LF and poisoned flush ERRs; GloveClient rejects
+    embedded NUL, non-exact X replies, truncated V/Q/L/Z replies, and out-of-trim Z counts."""
+    import serial
+
+    from app.link import LinkError, SerialLink
+
+    class SpyPort:
+        def __init__(self, port, baud, timeout=None, write_timeout=None) -> None:
+            self.timeout = timeout
+            self.write_timeout = write_timeout
+            self.writes: list[bytes] = []
+            self.replies: list[bytes] = []
+
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def reset_output_buffer(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(bytes(data))
+            return len(data)
+
+        def readline(self) -> bytes:
+            return self.replies.pop(0) if self.replies else b""
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(serial, "Serial", SpyPort)
+    link = SerialLink("/dev/fake", timeout_s=0.2)
+
+    # 1. SerialLink.request rejects embedded \r or \n with ValueError before touching the serial port.
+    for bad_req in ("H\nE", "H\rE", "X\n", "\r"):
+        with pytest.raises(ValueError, match="CR|LF"):
+            link.request(bad_req)
+    assert link._port.writes == [] and not link._dirty_tx
+
+    # 2. _flush_dirty_tx() skips standalone b"\x00\r\n" and rejects a poisoned aborted ERR line until clean ERR arrives.
+    link._dirty_tx = True
+    link._port.replies = [b"\x00\r\n", b"ERR bad byte in line\x00\r\n", b"ERR bad byte in line\r\n", b"OK\r\n"]
+    assert link.request("X") == "OK"
+    link._dirty_tx = True
+    link._port.replies = [b"ERR bad byte in line\x00\r\n"]
+    with pytest.raises(LinkError, match="dirty-TX flush"):
+        link.request("X")
+    link._dirty_tx = False
+
+    # 3. GloveClient._request rejects NUL in reply even over a non-SerialLink transport.
+    for cmd, call in (
+        ("H", lambda c: c.heartbeat()),
+        ("X", lambda c: c.stop()),
+        ("Q", lambda c: c.query()),
+        ("L", lambda c: c.limits()),
+        ("Z", lambda c: c.set_home()),
+        ("V", lambda c: c.version()),
+    ):
+        with pytest.raises(GloveError, match="aborted"):
+            call(GloveClient(_CannedLink({cmd: "OK\x00"})))
+
+    # 4. GloveClient.stop() requires exact "OK" (rejects stale OK <...> prefixes from V/Q/L/Z or "OKAY").
+    for bad_x in (
+        "OK glove1 0.1.0 XL330-M077-T worn cap_ma=155",
+        "OK en=0 reason=boot mode=worn cap_ma=155 age_ms=0 bus=ok read_us=0",
+        "OK 2048 " + " ".join(["2048"] * (N - 1)),
+        "OKAY",
+    ):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"X": bad_x})).stop()
+    GloveClient(_CannedLink({"X": "OK"})).stop()
+
+    # 5. GloveClient.limits() rejects truncated L replies (fewer than N joints).
+    for bad_l in ("OK", "OK index_abd=-16.00:19.00 index_mcp=-50.00:40.00"):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"L": bad_l})).limits()
+
+    # 6. GloveClient.query() rejects missing required keys, empty values, or malformed field domains.
+    for bad_q in (
+        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok",  # missing read_us
+        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok read_us=",  # empty val
+        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=o read_us=0",  # truncated bus
+        "OK en=2 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok read_us=0",  # invalid en
+        "OK en=0 reason=fault mode=wor cap_ma=155 age_ms=1000000 bus=ok read_us=0",  # truncated mode
+        "OK en=0 reason=fault mode=worn cap_ma=155 age_ms=1000000 bus=ok read_us=abc",  # bad int
+    ):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"Q": bad_q})).query()
+
+    # 7. GloveClient.version() rejects truncated V replies.
+    for bad_v in (
+        "OK",
+        "OK glove1 0.1.0 XL330-M077-T",
+        "OK glove1 0.1.0 XL330-M077-T wor cap_ma=155",
+        "OK glove1 0.1.0 XL330-M077-T worn cap_ma=",
+    ):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"V": bad_v})).version()
+
+    # 8. GloveClient.set_home() rejects truncated Z count (234 outside trim limit 1479..2617) or wrong count length.
+    for bad_z in (
+        "OK " + " ".join(["2348"] * (N - 1) + ["234"]),
+        "OK " + " ".join(["2348"] * (N - 1)),
+    ):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"Z": bad_z})).set_home()
 
 
+# --- Council R8 fixes: CARBON-R8-4 (Bridge.__init__ validation & ViveTracker init/close/read guards) ---
+def test_carbon_r8_4_bridge_validates_gain_and_tol_and_vive_tracker_guards_lifecycle(monkeypatch):
+    """Bridge.__init__ must reject negative/non-finite feedback_gain or start_tol_deg with ValueError,
+    and ViveTracker must close OpenVR on any __init__ exception and return None from read() after close()."""
+    import sys
+    import types
 
+    from app.recorder import ViveTracker
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    clock, _, _, glove = _rig(lambda _t: {})
+    hand1 = Hand1(SimHand1(lambda: clock() // 1_000_000))
+
+    # 1. Bridge.__init__ rejects negative / NaN / inf feedback_gain and start_tol_deg; accepts 0.0.
+    for bad in (-1.0, -1e-9, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="feedback_gain"):
+            Bridge(glove, hand1, feedback_gain=bad)
+        with pytest.raises(ValueError, match="start_tol_deg"):
+            Bridge(glove, hand1, start_tol_deg=bad)
+    ok_bridge = Bridge(glove, hand1, feedback_gain=0.0, start_tol_deg=0.0)
+    assert ok_bridge.gain == 0.0 and ok_bridge.start_tol_deg == 0.0
+
+    # 2. ViveTracker.__init__ calls shutdown() on enumeration error or KeyboardInterrupt (even if shutdown() raises),
+    #    without masking the primary exception; ViveTracker.read() returns None after close().
+    for exc_cls, shutdown_raises in [(RuntimeError, False), (KeyboardInterrupt, False), (RuntimeError, True)]:
+        shutdowns: list[int] = []
+
+        class FailingEnumVR:
+            def getTrackedDeviceClass(self, _idx, _exc_cls=exc_cls):
+                raise _exc_cls("SteamVR enumeration failed")
+
+        def spy_shutdown(_raises=shutdown_raises, _calls=shutdowns):
+            _calls.append(1)
+            if _raises:
+                raise OSError("openvr shutdown error")
+
+        ov = types.SimpleNamespace(
+            VRApplication_Other=0,
+            TrackingUniverseStanding=1,
+            k_unMaxTrackedDeviceCount=4,
+            TrackedDeviceClass_GenericTracker=3,
+            init=lambda _mode, _vr=FailingEnumVR: _vr(),
+            shutdown=spy_shutdown,
+        )
+        monkeypatch.setitem(sys.modules, "openvr", ov)
+        with pytest.raises(exc_cls, match="SteamVR enumeration failed"):
+            ViveTracker()
+        assert shutdowns == [1]
+
+    # Post-close read() returns None instead of raising AttributeError.
+    post_shutdowns: list[int] = []
+
+    class GoodVR:
+        def getTrackedDeviceClass(self, idx):
+            return 3 if idx == 0 else 0
+
+        def getDeviceToAbsoluteTrackingPose(self, *_a):
+            raise AssertionError("must not query OpenVR after close()")
+
+    ov_ok = types.SimpleNamespace(
+        VRApplication_Other=0,
+        TrackingUniverseStanding=1,
+        k_unMaxTrackedDeviceCount=4,
+        TrackedDeviceClass_GenericTracker=3,
+        init=lambda _mode: GoodVR(),
+        shutdown=lambda: post_shutdowns.append(1),
+    )
+    monkeypatch.setitem(sys.modules, "openvr", ov_ok)
+    tracker = ViveTracker()
+    tracker.close()
+    assert tracker.read() is None
+    assert post_shutdowns == [1]
 
