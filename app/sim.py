@@ -10,7 +10,6 @@ Times are integer milliseconds supplied by the caller.
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Callable, Mapping
 
 from cad import kinematics as K
@@ -26,8 +25,6 @@ RETURN_DELAY_2US = 5  # firmware/src/controller.h; tests/test_firmware.py holds 
 ADDR = {"hw_error": 70, "return_delay": 9, "drive": 10, "mode": 11, "current_limit": 38, "torque": 64, "watchdog": 98, "goal": 102, "position": 132}
 CURRENT_MODE = 0
 BLANK = " \t\r\n,"
-_NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)")
-_SEP = re.compile(r"[ \t\r\n,]+")
 
 
 def fixed2(v: float) -> str:
@@ -37,12 +34,46 @@ def fixed2(v: float) -> str:
     return f"{'-' if c < 0 else ''}{abs(c) // 100}.{abs(c) % 100:02d}"
 
 
-def numbers(args: str) -> list[float] | None:
-    tokens = [t for t in _SEP.split(args) if t]
-    if len(tokens) != N or not all(_NUMBER.fullmatch(t) for t in tokens):
+def _number(s: str, i: int) -> tuple[float, int] | None:
+    """Mirror firmware/src/controller.cpp number() bit for bit: ASCII digits only,
+    same IEEE-754 double accumulation order, and v >= 1.0e6 check before sign."""
+    n = len(s)
+    while i < n and s[i] in BLANK:
+        i += 1
+    sign, v, scale = 1.0, 0.0, 1.0
+    if i < n and s[i] in "+-":
+        sign = -1.0 if s[i] == "-" else 1.0
+        i += 1
+    digits = 0
+    while i < n and "0" <= s[i] <= "9":
+        v = v * 10.0 + (ord(s[i]) - 48)
+        i += 1
+        digits += 1
+    if i < n and s[i] == ".":
+        i += 1
+        while i < n and "0" <= s[i] <= "9":
+            scale *= 0.1
+            v += (ord(s[i]) - 48) * scale
+            i += 1
+            digits += 1
+    if not digits or (i < n and s[i] not in BLANK) or v >= 1.0e6:
         return None
-    values = [float(t) for t in tokens]
-    return values if all(abs(v) < 1.0e6 for v in values) else None
+    return sign * v, i
+
+
+def numbers(args: str) -> list[float] | None:
+    values: list[float] = []
+    i = 0
+    for _ in range(N):
+        parsed = _number(args, i)
+        if parsed is None:
+            return None
+        v, i = parsed
+        values.append(v)
+    n = len(args)
+    while i < n and args[i] in BLANK:
+        i += 1
+    return values if i == n else None
 
 
 def clamp(v: float, lo: float, hi: float) -> float:

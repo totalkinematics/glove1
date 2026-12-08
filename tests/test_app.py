@@ -53,10 +53,14 @@ def closing_hand(t: float) -> dict[str, float]:
 # --- The simulator is the firmware ---------------------------------------------------------------
 def replay_script() -> list[str]:
     rng = np.random.default_rng(5)
-    lines = ["V", "Q", "L", "T " + " ".join(["0"] * N), "E", "@ 30", "H", "Z", "X", "Z", "Z ?", "E"]
+    lines = ["V", "Q", "L", "T " + " ".join(["0"] * N), "E",
+             "P " + " ".join(["2.45"] * N), "@ 50", "H", "P " + " ".join(["-5.15"] * N), "@ 50", "H",
+             "@ 30", "H", "Z", "X", "Z", "Z ?", "E"]
     for i in range(120):
         values = rng.uniform(-900, 900, N) if i % 4 else rng.uniform(-60, 60, N)
-        lines.append(("P " if i % 5 == 0 else "T ") + " ".join(f"{v:.1f}" for v in values))
+        is_pos = i % 5 == 0
+        fmt = ".2f" if is_pos else ".1f"
+        lines.append(("P " if is_pos else "T ") + " ".join(f"{v:{fmt}}" for v in values))
         lines.append(f"! {rng.integers(0, N)} {2048 + int(rng.integers(-700, 700))}")
         lines.append(f"@ {int(rng.choice([10, 10, 20, 50]))}")
         if i % 17 == 0:

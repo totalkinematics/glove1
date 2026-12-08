@@ -3198,3 +3198,135 @@ def test_r11_tail_recovery_pending_off_bus_err_and_required_bus_err():
     assert ok_ffokf and n_ffokf > 0, (ok_ffokf, n_ffokf)
     ok_outage, _ = _run_latency_pattern({5050, 5060, 5070, 5080, 5090, 5100})
     assert not ok_outage
+
+
+# --- Round 13 (OPUS-1): SimController number parser bit-for-bit parity with controller.cpp ---------------
+def test_r13_opus1_sim_number_parser_bit_for_bit_parity(tmp_path):
+    """app.sim.numbers() must mirror controller.cpp:52-65 bit for bit: ASCII-only digits, exact IEEE-754
+    double accumulation order, v >= 1e6 cutoff before sign, and 2-decimal P half-mA rounding parity."""
+    import subprocess
+
+    import numpy as np
+
+    from app.sim import SimBus, SimController, numbers
+    from tests.test_firmware import build
+
+    exe = build(tmp_path, "firmware_replay.cpp")
+
+    def run_both(script: list[str]) -> tuple[list[str], list[str]]:
+        fw_run = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60)
+        assert fw_run.returncode == 0 and fw_run.stderr.strip() == "", fw_run.stdout + fw_run.stderr
+        cpp_out = fw_run.stdout.splitlines()
+
+        bus = SimBus()
+        sim: SimController | None = None
+        now = 0
+        py_out: list[str] = []
+        for line in script:
+            if sim is None:
+                if line.startswith("# start "):
+                    now = int(line[8:]) & 0xFFFFFFFF
+                    continue
+                sim = SimController(bus, execution_mode=(line == "# execution"))
+                py_out.append("BEGIN ok" if sim.begin(now) else "BEGIN fault")
+                if line.startswith("#"):
+                    continue
+            if line.startswith("@"):
+                for _ in range(0, int(line[1:]), P.CONTROL_PERIOD_MS):
+                    now = (now + P.CONTROL_PERIOD_MS) & 0xFFFFFFFF
+                    bus.advance(P.CONTROL_PERIOD_MS)
+                    sim.tick(now)
+            elif line.startswith("!"):
+                j, counts = (int(v) for v in line[1:].split())
+                if 0 <= j < N:
+                    bus.servo[j].position = counts
+            elif line.startswith("~"):
+                bus.power = int(line[1:]) != 0
+            else:
+                py_out.append(sim.handle(line, now)[1])
+        return cpp_out, py_out
+
+    # 1. Exact 2-decimal P rounding-boundary cases (KP = 30.0 -> .x5 lands on a half-mA boundary).
+    for goal_str, expected_ma in (("2.45", 73), ("-5.15", -154), ("3.35", 100), ("2.40", 72), ("2.50", 75), ("1.15", 35)):
+        script = ["E", "P " + " ".join([goal_str] * N), "@ 50", "H", "@ 50", "H"]
+        cpp_out, py_out = run_both(script)
+        assert py_out == cpp_out, f"P {goal_str} diverged:\ncpp={cpp_out[-1]}\npy ={py_out[-1]}"
+        currents = [int(t) for t in py_out[-1].split()[4 + N :]]
+        assert currents == [expected_ma] * N, f"P {goal_str}: expected {expected_ma} mA, got {currents}"
+
+    # 2. High-precision fractional accumulation, 1e6 boundary (before sign), overflow, and Unicode rejection.
+    edge_tokens = [
+        "2.4999999999999999",   # C++ 2 mA vs float() 3 mA
+        "77.49999999999999",    # C++ 78 mA vs float() 77 mA
+        "999999.99999999999",   # C++ accepts (< 1e6 after accumulation), float() rounds to 1e6
+        "-999999.99999999999",  # sign applied after v >= 1e6 check
+        "1000000",              # rejected (v >= 1e6)
+        "-1000000",             # rejected (v >= 1e6)
+        "9" * 350,              # float overflow -> +inf >= 1e6 -> rejected cleanly without OverflowError
+        "0." + "0" * 350 + "5", # scale underflow -> 0.0 -> accepted
+        ".5",
+        "1.",
+        "+0.0",
+        "-0.0",
+        ".",
+        "+.",
+        "1e2",
+        "nan",
+        "inf",
+        "\u0661",               # Arabic-Indic digit 1 (Unicode \d, not ASCII)
+        "\uff11\uff10",         # Fullwidth digits 10 (Unicode \d, not ASCII)
+        "\u00b2",               # Superscript 2
+    ]
+    edge_script = ["E"]
+    for tok in edge_tokens:
+        # Keep every line under Controller::line_'s 512-byte limit so number() itself is exercised.
+        vec = [tok] + ["0"] * (N - 1) if len(tok) > 30 else [tok] * N
+        edge_script += ["T " + " ".join(vec), "@ 10", "H", "Q"]
+    # Separators: tabs & commas are valid blanks; NBSP (\u00a0) is rejected by both.
+    edge_script += [
+        "T " + ",".join(["1.25"] * N),
+        "@ 10",
+        "H",
+        "T " + "\u00a0".join(["1.25"] * N),
+        "Q",
+    ]
+    cpp_edge, py_edge = run_both(edge_script)
+    assert py_edge == cpp_edge
+    assert numbers(" ".join(["\u0661"] * N)) is None
+    assert numbers(" ".join(["\uff11\uff10"] * N)) is None
+    assert numbers(" ".join(["999999.99999999999"] * N)) is not None
+
+    # 3. Multi-seed randomized 2-decimal P / 1-decimal T fuzz (including uint32 wrap & .x5 boundary values).
+    for seed in (0, 1, 7, 42, 99, 248, 399):
+        rng = np.random.default_rng(seed)
+        fuzz: list[str] = []
+        if seed in (7, 248):
+            fuzz.append("# start 4294967200")
+        if seed % 2 == 1:
+            fuzz.append("# execution")
+        fuzz += ["V", "Q", "E"]
+        for step in range(80):
+            choice = int(rng.integers(0, 8))
+            if choice in (0, 1, 2):
+                # 2-decimal P goals (matching GloveClient.position :.2f), biased toward .x5 half-mA boundaries.
+                vals = [
+                    f"{int(rng.integers(-60, 61)) + int(rng.integers(0, 10)) * 0.1 + 0.05:.2f}"
+                    if rng.random() < 0.5
+                    else f"{rng.uniform(-90, 90):.2f}"
+                    for _ in range(N)
+                ]
+                fuzz.append("P " + " ".join(vals))
+            elif choice in (3, 4):
+                vals = [f"{rng.uniform(-400, 400):.1f}" for _ in range(N)]
+                fuzz.append("T " + " ".join(vals))
+            elif choice == 5:
+                fuzz.append(f"! {int(rng.integers(0, N))} {2048 + int(rng.integers(-500, 500))}")
+            elif choice == 6:
+                fuzz += ["Q", "H"]
+            else:
+                fuzz += ["X", "Z", "E"]
+            fuzz.append(f"@ {int(rng.choice([10, 10, 20, 40, 120]))}")
+            if step % 29 == 28:
+                fuzz += ["~ 0", "@ 20", "Q", "~ 1", "@ 20", "E"]
+        cpp_f, py_f = run_both(fuzz)
+        assert py_f == cpp_f, f"fuzz seed={seed} diverged"
