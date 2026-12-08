@@ -7798,6 +7798,152 @@ def test_r19_carbon2_handle_512_byte_line_cap_cpp_python_parity(tmp_path, execut
     assert "en=0 reason=link" in py_lines[13]
 
 
+def test_r19_opus_r18_1_first_flush_boot_budget_glove1_only(monkeypatch):
+    """OPUS-R18-1: Pin the one-shot first-flush boot/EEPROM budget on glove1 (0.5 s link -> 3.5 s on first
+    resync only, subsequent resyncs stay at 0.5 s; hand1 0.05 s link never stretches to 3.5 s)."""
+    import sys
+
+    import app.link as link_mod
+    from app.link import ENABLE_TIMEOUT_S, LinkError, SerialLink
+
+    now = [0.0]
+    monkeypatch.setattr(link_mod.time, "monotonic", lambda: now[0])
+
+    class _FakeSerialException(Exception):
+        pass
+
+    class _FakeBootBusyPort:
+        def __init__(self, timeout: float, busy_until: float):
+            self._timeout = timeout
+            self.busy_until = busy_until
+            self.timeout_writes: list[float] = []
+            self._pending_seq: bytes | None = None
+            self._pending_cmd: bytes | None = None
+
+        @property
+        def timeout(self) -> float:
+            return self._timeout
+
+        @timeout.setter
+        def timeout(self, value: float) -> None:
+            self.timeout_writes.append(float(value))
+            self._timeout = float(value)
+
+        def write(self, data: bytes) -> int:
+            raw = bytes(data)
+            for chunk in raw.split(b"\n"):
+                if chunk.startswith(b"V "):
+                    self._pending_seq = chunk[2:]
+                elif chunk == b"L":
+                    self._pending_cmd = b"L"
+            return len(raw)
+
+        def flush(self) -> None:
+            pass
+
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def reset_output_buffer(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def readline(self) -> bytes:
+            if self._pending_seq is not None:
+                if now[0] + self._timeout >= self.busy_until:
+                    now[0] = max(now[0], self.busy_until)
+                    seq = self._pending_seq
+                    self._pending_seq = None
+                    return b"OK glove1 1.0.0 b1 worn cap_ma=155 " + seq + b"\r\n"
+                now[0] += self._timeout
+                return b""
+            if self._pending_cmd == b"L":
+                self._pending_cmd = None
+                return b"OK L\r\n"
+            return b""
+
+    ports: list[_FakeBootBusyPort] = []
+
+    class _FakeSerialModule:
+        SerialException = _FakeSerialException
+
+        @staticmethod
+        def Serial(port: str, baud: int, timeout: float, write_timeout: float):
+            p = _FakeBootBusyPort(timeout=timeout, busy_until=now[0] + 2.79)
+            ports.append(p)
+            return p
+
+    monkeypatch.setitem(sys.modules, "serial", _FakeSerialModule)
+
+    # A) First flush on glove1 (default 0.5 s timeout) gets ENABLE_TIMEOUT_S (3.5 s) and succeeds at 2.79 s.
+    link = SerialLink("/dev/fake-glove1", timeout_s=0.5)
+    port = ports[-1]
+    assert link.request("L") == "OK L"
+    assert port.timeout_writes == [pytest.approx(ENABLE_TIMEOUT_S), pytest.approx(0.5)]
+    assert now[0] == pytest.approx(2.79)
+
+    # B) Subsequent dirty flush on the same glove1 link stays capped at 0.5 s (no 3.5 s stretch).
+    port.timeout_writes.clear()
+    t0 = now[0]
+    port.busy_until = t0 + 2.79
+    link.mark_dirty()
+    with pytest.raises(LinkError, match="no reply to dirty-TX flush"):
+        link.request("L")
+    assert port.timeout_writes == []
+    assert now[0] - t0 == pytest.approx(0.5)
+
+    # C) hand1-style 0.05 s link never receives the glove1 3.5 s first-flush boot budget.
+    t1 = now[0]
+    hand1_link = SerialLink("/dev/fake-hand1", timeout_s=0.05)
+    hand1_port = ports[-1]
+    with pytest.raises(LinkError, match="no reply to dirty-TX flush"):
+        hand1_link.request("L")
+    assert hand1_port.timeout_writes == []
+    assert now[0] - t1 == pytest.approx(0.05)
 
 
+def test_r19_opus_r18_2_hand1_limits_magnitude_bound_and_feedback_torques_overflow():
+    """OPUS-R18-2: Pin Hand1.limits() 2e7 magnitude rejection (lo, hi, home) with mark_dirty()
+    and feedback_torques() float64 overflow rejection."""
+    from app.mapping import HAND1, HAND1_NAMES, feedback_torques
+    from app.teleop import Hand1
+
+    class _ReplySpyLink:
+        def __init__(self, reply: str):
+            self.reply = reply
+            self.dirty_calls = 0
+
+        def request(self, line: str, timeout_s: float | None = None) -> str:
+            assert line == "L"
+            return self.reply
+
+        def mark_dirty(self) -> None:
+            self.dirty_calls += 1
+
+    def _build_l_reply(override_joint: str, lo: float, hi: float, home: float) -> str:
+        rows = []
+        for idx, name in enumerate(HAND1_NAMES):
+            code = f"J{idx:02d}"
+            _, d_lo, d_hi = HAND1[name]
+            if name == override_joint:
+                rows.append(f"{code} {name} {lo} {hi} {home}")
+            else:
+                rows.append(f"{code} {name} {d_lo} {d_hi} 0.0")
+        return "L " + ";".join(rows)
+
+    first = HAND1_NAMES[0]
+    for bad_lo, bad_hi, bad_home in (
+        (-3.0e7, 90.0, 0.0),
+        (0.0, 3.0e7, 0.0),
+        (0.0, 90.0, 3.0e7),
+    ):
+        spy = _ReplySpyLink(_build_l_reply(first, bad_lo, bad_hi, bad_home))
+        with pytest.raises(RuntimeError, match="hand1 L: malformed reply"):
+            Hand1(spy).limits()
+        assert spy.dirty_calls == 1
+
+    with pytest.raises(ValueError, match="overflowed"):
+        feedback_torques({h: 1.0e7 for h in HAND1_NAMES}, 1.0e305)
 
