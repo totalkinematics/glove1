@@ -392,13 +392,6 @@ class Bridge:
             except Exception:
                 pass
 
-    def _abort_glove_enabled(self) -> None:
-        try:
-            self.glove.stop()
-        except Exception:
-            pass
-        raise GloveError("the glove's joints are already enabled: release the glove (X) before starting teleop")
-
     def start(self) -> None:
         # Teleop is worn: refuse an already-enabled glove (disarming via X before L), execution mode,
         # mismatched limits, and unhomed hardware (safety S1, DF-M1, CARBON-R25-1, OPUS-R26-2).
@@ -419,17 +412,22 @@ class Bridge:
             raise RuntimeError(f"hand1's flashed limits differ from app/mapping.py HAND1 on {', '.join(wrong)}: "
                                "reflash hand1 or update the table")  # fmt: skip
         # Re-verify glove after hand1.limits() in case the controller reset during hand1's serial handshake (CARBON-R24-1).
-        status = self.glove.query()
-        if status.get("en") != "0":
-            self._abort_glove_enabled()
+        status = self.glove.check_disabled()
         cap_ma = self.glove._validate_status(status, allow_execution=False, require_home=req_home)
+        if status.get("homed") == "1" and self.require_home is not False:
+            req_home = True
         if status.get("bus") != "ok":
             raise GloveError("the glove's servo bus is down (hub switched off?): cannot read starting pose")
         self.cap_ma = float(cap_ma)
         # Read operator pose while both hands are still unpowered (GLOVE1-FWA-7, CROSS-03).
-        state = self.glove.heartbeat()
+        try:
+            state = self.glove.heartbeat()
+        except Exception:
+            with contextlib.suppress(Exception):
+                self.glove.stop()
+            raise
         if state.enabled:
-            self._abort_glove_enabled()
+            self.glove._abort_enabled()
         if not state.fresh:
             raise GloveError("the glove's servo bus is down (hub switched off?): cannot read starting pose")
         operator = K.hand_angles(self.hand, state.named())
@@ -444,12 +442,16 @@ class Bridge:
         self._glove_enabled = False
         self._hand1_enabled = False
         self.hand1.check_disabled()  # verify hand1 is unpowered before P can refresh its 300 ms timer or move servos
-        self.hand1.command(goals)  # verify hand1 link and pose while unpowered (E jumps to this pose)
+        try:
+            self.hand1.command(goals)  # verify hand1 link and pose while unpowered (E jumps to this pose)
+        except Exception:
+            self.hand1._disarm_if_enabled()
+            raise
         # Re-verify glove after hand1.command() before energizing either device (CARBON-R24-1).
-        pre_en = self.glove.query()
-        if pre_en.get("en") != "0":
-            self._abort_glove_enabled()
+        pre_en = self.glove.check_disabled()
         self.glove._validate_status(pre_en, allow_execution=False, require_home=req_home)
+        if pre_en.get("homed") == "1" and self.require_home is not False:
+            req_home = True
         if pre_en.get("bus") != "ok":
             raise GloveError("the glove's servo bus is down (hub switched off?): cannot start teleop")
         try:

@@ -6303,7 +6303,8 @@ def test_r17_deep_df1_df2_df3_df6_serial_link_resync_timeout_and_slow_e_ctrlc_x(
             pass
 
         def reset_output_buffer(self) -> None:
-            pass
+            self.writes.append(b"<RESET_OUT>")
+            self.deferred_rx.clear()
 
         def _process_bytes(self, data: bytes) -> None:
             for b in data:
@@ -6416,21 +6417,24 @@ def test_r17_deep_df1_df2_df3_df6_serial_link_resync_timeout_and_slow_e_ctrlc_x(
         assert not flink._dirty_tx
         flink._port.write = orig_write
 
-    # 3. DF-6: Ctrl-C during a slow E -> cleanup glove.stop() still writes b"\x00\nV <seq>\n" then b"X\n" to wire,
-    #    so once E completes on firmware, X executes immediately in FIFO order and releases all 13 joints!
+    # 3. DF-6: Ctrl-C during a slow E -> cleanup glove.stop() still writes b"\x00\nV <seq>\n" then b"X\n" to wire
+    #    WITHOUT calling reset_output_buffer() in between (OPUS-R28-1: reset_out=(line != "X")), so even with a
+    #    partial line in Controller::feed the poison survives and X releases all 13 joints in FIFO order once E finishes!
     link._port.writes.clear()
     link._port.kbint_on_e_read = True
     with pytest.raises(KeyboardInterrupt, match="Ctrl-C during slow E"):
         glove.enable()
     assert sim_glove.controller.enabled  # E ran on firmware before Ctrl-C interrupted host read
     assert link._dirty_tx is True
+    link._port.rx_line = bytearray(b"T 10")  # partial line in Controller::feed: X only runs if poison survives!
     with pytest.raises(LinkError, match="dirty-TX flush"):
         glove.stop()
-    flush_idx = next(i for i, w in enumerate(link._port.writes) if w.startswith(b"\x00\nV ") and w.endswith(b"\n"))
-    x_idx = link._port.writes.index(b"X\n")
+    flush_idx = max(i for i, w in enumerate(link._port.writes) if w.startswith(b"\x00\nV ") and w.endswith(b"\n"))
+    x_idx = link._port.writes.index(b"X\n", flush_idx)
     assert flush_idx < x_idx
+    assert b"<RESET_OUT>" not in link._port.writes[flush_idx:x_idx], link._port.writes
     assert link._dirty_tx is True
-    # Firmware finishes slow E and drains its USB RX FIFO -> X executes immediately and releases every joint!
+    # Firmware finishes slow E and drains its USB RX FIFO -> poison clears partial line, X releases every joint!
     link._port.finish_slow_e()
     assert not sim_glove.controller.enabled and sim_glove.controller.reason == "stop"
     assert sum(1 for s in sim_glove.bus.servo if s.torque) == 0
@@ -6779,13 +6783,20 @@ def test_r18_neon1_serial_link_tagged_sync_closes_df2_df6_and_corrupt_reply_desy
         (b"OK en=0 reason=boot\r\n", glove_1c.stop),  # non-exact X reply
         (b"OK\r\n", glove_1c.heartbeat),  # OK reply to H (expected S)
         (b"OK bad\r\n", glove_1c.limits),  # malformed L
-        (b"OK 1 2 3\r\n", lambda: glove_1c.set_home()),  # malformed Z
     ):
         port_1c.inject_next_reply = wrong_reply
         with pytest.raises(GloveError):
             call()
         assert link_1c._dirty_tx is True, (wrong_reply, call)
         assert glove_1c.query()["bus"] == "ok" and link_1c._dirty_tx is False
+    # Malformed Z reply also arms mark_dirty() BEFORE fail-closed _disarm_if_enabled() runs Q, so Q resyncs via V <seq>!
+    n_writes_z = len(port_1c.writes)
+    port_1c.inject_next_reply = b"OK 1 2 3\r\n"
+    with pytest.raises(GloveError):
+        glove_1c.set_home()
+    z_writes = port_1c.writes[n_writes_z:]
+    assert len(z_writes) == 3 and z_writes[0] == b"Z\n" and z_writes[1].startswith(b"\x00\nV ") and z_writes[2] == b"Q\n", z_writes
+    assert glove_1c.query()["bus"] == "ok" and link_1c._dirty_tx is False
 
     # Clean-ASCII wrong-command / malformed replies on Hand1 must arm mark_dirty()!
     port_h1c = CorruptablePort("hand1")
@@ -11739,7 +11750,13 @@ def test_r28_check_fail_closed_q_pre_l_validation_post_l_recheck_and_readonly_in
     slink = SerialLink("/dev/fake", timeout_s=0.02)
     with pytest.raises(LinkError, match="no reply to 'L'"):
         GloveClient(slink).check(require_home=True, refuse_enabled=True)
-    assert b"X\n" in raw_writes, raw_writes
+    poisons = [i for i, w in enumerate(raw_writes) if w.startswith(b"\x00\nV ")]
+    assert len(poisons) >= 3, raw_writes
+    # Failed non-X (Q) flush resets output buffer, while final X flush keeps poison queued ahead of X\n (OPUS-R28-1).
+    assert b"<RESET_OUT>" in raw_writes[poisons[-2] : poisons[-1]], raw_writes
+    p_idx = poisons[-1]
+    x_idx = raw_writes.index(b"X\n", p_idx)
+    assert b"<RESET_OUT>" not in raw_writes[p_idx:x_idx], raw_writes
     slink.close()
 
     # 5C: Already-disabled (en=0) controller whose L mismatches with refuse_enabled=True does NOT receive X
@@ -11938,7 +11955,9 @@ def test_r28_carbon2_hand1_entry_and_malformed_q_disarm(monkeypatch):
     h1_ser = SerialLink("/dev/fake_h1", 115200, timeout_s=0.02)
     with pytest.raises(LinkError, match="no reply to 'Q'"):
         Hand1(h1_ser).check_disabled()
-    assert b"X\n" in raw_h1_writes, raw_h1_writes
+    p_h1 = max(i for i, w in enumerate(raw_h1_writes) if w.startswith(b"\x00\nV "))
+    x_h1 = raw_h1_writes.index(b"X\n", p_h1)
+    assert b"<RESET_OUT>" not in raw_h1_writes[p_h1:x_h1], raw_h1_writes
     h1_ser.close()
 
     # 3. Mid-handshake outside E on hand1 during hand1.limits() (limits exception, limits mismatch, and failing disarm Q)!
@@ -12179,3 +12198,430 @@ def test_r28_carbon3_recorder_never_homed_clock_jump_and_post_loop_saw_homed_lat
         else:
             rec4.record(0.01)
             assert rec4._saw_homed is True and len(rec4.joint) == 1
+
+
+# --- Round 29 (NEON-R28-1, NEON-R28-2, OPUS-R28-1): Bridge mid-handshake fail-closed & homed latch,
+#     GloveClient.check_disabled / set_home fail-closed disarm, DF-6 poison preservation ---
+def test_r29_neon1_bridge_start_mid_handshake_fail_closed_and_homed_latch(monkeypatch):
+    """NEON-R28-1:
+    1. Bridge.start() fails closed (sending X immediately) when post-limits Q, heartbeat H, hand1.command P,
+       or post-P pre_en Q raises LinkError or returns a malformed reply while the device is enabled.
+    2. Over real SerialLink behind a slow outside E, all 4 stages engage DF-6 (poison precedes b'X\\n' with
+       no b'<RESET_OUT>' in between).
+    3. Mid-handshake homed=='1' observed at post-limits Q or post-P pre_en Q latches into req_home unless
+       require_home is explicitly False."""
+    import serial
+
+    from app.link import HOME_COUNTS, GloveClient, LinkError, ManualClock, SerialLink, SimLink
+    from app.mapping import HAND1, HAND1_NAMES
+    from app.sim import SimGlove
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    def _make_rig(*, homed: bool = True):
+        clock = ManualClock(5_000_000_000)
+        sg = SimGlove(None)
+        link = SimLink(sg, clock)
+        glove = GloveClient(link, clock)
+        if homed:
+            glove.set_home([HOME_COUNTS] * N)
+        clock.advance_ms(20)
+        link.poll()
+        h1 = SimHand1(lambda: clock() // 1_000_000)
+        return clock, sg, link, glove, h1
+
+    # 1A. Glove mid-handshake Q (post-limits), H (heartbeat), and Q (pre_en) fail closed on LinkError & malformed reply.
+    for stage in ("post_limits_q", "heartbeat_h", "pre_en_q"):
+        for fault in ("linkerr", "malformed"):
+            clock, sg, link, glove, h1 = _make_rig(homed=True)
+            g_cmds: list[str] = []
+            q_seen = [0]
+            orig_g = link.request
+
+            def _g_req(
+                line: str,
+                timeout_s=None,
+                _o=orig_g,
+                _sg=sg,
+                _c=clock,
+                _l=link,
+                _gc=g_cmds,
+                _qs=q_seen,
+                _st=stage,
+                _ft=fault,
+            ) -> str:
+                cmd = line.split()[0]
+                _gc.append(cmd)
+                if cmd == "Q":
+                    _qs[0] += 1
+                    trigger = (_st == "post_limits_q" and _qs[0] == 3) or (_st == "pre_en_q" and _qs[0] == 4)
+                    if trigger:
+                        _sg.handle("E", _c() // 1_000_000)
+                        _sg.handle("T " + " ".join(["155.0"] * N), _c() // 1_000_000)
+                        _c.advance_ms(10)
+                        _l.poll()
+                        if _ft == "linkerr":
+                            raise LinkError("reply to 'Q' aborted mid-line")
+                        return "OK en=1 broken"
+                if cmd == "H" and _st == "heartbeat_h":
+                    _sg.handle("E", _c() // 1_000_000)
+                    _sg.handle("T " + " ".join(["155.0"] * N), _c() // 1_000_000)
+                    _c.advance_ms(10)
+                    _l.poll()
+                    _o(line, timeout_s=timeout_s)  # firmware accepted H (refreshed 100 ms timer) before reply broke
+                    if _ft == "linkerr":
+                        raise LinkError("reply to 'H' aborted mid-line")
+                    return "S 10 1 1 malformed"
+                return _o(line, timeout_s=timeout_s)
+
+            link.request = _g_req  # type: ignore[method-assign]
+            exc_cls = LinkError if fault == "linkerr" else GloveError
+            with pytest.raises(exc_cls):
+                Bridge(glove, Hand1(h1)).start()
+            assert g_cmds[-1] == "X", (stage, fault, g_cmds)
+            assert not sg.controller.enabled and sg.controller.reason == "stop"
+            assert sum(s.torque for s in sg.bus.servo) == 0 and not h1.enabled
+
+    # 1A-bis. Valid S reply with enabled=True on heartbeat H (even with a curled hand) disarms immediately via X!
+    clock_he, sg_he, link_he, glove_he, h1_he = _make_rig(homed=True)
+    sg_he.operator = lambda _t: {"index_mcp": 70.0, "index_pip": 60.0}
+    he_cmds: list[str] = []
+    orig_he = link_he.request
+
+    def _he_req(line: str, timeout_s=None) -> str:
+        he_cmds.append(line.split()[0])
+        if line == "H":
+            sg_he.handle("E", clock_he() // 1_000_000)
+            sg_he.handle("T " + " ".join(["155.0"] * N), clock_he() // 1_000_000)
+            clock_he.advance_ms(10)
+            link_he.poll()
+        return orig_he(line, timeout_s=timeout_s)
+
+    link_he.request = _he_req  # type: ignore[method-assign]
+    with pytest.raises(GloveError, match="already enabled"):
+        Bridge(glove_he, Hand1(h1_he), allow_curled=False).start()
+    assert he_cmds[-2:] == ["H", "X"] and not sg_he.controller.enabled and sg_he.controller.reason == "stop"
+    assert sum(s.torque for s in sg_he.bus.servo) == 0 and not h1_he.enabled
+
+    # 1B. hand1.command(goals) fail-closed disarm via _disarm_if_enabled() on LinkError, malformed P, and failing Q;
+    #     plus disabled contrast preserving hand1.reason == 'boot'.
+    for p_case in ("en1_linkerr", "en1_malformed", "en1_and_bad_q", "en0_malformed"):
+        clock, sg, _, glove, h1 = _make_rig(homed=True)
+        h1_cmds: list[str] = []
+        h1_q = [0]
+        orig_h1 = h1.request
+
+        def _h1_req(line: str, _o=orig_h1, _hc=h1_cmds, _hq=h1_q, _pc=p_case) -> str:
+            cmd = line.split()[0]
+            _hc.append(cmd)
+            if cmd == "P":
+                if _pc.startswith("en1"):
+                    _o("P " + " ".join(["0.00"] * len(HAND1_NAMES)))
+                    _o("E")
+                    _o(line)  # P refreshes hand1's 300 ms timer before reply fails
+                if _pc == "en1_linkerr":
+                    raise LinkError("reply to 'P' aborted mid-line")
+                return "OK P clamped=bad"
+            if cmd == "Q":
+                _hq[0] += 1
+                if _pc == "en1_and_bad_q" and _hq[0] == 3:
+                    raise LinkError("no reply to 'Q'")
+            return _o(line)
+
+        h1.request = _h1_req
+        exc_cls = LinkError if p_case == "en1_linkerr" else RuntimeError
+        with pytest.raises(exc_cls):
+            Bridge(glove, Hand1(h1)).start()
+        if p_case.startswith("en1"):
+            assert h1_cmds == ["Q", "L", "Q", "P", "Q", "X"], (p_case, h1_cmds)
+            assert not h1.enabled and h1.reason == "host"
+        else:
+            assert h1_cmds == ["Q", "L", "Q", "P", "Q"], (p_case, h1_cmds)
+            assert not h1.enabled and h1.reason == "boot"
+        assert not sg.controller.enabled
+
+    # 2. Real SerialLink DF-6 behind a slow E on all 4 stages (poison precedes b"X\n" with no b"<RESET_OUT>" between).
+    good_g_l = ("OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS) + "\r\n").encode("ascii")
+    good_g_q = (
+        f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0 homed=1\r\n"
+    ).encode("ascii")
+    good_g_h = ("S 10 0 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N) + "\r\n").encode("ascii")
+    good_h1_l = (
+        "L" + ";".join(f" {code} {name} {lo:.2f} {hi:.2f} 0.00" for name, (code, lo, hi) in HAND1.items()) + "\r\n"
+    ).encode("ascii")
+    good_h1_q = ("Q 0 boot 0 " + " ".join(["0.00"] * len(HAND1_NAMES)) + " | " + " ".join(["0.00"] * len(HAND1_NAMES)) + "\r\n").encode("ascii")
+
+    for stage in ("post_limits_q", "heartbeat_h", "hand1_command_p", "pre_en_q"):
+        raw_writes: list[bytes] = []
+
+        class _SlowStagePort:
+            def __init__(self, port, baud, timeout=None, write_timeout=None, _st=stage, _rw=raw_writes):
+                self.timeout = timeout
+                self.write_timeout = write_timeout
+                self._is_h1 = port == "/dev/h1"
+                self._st = _st
+                self._rw = _rw
+                self._busy = False
+                self._q_n = 0
+                self._queue: list[bytes] = []
+
+            def reset_input_buffer(self) -> None:
+                pass
+
+            def reset_output_buffer(self) -> None:
+                if (self._is_h1 and self._st == "hand1_command_p") or (not self._is_h1 and self._st != "hand1_command_p"):
+                    self._rw.append(b"<RESET_OUT>")
+
+            def write(self, data: bytes) -> int:
+                track = (self._is_h1 and self._st == "hand1_command_p") or (not self._is_h1 and self._st != "hand1_command_p")
+                if track:
+                    self._rw.append(data)
+                if self._busy:
+                    return len(data)
+                if data.startswith(b"\x00\nV "):
+                    seq = data[len(b"\x00\nV ") : -1]
+                    if self._is_h1:
+                        self._queue.append(b"V hand1 0.1.0 " + seq + b"\r\n")
+                    else:
+                        self._queue.append(
+                            f"OK glove1 0.1.0 XL330-M077-T worn cap_ma={P.WORN_CURRENT_CAP_MA} ".encode("ascii") + seq + b"\r\n"
+                        )
+                elif self._is_h1:
+                    if data == b"Q\n":
+                        self._queue.append(good_h1_q)
+                    elif data == b"L\n":
+                        self._queue.append(good_h1_l)
+                    elif data.startswith(b"P "):
+                        if self._st == "hand1_command_p":
+                            self._busy = True
+                        else:
+                            self._queue.append(b"OK P clamped=0\r\n")
+                else:
+                    if data == b"L\n":
+                        self._queue.append(good_g_l)
+                    elif data == b"Q\n":
+                        self._q_n += 1
+                        if (self._st == "post_limits_q" and self._q_n == 3) or (self._st == "pre_en_q" and self._q_n == 4):
+                            self._busy = True
+                        else:
+                            self._queue.append(good_g_q)
+                    elif data == b"H\n":
+                        if self._st == "heartbeat_h":
+                            self._busy = True
+                        else:
+                            self._queue.append(good_g_h)
+                return len(data)
+
+            def readline(self) -> bytes:
+                return self._queue.pop(0) if self._queue else b""
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(serial, "Serial", _SlowStagePort)
+        g_ser = SerialLink("/dev/glove", timeout_s=0.02)
+        h1_ser = SerialLink("/dev/h1", 115200, timeout_s=0.02)
+        try:
+            with pytest.raises(LinkError):
+                Bridge(GloveClient(g_ser), Hand1(h1_ser)).start()
+        finally:
+            g_ser.close()
+            h1_ser.close()
+        p_idx = max(i for i, w in enumerate(raw_writes) if w.startswith(b"\x00\nV "))
+        x_idx = raw_writes.index(b"X\n", p_idx)
+        assert b"<RESET_OUT>" not in raw_writes[p_idx:x_idx], (stage, raw_writes)
+
+    # 3. Mid-handshake homed=='1' latching at post-limits Q (status) and post-P Q (pre_en), plus require_home=False contrast.
+    for latch_site in ("status", "pre_en"):
+        for req_home_opt in (None, False):
+            clock, sg, link, glove, h1 = _make_rig(homed=False)
+            g_cmds3: list[str] = []
+            orig_g3 = link.request
+            orig_h1_3 = h1.request
+
+            def _h1_hook(line: str, _o=orig_h1_3, _sg=sg, _c=clock, _ls=latch_site) -> str:
+                res = _o(line)
+                if _ls == "status":
+                    if line == "L":
+                        _sg.handle("Z " + " ".join([str(HOME_COUNTS)] * N), _c() // 1_000_000)
+                    elif line.startswith("P "):
+                        _sg.controller.begin(_c() // 1_000_000)
+                elif _ls == "pre_en" and line.startswith("P "):
+                    _sg.handle("Z " + " ".join([str(HOME_COUNTS)] * N), _c() // 1_000_000)
+                return res
+
+            def _g_hook(line: str, timeout_s=None, _o=orig_g3, _sg=sg, _c=clock, _gc=g_cmds3, _ls=latch_site) -> str:
+                _gc.append(line.split()[0])
+                if _ls == "pre_en" and line == "E":
+                    _sg.controller.begin(_c() // 1_000_000)
+                return _o(line, timeout_s=timeout_s)
+
+            h1.request = _h1_hook
+            link.request = _g_hook  # type: ignore[method-assign]
+            bridge = Bridge(glove, Hand1(h1), require_home=req_home_opt)
+            if req_home_opt is None:
+                with pytest.raises(GloveError, match="no home set"):
+                    bridge.start()
+                assert not sg.controller.enabled and sum(s.torque for s in sg.bus.servo) == 0 and not h1.enabled
+                if latch_site == "status":
+                    assert "E" not in g_cmds3
+                else:
+                    assert g_cmds3[-1] == "X"
+            else:
+                bridge.start()
+                assert sg.controller.enabled and h1.enabled
+                bridge.stop()
+
+
+def test_r29_neon2_set_home_fail_closed_disarm_and_err_home_readonly(monkeypatch):
+    """NEON-R28-2:
+    1. set_home() on an en=1 glove disarms directly via ['Z', 'X'] on 'ERR release the joints first (X)'.
+    2. LinkError, truncated/corrupt ERR, truncated/corrupt OK counts, and echo mismatch (marking dirty before
+       disarm!) on an en=1 glove all disarm fail-closed via _disarm_if_enabled() (including when Q also fails
+       and over real SerialLink DF-6 behind a slow E).
+    3. Disabled-state 'ERR home...' replies stay strictly read-only (cmds == ['Z'], preserving reason), and
+       corrupt replies on an en=0 glove preserve reason via _disarm_if_enabled() seeing en=='0'."""
+    import serial
+
+    from app.link import HOME_COUNTS, GloveClient, LinkError, ManualClock, SerialLink, SimLink
+    from app.sim import SimGlove
+
+    def _make_rig(*, enabled: bool):
+        clock = ManualClock(5_000_000_000)
+        sg = SimGlove(None)
+        link = SimLink(sg, clock)
+        glove = GloveClient(link, clock)
+        if enabled:
+            sg.handle("E", clock() // 1_000_000)
+            sg.handle("T " + " ".join(["155.0"] * N), clock() // 1_000_000)
+            clock.advance_ms(10)
+            link.poll()
+            assert sg.controller.enabled and sum(s.torque for s in sg.bus.servo) == N
+        return clock, sg, link, glove
+
+    # 1. Exact 'ERR release the joints first (X)' disarms directly with ['Z', 'X'] (no extra Q round-trip).
+    for counts in (None, [HOME_COUNTS] * N):
+        _, sg1, l1, g1 = _make_rig(enabled=True)
+        cmds1: list[str] = []
+        orig1 = l1.request
+        l1.request = lambda ln, timeout_s=None, _o=orig1, _c=cmds1: (_c.append(ln.split()[0]), _o(ln, timeout_s=timeout_s))[1]  # type: ignore[method-assign]
+        with pytest.raises(GloveError, match="release the joints first"):
+            g1.set_home() if counts is None else g1.set_home(counts)
+        assert cmds1 == ["Z", "X"], (counts, cmds1)
+        assert not sg1.controller.enabled and sg1.controller.reason == "stop" and sum(s.torque for s in sg1.bus.servo) == 0
+
+    # 2. LinkError, truncated ERR, unexpected ERR, truncated OK counts, and echo mismatch on en=1 all disarm!
+    for case in (
+        "linkerr",
+        "linkerr_bad_q",
+        "trunc_err",
+        "unknown_err",
+        "trunc_ok",
+        "echo_mismatch",
+    ):
+        _, sg2, l2, g2 = _make_rig(enabled=True)
+        events2: list[str] = []
+        orig2 = l2.request
+        orig_dirty = l2.mark_dirty
+
+        def _mark_dirty(_e=events2, _od=orig_dirty) -> None:
+            _e.append("DIRTY")
+            _od()
+
+        def _req2(line: str, timeout_s=None, _o=orig2, _e=events2, _cs=case) -> str:
+            cmd = line.split()[0]
+            _e.append(cmd)
+            if cmd == "Z":
+                if _cs in ("linkerr", "linkerr_bad_q"):
+                    raise LinkError("reply to 'Z' aborted mid-line")
+                if _cs == "trunc_err":
+                    return "ERR release the"
+                if _cs == "unknown_err":
+                    return "ERR unknown command"
+                if _cs == "trunc_ok":
+                    return "OK 2048 2048"
+                if _cs == "echo_mismatch":
+                    return "OK " + " ".join([str(HOME_COUNTS + 1)] * N)
+            if cmd == "Q" and _cs == "linkerr_bad_q":
+                raise LinkError("no reply to 'Q'")
+            return _o(line, timeout_s=timeout_s)
+
+        l2.mark_dirty = _mark_dirty  # type: ignore[method-assign]
+        l2.request = _req2  # type: ignore[method-assign]
+        exc_cls = LinkError if case.startswith("linkerr") else GloveError
+        with pytest.raises(exc_cls):
+            g2.set_home([HOME_COUNTS] * N) if case == "echo_mismatch" else g2.set_home()
+        assert not sg2.controller.enabled and sg2.controller.reason == "stop", (case, events2)
+        assert sum(s.torque for s in sg2.bus.servo) == 0 and events2[-1] == "X", (case, events2)
+        if case == "echo_mismatch":
+            assert events2 == ["Z", "DIRTY", "Q", "X"], events2
+
+    # 3. Real SerialLink set_home() timing out behind a slow outside E -> DF-6 b"X\n" with no <RESET_OUT> after poison!
+    raw_z: list[bytes] = []
+
+    class _SlowEZPort:
+        def __init__(self, port, baud, timeout=None, write_timeout=None):
+            self.timeout = timeout
+            self.write_timeout = write_timeout
+            self._busy = False
+            self._queue: list[bytes] = []
+
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def reset_output_buffer(self) -> None:
+            raw_z.append(b"<RESET_OUT>")
+
+        def write(self, data: bytes) -> int:
+            raw_z.append(data)
+            if data.startswith(b"\x00\nV ") and not self._busy:
+                seq = data[len(b"\x00\nV ") : -1]
+                self._queue.append(
+                    f"OK glove1 0.1.0 XL330-M077-T worn cap_ma={P.WORN_CURRENT_CAP_MA} ".encode("ascii") + seq + b"\r\n"
+                )
+            elif data == b"Z\n":
+                self._busy = True
+            return len(data)
+
+        def readline(self) -> bytes:
+            return self._queue.pop(0) if self._queue else b""
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(serial, "Serial", _SlowEZPort)
+    z_ser = SerialLink("/dev/fake", timeout_s=0.02)
+    try:
+        with pytest.raises(LinkError, match="no reply to 'Z'"):
+            GloveClient(z_ser).set_home()
+    finally:
+        z_ser.close()
+    p_z = max(i for i, w in enumerate(raw_z) if w.startswith(b"\x00\nV "))
+    x_z = raw_z.index(b"X\n", p_z)
+    assert b"<RESET_OUT>" not in raw_z[p_z:x_z], raw_z
+
+    # 4. Disabled-state 'ERR home...' replies stay strictly read-only (cmds == ['Z'], reason preserved, no Q/X);
+    #    corrupt reply on en=0 checks Q and preserves reason without sending X.
+    for en0_case in ("bus_down", "trim_err", "corrupt_en0"):
+        c4, sg4, l4, g4 = _make_rig(enabled=False)
+        cmds4: list[str] = []
+        orig4 = l4.request
+        if en0_case == "bus_down":
+            sg4.bus.power = False
+        elif en0_case == "trim_err":
+            sg4.bus.servo[0].position = HOME_COUNTS + 1000  # outside trim limit
+
+        def _req4(line: str, timeout_s=None, _o=orig4, _cm=cmds4, _ec=en0_case) -> str:
+            _cm.append(line.split()[0])
+            if line == "Z" and _ec == "corrupt_en0":
+                return "ERR unknown command"
+            return _o(line, timeout_s=timeout_s)
+
+        l4.request = _req4  # type: ignore[method-assign]
+        with pytest.raises(GloveError):
+            g4.set_home()
+        if en0_case in ("bus_down", "trim_err"):
+            assert cmds4 == ["Z"], (en0_case, cmds4)
+        else:
+            assert cmds4 == ["Z", "Q"], (en0_case, cmds4)
+        assert not sg4.controller.enabled and sg4.controller.reason == "boot"
+

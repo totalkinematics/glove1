@@ -534,6 +534,18 @@ class GloveClient:
             with contextlib.suppress(Exception):
                 self.stop()
 
+    def check_disabled(self) -> dict[str, str]:
+        """Query Q and refuse if enabled, failing closed by sending X on any Q error or en != '0'."""
+        try:
+            status = self.query()
+        except Exception:
+            with contextlib.suppress(Exception):
+                self.stop()
+            raise
+        if status.get("en") != "0":
+            self._abort_enabled()
+        return status
+
     def check(
         self,
         allow_execution: bool = False,
@@ -551,14 +563,7 @@ class GloveClient:
         req_home = isinstance(self.link, SerialLink) if require_home is None else bool(require_home)
         was_homed = False
         if refuse_enabled:
-            try:
-                pre_status = self.query()
-            except Exception:
-                with contextlib.suppress(Exception):
-                    self.stop()
-                raise
-            if pre_status.get("en") != "0":
-                self._abort_enabled()
+            pre_status = self.check_disabled()
             self._validate_status(pre_status, allow_execution=allow_execution, require_home=req_home)
             was_homed = pre_status.get("homed") == "1"
         want = [(j.name, (j.lo, j.hi)) for j in P.JOINTS]
@@ -572,15 +577,7 @@ class GloveClient:
             if refuse_enabled:
                 self._disarm_if_enabled()
             raise GloveError("the controller's joint limits or joint order differ from cad/parameters.py: reflash it")
-        try:
-            status = self.query()
-        except Exception:
-            if refuse_enabled:
-                with contextlib.suppress(Exception):
-                    self.stop()
-            raise
-        if refuse_enabled and status.get("en") != "0":
-            self._abort_enabled()
+        status = self.check_disabled() if refuse_enabled else self.query()
         self._validate_status(
             status,
             allow_execution=allow_execution,
@@ -639,26 +636,32 @@ class GloveClient:
         angles = state.angles
         return [z + round(j.sign * a * P.SERVO_COUNTS_PER_REV / 360.0) for z, j, a in zip(zero, P.JOINTS, angles)]
 
-    def _set_home_ok(self, cmd: str) -> str:
+    def _set_home_ok(self, cmd: str) -> list[int]:
         try:
-            return self._ok(cmd)
+            return self._parse_counts(self._ok(cmd))
         except GloveError as exc:
-            if "release the joints first" in str(exc):
-                try:
+            msg = str(exc)
+            if "release the joints first" in msg:
+                with contextlib.suppress(Exception):
                     self.stop()
-                except Exception:
-                    pass
+            elif not msg.startswith("Z: ERR home"):
+                self._disarm_if_enabled()
+            raise
+        except Exception:
+            self._disarm_if_enabled()
             raise
 
     def set_home(self, counts=_CAPTURE) -> list[int]:
         """Take the present pose as home (no argument), or restore saved integer counts (docs/calibration.md)."""
         if counts is _CAPTURE:
-            return self._parse_counts(self._set_home_ok("Z"))
+            return self._set_home_ok("Z")
         ints = finite_int_vector(counts, N, "home counts", message=f"home counts must be {N} integers", err_type=GloveError)
         lo, hi = HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS, HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
         if not all(lo <= c <= hi for c in ints):
             raise GloveError(f"home counts outside trim limit [{lo}, {hi}]: {_preview(ints)}")
-        got = self._parse_counts(self._set_home_ok("Z " + " ".join(str(c) for c in ints)))
+        got = self._set_home_ok("Z " + " ".join(str(c) for c in ints))
         if got != ints:
-            raise self._protocol_error(f"Z: controller stored {got}, sent {ints}")
+            err = self._protocol_error(f"Z: controller stored {got}, sent {ints}")
+            self._disarm_if_enabled()
+            raise err
         return got
