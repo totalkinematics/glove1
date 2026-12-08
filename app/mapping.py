@@ -60,10 +60,44 @@ def _preview(v: object, limit: int = 48) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
+def _as_plain_ndarray(values: object) -> np.ndarray | None:
+    """Return a plain base np.ndarray for an ndarray or NumPy array-protocol object, or None otherwise.
+
+    Rejects np.ma.MaskedArray (even unmasked or returned via __array__) and raises ValueError on
+    broken/hostile __array__ / __array_interface__ implementations.
+    """
+    if isinstance(values, np.ndarray):
+        if isinstance(values, np.ma.MaskedArray):
+            raise ValueError("masked array is not allowed")
+        return values if type(values) is np.ndarray else np.ndarray.view(values, np.ndarray)
+    try:
+        has_protocol = hasattr(values, "__array__") or hasattr(values, "__array_interface__")
+    except Exception:
+        raise ValueError("invalid array-like object") from None
+    if not has_protocol:
+        return None
+    try:
+        arr = np.asanyarray(values)
+    except Exception:
+        raise ValueError("invalid array-like object") from None
+    if not isinstance(arr, np.ndarray) or isinstance(arr, np.ma.MaskedArray):
+        raise ValueError("masked or non-array result is not allowed")
+    return arr if type(arr) is np.ndarray else np.ndarray.view(arr, np.ndarray)
+
+
 def finite_real(v: object, what: str) -> float:
-    """Validate a single finite non-bool real scalar (int, float, Decimal, NumPy int/float) -> float."""
-    if isinstance(v, _EXCLUDED_SCALAR_TYPES) or not isinstance(v, (numbers.Real, Decimal)):
+    """Validate a single finite non-bool real scalar (int, float, Decimal, NumPy int/float,
+    0-d numeric ndarray, or 0-d numeric array-like) -> float."""
+    if isinstance(v, _EXCLUDED_SCALAR_TYPES) or isinstance(v, _NON_VECTOR_TYPES):
         raise ValueError(f"{what} must be a finite number, got {_preview(v)}")
+    if not isinstance(v, (numbers.Real, Decimal)):
+        try:
+            arr = _as_plain_ndarray(v)
+        except ValueError:
+            raise ValueError(f"{what} must be a finite number, got {_preview(v)}") from None
+        if arr is None or arr.ndim != 0 or arr.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(f"{what} must be a finite number, got {_preview(v)}")
+        v = arr.item()
     try:
         fv = float(v)
     except (OverflowError, TypeError, ValueError):
@@ -84,14 +118,15 @@ def finite_vector(
     message: str | None = None,
     err_type: type[Exception] = ValueError,
 ) -> list[float]:
-    """Validate a 1-D length-`n` sequence/array of finite non-bool real numbers -> list[float]."""
+    """Validate a 1-D length-`n` sequence/array/array-like of finite non-bool real numbers -> list[float]."""
     msg = message if message is not None else f"{what} must be {n} finite numbers"
     if isinstance(values, _NON_VECTOR_TYPES):
         raise err_type(msg)
-    if isinstance(values, np.ndarray):
-        if isinstance(values, np.ma.MaskedArray) and np.ma.is_masked(values):
-            raise err_type(msg)
-        raw = values.data if isinstance(values, np.ma.MaskedArray) else values
+    try:
+        raw = _as_plain_ndarray(values)
+    except ValueError:
+        raise err_type(msg) from None
+    if raw is not None:
         if raw.ndim != 1 or raw.shape != (n,):
             raise err_type(msg)
         if raw.dtype.kind in ("i", "u", "f"):
@@ -128,14 +163,15 @@ def finite_int_vector(
     message: str | None = None,
     err_type: type[Exception] = ValueError,
 ) -> list[int]:
-    """Validate a 1-D length-`n` sequence/array of non-bool integers (excluding timedelta64) -> list[int]."""
+    """Validate a 1-D length-`n` sequence/array/array-like of non-bool integers (excluding timedelta64) -> list[int]."""
     msg = message if message is not None else f"{what} must be {n} integers"
     if isinstance(values, _NON_VECTOR_TYPES):
         raise err_type(msg)
-    if isinstance(values, np.ndarray):
-        if isinstance(values, np.ma.MaskedArray) and np.ma.is_masked(values):
-            raise err_type(msg)
-        raw = values.data if isinstance(values, np.ma.MaskedArray) else values
+    try:
+        raw = _as_plain_ndarray(values)
+    except ValueError:
+        raise err_type(msg) from None
+    if raw is not None:
         if raw.ndim != 1 or raw.shape != (n,):
             raise err_type(msg)
         if raw.dtype.kind in ("i", "u"):
@@ -153,8 +189,16 @@ def finite_int_vector(
             raise err_type(msg)
     out: list[int] = []
     for v in items:
-        if isinstance(v, _EXCLUDED_SCALAR_TYPES) or not isinstance(v, numbers.Integral):
+        if isinstance(v, _EXCLUDED_SCALAR_TYPES) or isinstance(v, _NON_VECTOR_TYPES):
             raise err_type(msg)
+        if not isinstance(v, numbers.Integral):
+            try:
+                arr = _as_plain_ndarray(v)
+            except ValueError:
+                raise err_type(msg) from None
+            if arr is None or arr.ndim != 0 or arr.dtype.kind not in ("i", "u"):
+                raise err_type(msg)
+            v = arr.item()
         out.append(int(v))
     return out
 

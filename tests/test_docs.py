@@ -236,3 +236,27 @@ def test_query_fields_match_between_controller_wiring_and_link():  # Council R14
     )
 
 
+def test_command_line_limit_matches_between_controller_sim_and_wiring():  # Council R19, OPUS-R19-2
+    """firmware/src/controller.h, firmware/src/controller.cpp, app/sim.py, and docs/wiring.md must all
+    agree on the < 512 byte (511 non-NUL bytes before '\\n') command-line cap, the 'ERR line too long'
+    reply, and that an overlong line does not refresh the 100 ms link timer."""
+    from app.sim import LINE_MAX_BYTES
+
+    hdr = (ROOT / "firmware" / "src" / "controller.h").read_text()
+    m_buf = re.search(r"\bchar\s+line_\[(\d+)\]\s*;", hdr)
+    assert m_buf is not None, "firmware/src/controller.h missing char line_[N] buffer declaration"
+    buf_bytes = int(m_buf.group(1))
+    assert buf_bytes == LINE_MAX_BYTES, f"controller.h line_[{buf_bytes}] != app/sim.py LINE_MAX_BYTES={LINE_MAX_BYTES}"
+
+    cpp = (ROOT / "firmware" / "src" / "controller.cpp").read_text()
+    sim_src = (ROOT / "app" / "sim.py").read_text()
+    assert '"ERR line too long"' in cpp and '"ERR line too long"' in sim_src
+
+    commands_section = DOCS["wiring"].split("## Commands", 1)[1]
+    assert f"< {LINE_MAX_BYTES}" in commands_section, "docs/wiring.md Commands missing '< 512' byte cap"
+    assert f"{LINE_MAX_BYTES - 1}" in commands_section, "docs/wiring.md Commands missing '511' max byte count"
+    assert "`ERR line too long`" in commands_section, "docs/wiring.md Commands missing 'ERR line too long'"
+    assert f"does not refresh the {P.LINK_TIMEOUT_MS} ms link timer" in commands_section, (
+        "docs/wiring.md Commands must state that an overlong line does not refresh the 100 ms link timer"
+    )
+

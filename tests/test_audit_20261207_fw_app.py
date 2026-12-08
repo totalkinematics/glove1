@@ -8413,3 +8413,328 @@ def test_r20_neon_r19_3_reject_embedded_nul_in_output_and_home_paths(tmp_path, c
         assert "Traceback" not in err and "NUL" in err
 
 
+def test_r20_opus_r19_1_array_like_tensors_and_0d_ndarrays_in_finite_validators_and_runner(tmp_path):
+    """OPUS-R19-1: finite_real(), finite_vector(), finite_int_vector(), and Runner.run() must accept
+    clean 1-D numeric __array__ / __array_interface__ tensors (duck-typed torch/JAX) and 0-d numeric
+    ndarrays (including lists of 0-d arrays), while rejecting hostile __array__ tensors (bool, str,
+    bytes, timedelta64, datetime64, complex, NaN, +-Inf, wrong shape, MaskedArray, invalid object dtype,
+    raising/malformed __array__/__array_interface__, and Mapping/str/bytes/set subclasses with __array__)
+    with zero live P commands sent and torque cleanly released."""
+    import numpy as np
+
+    from app.link import HOME_COUNTS
+    from app.mapping import finite_int_vector, finite_real, finite_vector
+    from app.policy import ReplayPolicy, Runner
+
+    class _TorchLike0D:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def __array__(self, dtype=None):
+            return self._arr if dtype is None else self._arr.astype(dtype)
+
+    class _TorchLike1D:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def __array__(self, dtype=None):
+            return self._arr if dtype is None else self._arr.astype(dtype)
+
+        def __iter__(self):
+            for x in self._arr:
+                yield _TorchLike0D(np.asarray(x))
+
+    class _JaxLike1D:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array(self._arr, dtype=dtype, copy=copy)
+
+        @property
+        def __array_interface__(self):
+            return self._arr.__array_interface__
+
+    class _ArrayOnly1D:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def __array__(self):
+            return self._arr
+
+    class _ArrayInterfaceOnly1D:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        @property
+        def __array_interface__(self):
+            return self._arr.__array_interface__
+
+    class _RaisingArray:
+        def __init__(self, exc: Exception, *, fallback_iter: bool = False) -> None:
+            self._exc = exc
+            self._fallback_iter = fallback_iter
+
+        def __array__(self, dtype=None):
+            raise self._exc
+
+        def __iter__(self):
+            if not self._fallback_iter:
+                raise TypeError("not iterable")
+            return iter([0.0] * N)
+
+    class _RaisingAttrArray:
+        @property
+        def __array__(self):
+            raise RuntimeError("broken __array__ property")
+
+    class _BadReturnArray:
+        def __init__(self, ret: object) -> None:
+            self._ret = ret
+
+        def __array__(self, dtype=None):
+            return self if self._ret == "self" else self._ret
+
+    class _NonCallableArray:
+        def __init__(self, val: object) -> None:
+            self.__array__ = val
+
+    class _BadArrayInterface:
+        def __init__(self, val: object) -> None:
+            self.__array_interface__ = val
+
+    class _DictWithArray(dict):
+        def __init__(self, data: dict, arr: np.ndarray) -> None:
+            super().__init__(data)
+            self._arr = arr
+
+        def __array__(self, dtype=None):
+            return self._arr
+
+    class _StrWithArray(str):
+        def __new__(cls, text: str, arr: np.ndarray):
+            obj = super().__new__(cls, text)
+            obj._arr = arr
+            return obj
+
+        def __array__(self, dtype=None):
+            return self._arr
+
+    class _BytesWithArray(bytes):
+        def __new__(cls, raw: bytes, arr: np.ndarray):
+            obj = super().__new__(cls, raw)
+            obj._arr = arr
+            return obj
+
+        def __array__(self, dtype=None):
+            return self._arr
+
+    class _SetWithArray(set):
+        def __init__(self, items, arr: np.ndarray) -> None:
+            super().__init__(items)
+            self._arr = arr
+
+        def __array__(self, dtype=None):
+            return self._arr
+
+    # 1. finite_real(): accepts 0-d numeric ndarrays (all numeric dtypes + read-only) and 0-d tensors.
+    ro_0d = np.array(1.5, dtype=np.float32)
+    ro_0d.flags.writeable = False
+    for good_scalar, expected in (
+        (np.array(1.5, dtype=np.float64), 1.5),
+        (np.array(-0.5, dtype=np.float32), -0.5),
+        (np.array(0.25, dtype=np.float16), 0.25),
+        (np.array(7, dtype=np.int32), 7.0),
+        (np.array(-3, dtype=np.int64), -3.0),
+        (np.array(4, dtype=np.uint64), 4.0),
+        (ro_0d, 1.5),
+        (_TorchLike0D(np.array(1.25, dtype=np.float32)), 1.25),
+        (_TorchLike0D(np.array(3, dtype=np.int64)), 3.0),
+    ):
+        val = finite_real(good_scalar, "x")
+        assert type(val) is float and val == pytest.approx(expected)
+
+    # ReplayPolicy.act() accepts 0-d numeric ndarray / 0-d tensor for observation['t'].
+    ep = tmp_path / "ep_0d.npz"
+    np.savez(
+        ep,
+        t_joint=np.array([0, 1_000_000_000], dtype=np.int64),
+        servo_deg=np.vstack([np.zeros(N), np.full(N, 10.0)]),
+        joint_names=np.array(P.JOINT_NAMES),
+    )
+    replay = ReplayPolicy(ep)
+    assert np.allclose(replay.act({"t": np.array(0.5, dtype=np.float32)}), 5.0)
+    assert np.allclose(replay.act({"t": _TorchLike0D(np.array(0.5, dtype=np.float64))}), 5.0)
+
+    # 2. finite_real(): rejects non-numeric, non-finite, masked, wrong-ndim, object, or hostile 0-d arrays.
+    bad_scalars = [
+        np.array(True),
+        np.array(False),
+        np.array("1.5"),
+        np.array(b"1.5"),
+        np.array(1 + 0j),
+        np.array(np.timedelta64(1, "ns")),
+        np.array(np.timedelta64("NaT", "ns")),
+        np.array(np.datetime64(1, "ns")),
+        np.array(np.datetime64("NaT", "ns")),
+        np.array(float("nan")),
+        np.array(float("inf")),
+        np.array(float("-inf")),
+        np.array(1.5, dtype=object),
+        np.array(True, dtype=object),
+        np.array([1.5]),
+        np.zeros((1, 1)),
+        np.ma.array(1.5, mask=True),
+        np.ma.array(1.5, mask=False),
+        np.ma.masked,
+        _TorchLike0D(np.array(True)),
+        _TorchLike0D(np.array("1.5")),
+        _TorchLike0D(np.array(float("nan"))),
+        _TorchLike0D(np.array(float("inf"))),
+        _TorchLike0D(np.ma.array(1.5, mask=True)),
+        _TorchLike0D(np.ma.array(1.5, mask=False)),
+        _TorchLike0D(np.array([1.5])),
+        _RaisingArray(RuntimeError("grad")),
+        _RaisingAttrArray(),
+        _BadReturnArray(1.5),
+        _BadReturnArray("self"),
+        _DictWithArray({"a": 1.0}, np.array(1.0)),
+        _StrWithArray("1.0", np.array(1.0)),
+        _BytesWithArray(b"1.0", np.array(1.0)),
+        _SetWithArray({1.0}, np.array(1.0)),
+    ]
+    for bad_s in bad_scalars:
+        with pytest.raises(ValueError):
+            finite_real(bad_s, "x")
+
+    # 3. Positive Runner.run() controls: torch/JAX __array__ tensors, __array_interface__, and 0-d element lists.
+    good_runner_payloads = [
+        ("torch_float32", _TorchLike1D(np.full(N, 5.0, dtype=np.float32)), 5.0),
+        ("torch_float64", _TorchLike1D(np.full(N, 4.5, dtype=np.float64)), 4.5),
+        ("torch_int32", _TorchLike1D(np.full(N, 3, dtype=np.int32)), 3.0),
+        ("torch_int64", _TorchLike1D(np.full(N, 2, dtype=np.int64)), 2.0),
+        ("jax_float32", _JaxLike1D(np.full(N, 3.5, dtype=np.float32)), 3.5),
+        ("array_only_no_iter", _ArrayOnly1D(np.full(N, 4.0, dtype=np.float32)), 4.0),
+        ("array_interface_only", _ArrayInterfaceOnly1D(np.full(N, 2.5, dtype=np.float64)), 2.5),
+        ("list_0d_float32", [np.array(1.5, dtype=np.float32)] * N, 1.5),
+        ("list_0d_int64", [np.array(2, dtype=np.int64)] * N, 2.0),
+        ("list_0d_torch", [_TorchLike0D(np.array(1.25, dtype=np.float32))] * N, 1.25),
+        ("obj_array_0d", np.array([np.array(0.5)] * N, dtype=object), 0.5),
+    ]
+    for label, payload, expected_deg in good_runner_payloads:
+        assert finite_vector(payload, N, "action") == pytest.approx([expected_deg] * N), label
+        clk = ManualClock(1_000_000_000)
+        sg = SimGlove(None, execution_mode=True)
+        sl = SimLink(sg, clk)
+        sent_p: list[str] = []
+        orig_req = sl.request
+
+        def _spy_good(line: str, timeout_s=None, _o=orig_req, _p=sent_p):
+            if line.startswith("P "):
+                _p.append(line)
+            return _o(line, timeout_s=timeout_s)
+
+        sl.request = _spy_good  # type: ignore[method-assign]
+        gc = GloveClient(sl, clk)
+        pol = type("TensorPol", (), {"act": lambda _self, _obs, v=payload: v})()
+        states = Runner(
+            gc,
+            pol,
+            clock=clk,
+            sleep=lambda s, c=clk, l=sl: (c.advance_ms(max(s, 0.001) * 1000), l.poll()),
+            allow_execution=True,
+        ).run(0.03)
+        assert len(states) >= 1, label
+        assert len(sent_p) >= 1 and f"{expected_deg:.2f}" in sent_p[0], f"{label}: {sent_p}"
+        assert sum(1 for s in sg.bus.servo if s.torque) == 0, label
+        assert sg.controller.reason == "stop", label
+
+    # GloveClient.position(), torque(), and set_home() accept valid array-likes and 0-d arrays.
+    _, _, _, gc_ok = _rig(None)
+    assert gc_ok.set_home(_TorchLike1D(np.full(N, HOME_COUNTS, dtype=np.int64))) == [HOME_COUNTS] * N
+    assert gc_ok.set_home([np.array(HOME_COUNTS, dtype=np.int32)] * N) == [HOME_COUNTS] * N
+    with pytest.raises(GloveError):
+        gc_ok.set_home(_TorchLike1D(np.full(N, float(HOME_COUNTS), dtype=np.float64)))
+    with pytest.raises(GloveError):
+        gc_ok.set_home(_TorchLike1D(np.ma.array([HOME_COUNTS] * N, mask=False)))
+    assert finite_int_vector(_ArrayOnly1D(np.full(N, 10, dtype=np.int32)), N, "counts") == [10] * N
+    gc_ok.enable()
+    gc_ok.position(_TorchLike1D(np.zeros(N, dtype=np.float32)))
+    gc_ok.torque([np.array(0.0, dtype=np.float32)] * N)
+    gc_ok.stop()
+
+    # 4. Negative / hostile Runner.run() controls: rejected cleanly with zero P commands and torque released.
+    hostile_payloads = [
+        ("tensor_bool", _TorchLike1D(np.ones(N, dtype=bool))),
+        ("tensor_str", _TorchLike1D(np.array(["5.0"] * N))),
+        ("tensor_bytes", _TorchLike1D(np.array([b"5.0"] * N))),
+        ("tensor_timedelta", _TorchLike1D(np.array([10] * N, dtype="timedelta64[ns]"))),
+        ("tensor_timedelta_nat", _TorchLike1D(np.full(N, np.timedelta64("NaT", "ns")))),
+        ("tensor_datetime", _TorchLike1D(np.array([10] * N, dtype="datetime64[ns]"))),
+        ("tensor_complex", _TorchLike1D(np.zeros(N, dtype=np.complex128))),
+        ("tensor_nan", _TorchLike1D(np.full(N, np.nan))),
+        ("tensor_pos_inf", _TorchLike1D(np.full(N, np.inf))),
+        ("tensor_neg_inf", _TorchLike1D(np.full(N, -np.inf))),
+        ("tensor_2d_col", _TorchLike1D(np.zeros((N, 1)))),
+        ("tensor_2d_row", _TorchLike1D(np.zeros((1, N)))),
+        ("tensor_0d", _TorchLike1D(np.array(0.0))),
+        ("tensor_short", _TorchLike1D(np.zeros(N - 1))),
+        ("tensor_long", _TorchLike1D(np.zeros(N + 1))),
+        ("tensor_masked_true", _TorchLike1D(np.ma.array([0.0] * N, mask=[True] + [False] * (N - 1)))),
+        ("tensor_masked_false", _TorchLike1D(np.ma.array([0.0] * N, mask=False))),
+        ("direct_masked_false", np.ma.array([0.0] * N, mask=False)),
+        ("tensor_obj_bool", _TorchLike1D(np.array([True] * N, dtype=object))),
+        ("tensor_obj_str", _TorchLike1D(np.array(["1.0"] * N, dtype=object))),
+        ("tensor_obj_masked", _TorchLike1D(np.array([np.ma.masked] * N, dtype=object))),
+        ("tensor_structured_void", _TorchLike1D(np.array([(0.0,)] * N, dtype=[("x", "f8")]))),
+        ("raising_array_with_iter_trap", _RaisingArray(RuntimeError("requires grad"), fallback_iter=True)),
+        ("raising_array_cuda", _RaisingArray(TypeError("cuda tensor"), fallback_iter=False)),
+        ("raising_array_property", _RaisingAttrArray()),
+        ("bad_array_returns_list", _BadReturnArray([0.0] * N)),
+        ("bad_array_returns_none", _BadReturnArray(None)),
+        ("bad_array_returns_self", _BadReturnArray("self")),
+        ("non_callable_array_none", _NonCallableArray(None)),
+        ("non_callable_array_int", _NonCallableArray(42)),
+        ("bad_array_interface_none", _BadArrayInterface(None)),
+        ("bad_array_interface_empty", _BadArrayInterface({})),
+        ("dict_with_array", _DictWithArray({n: 0.0 for n in P.JOINT_NAMES}, np.zeros(N))),
+        ("str_with_array", _StrWithArray("0" * N, np.zeros(N))),
+        ("bytes_with_array", _BytesWithArray(b"0" * N, np.zeros(N))),
+        ("set_with_array", _SetWithArray(set(range(N)), np.zeros(N))),
+        ("list_0d_bool", [np.array(True)] * N),
+        ("list_0d_str", [np.array("1.0")] * N),
+        ("list_0d_nan", [np.array(float("nan"))] * N),
+        ("list_0d_1d_elem", [np.array([0.0])] * N),
+        ("list_0d_masked_true", [np.ma.array(0.0, mask=True)] * N),
+        ("list_0d_masked_false", [np.ma.array(0.0, mask=False)] * N),
+        ("list_0d_masked_const", [np.ma.masked] * N),
+        ("list_0d_object", [np.array(1.0, dtype=object)] * N),
+    ]
+    for label, payload in hostile_payloads:
+        clk = ManualClock(1_000_000_000)
+        sg = SimGlove(None, execution_mode=True)
+        sl = SimLink(sg, clk)
+        sent_p: list[str] = []
+        orig_req = sl.request
+
+        def _spy_bad(line: str, timeout_s=None, _o=orig_req, _p=sent_p):
+            if line.startswith("P "):
+                _p.append(line)
+            return _o(line, timeout_s=timeout_s)
+
+        sl.request = _spy_bad  # type: ignore[method-assign]
+        gc = GloveClient(sl, clk)
+        pol = type("HostileTensorPol", (), {"act": lambda _self, _obs, v=payload: v})()
+        runner = Runner(
+            gc,
+            pol,
+            clock=clk,
+            sleep=lambda s, c=clk, l=sl: (c.advance_ms(max(s, 0.001) * 1000), l.poll()),
+            allow_execution=True,
+        )
+        with pytest.raises(ValueError, match="13 finite servo angles"):
+            runner.run(0.03)
+        assert sent_p == [], f"{label} sent live P command: {sent_p}"
+        assert sum(1 for s in sg.bus.servo if s.torque) == 0, f"{label} left torque on"
+        assert sg.controller.reason == "stop", f"{label} did not release cleanly"
+
