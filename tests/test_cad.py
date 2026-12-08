@@ -362,12 +362,20 @@ def test_cover_post_inserts_leave_printable_walls():
     assert P.COVER_POST - P.M3_INSERT_OD >= 2 * P.MIN_WALL
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="owner's decision (Neon review 2026-12-02, C24): link2 and thumb_link2 are "
-                   "2.5 mm plates and their M2 stud is tapped along the plate, leaving 0.4 mm each side; a boss or a "
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="owner's decision (Neon review 2026-12-02, C24): finger link2 is a "
+                   "2.5 mm plate and its M2 stud is tapped along the plate, leaving 0.4 mm each side; a boss or a "
                    "stud across the plate changes the part")
 def test_stud_holes_leave_printable_walls():
-    for part, width in (("link2", P.LINK_W), ("thumb_link2", 8.0)):
-        assert min(P.PLATE_LINK_T, width) - P.M2_TAP >= 2 * P.MIN_WALL, part
+    assert min(P.PLATE_LINK_T, P.LINK_W) - P.M2_TAP >= 2 * P.MIN_WALL, "link2"
+
+
+def test_thumb_link2_collar_leaves_printable_walls():
+    """NEON-R5-5 / CARBON-R5-4: thumb_link2's 6.0 x 7.2 mm Axis 3 thrust collar leaves >= MIN_WALL around PIN_BORE."""
+    tl2 = parts.thumb_link2()
+    z_col1 = P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.4
+    z_col0 = z_col1 - P.THUMB_COLLAR_LEN
+    bb = tl2.intersect(parts.box(-5.0, 5.0, -5.0, 5.0, z_col0 + 0.1, z_col1 - 0.1)).val().BoundingBox()
+    assert min(bb.xlen, bb.ylen) - P.PIN_BORE >= 2 * P.MIN_WALL - 1e-3, (bb.xlen, bb.ylen)
 
 
 def test_almost_no_mass_rides_on_the_fingers():

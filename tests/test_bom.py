@@ -71,14 +71,15 @@ def test_bom_covers_what_the_design_needs():
     assert pieces(one(r"ball link")) >= 2 * len(K.RODS) + len(K.ARMS)
     pivots = 4 * len(P.FINGERS) + 2  # shoulder, elbow and two coupler pins per finger; two in the thumb's IP linkage
     assert pieces(one(r"dowel pin 3 x")) >= pivots
-    rod_mm = sum(r.length for r in K.RODS.values()) + 12 * len(K.ARMS)
+    rod_mm = sum(r.length for r in K.RODS.values()) + 12 * len(P.FINGERS)  # six pushrods + three 12 mm finger link2 studs
     assert 250 * pieces(one(r"threaded rod")) >= rod_mm
     supply = one(r"5 V 10 A")
     assert f"{P.SUPPLY_V:.0f} V {P.SUPPLY_A:.0f} A" in supply.part
     assert f"{P.FUSE_A:g} A fuse" in one(r"fuse holder").note
     for needed in (r"OpenRB-150", r"Power Hub", r"USB A to USB C", r"PETG", r"TPU", r"foam", r"cinch strap",
-                   r"cyanoacrylate", r"M6 x 12"):  # glue on the dowels, the arm adapter's bolts (Neon review 2026-12-02)
+                   r"cyanoacrylate", r"M6 x 12", r"socket-head screw kit",
+                   r"stainless steel tube 3 mm OD x 2\.2 mm ID"):  # glue, arm-adapter bolts, screw kit, M9 thumb bearing sleeves
         one(needed)
-    # four horn screws each: two washers on the carriages and thumb links, one on the cranks and the thumb carriage
-    washers = 4 * (2 * (len(P.FINGERS) + 2) + len(K.RODS) + 1 + 1)
+    # four horn screws each: two washers on carriages & thumb links, one on cranks & thumb carriage; plus 4 thumb spherical-joint thrust washers (2 Axis 1, 2 Axis 3)
+    washers = 4 * (2 * (len(P.FINGERS) + 2) + len(K.RODS) + 1 + 1) + 4
     assert pieces(one(r"M2 flat washer")) >= washers and f"{washers} needed" in one(r"M2 flat washer").note

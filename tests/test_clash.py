@@ -274,21 +274,37 @@ def test_no_intra_link_mesh_overlaps(scene):
 
 @pytest.mark.parametrize("finger", P.FINGERS)
 def test_pushrods_ball_links_and_cranks_keep_their_clearance_over_the_whole_range(scene, finger):
-    """Neon review 2026-12-02, C23: the back row's rod flies over the front row's crank and its ball link. Over a
-    dense grid of the finger's range (MCP every 5 deg, PIP every 10, five abductions; its rods depend on nothing
-    else) the two rods, their four ball links and the other row's crank stay ROD_CLEARANCE apart. A pose the hand
-    cannot make is skipped."""
+    """Neon review 2026-12-02, C23 & NEON-R5-3: the back row's rod flies over the front row's crank and its ball link.
+    Over a dense grid of the finger's range (MCP every 5 deg, PIP every 10, five abductions; its rods depend on nothing
+    else) the two rods, their four ball links and the other row's crank stay ROD_CLEARANCE apart. A pose is kept if
+    EITHER the solo finger pose OR the fanned sweep_pose is feasible, so valid ulnar-ring / radial-index corners such
+    as Size L ring (-15, -10, 100) are never masked by sweep_pose()."""
     worst = {}
     for mcp in np.arange(P.FINGER_MCP[0], P.FINGER_MCP[1] + 0.01, 5.0):
         lo, hi = K.abd_range(finger, mcp)
         for abd in np.linspace(lo, hi, 5):
             for pip in np.arange(P.FINGER_PIP[0], P.FINGER_PIP[1] + 0.01, 10.0):
-                q = sweep_pose(f"{finger}_abd", float(abd)) if abd else {}
-                q.update({f"{finger}_mcp": float(mcp), f"{finger}_pip": float(pip)})
-                for name, gap in scene.rod_gaps(finger, q).items():
-                    if gap < worst.get(name, (math.inf,))[0] and (gap >= P.ROD_CLEARANCE or scene.feasible(q)):
-                        worst[name] = (round(gap, 2), (round(float(abd), 1), float(mcp), float(pip)))
+                q_solo = {f"{finger}_abd": float(abd), f"{finger}_mcp": float(mcp), f"{finger}_pip": float(pip)}
+                q_sweep = None
+                if abd:
+                    q_sweep = sweep_pose(f"{finger}_abd", float(abd))
+                    q_sweep.update({f"{finger}_mcp": float(mcp), f"{finger}_pip": float(pip)})
+                gaps = scene.rod_gaps(finger, q_solo)
+                for name, gap in gaps.items():
+                    if gap >= worst.get(name, (math.inf,))[0]:
+                        continue
+                    if gap >= P.ROD_CLEARANCE:
+                        if check.hand_gap(scene.size, q_solo) >= 0 or (q_sweep is not None and check.hand_gap(scene.size, q_sweep) >= 0):
+                            worst[name] = (round(gap, 3), (round(float(abd), 1), float(mcp), float(pip)))
+                    elif scene.feasible(q_solo) or (q_sweep is not None and scene.feasible(q_sweep)):
+                        worst[name] = (round(gap, 3), (round(float(abd), 1), float(mcp), float(pip)))
     assert len(worst) == 4 and all(gap >= P.ROD_CLEARANCE for gap, _ in worst.values()), worst
+    # Explicit NEON-R5-3 regression pin: solo Size L ring (-15, -10, 100) is feasible and in firmware limits
+    if finger == "ring":
+        q_r5 = {"ring_abd": -15.0, "ring_mcp": -10.0, "ring_pip": 100.0}
+        assert scene.feasible(q_r5) and in_firmware_limits(scene.size, q_r5), (scene.size, q_r5)
+        gaps_r5 = scene.rod_gaps("ring", q_r5)
+        assert all(g >= P.ROD_CLEARANCE for g in gaps_r5.values()), (scene.size, q_r5, gaps_r5)
 
 
 D405, TRACKER = (42.0, 42.0, 23.0), (70.9, 79.0, 44.1)  # bom/excluded.csv, x y z as mounted

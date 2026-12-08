@@ -1478,7 +1478,7 @@ def test_all_25_stl_print_orientations_and_zero_unbridged_overhangs_match_assemb
 
     # Specifically lock previously broken rows (NEON-R3-2 / CARBON-R3-1,2 / OPUS-R3-1 / NEON-R4-1)
     assert table_rows["link2"][1].lower() != "none", "link2 is stepped 3 mm and requires bed supports"
-    assert table_rows["thumb_link2"][1].lower() != "none", "thumb_link2 has a 1.5 mm stepped horn hub and requires bed supports"
+    assert table_rows["thumb_link2"][1].lower() != "none", "thumb_link2 has a 1.75 mm stepped horn hub and requires bed supports"
     assert table_rows["thumb_swivel"][1].lower() == "none", "thumb_swivel is a pure 2D XZ extrusion needing zero supports"
     assert "mast" in table_rows["carriage"][1].lower(), "carriage must document mast overhang supports"
     assert table_rows["thumb_saddle_M"][1].lower() != "none" and "minimal" not in table_rows["thumb_saddle_M"][1].lower()
@@ -1599,6 +1599,200 @@ def test_finger_coupler_dowels_clear_link1_regardless_of_seating_side():
     # Even seated flush inboard at coupler_x1 (+1.25), dowel stays inside stack and clears link1 by >= 0.50 mm
     assert dowel_len <= stack_w and link1_x0 - coupler_x1 >= 0.50 - 1e-6
     assert f"with {dowel_len:g} mm dowels" in assembly or f"{dowel_len:.1f} mm dowels" in assembly
+
+
+# --- Council R5 / Round 6 fixes: NEON-R5-1..5, CARBON-R5-1..5 ---
+def test_thumb_spherical_joint_hardware_inserts_rigidly_with_zero_interference():
+    """NEON-R5-1 / CARBON-R5-1: every fastener and bearing sleeve in thumb_link2 (Axis 3) and
+    thumb_swivel / thumb_saddle (Axis 1) must insert rigidly along its full assembly trajectory
+    with 0.000 mm^3 solid interference (no ship-in-a-bottle windows)."""
+    import trimesh
+
+    tl2 = trimesh.load(ROOT / "stl" / "thumb_link2.stl", force="mesh")
+    sw = trimesh.load(ROOT / "stl" / "thumb_swivel.stl", force="mesh")
+
+    assert hasattr(P, "BALL_LINK_STEM_LEN"), "BALL_LINK_STEM_LEN must be parameterized in cad/parameters.py"
+    assert hasattr(P, "THUMB_COLLAR_LEN"), "THUMB_COLLAR_LEN must be parameterized in cad/parameters.py"
+
+    z_col1 = P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.4
+    z_col0 = z_col1 - P.THUMB_COLLAR_LEN
+    sleeve_len_ax3 = P.THUMB_COLLAR_LEN + 0.2
+
+    # Axis 3 (thumb_link2): 1) smooth Ø3.0 mm stainless sleeve slides along -Z from +Z open air into PIN_BORE=3.15 collar
+    mgr_tl2 = trimesh.collision.CollisionManager()
+    mgr_tl2.add_object("tl2", tl2)
+    sleeve_ax3 = trimesh.creation.cylinder(P.PIN_D / 2, sleeve_len_ax3, sections=32)
+    z_sl_seated = z_col0 - 0.1  # centred with 0.1 mm axial play per side
+    for z_bot in np.linspace(z_sl_seated, 70.0, 50):
+        assert not mgr_tl2.in_collision_single(sleeve_ax3, K.trans(0.0, 0.0, float(z_bot) + sleeve_len_ax3 / 2)), (
+            f"Axis 3 sleeve blocked at z_bot={z_bot:.2f} mm"
+        )
+
+    # Axis 3 (thumb_link2): 2) rigid M2x12 ISO 4762 SHCS (Ø3.8x2.0 head + Ø2.0x12.0 shank) + rear DIN 125 washer (Ø5.0x0.3)
+    # drops rigidly sideways along -X from x=+20 to x=0 inside the open window and slides straight +Z to seated pose
+    screw_w_ax3 = trimesh.util.concatenate([
+        trimesh.creation.cylinder(1.9, 2.0, sections=32).apply_translation((0.0, 0.0, -13.0)),
+        trimesh.creation.cylinder(2.5, 0.3, sections=32).apply_translation((0.0, 0.0, -11.85)),
+        trimesh.creation.cylinder(1.0, 12.0, sections=24).apply_translation((0.0, 0.0, -6.0)),
+    ])
+    z_tip_drop = z_sl_seated - 0.3  # washer rear face at z_tip_drop - 12.0, tip just behind sleeve entry
+    z_tip_seated = z_sl_seated - 0.3 + 12.0  # rear washer [z_sl_seated-0.3, z_sl_seated], tip 12 mm ahead
+    for x_off in np.linspace(0.0, 20.0, 41):
+        assert not mgr_tl2.in_collision_single(screw_w_ax3, K.trans(float(x_off), 0.0, z_tip_drop)), (
+            f"Axis 3 M2x12+washer sideways drop blocked at x={x_off:.2f} mm (ship-in-a-bottle window!)"
+        )
+    for z_tip in np.linspace(z_tip_drop, z_tip_seated, 49):
+        assert not mgr_tl2.in_collision_single(screw_w_ax3, K.trans(0.0, 0.0, float(z_tip))), (
+            f"Axis 3 M2x12+washer coaxial +Z slide blocked at z_tip={z_tip:.2f} mm"
+        )
+
+    # Axis 1 (thumb_swivel + thumb_saddle): rigid M2x16 SHCS + Washer 1 inserts straight along +Z from z=-25 to seated (z=10.5)
+    mgr_sw = trimesh.collision.CollisionManager()
+    mgr_sw.add_object("sw", sw)
+    screw_w_ax1 = trimesh.util.concatenate([
+        trimesh.creation.cylinder(2.5, 0.3, sections=32).apply_translation((0.0, 0.0, -0.15)),
+        trimesh.creation.cylinder(1.9, 2.0, sections=32).apply_translation((0.0, 0.0, -1.3)),
+        trimesh.creation.cylinder(1.0, 16.0, sections=24).apply_translation((0.0, 0.0, 7.7)),
+    ])
+    for z_wtop in np.linspace(-25.0, 10.49, 72):
+        assert not mgr_sw.in_collision_single(screw_w_ax1, K.trans(0.0, 0.0, float(z_wtop))), (
+            f"Axis 1 M2x16+washer +Z insertion blocked in thumb_swivel at z={z_wtop:.2f} mm"
+        )
+    # Also check straight-line insertion through thumb_saddle's boss + nut clearance cutout (in thumb_proximal frame)
+    by, bz = parts.polar(P.THUMB_RHO, P.THUMB_ETA_DEG)
+    for size in P.SIZES:
+        ts = trimesh.load(ROOT / "stl" / f"thumb_saddle_{size}.stl", force="mesh")
+        mgr_ts = trimesh.collision.CollisionManager()
+        mgr_ts.add_object("ts", ts)
+        bx = K.thumb_ball_x(P.HANDS[size])
+        for z_wtop in np.linspace(-25.0, 10.49, 72):
+            assert not mgr_ts.in_collision_single(screw_w_ax1, K.trans(bx, by, bz + float(z_wtop))), (
+                f"Axis 1 M2x16+washer +Z insertion blocked in thumb_saddle_{size} at z={z_wtop:.2f} mm"
+            )
+
+
+def test_link2_and_thumb_link2_share_ball_link_stem_len_and_collar_specs():
+    """NEON-R5-2 / CARBON-R5-2: single-source-of-truth BALL_LINK_STEM_LEN in cad/parameters.py (documented in
+    docs/assembly.md Step 0) must drive BOTH finger link2 and thumb_link2 consistently, with >= 5.0 mm M2
+    thread engagement on both links and zero collar-length discrepancy."""
+    assert hasattr(P, "BALL_LINK_STEM_LEN"), "BALL_LINK_STEM_LEN missing from cad/parameters.py"
+    assert hasattr(P, "THUMB_COLLAR_LEN"), "THUMB_COLLAR_LEN missing from cad/parameters.py"
+    assembly = (ROOT / "docs" / "assembly.md").read_text()
+    step0 = assembly.split("## 0. Measure the bought parts", 1)[1].split("## 1.", 1)[0]
+    assert "BALL_LINK_STEM_LEN" in step0, "BALL_LINK_STEM_LEN must be listed in docs/assembly.md Step 0"
+
+    # 1. Finger link2: solid tip ends at P.LINK2 - P.BALL_LINK_STEM_LEN (no r1=3.5 boss encroaching into stem space!)
+    l2 = parts.link2()
+    l2_bb = l2.val().BoundingBox()
+    l2_stem_room = P.LINK2 - l2_bb.zmax
+    assert l2_stem_room == pytest.approx(P.BALL_LINK_STEM_LEN, abs=1e-3), (
+        f"finger link2 leaves {l2_stem_room:.2f} mm to ball centre != BALL_LINK_STEM_LEN ({P.BALL_LINK_STEM_LEN} mm)"
+    )
+    # Tapped hole depth in link2 accommodates half of 12 mm stud (>= 6.0 mm in link2, >= 6.0 mm in ball-link stem)
+    hole_probe = parts.cyl_z(P.M2_TAP / 2 - 0.1, l2_bb.zmax - 6.0, l2_bb.zmax - 0.1, P.LINK2_X, 0.0)
+    assert l2.intersect(hole_probe).val().Volume() < 1e-6, "link2 M2 stud bore must be >= 6.0 mm deep"
+
+    # 2. thumb_link2: exact THUMB_COLLAR_LEN collar Z-span, front face at P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.4
+    tl2 = parts.thumb_link2()
+    # Probe collar solid ring around bore (r=2.5, x=0, y=0)
+    col_slice = tl2.intersect(parts.box(-3.5, 3.5, -2.5, 2.5, 30.0, 60.0)).val().BoundingBox()
+    collar_len = col_slice.zmax - col_slice.zmin
+    assert collar_len == pytest.approx(P.THUMB_COLLAR_LEN, abs=1e-3), (
+        f"thumb_link2 collar length {collar_len:.2f} mm != THUMB_COLLAR_LEN ({P.THUMB_COLLAR_LEN} mm)"
+    )
+    # With 5.7 mm sleeve (THUMB_COLLAR_LEN + 0.2) + two 0.3 mm washers, stem base sits at col_slice.zmax + 0.4 (centred)
+    tl2_stem_room = P.THUMB_LINK2 - (col_slice.zmax + 0.4)
+    assert tl2_stem_room == pytest.approx(P.BALL_LINK_STEM_LEN, abs=1e-3), (
+        f"thumb_link2 accommodates {tl2_stem_room:.2f} mm stem != BALL_LINK_STEM_LEN ({P.BALL_LINK_STEM_LEN} mm)"
+    )
+    # Thread engagement of M2x12 screw into ball-link stem: 12.0 - (0.3 + sleeve_len + 0.3) >= 5.0 mm and clears Ø7 eye
+    engage_tl2 = 12.0 - (0.3 + (P.THUMB_COLLAR_LEN + 0.2) + 0.3)
+    assert 5.0 <= engage_tl2 <= P.BALL_LINK_STEM_LEN - P.BALL_LINK_D / 2 - 1.0, engage_tl2
+    # Docs cite the exact collar length and never stale "59 mm bending blade" on trimmed link2
+    assert f"{P.THUMB_COLLAR_LEN:g} mm" in assembly
+    assert "59 mm bending blade" not in assembly
+
+
+def test_thumb_spherical_joint_smooth_sleeves_washer_seats_and_zero_fillet_overlap():
+    """NEON-R5-4 / CARBON-R5-3 / CARBON-R5-5: both rotary pivots of the thumb spherical joint use smooth
+    Ø3.0 mm stainless bearing sleeves in M9 PIN_BORE (3.15 mm) running bores (PIN_PRESS=2.95 mm in thumb_saddle)
+    rather than threaded M2 screws in 2.4 mm PETG bores; Axis 1 & Axis 3 washers/nuts/screw-tip have 0.000 mm^3
+    fillet/solid overlap and 100% flat bearing seats; thumb_swivel keeps 0.00 mm^2 unbridged overhang, 0.0000 deg
+    radial ball-link tilt, and >= 35 deg gimbal-lock margin across M & L."""
+    sw = parts.thumb_swivel()
+    tl2 = parts.thumb_link2()
+
+    # 1. Rotary bores must be PIN_BORE (3.15 mm), NEVER M2_CLEAR (2.4 mm), with walls >= MIN_WALL
+    # Check thumb_swivel hub bore (z=[10.5, 15.0]): empty inside r=PIN_BORE/2 - 0.05, solid outside r=PIN_BORE/2 + 0.05
+    bore_in_sw = parts.cyl_z(P.PIN_BORE / 2 - 0.05, 10.6, 14.9, 0.0, 0.0)
+    bore_wall_sw = parts.cyl_z(P.PIN_BORE / 2 + P.MIN_WALL, 10.6, 14.9, 0.0, 0.0).cut(
+        parts.cyl_z(P.PIN_BORE / 2 + 0.05, 10.5, 15.0, 0.0, 0.0)
+    )
+    assert sw.intersect(bore_in_sw).val().Volume() < 1e-6, "thumb_swivel Axis 1 bore must be PIN_BORE (3.15 mm)"
+    assert sw.intersect(bore_wall_sw).val().Volume() == pytest.approx(bore_wall_sw.val().Volume(), rel=1e-2)
+
+    # Check thumb_link2 collar bore: empty inside r=PIN_BORE/2 - 0.05, wall >= MIN_WALL all around
+    z_col1 = P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.4
+    z_col0 = z_col1 - P.THUMB_COLLAR_LEN
+    bore_in_tl2 = parts.cyl_z(P.PIN_BORE / 2 - 0.05, z_col0 + 0.1, z_col1 - 0.1, 0.0, 0.0)
+    bore_wall_tl2 = parts.cyl_z(P.PIN_BORE / 2 + P.MIN_WALL, z_col0 + 0.1, z_col1 - 0.1, 0.0, 0.0).cut(
+        parts.cyl_z(P.PIN_BORE / 2 + 0.05, z_col0, z_col1, 0.0, 0.0)
+    )
+    assert tl2.intersect(bore_in_tl2).val().Volume() < 1e-6, "thumb_link2 Axis 3 bore must be PIN_BORE (3.15 mm)"
+    assert tl2.intersect(bore_wall_tl2).val().Volume() == pytest.approx(bore_wall_tl2.val().Volume(), rel=1e-2)
+
+    # 2. Axis 1 Washer 1 (Ø5.0x0.3 at z=[10.2, 10.5]) + M2x16 head (Ø3.8x2.0 at z=[8.2, 10.2]): ZERO fillet overlap, 100% flat seats
+    w1_ax1 = parts.cyl_z(2.5, 10.2, 10.5, 0.0, 0.0)
+    head_ax1 = parts.cyl_z(1.9, 8.2, 10.2, 0.0, 0.0)
+    assert sw.intersect(w1_ax1).val().Volume() < 1e-6, "thumb_swivel fillet interferes with Axis 1 Washer 1"
+    assert sw.intersect(head_ax1).val().Volume() < 1e-6, "thumb_swivel interferes with Axis 1 M2x16 screw head"
+    seat_bot = parts.cyl_z(2.5, 10.5, 10.6, 0.0, 0.0).cut(parts.cyl_z(P.PIN_BORE / 2, 10.4, 10.7, 0.0, 0.0))
+    seat_top = parts.cyl_z(2.5, 14.9, 15.0, 0.0, 0.0).cut(parts.cyl_z(P.PIN_BORE / 2, 14.8, 15.1, 0.0, 0.0))
+    assert sw.intersect(seat_bot).val().Volume() == pytest.approx(seat_bot.val().Volume(), rel=1e-3)
+    assert sw.intersect(seat_top).val().Volume() == pytest.approx(seat_top.val().Volume(), rel=1e-3)
+
+    # 3. Axis 3 washers (Ø5.0x0.3 on both collar faces): ZERO overlap, 100% flat seats
+    w_rear = parts.cyl_z(2.5, z_col0 - 0.4, z_col0 - 0.1, 0.0, 0.0)
+    w_front = parts.cyl_z(2.5, z_col1 + 0.1, z_col1 + 0.4, 0.0, 0.0)
+    assert tl2.intersect(w_rear).val().Volume() < 1e-6
+    assert tl2.intersect(w_front).val().Volume() < 1e-6
+    tl2_seat_r = parts.cyl_z(2.5, z_col0, z_col0 + 0.1, 0.0, 0.0).cut(parts.cyl_z(P.PIN_BORE / 2, z_col0 - 0.1, z_col0 + 0.2, 0.0, 0.0))
+    tl2_seat_f = parts.cyl_z(2.5, z_col1 - 0.1, z_col1, 0.0, 0.0).cut(parts.cyl_z(P.PIN_BORE / 2, z_col1 - 0.2, z_col1 + 0.1, 0.0, 0.0))
+    assert tl2.intersect(tl2_seat_r).val().Volume() == pytest.approx(tl2_seat_r.val().Volume(), rel=1e-3)
+    assert tl2.intersect(tl2_seat_f).val().Volume() == pytest.approx(tl2_seat_f.val().Volume(), rel=1e-3)
+
+    # 4. thumb_saddle Axis 1 press bore (PIN_PRESS=2.95) + Washer 2 + 2 jammed M2 nuts + M2x16 spare tip (>= 0.6 mm spare)
+    by, bz = parts.polar(P.THUMB_RHO, P.THUMB_ETA_DEG)
+    zb0, zb1 = bz + 15.2, bz + 19.2
+    stack_ax1 = 0.3 + 8.7 + 0.3 + 3.2  # Washer 1 + 8.7 mm sleeve + Washer 2 + 2 jammed M2 nuts = 12.5 mm
+    assert 16.0 - stack_ax1 >= 0.6, "Axis 1 M2x16 screw must leave >= 0.6 mm spare length past jammed nuts"
+    for size in P.SIZES:
+        ts = parts.thumb_saddle(size)
+        bx = K.thumb_ball_x(P.HANDS[size])
+        pb_in = parts.cyl_z(P.PIN_PRESS / 2 - 0.05, zb0 + 0.1, zb1 - 0.1, bx, by)
+        pb_out = parts.cyl_z(P.PIN_PRESS / 2 + 0.08, zb0 + 0.1, zb1 - 0.1, bx, by).cut(
+            parts.cyl_z(P.PIN_PRESS / 2 + 0.02, zb0, zb1, bx, by)
+        )
+        assert ts.intersect(pb_in).val().Volume() < 1e-6, f"thumb_saddle_{size} boss bore must be PIN_PRESS"
+        assert ts.intersect(pb_out).val().Volume() == pytest.approx(pb_out.val().Volume(), rel=1e-2)
+        hw_top = parts.cyl_z(2.5, zb1, zb1 + 0.3, bx, by).union(
+            parts.cyl_z(2.35, zb1 + 0.3, zb1 + 3.5, bx, by)
+        ).union(parts.cyl_z(1.05, zb1 + 3.5, zb1 + 7.0, bx, by))
+        assert ts.intersect(hw_top).val().Volume() < 1e-6, f"thumb_saddle_{size} fouls Axis 1 top washer/nuts/tip"
+        seat2 = parts.cyl_z(2.5, zb1 - 0.1, zb1, bx, by).cut(parts.cyl_z(P.PIN_PRESS / 2, zb1 - 0.2, zb1 + 0.1, bx, by))
+        assert ts.intersect(seat2).val().Volume() == pytest.approx(seat2.val().Volume(), rel=1e-3)
+
+    # 5. Gimbal margin >= 35 deg and 0.0000 deg thumb radial ball-link tilt across M & L, and THUMB_JOINED hygiene (NEON-R5-5)
+    assert ("thumb_link2", "thumb_swivel") not in check.THUMB_JOINED
+    assert ("thumb_swivel", "thumb_saddle") not in check.THUMB_JOINED
+    for size in P.SIZES:
+        sc = check.Scene(size)
+        for opp in np.linspace(*P.THUMB_OPP, 7):
+            for abd in np.linspace(*P.THUMB_ABD, 5):
+                for mcp in np.linspace(*P.THUMB_MCP, 5):
+                    tilts, margin = sc.ball_link_tilts({"thumb_opp": float(opp), "thumb_abd": float(abd), "thumb_mcp": float(mcp)})
+                    assert tilts["thumb_saddle"] < 1e-3, (size, tilts["thumb_saddle"])
+                    assert margin >= 35.0, (size, margin)
 
 
 
