@@ -281,6 +281,10 @@ static void test_servos_stop_alone_if_the_controller_dies() {
   }
   r.bus.advance(SERVO_BUS_WATCHDOG_MS + CONTROL_PERIOD_MS);  // no ticks: the controller has hung or lost power
   for (auto &s : r.bus.servo) CHECK(!s.driving());
+  // Reconnecting / rebooting under the tripped hub must clear each servo's bus watchdog and torque-off cleanly (OPUS-R21-1).
+  r.now += 5000;
+  CHECK(r.c.begin(r.now) && !strcmp(r.c.reason(), "boot") && r.torque_on() == 0);
+  CHECK(r.cmd("E") && r.c.enabled());
 }
 
 static void test_position_goals_are_clamped_slewed_and_capped() {
@@ -333,6 +337,7 @@ static void test_a_reset_lets_go_of_a_servo_that_missed_its_torque_off() {  // N
     for (auto &s : r.bus.servo) {
       s.mode = glove1::MODE_CURRENT;
       s.current_limit = WORN_CURRENT_CAP_MA;
+      s.return_delay = glove1::RETURN_DELAY_2US;  // configured by the boot before the reset (OPUS-R21-1)
       s.torque = 1;
       s.watchdog = SERVO_BUS_WATCHDOG_MS / 20;
       s.goal = 100;

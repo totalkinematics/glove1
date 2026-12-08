@@ -236,6 +236,8 @@ class Recorder:
         self.require_home = require_home
         self._cam_thread: threading.Thread | None = None
         self._record_require_homed: bool = False
+        self._last_glove_ms: int | None = None
+        self._direct_home_checked: bool = False
         self.reset()
 
     @property
@@ -244,9 +246,25 @@ class Recorder:
 
     def reset(self) -> None:
         self.joint, self.frames, self.poses = [], [], []
+        self._last_glove_ms = None
+        self._direct_home_checked = False
+
+    def _effective_require_homed(self) -> bool:
+        return self._record_require_homed or (
+            isinstance(self.glove.link, SerialLink) if self.require_home is None else bool(self.require_home)
+        )
 
     def _append_joint(self, s) -> None:
-        hand = K.hand_angles(self.hand, s.named())
+        try:
+            hand = K.hand_angles(self.hand, s.named())
+        except K.Unreachable:
+            if self._effective_require_homed():
+                q = self.glove.query()
+                if q.get("en") != "0":
+                    self._abort_enabled()
+                if q.get("homed") != "1":
+                    raise GloveError("controller reset during recording (home lost)") from None
+            raise
         self.joint.append((s.host_ns, s.glove_ms, s.angles, tuple(hand[n] for n in K.HAND_NAMES), s.currents))
 
     def _abort_enabled(self) -> None:
@@ -277,12 +295,28 @@ class Recorder:
         s = self.glove.heartbeat()  # also keeps the link alive: recording never drives the joints
         if s.enabled:
             self._abort_enabled()
+        req_homed = self._effective_require_homed()
+        backward_jump = (
+            self._last_glove_ms is not None and ((s.glove_ms - self._last_glove_ms) & 0xFFFFFFFF) >= 0x80000000
+        )
+        self._last_glove_ms = s.glove_ms
         if not s.fresh:
             self._check_stale_or_abort(
                 "servo bus went down during recording (stale joint sample)",
-                require_homed=self._record_require_homed,
+                require_homed=req_homed,
             )
+            if req_homed and not self._record_require_homed:
+                self._direct_home_checked = True
             return  # tolerate 1..2 transient missed firmware ticks without logging frozen angles (OPUS-R8-1/R10-2)
+        if req_homed and (backward_jump or (not self._record_require_homed and not self._direct_home_checked)):
+            q = self.glove.query()
+            if q.get("en") != "0":
+                self._abort_enabled()
+            if q.get("homed") != "1":
+                if self._record_require_homed or backward_jump or self._direct_home_checked:
+                    raise GloveError("controller reset during recording (home lost)")
+                raise GloveError("the controller has no home set; calibrate or pass --home before recording")
+            self._direct_home_checked = True
         self._append_joint(s)
 
     def record(self, seconds: float) -> None:
@@ -347,6 +381,8 @@ class Recorder:
 
         cam_hung = False
         self._record_require_homed = was_homed
+        self._last_glove_ms = None
+        self._direct_home_checked = False
         try:
             while (now := self.clock()) < end_ns:
                 with cam_lock:
@@ -379,6 +415,7 @@ class Recorder:
             if q_tail.get("en") != "0":
                 self._abort_enabled()
             if was_homed and q_tail.get("homed") != "1":
+                del self.joint[joint_start:]
                 raise GloveError("controller reset during recording (home lost)")
             if q_tail["bus"] != "ok" and int(q_tail["bus_err"]) >= MAX_CONSECUTIVE_STALE:
                 raise GloveError("servo bus went down during recording")
@@ -398,6 +435,7 @@ class Recorder:
                             if q_fresh.get("en") != "0":
                                 self._abort_enabled()
                             if q_fresh.get("homed") != "1":
+                                del self.joint[joint_start:]
                                 raise GloveError("controller reset during recording (home lost)")
                         if len(self.joint) == joint_start:
                             self._append_joint(s)

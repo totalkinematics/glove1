@@ -9007,3 +9007,175 @@ def test_r21_neon_r20_2_replay_policy_overflow_safe_interpolation_and_servo_deg_
 
     assert caught == [], [str(w.message) for w in caught]
 
+
+def test_r22_carbon_r21_1_recorder_live_bus_reset_and_direct_require_home():
+    """CARBON-R21-1: Recorder.sample_joints() and record() must detect live-bus controller resets (s.fresh==True)
+    with realistic calibrated non-2048 homes without crashing in K.hand_angles() or polluting rec.joint, and direct
+    sample_joints() calls must enforce require_home (and SerialLink default)."""
+    from app.link import GloveClient, GloveError, ManualClock, SerialLink, SimLink
+    from app.recorder import Recorder
+    from app.sim import SimGlove
+    from cad import parameters as P
+
+    N = len(P.JOINTS)
+
+    def _make_calibrated_sim(home_counts: list[int], start_ns: int = 10_000_000_000):
+        host_clock = ManualClock(start_ns)
+        ctrl_clock = ManualClock(start_ns)
+        sim = SimGlove(None)
+        link = SimLink(sim, ctrl_clock)
+        sim._place = lambda: [
+            setattr(s, "position", c + round(j.sign * d / (360.0 / 4096)))
+            for s, j, d, c in zip(sim.bus.servo, P.JOINTS, sim.deg, home_counts)
+        ]
+        sim._place()
+        sim.controller.tick(ctrl_clock() // 1_000_000)
+        glove = GloveClient(link, host_clock)
+        glove.set_home(home_counts)
+        return host_clock, ctrl_clock, sim, link, glove
+
+    # 1a. Legal calibrated home within [1479, 2617] whose 2048-referenced fallback fails linkage closure:
+    # must raise GloveError("controller reset during recording (home lost)"), NOT cad.kinematics.Unreachable.
+    trimmed_home = [2500, 1650, 2480, 2048, 1650, 2480, 2048, 1650, 2480, 2400, 1700, 2400, 1700]
+    host_clk, ctrl_clk, sim, link, glove = _make_calibrated_sim(trimmed_home)
+    step = [0]
+
+    def sleep_a(sec: float) -> None:
+        step[0] += 1
+        dt_ms = max(sec * 1000.0, 10.0)
+        host_clk.advance_ms(dt_ms)
+        if step[0] == 2:
+            ctrl_clk.now_ns = 50_000_000
+            link._last_ms = 50
+            sim.controller.begin(50)
+        else:
+            ctrl_clk.advance_ms(dt_ms)
+            link.poll()
+
+    rec_a = Recorder(glove, clock=host_clk, sleep=sleep_a, require_home=True)
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec_a.record(0.05)
+    assert step[0] == 2
+
+    # 1a-fwd. Same unreachable-on-2048 calibrated home under a *forward* glove_ms jump across reboot:
+    # exercises the K.Unreachable -> query() guard inside _append_joint() directly.
+    host_f, ctrl_f, sim_f, link_f, glove_f = _make_calibrated_sim(trimmed_home, start_ns=10_000_000)
+    step_f = [0]
+
+    def sleep_a_fwd(sec: float) -> None:
+        step_f[0] += 1
+        dt_ms = max(sec * 1000.0, 10.0)
+        host_f.advance_ms(dt_ms)
+        if step_f[0] == 2:
+            ctrl_f.now_ns = 40_000_000
+            link_f._last_ms = 40
+            sim_f.controller.begin(40)
+        else:
+            ctrl_f.advance_ms(dt_ms)
+            link_f.poll()
+
+    rec_af = Recorder(glove_f, clock=host_f, sleep=sleep_a_fwd, require_home=True)
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec_af.record(0.05)
+    assert step_f[0] == 2
+
+    # 1b. Smaller realistic offset (+100 counts = +8.79 deg, kinematically reachable when unhomed):
+    # backward glove_ms jump (controller millis resets to 50 ms while host clock advances monotonically)
+    # must abort on the very first post-reset tick with ZERO unhomed rows appended.
+    trimmed_small = [2148] + [2048] * (N - 1)
+    host2, ctrl2, sim2, link2, glove2 = _make_calibrated_sim(trimmed_small)
+    step2 = [0]
+
+    def sleep_b(sec: float) -> None:
+        step2[0] += 1
+        dt_ms = max(sec * 1000.0, 10.0)
+        host2.advance_ms(dt_ms)
+        if step2[0] == 2:
+            ctrl2.now_ns = 50_000_000
+            link2._last_ms = 50
+            sim2.controller.begin(50)
+        else:
+            ctrl2.advance_ms(dt_ms)
+            link2.poll()
+
+    rec_b = Recorder(glove2, clock=host2, sleep=sleep_b, require_home=True)
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec_b.record(0.10)
+    assert step2[0] == 2, f"expected immediate abort on post-reset tick, ran {step2[0]} steps"
+    assert len(rec_b.joint) == 2
+    assert all(abs(row[2][0]) < 1e-6 for row in rec_b.joint), [row[2][0] for row in rec_b.joint]
+
+    # 1c. Forward-clock boot-window live-bus reset (glove_ms jumps forward, 2048 fallback stays reachable):
+    # q_tail catches homed=0 and rolls back rec.joint to joint_start so zero unhomed rows remain.
+    host3, ctrl3, sim3, link3, glove3 = _make_calibrated_sim(trimmed_small, start_ns=10_000_000)
+    rec_c = Recorder(glove3, clock=host3, require_home=True)
+    rec_c.sample_joints()  # pre-existing good sample before record()
+    assert len(rec_c.joint) == 1
+    step3 = [0]
+
+    def sleep_c(sec: float) -> None:
+        step3[0] += 1
+        dt_ms = max(sec * 1000.0, 10.0)
+        host3.advance_ms(dt_ms)
+        if step3[0] == 1:
+            ctrl3.now_ns = 30_000_000  # forward jump (10 ms -> 30 ms) across a reboot!
+            link3._last_ms = 30
+            sim3.controller.begin(30)
+        else:
+            ctrl3.advance_ms(dt_ms)
+            link3.poll()
+
+    rec_c.sleep = sleep_c
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec_c.record(0.05)
+    assert len(rec_c.joint) == 1 and abs(rec_c.joint[0][2][0]) < 1e-6
+
+    # 1d. Forward 32-bit rollover (0xFFFFFFF0 -> 0x00000020) without reset must NOT false-trigger.
+    host4, ctrl4, sim4, link4, glove4 = _make_calibrated_sim(trimmed_small, start_ns=0xFFFFFFF0 * 1_000_000)
+    rec_d = Recorder(glove4, clock=host4, require_home=True)
+    rec_d.sample_joints()
+    host4.advance_ms(48)
+    ctrl4.advance_ms(48)
+    link4.poll()
+    rec_d.sample_joints()
+    assert len(rec_d.joint) == 2 and all(abs(row[2][0]) < 1e-6 for row in rec_d.joint)
+
+    # 1e. Direct sample_joints() with require_home=True rejects unhomed controller on both fresh & stale ticks,
+    # and catches mid-session live-bus reset on a subsequent direct call.
+    host5, ctrl5, sim5, link5, glove5 = _make_calibrated_sim(trimmed_small)
+    rec_e = Recorder(glove5, clock=host5, require_home=True)
+    rec_e.sample_joints()  # homed -> succeeds
+    assert len(rec_e.joint) == 1
+    host5.advance_ms(10)
+    ctrl5.now_ns = 50_000_000
+    link5._last_ms = 50
+    sim5.controller.begin(50)  # live-bus reset drops homed -> 0
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec_e.sample_joints()
+    assert len(rec_e.joint) == 1
+
+    # Fresh direct Recorder on an already-unhomed controller with require_home=True: both fresh and stale reject.
+    rec_f = Recorder(glove5, clock=host5, require_home=True)
+    with pytest.raises(GloveError, match="no home|home lost"):
+        rec_f.sample_joints()
+    sim5.bus.fail_reads = 1
+    host5.advance_ms(10)
+    ctrl5.advance_ms(10)
+    link5.poll()
+    with pytest.raises(GloveError, match="home"):
+        rec_f.sample_joints()
+    assert len(rec_f.joint) == 0
+
+    # SerialLink default (require_home=None) also enforces home on direct sample_joints().
+    class _FakeSerial(SerialLink):
+        def __init__(self, inner):
+            self._inner = inner
+
+        def request(self, line: str, timeout_s: float | None = None) -> str:
+            return self._inner.request(line)
+
+    rec_ser = Recorder(GloveClient(_FakeSerial(link5), host5), clock=host5, require_home=None)
+    with pytest.raises(GloveError, match="home"):
+        rec_ser.sample_joints()
+
+
