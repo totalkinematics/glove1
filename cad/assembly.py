@@ -40,6 +40,25 @@ def servo_frame(horn_face, out, short_end) -> np.ndarray:
     return frame(np.cross(short_end, out), short_end, out, horn_face)
 
 
+def thumb_swivel_frame(z_p: np.ndarray, z_l2: np.ndarray, fallback_x: np.ndarray, origin: np.ndarray) -> np.ndarray:
+    """Exact SO(3) frame for thumb_swivel (+Z along z_p, +X along z_p x z_l2 with orthonormal fallback at collinearity,
+    CARBON-R6-2)."""
+    zp = np.asarray(z_p, float)
+    zp = zp / float(np.linalg.norm(zp))
+    u2 = np.cross(zp, z_l2)
+    u2 = u2 - float(u2 @ zp) * zp
+    n_u2 = float(np.linalg.norm(u2))
+    if n_u2 < 1e-9:
+        u2 = np.asarray(fallback_x, float)
+        u2 = u2 - float(u2 @ zp) * zp
+        u2 = u2 / float(np.linalg.norm(u2))
+    else:
+        u2 = u2 / n_u2
+    v2 = np.cross(zp, u2)
+    v2 = v2 / float(np.linalg.norm(v2))
+    return frame(u2, v2, zp, origin)
+
+
 def _crank_local(s: int) -> np.ndarray:
     """Crank part (plate grows along +X) on a horn facing s along X: flipped about its arm for s = -1."""
     return np.eye(4) if s > 0 else K.rot("z", 180.0)
@@ -104,12 +123,11 @@ def link_frames(size: str, q: Mapping[str, float] | None = None) -> dict[str, np
     out["thumb_carriage"], out["thumb_link1"], out["thumb_link2"] = fr["carriage"], fr["link1"], fr["link2"]
     for name, m in K.thumb_frames(hand, q["thumb_opp"], q["thumb_abd"], q["thumb_mcp"], q["thumb_ip"]).items():
         out[f"thumb_{name}"] = m
-    # NEON-R4-1: thumb_swivel frame sits at P_ball, +Z along thumb_proximal +Z (Axis 1), +X along u2 = norm(Z_prox x Z_l2) (Axis 2 ball stud)
+    # NEON-R4-1 / CARBON-R6-2: thumb_swivel frame sits at P_ball, +Z along thumb_proximal +Z (Axis 1),
+    # +X along orthonormalized (Z_prox x Z_l2) with clean fallback to thumb_proximal +X when collinear
     z_p, z_l2 = out["thumb_proximal"][:3, 2], out["thumb_link2"][:3, 2]
-    u2 = np.cross(z_p, z_l2)
-    u2 /= float(np.linalg.norm(u2))
     p_ball = K.saddle_ball(out["thumb_proximal"], P.THUMB_RHO, P.THUMB_ETA_DEG, K.thumb_ball_x(hand))
-    out["thumb_swivel"] = frame(u2, np.cross(z_p, u2), z_p, p_ball)
+    out["thumb_swivel"] = thumb_swivel_frame(z_p, z_l2, out["thumb_proximal"][:3, 0], p_ball)
     g = thumb_ip(size)  # the IP parallelogram rides on the proximal phalanx
     crank = out["thumb_proximal"] @ K.trans(g["face"], g["y"], g["z"]) @ K.plane(g["crank0"] - q["thumb_ip"])
     out["thumb_ip_crank"] = crank

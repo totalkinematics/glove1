@@ -80,6 +80,30 @@ def rod_capsule(p0: np.ndarray, p1: np.ndarray) -> tuple[np.ndarray, np.ndarray,
     return p0 + d * P.BALL_LINK_D / 2, p1 - d * P.BALL_LINK_D / 2, P.ROD_D / 2
 
 
+def _rod_barrel_mesh(diameter: float = P.BALL_LINK_BARREL_D) -> trimesh.Trimesh:
+    """Canonical Ødiameter ball-link stem barrel along +Z on [BALL_LINK_D/2, BALL_LINK_STEM_LEN]."""
+    t0, t1 = P.BALL_LINK_D / 2.0, P.BALL_LINK_STEM_LEN
+    m = trimesh.creation.cylinder(radius=diameter / 2.0, height=t1 - t0, sections=24)
+    m.apply_translation((0.0, 0.0, (t0 + t1) / 2.0))
+    return m
+
+
+def _rod_barrel_xform(p0: np.ndarray, p1: np.ndarray) -> np.ndarray:
+    """Rigid transform placing +Z along (p1 - p0) with origin at p0."""
+    axis = p1 - p0
+    u = axis / float(np.linalg.norm(axis))
+    m = trimesh.geometry.align_vectors((0, 0, 1), u)
+    m[:3, 3] = p0
+    return m
+
+
+def rod_barrel(p0: np.ndarray, p1: np.ndarray, diameter: float = P.BALL_LINK_BARREL_D) -> trimesh.Trimesh:
+    """Nominal Ø5.0 mm RC M2 ball-link stem barrel along [BALL_LINK_D/2, BALL_LINK_STEM_LEN] from p0 toward p1 (NEON-R6-2)."""
+    m = _rod_barrel_mesh(diameter)
+    m.apply_transform(_rod_barrel_xform(p0, p1))
+    return m
+
+
 def digit(name: str) -> str:
     return name.split("_")[0]
 
@@ -112,6 +136,63 @@ def _servo() -> trimesh.Trimesh:
     horn = trimesh.creation.cylinder(P.XL330.horn_d / 2, P.XL330.horn_t, sections=24)
     horn.apply_translation((0, 0, -P.XL330.horn_t / 2))
     return trimesh.util.concatenate([_box(A.SERVO_BOX), horn])
+
+
+def _horn_screws_x(
+    plate_face: float,
+    n_washers: int = 1,
+    sign: int = 1,
+    phase_deg: float = 45.0,
+    head_h: float = P.HORN_HEAD_H,
+    head_d: float = P.HORN_HEAD_D,
+    washer_d: float = P.HORN_WASHER_OD,
+    washer_t: float = P.HORN_WASHER_T,
+) -> trimesh.Trimesh:
+    """Four ISO 7045 M2x6 pan-head horn screws + DIN 125 M2 washers on an X-normal horn plate (NEON-R6-1, NEON-R6-2)."""
+    wt = n_washers * washer_t
+    ms: list[trimesh.Trimesh] = []
+    for k in range(4):
+        sy, sz = K.polar(P.XL330.horn_pcd / 2.0, phase_deg + 90.0 * k)
+        if wt > 0.0:
+            w = trimesh.creation.cylinder(washer_d / 2.0, wt, sections=24)
+            w.apply_transform(K.rot("y", 90.0))
+            w.apply_translation((plate_face + sign * wt / 2.0, sy, sz))
+            ms.append(w)
+        h = trimesh.creation.cylinder(head_d / 2.0, head_h, sections=24)
+        h.apply_transform(K.rot("y", 90.0))
+        h.apply_translation((plate_face + sign * (wt + head_h / 2.0), sy, sz))
+        ms.append(h)
+    return trimesh.util.concatenate(ms)
+
+
+def _horn_screws_y(
+    plate_face: float,
+    n_washers: int = 1,
+    sign: int = 1,
+    phase_deg: float = 45.0,
+    skip_rib: bool = False,
+    head_h: float = P.HORN_HEAD_H,
+    head_d: float = P.HORN_HEAD_D,
+    washer_d: float = P.HORN_WASHER_OD,
+    washer_t: float = P.HORN_WASHER_T,
+) -> trimesh.Trimesh:
+    """ISO 7045 M2x6 pan-head horn screws + DIN 125 M2 washers on a Y-normal horn plate (carriage / thumb_carriage)."""
+    wt = n_washers * washer_t
+    ms: list[trimesh.Trimesh] = []
+    for k in range(4):
+        sz, sx = K.polar(P.XL330.horn_pcd / 2.0, phase_deg + 90.0 * k)
+        if skip_rib and abs(sx) <= P.PLATE_LINK_T / 2.0 + 1.5:
+            continue
+        if wt > 0.0:
+            w = trimesh.creation.cylinder(washer_d / 2.0, wt, sections=24)
+            w.apply_transform(K.rot("x", 90.0))
+            w.apply_translation((sx, plate_face + sign * wt / 2.0, sz))
+            ms.append(w)
+        h = trimesh.creation.cylinder(head_d / 2.0, head_h, sections=24)
+        h.apply_transform(K.rot("x", 90.0))
+        h.apply_translation((sx, plate_face + sign * (wt + head_h / 2.0), sz))
+        ms.append(h)
+    return trimesh.util.concatenate(ms)
 
 
 def _circumscribed_ball(radius: float, subdivisions: int = 2) -> trimesh.Trimesh:
@@ -156,10 +237,13 @@ def _capsule(p0: np.ndarray, p1: np.ndarray, r: float) -> trimesh.Trimesh:
 
 
 def rod_joined(part: str, body: str) -> bool:
-    """True if a pushrod body (rod or ball link) is meant to touch this part: a ball link and its crank or arm."""
+    """True if a pushrod body (ball link or its stem barrel) is meant to sit on this parent crank or arm."""
     f, _, rest = body.partition("_rod_")
     row, _, end = rest.partition("_")
-    return (end == "crank" and part == f"{f}_crank_{row.lower()}") or (end == "arm" and part == f"{f}_{'link1' if row == 'B' else 'idler'}")
+    return (
+        (end in ("crank", "crank_barrel") and part == f"{f}_crank_{row.lower()}")
+        or (end in ("arm", "arm_barrel") and part == f"{f}_{'link1' if row == 'B' else 'idler'}")
+    )
 
 
 def joined(a: str, b: str) -> bool:
@@ -190,6 +274,7 @@ class Scene:
             self.manager.add_object(i.name, self.meshes[i.name])
         self.palm = _box(A.palm_box(size))
         self.ball = _circumscribed_ball(P.BALL_LINK_D / 2)
+        self._rod_barrel_unit = _rod_barrel_mesh(P.BALL_LINK_BARREL_D)
         self.rider_of = {}  # glove part -> the digit it rides on
         for i in self.instances:
             if i.name in THUMB_RIDERS and strapped(i.name):
@@ -212,15 +297,41 @@ class Scene:
             self.riders[name] = trimesh.collision.CollisionManager()
             self.riders[name].add_object(name, self.meshes[name])
         self.crank_mgrs: dict[tuple[str, str], trimesh.collision.CollisionManager] = {}
+        self.crank_screw_mgrs: dict[tuple[str, str], trimesh.collision.CollisionManager] = {}
+        # Physical M2x6 pan-head horn screws + DIN 125 0.3 mm washers on all 13 servos (NEON-R6-1, NEON-R6-2)
+        eye = np.eye(4)
+        cr_b_scr = _horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=P.CRANK_B_HORN_PHASE_DEG)
+        cr_c_scr = _horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=45.0)
+        cr_ip_scr = _horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=45.0)
+        car_scr = _horn_screws_y(P.HORN_TOP_Y + P.CARRIAGE_T, n_washers=2, sign=1, skip_rib=True)
+        tc_scr = _horn_screws_y(P.THUMB_BED_T, n_washers=1, sign=1)
+        tl1_scr = _horn_screws_x(P.THUMB_LINK1_X - P.PLATE_LINK_T / 2.0, n_washers=2, sign=-1, phase_deg=45.0)
+        tl2_scr = _horn_screws_x(-P.PLATE_LINK_T / 2.0, n_washers=2, sign=-1, phase_deg=45.0)
+        self.horn_screws: dict[str, tuple[trimesh.Trimesh, str, np.ndarray, str]] = {}
         for f in P.FINGERS:
-            for row in "BC":
+            self.horn_screws[f"{f}_carriage_screws"] = (car_scr, f"{f}_carriage", eye, f"{f}_carriage")
+            for row, scr_mesh in (("B", cr_b_scr), ("C", cr_c_scr)):
                 cname = f"{f}_crank_{row.lower()}"
+                _, s = K.rack_slot(f, row)
+                loc = A._crank_local(s)
                 mgr = trimesh.collision.CollisionManager()
                 mgr.add_object(cname, self.meshes[cname])
                 self.crank_mgrs[f, row] = mgr
+                sname = f"{cname}_screws"
+                self.horn_screws[sname] = (scr_mesh, f"{f}_crank_{row}", loc, cname)
+                smgr = trimesh.collision.CollisionManager()
+                smgr.add_object(sname, scr_mesh)
+                self.crank_screw_mgrs[f, row] = smgr
+        self.horn_screws["thumb_carriage_screws"] = (tc_scr, "thumb_carriage", eye, "thumb_carriage")
+        self.horn_screws["thumb_link1_screws"] = (tl1_scr, "thumb_link1", eye, "thumb_link1")
+        self.horn_screws["thumb_link2_screws"] = (tl2_scr, "thumb_link2", eye, "thumb_link2")
+        self.horn_screws["thumb_ip_crank_screws"] = (cr_ip_scr, "thumb_ip_crank", A._crank_local(-1), "thumb_ip_crank")
+        self._screw_mgr = trimesh.collision.CollisionManager()
+        for sname, (smesh, _, _, _) in self.horn_screws.items():
+            self._screw_mgr.add_object(sname, smesh)
         # Pre-built collision managers for thumb_swivel free-DoF φ-band sweep (OPUS-R5-3)
         self._thumb_barrel_z = (P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.3, P.THUMB_LINK2 - P.BALL_LINK_D / 2)
-        self._thumb_barrel = self._make_thumb_barrel(5.0)
+        self._thumb_barrel = self._make_thumb_barrel(P.BALL_LINK_BARREL_D)
         self._thumb_bar_mgr = trimesh.collision.CollisionManager()
         self._thumb_bar_mgr.add_object("thumb_ball_barrel", self._thumb_barrel)
         self._thumb_tl2_mgr = trimesh.collision.CollisionManager()
@@ -254,24 +365,48 @@ class Scene:
         out = {i.name: frames[i.link] @ i.local for i in self.instances}
         for name, m in out.items():
             self.manager.set_transform(name, m)
+        for sname, (_, lnk, loc, _) in self.horn_screws.items():
+            self._screw_mgr.set_transform(sname, frames[lnk] @ loc)
         return out
 
     def clashes(self, q: Mapping[str, float] | None = None) -> list[tuple[str, str]]:
         self.pose(q)
         _, names = self.manager.in_collision_internal(return_names=True)
         hits = {tuple(sorted(p)) for p in names if self.link[p[0]] != self.link[p[1]] and not joined(*p)}
+        # Horn screw heads + washers on all 13 servos vs all non-parent glove parts & vs each other (NEON-R6-1)
+        _, sc_parts = self.manager.in_collision_other(self._screw_mgr, return_names=True)
+        for part, sname in sc_parts:
+            if part != self.horn_screws[sname][3]:
+                hits.add(tuple(sorted((part, sname))))
+        _, sc_self = self._screw_mgr.in_collision_internal(return_names=True)
+        hits |= {tuple(sorted(p)) for p in sc_self}
         rods = trimesh.collision.CollisionManager()
+        barrels = trimesh.collision.CollisionManager()
         rod_ends = A.rods(self.size, q)
         rod_caps = {}
         for name, (p0, p1) in rod_ends.items():
-            # the rod between its two ball links, and each ball link's body (a sphere of BALL_LINK_D on its ball),
-            # which sits on the crank or the arm it is snapped to
+            # the rod between its two ball links, each ball link's ØBALL_LINK_D eye sphere, and each end's
+            # nominal ØBALL_LINK_BARREL_D stem barrel along [BALL_LINK_D/2, BALL_LINK_STEM_LEN] (NEON-R6-2)
             rod_caps[name] = rod_capsule(p0, p1)
             rods.add_object(name, _capsule(*rod_caps[name]))
+            xf_cr = _rod_barrel_xform(p0, p1)
+            xf_ar = _rod_barrel_xform(p1, p0)
+            rods.add_object(f"{name}_crank_barrel", self._rod_barrel_unit, xf_cr)
+            rods.add_object(f"{name}_arm_barrel", self._rod_barrel_unit, xf_ar)
+            barrels.add_object(f"{name}_crank_barrel", self._rod_barrel_unit, xf_cr)
+            barrels.add_object(f"{name}_arm_barrel", self._rod_barrel_unit, xf_ar)
             for end, p in (("crank", p0), ("arm", p1)):
                 rods.add_object(f"{name}_{end}", self.ball, K.trans(*p))
         _, names = self.manager.in_collision_other(rods, return_names=True)
         hits |= {tuple(sorted(p)) for p in names if not rod_joined(*p)}
+        # Every horn screw set vs every pushrod, Ø5.0 mm stem barrel, and ball link (zero exemptions, NEON-R6-2)
+        _, sc_rods = self._screw_mgr.in_collision_other(rods, return_names=True)
+        hits |= {tuple(sorted(p)) for p in sc_rods}
+        # Distinct-pushrod barrel-to-barrel collisions
+        _, bar_self = barrels.in_collision_internal(return_names=True)
+        for a, b in bar_self:
+            if a.rsplit("_", 2)[0] != b.rsplit("_", 2)[0]:
+                hits.add(tuple(sorted((a, b))))
         # Exact analytical rod-rod, rod-ball, and ball-ball checks between distinct pushrods (zero polygon error:
         # catches any true < 0 penetration without inscribed blind spots or circumscribed vertex overshoot on tangent balls).
         r_ball = P.BALL_LINK_D / 2
@@ -303,22 +438,25 @@ class Scene:
                 hits.add(tuple(sorted((part, ball_name))))
         _, names = rods.in_collision_other(sballs, return_names=True)
         hits |= {tuple(sorted(p)) for p in names}
+        _, names = self._screw_mgr.in_collision_other(sballs, return_names=True)
+        hits |= {tuple(sorted(p)) for p in names}
         _, names = sballs.in_collision_internal(return_names=True)
         hits |= {tuple(sorted(p)) for p in names}
         return sorted(hits)
 
     def rod_gaps(self, finger: str, q: Mapping[str, float] | None = None) -> dict[str, float]:
-        """Clearances (mm) between one finger's two pushrods, their four ball links and the crank of the other row.
-        Always queries the crank's real mesh so the reported gap never diverges from FCL."""
+        """Clearances (mm) between one finger's two pushrods, their four ball links/stem barrels and the crank
+        (mesh + M2x6 horn screws) of the other row. Always queries real meshes so the reported gap matches FCL."""
         q = K.full(q)
         angles = K.arm_angles(P.HANDS[self.size], q)
         cranks = K.crank_angles(angles)
         yaw, alpha, beta = angles[finger]
-        ends, caps = {}, {}
+        ends, caps, bar_xfs = {}, {}, {}
         for row in "BC":
             rod = K.RODS[finger, row]
             ends[row] = (K.crank_ball(rod, cranks[finger, row]), K.driven_ball(K.ARMS[finger], rod, yaw, alpha, beta))
             caps[row] = rod_capsule(*ends[row])
+            bar_xfs[row] = (_rod_barrel_xform(*ends[row]), _rod_barrel_xform(ends[row][1], ends[row][0]))
         r = P.BALL_LINK_D / 2
         out = {"rod-rod": segment_gap(caps["B"], caps["C"]),
                "rod-link": min(point_gap(p, caps[a]) - r for a, b in (("B", "C"), ("C", "B")) for p in ends[b]),
@@ -326,14 +464,44 @@ class Scene:
         crank_gap = math.inf
         for row, other in (("B", "C"), ("C", "B")):
             x_h, s = K.rack_slot(finger, row)
-            m = K.trans(x_h, P.RACK_SHAFT_Y, P.ROW_Z[row]) @ K.plane(cranks[finger, row])
+            m = K.trans(x_h, P.RACK_SHAFT_Y, P.ROW_Z[row]) @ K.plane(cranks[finger, row]) @ A._crank_local(s)
             cname = f"{finger}_crank_{row.lower()}"
             crank = self.crank_mgrs[finger, row]
-            crank.set_transform(cname, m @ A._crank_local(s))
-            near = [crank.min_distance_single(_capsule(*caps[other])),
-                    *(crank.min_distance_single(self.ball, K.trans(*p)) for p in ends[other])]
-            crank_gap = min(crank_gap, *near)
+            crank.set_transform(cname, m)
+            scr = self.crank_screw_mgrs[finger, row]
+            scr.set_transform(f"{cname}_screws", m)
+            other_rod_m = _capsule(*caps[other])
+            for mgr in (crank, scr):
+                near = [
+                    mgr.min_distance_single(other_rod_m),
+                    *(mgr.min_distance_single(self._rod_barrel_unit, xf) for xf in bar_xfs[other]),
+                    *(mgr.min_distance_single(self.ball, K.trans(*p)) for p in ends[other]),
+                ]
+                crank_gap = min(crank_gap, *near)
         out["crank-rod or link"] = crank_gap
+        return out
+
+    def horn_screw_barrel_gaps(self, q: Mapping[str, float] | None = None) -> dict[str, tuple[float, float]]:
+        """For each of the 6 rack cranks, return (barrel_gap_mm, bare_rod_gap_mm) between the crank's M2x6 horn
+        screw heads + DIN 125 washers and its own pushrod's nominal Ø5.0 mm stem barrel and bare Ø2.0 mm shaft (NEON-R6-2)."""
+        q = K.full(q)
+        angles = K.arm_angles(P.HANDS[self.size], q)
+        cranks = K.crank_angles(angles)
+        out: dict[str, tuple[float, float]] = {}
+        for f in P.FINGERS:
+            yaw, alpha, beta = angles[f]
+            for row in "BC":
+                rod = K.RODS[f, row]
+                p0 = K.crank_ball(rod, cranks[f, row])
+                p1 = K.driven_ball(K.ARMS[f], rod, yaw, alpha, beta)
+                x_h, s = K.rack_slot(f, row)
+                m = K.trans(x_h, P.RACK_SHAFT_Y, P.ROW_Z[row]) @ K.plane(cranks[f, row]) @ A._crank_local(s)
+                cname = f"{f}_crank_{row.lower()}"
+                smgr = self.crank_screw_mgrs[f, row]
+                smgr.set_transform(f"{cname}_screws", m)
+                bar_gap = float(smgr.min_distance_single(self._rod_barrel_unit, _rod_barrel_xform(p0, p1)))
+                rod_gap = float(smgr.min_distance_single(_capsule(*rod_capsule(p0, p1))))
+                out[cname] = (bar_gap, rod_gap)
         return out
 
     def inter_finger_rod_gaps(self, q: Mapping[str, float] | None = None) -> dict[tuple[str, str], float]:
@@ -436,6 +604,9 @@ class Scene:
             bgap, bname = sballs.min_distance_single(mesh, return_name=True)
             if bgap < gap:
                 gap, name = bgap, bname
+            sgap, sname = self._screw_mgr.min_distance_single(mesh, return_name=True)
+            if sgap < gap:
+                gap, name = sgap, sname
             if gap < P.PINCH_CLEARANCE:
                 out.append((name, hand_part, round(float(gap), 2)))
         return out
@@ -499,24 +670,26 @@ class Scene:
         self,
         q: Mapping[str, float] | None = None,
         *,
-        n_phi: int = 9,
+        n_phi: int = 61,
         cone_deg: float = 22.0,
-        barrel_d: float = 5.0,
+        barrel_d: float = P.BALL_LINK_BARREL_D,
         check_hand: bool = True,
         swivel_mesh: trimesh.Trimesh | None = None,
     ) -> dict[str, object]:
         """Sweep thumb_swivel's uncentred free Axis-1 DoF φ across the full ±cone_deg ball-link cone
-        [-φ_max(a), +φ_max(a)] (sin φ_max = sin(cone_deg) / sin a) and check real 3D clashes against
-        thumb_link2, a modeled Øbarrel_d ball-link stem barrel along thumb_link2, all other glove parts
-        (including thumb_saddle), and pinch clearance (>= PINCH_CLEARANCE) to all hand capsules (OPUS-R5-3)."""
+        [-φ_max(a), +φ_max(a)] (sin φ_max = sin(cone_deg) / sin a, or 180 deg when sin a <= sin(cone_deg)) and check
+        real 3D clashes against thumb_link2, a modeled Øbarrel_d ball-link stem barrel along thumb_link2, all other
+        glove parts (including thumb_saddle), and pinch clearance (>= PINCH_CLEARANCE) to all hand capsules
+        (OPUS-R5-3, NEON-R6-6, CARBON-R6-2)."""
         frames = A.link_frames(self.size, q)
         z_p = frames["thumb_proximal"][:3, 2]
         z_l2 = frames["thumb_link2"][:3, 2]
         a_rad = math.acos(min(1.0, max(-1.0, float(z_p @ z_l2))))
         a_deg = math.degrees(a_rad)
         gimbal_margin = min(a_deg, 180.0 - a_deg)
-        sin_a = max(math.sin(a_rad), 1e-9)
-        phi_max = math.degrees(math.asin(min(1.0, math.sin(math.radians(cone_deg)) / sin_a)))
+        sin_a = math.sin(a_rad)
+        sin_cone = math.sin(math.radians(cone_deg))
+        phi_max = 180.0 if sin_a <= sin_cone else math.degrees(math.asin(sin_cone / sin_a))
 
         sw_mesh = self.meshes["thumb_swivel"] if swivel_mesh is None else swivel_mesh
         t_sw0 = frames["thumb_swivel"]
@@ -652,6 +825,9 @@ def main() -> int:
         scene = Scene(size)
         hits, pinches, bores, self_hits = scene.clashes(), scene.pinch(), scene.bore_intrusions(), scene.self_digit_clashes()
         stud_hits = scene.stud_shank_clashes()
+        hs_gaps = scene.horn_screw_barrel_gaps()
+        min_hs_bar = min(bg for bg, _ in hs_gaps.values())
+        bad_hs = [(k, round(bg, 3)) for k, (bg, _) in hs_gaps.items() if bg < 0.2]
         tilts, margin = scene.ball_link_tilts()
         band = scene.thumb_swivel_band()
         bad_tilts = [(k, round(v, 2)) for k, v in tilts.items() if v > 22.0]
@@ -661,13 +837,14 @@ def main() -> int:
         print(
             f"size {size} home: {len(hits)} clashes, {len(pinches)} pinch gaps under {P.PINCH_CLEARANCE} mm, "
             f"{len(bores)} bore intrusions, {len(self_hits)} own-digit clashes, {len(stud_hits)} stud-shank clashes, "
+            f"{len(bad_hs)} crank horn-screw barrel clashes (min {min_hs_bar:.2f} mm), "
             f"{len(bad_tilts)} ball-link tilt violations (max {max(tilts.values()):.1f} deg, thumb gimbal margin {margin:.1f} deg), "
             f"{len(swivel_bad)} thumb-swivel φ-band violations (±{band['phi_max_deg']:.1f} deg: "
             f"link2 {band['min_link2_gap']:.2f} mm, barrel {band['min_barrel_gap']:.2f} mm, hand {band['min_hand_gap']:.2f} mm)"
         )
-        for h in (*hits, *pinches, *bores, *self_hits, *stud_hits, *bad_tilts, *swivel_bad):
+        for h in (*hits, *pinches, *bores, *self_hits, *stud_hits, *bad_hs, *bad_tilts, *swivel_bad):
             print("  ", h)
-        bad += len(hits) + len(pinches) + len(bores) + len(self_hits) + len(stud_hits) + len(bad_tilts) + len(swivel_bad)
+        bad += len(hits) + len(pinches) + len(bores) + len(self_hits) + len(stud_hits) + len(bad_hs) + len(bad_tilts) + len(swivel_bad)
     return 1 if bad else 0
 
 
