@@ -357,7 +357,9 @@ def test_fingers_close_together_until_they_touch(scene, mover, toward):
 
 @pytest.mark.parametrize("size", P.SIZES)
 def test_the_thumb_ip_coupler_rides_beside_its_crank(size):
-    """The coupler's plate lies 0.5 mm outboard of the IP crank (further from the thumb), on the crank's pin, in every IP angle.
+    """The coupler's +X pin bosses lie 0.5 mm outboard of the IP crank and tip link, while its main bar stands
+    2.5 mm outboard (clearing crank_ip's M2x6 horn screw heads + DIN 125 washers by 0.60 mm, NEON-R6-1), on the
+    crank's pin, in every IP angle.
 
     It was posed with the horn face's x counted twice and checked for clash and pinch 18 mm outboard of the
     thumb (Neon re-check 2026-12-02, glove1-hardware-3 F2)."""
@@ -368,8 +370,10 @@ def test_the_thumb_ip_coupler_rides_beside_its_crank(size):
         fr = A.link_frames(size, {"thumb_ip": float(ip)})
         local = np.linalg.inv(fr["thumb_proximal"]) @ fr["thumb_ip_coupler"]
         assert np.allclose(local[:3, 0], (1, 0, 0)), "the coupler turns about the phalanx's x"
-        top = local[0, 3] + g["coupler_x"] + T  # the coupler plate's face towards the crank
-        assert top == pytest.approx(g["face"] - P.CRANK_T - 0.5, abs=1e-6)
+        bar_inner = local[0, 3] + g["coupler_x"] + T  # main bar inboard face (clears crank_ip horn screws)
+        boss_inner = bar_inner + P.THUMB_IP_COUPLER_BOSS_H  # pin-hub boss inboard face (0.5 mm running gap)
+        assert bar_inner == pytest.approx(g["face"] - P.CRANK_T - 0.5 - P.THUMB_IP_COUPLER_BOSS_H, abs=1e-6)
+        assert boss_inner == pytest.approx(g["face"] - P.CRANK_T - 0.5, abs=1e-6)
         pin = np.linalg.inv(fr["thumb_proximal"]) @ np.append(K.point(fr["thumb_ip_crank"], 0, 0, P.THUMB_IP_CRANK), 1)
         assert np.allclose(local[1:3, 3], pin[1:3])
 
@@ -380,3 +384,58 @@ def test_only_what_is_strapped_rides_with_the_thumb():
     scene = check.Scene("M")
     thumb = {name for name, on in scene.rider_of.items() if on == "thumb"}
     assert thumb == {"thumb_saddle", "thumb_ip_link"}
+
+
+def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
+    """Council R6 NEON-R6-2: nominal Ø5.0 mm ball-link stem barrels ([BALL_LINK_D/2, BALL_LINK_STEM_LEN]) on all
+    six rack pushrods must clear every crank's M2x6 horn screw heads + 0.3 mm DIN 125 washers by >= +0.20 mm
+    (and bare Ø2.0 mm rods by >= ROD_CLEARANCE) across all feasible M & L poses, and Scene.clashes() must catch
+    barrel-to-horn-screw collisions."""
+    assert hasattr(check, "rod_barrel"), "cad/check.py must model pushrod Ø5.0 mm ball-link stem barrels"
+    assert hasattr(scene, "horn_screws"), "Scene must model all 13 servos' horn screw heads + washers"
+    assert hasattr(scene, "horn_screw_barrel_gaps"), "Scene must expose horn_screw_barrel_gaps()"
+
+    # Exact NEON-R6-2 counterexample poses across M and L
+    explicit = [
+        ("index_ext_pip40", {"index_abd": 15.0, "index_mcp": -10.0, "index_pip": 40.0}),
+        ("index_ext_pip60", {"index_abd": 15.0, "index_mcp": -10.0, "index_pip": 60.0}),
+        ("index_ext_pip70", {"index_abd": 15.0, "index_mcp": -10.0, "index_pip": 70.0}),
+        ("index_mcp0_pip50", {"index_abd": 15.0, "index_mcp": 0.0, "index_pip": 50.0}),
+        ("middle_ext_pip60", {"index_abd": 10.0, "middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 60.0}),
+        ("middle_ext_pip70", {"index_abd": 10.0, "middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 70.0}),
+        ("middle_mcp0_pip50", {"index_abd": 10.0, "middle_abd": 10.0, "middle_mcp": 0.0, "middle_pip": 50.0}),
+    ]
+    for label, q in explicit:
+        assert scene.feasible(q) and in_firmware_limits(scene.size, q), (scene.size, label)
+        assert scene.clashes(q) == [], (scene.size, label, scene.clashes(q))
+        gaps = scene.horn_screw_barrel_gaps(q)
+        for key, (bar_gap, rod_gap) in gaps.items():
+            assert bar_gap >= 0.20, (scene.size, label, key, bar_gap)
+            assert rod_gap >= P.ROD_CLEARANCE, (scene.size, label, key, rod_gap)
+
+    # Corner sweep across all three fingers on both M and L
+    worst_bar = (math.inf, None)
+    worst_rod = (math.inf, None)
+    for f in P.FINGERS:
+        for q in corner_poses(f):
+            if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+                continue
+            for key, (bar_gap, rod_gap) in scene.horn_screw_barrel_gaps(q).items():
+                if bar_gap < worst_bar[0]:
+                    worst_bar = (bar_gap, (f, key, q))
+                if rod_gap < worst_rod[0]:
+                    worst_rod = (rod_gap, (f, key, q))
+    assert worst_bar[0] >= 0.20, (scene.size, worst_bar)
+    assert worst_rod[0] >= P.ROD_CLEARANCE, (scene.size, worst_rod)
+
+    # Revert-killer: rotating crank_b's 4 horn screws back to 45/135/225/315 deg MUST trigger a collision
+    q_hit = {"index_abd": 15.0, "index_mcp": -10.0, "index_pip": 60.0}
+    old_screws = check._horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=45.0)
+    frames = A.link_frames(scene.size, q_hit)
+    _, sb = K.rack_slot("index", "B")
+    m_cb = frames["index_crank_B"] @ A._crank_local(sb)
+    p0, p1 = A.rods(scene.size, q_hit)["index_rod_B"]
+    mgr = trimesh.collision.CollisionManager()
+    mgr.add_object("old_screws", old_screws, m_cb)
+    assert mgr.in_collision_single(check.rod_barrel(p0, p1)), "45-deg crank_b horn screws must collide with Ø5.0 mm barrel"
+

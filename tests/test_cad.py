@@ -289,26 +289,35 @@ def test_stls_are_what_the_source_builds(tmp_path):
         assert fresh[row["part"]] == row, row["part"]
 
 
-HEAD_D, WASHER_OD, HEAD_H = 4.0, 5.0, 2.2  # ISO 7045 M2 pan head; DIN 125 M2 washer; the head (1.6 mm) on two 0.3 mm washers
+HEAD_D, WASHER_OD, HEAD_H = P.HORN_HEAD_D, P.HORN_WASHER_OD, P.HORN_HEAD_H + 2 * P.HORN_WASHER_T  # ISO 7045 M2 pan head + 2 x 0.3 mm DIN 125 washers
 
 
 def horn_screws(part: str):
     """(solid, axis, seat face, head direction, hole centres) of every part screwed to a servo horn, in its own frame."""
     S = P.XL330
-    holes = [parts.polar(S.horn_pcd / 2, 45 + 90 * k) for k in range(4)]  # (y, z) or, on a Y-axis part, (z, x)
+    phase = P.CRANK_B_HORN_PHASE_DEG if part == "crank_b" else 45.0
+    holes = [parts.polar(S.horn_pcd / 2, phase + 90 * k) for k in range(4)]  # (y, z) or, on a Y-axis part, (z, x)
     if part == "carriage":
         y0 = P.HORN_TOP_Y
         return parts.carriage(), "y", (y0, y0 + P.CARRIAGE_T), 1, [(x, z) for z, x in holes if abs(x) > P.PLATE_LINK_T / 2 + 1.5]
     if part == "thumb_carriage":
         return parts.thumb_carriage(), "y", (0.0, P.THUMB_BED_T), 1, [(x, z) for z, x in holes]
-    x0 = {"thumb_link1": P.THUMB_LINK1_X - P.PLATE_LINK_T / 2, "thumb_link2": -P.PLATE_LINK_T / 2, "crank": 0.0}[part]
-    t = P.CRANK_T if part == "crank" else P.PLATE_LINK_T
-    solid = parts.crank(P.CRANK_B) if part == "crank" else getattr(parts, part)()
-    head = 1 if part == "crank" else -1  # a crank's screws go in from its outer face; the thumb links' from -X
+    is_crank = part in ("crank_b", "crank_c", "crank_ip")
+    x0 = 0.0 if is_crank else {"thumb_link1": P.THUMB_LINK1_X - P.PLATE_LINK_T / 2, "thumb_link2": -P.PLATE_LINK_T / 2}[part]
+    t = P.CRANK_T if is_crank else P.PLATE_LINK_T
+    if part == "crank_b":
+        solid = parts.crank(P.CRANK_B, horn_phase_deg=P.CRANK_B_HORN_PHASE_DEG)
+    elif part == "crank_c":
+        solid = parts.crank(P.CRANK_C)
+    elif part == "crank_ip":
+        solid = parts.crank(P.THUMB_IP_CRANK, tip_d=P.PIN_BORE)
+    else:
+        solid = getattr(parts, part)()
+    head = 1 if is_crank else -1  # a crank's screws go in from its outer face; the thumb links' from -X
     return solid, "x", (x0, x0 + t), head, holes
 
 
-@pytest.mark.parametrize("part", ["carriage", "thumb_carriage", "thumb_link1", "thumb_link2", "crank"])
+@pytest.mark.parametrize("part", ["carriage", "thumb_carriage", "thumb_link1", "thumb_link2", "crank_b", "crank_c", "crank_ip"])
 def test_every_horn_screw_has_a_full_seat_and_room_for_its_head(part):
     """Neon review 2026-12-02, C25: under each horn screw's head the part is solid, and nothing of the part stands
     in the way of its washers and head above it (a tie slot ran through one seat of thumb_carriage)."""

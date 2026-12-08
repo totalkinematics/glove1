@@ -217,15 +217,21 @@ def test_crank_ip_and_all_running_dowel_joints_clear_pin():
 
 @pytest.mark.parametrize("size", P.SIZES)
 def test_thumb_ip_link_matches_crank_outer_face_with_half_mm_coupler_gap(size):
-    """GLOVE1-CAD-3: thumb_ip_link leaves a 0.50 mm gap to thumb_ip_coupler (matching crank_ip), not 1.00 mm."""
+    """GLOVE1-CAD-3 / NEON-R6-1: thumb_ip_link leaves a 0.50 mm running gap to thumb_ip_coupler's +X pin boss
+    (matching crank_ip), while thumb_ip_coupler's main bar stands 2.50 mm outboard of crank_ip (>= 0.60 mm clear of
+    M2x6 pan-head horn screws + 0.3 mm DIN 125 washers) and both pin stacks fit 7 mm dowels flush."""
     g = parts.thumb_ip(size)
-    coupler_inner_x = g["coupler_x"] + P.PLATE_LINK_T
+    coupler_bar_inner_x = g["coupler_x"] + P.PLATE_LINK_T
+    coupler_boss_inner_x = coupler_bar_inner_x + P.THUMB_IP_COUPLER_BOSS_H
     crank_outer_x = g["face"] - P.CRANK_T
     link_outer_x = g["crank_x"]
-    assert crank_outer_x - coupler_inner_x == pytest.approx(0.5, abs=1e-6)
-    assert link_outer_x - coupler_inner_x == pytest.approx(0.5, abs=1e-6)
-    # Total span across coupler + gap + tip link fits a 6 mm dowel
-    assert (link_outer_x + P.PLATE_LINK_T) - g["coupler_x"] <= 6.0 + 1e-6
+    assert crank_outer_x - coupler_boss_inner_x == pytest.approx(0.5, abs=1e-6)
+    assert link_outer_x - coupler_boss_inner_x == pytest.approx(0.5, abs=1e-6)
+    assert crank_outer_x - coupler_bar_inner_x == pytest.approx(0.5 + P.THUMB_IP_COUPLER_BOSS_H, abs=1e-6)
+    assert crank_outer_x - coupler_bar_inner_x >= P.HORN_HEAD_H + P.HORN_WASHER_T + 0.50 - 1e-6
+    # Total span across coupler boss + gap + tip link (7.5 mm) and crank (8.0 mm) accommodates 7 mm dowels flush
+    assert (link_outer_x + P.PLATE_LINK_T) - g["coupler_x"] == pytest.approx(7.5, abs=1e-6)
+    assert (crank_outer_x + P.CRANK_T) - g["coupler_x"] == pytest.approx(8.0, abs=1e-6)
 
 
 # --- GLOVE1-CAD-6: arm_adapter gussets clear M6 flange bores & ISO 4762 socket heads ---
@@ -1235,7 +1241,7 @@ def test_all_16_ball_studs_share_ball_standoff_and_shanks_never_hit_coupler_or_l
 
     # 6 rack cranks (crank_b, crank_c): plate thickness >= BALL_STUD_SHANK_MAX (0.0 mm protrusion toward servo case)
     for cname, rad in (("crank_b", P.CRANK_B), ("crank_c", P.CRANK_C)):
-        cr = parts.crank(rad)
+        cr = parts.crank(rad, horn_phase_deg=P.CRANK_B_HORN_PHASE_DEG if cname == "crank_b" else 45.0)
         cbb = cr.intersect(parts.box(-10.0, 10.0, -2.0, 2.0, rad - 2.0, rad + 2.0)).val().BoundingBox()
         assert cbb.xmax - cbb.xmin >= shank_len - 1e-3, (cname, cbb.xlen, shank_len)
         assert cbb.xmin == pytest.approx(0.0, abs=1e-3)
@@ -1388,7 +1394,8 @@ def test_all_25_stl_print_orientations_and_zero_unbridged_overhangs_match_assemb
     solid_builders = {
         "deck": parts.deck, "a_clamp": parts.a_clamp, "rack_cover": parts.rack_cover, "carriage": parts.carriage,
         "link1": parts.link1, "idler": parts.idler, "coupler": parts.coupler, "link2": parts.link2,
-        "crank_b": lambda: parts.crank(P.CRANK_B), "crank_c": lambda: parts.crank(P.CRANK_C),
+        "crank_b": lambda: parts.crank(P.CRANK_B, horn_phase_deg=P.CRANK_B_HORN_PHASE_DEG),
+        "crank_c": lambda: parts.crank(P.CRANK_C),
         "crank_ip": lambda: parts.crank(P.THUMB_IP_CRANK, tip_d=P.PIN_BORE),
         "thumb_carriage": parts.thumb_carriage, "thumb_link1": parts.thumb_link1, "thumb_link2": parts.thumb_link2,
         "thumb_swivel": parts.thumb_swivel,
@@ -1873,6 +1880,266 @@ def test_thumb_spherical_joint_smooth_sleeves_washer_seats_and_zero_fillet_overl
         for q_tight in (None, {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 0.0}, {"thumb_opp": 80.0, "thumb_abd": 40.0, "thumb_mcp": 0.0}):
             band = sc.thumb_swivel_band(q_tight, n_phi=9, cone_deg=22.0, barrel_d=5.0, check_hand=True)
             assert not band["clashes"] and not band["pinches"], (size, q_tight, band["clashes"], band["pinches"])
+
+
+# --- Council R6 / Round 7 fixes: NEON-R6-1..6, CARBON-R6-1..2 ---
+@pytest.mark.parametrize("size", P.SIZES)
+def test_crank_ip_horn_screw_heads_clear_thumb_ip_coupler_across_full_stroke(size):
+    """NEON-R6-1: crank_ip's M2x6 pan-head horn screws + 0.3 mm DIN 125 washers (and taller ISO 4762 SHCS + washer)
+    must have clean positive clearance to thumb_ip_coupler_{M,L} across ALL 87 deg of thumb_ip [-3, +83] deg and all
+    17 grasps; Scene.clashes() must model all 13 horn screw sets and catch an unshifted coupler regression."""
+    import re
+    import trimesh
+    from tests.test_clash import GRASPS
+
+    scene = check.Scene(size)
+    assert hasattr(scene, "horn_screws"), "Scene must model horn screw heads + washers for all 13 servos (NEON-R6-1)"
+    assert len(scene.horn_screws) == len(P.JOINTS) == 13
+    assert "thumb_ip_crank_screws" in scene.horn_screws
+
+    # Physical ISO 7045 pan head (Ø4.0x1.6 + 0.3 washer = 1.9 mm) AND ISO 4762 SHCS (Ø3.8x2.0 + 0.3 washer = 2.3 mm)
+    pan_screws = check._horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=45.0, head_h=1.6, head_d=4.0)
+    shcs_screws = check._horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=45.0, head_h=2.0, head_d=3.8)
+    pan_mgr = trimesh.collision.CollisionManager()
+    pan_mgr.add_object("pan", pan_screws)
+    shcs_mgr = trimesh.collision.CollisionManager()
+    shcs_mgr.add_object("shcs", shcs_screws)
+
+    coupler_mesh = scene.meshes["thumb_ip_coupler"]
+    min_pan = math.inf
+    min_shcs = math.inf
+    for ip in np.linspace(-3.0, 83.0, 87):
+        poses = scene.pose({"thumb_ip": float(ip)})
+        pan_mgr.set_transform("pan", poses["thumb_ip_crank"])
+        shcs_mgr.set_transform("shcs", poses["thumb_ip_crank"])
+        min_pan = min(min_pan, float(pan_mgr.min_distance_single(coupler_mesh, poses["thumb_ip_coupler"])))
+        min_shcs = min(min_shcs, float(shcs_mgr.min_distance_single(coupler_mesh, poses["thumb_ip_coupler"])))
+    assert min_pan >= 0.50, f"Size {size}: crank_ip pan-head horn screws too close to thumb_ip_coupler ({min_pan:.3f} mm)"
+    assert min_shcs >= 0.15, f"Size {size}: crank_ip SHCS horn screws too close to thumb_ip_coupler ({min_shcs:.3f} mm)"
+
+    # Full Scene.clashes() across thumb_ip firmware limits + all 17 grasps
+    for ip in (-3.0, 0.0, 10.0, 20.0, 40.0, 80.0, 83.0):
+        assert scene.clashes({"thumb_ip": ip}) == [], (size, ip, scene.clashes({"thumb_ip": ip}))
+    for gname, q in [("home", None), *GRASPS.items()]:
+        assert scene.clashes(q) == [], (size, gname, scene.clashes(q))
+
+    # Revert-killer: shifting thumb_ip_coupler back +2.0 mm inboard (0.5 mm off crank_ip face) MUST fail Scene.clashes()
+    shifted_back = coupler_mesh.copy()
+    shifted_back.apply_translation((2.0, 0.0, 0.0))
+    scene.manager.remove_object("thumb_ip_coupler")
+    scene.manager.add_object("thumb_ip_coupler", shifted_back)
+    try:
+        hits_reg = scene.clashes(None)
+        assert ("thumb_ip_coupler", "thumb_ip_crank_screws") in hits_reg, (
+            f"Scene.clashes() failed to catch inboard thumb_ip_coupler horn-screw clash: {hits_reg}"
+        )
+    finally:
+        scene.manager.remove_object("thumb_ip_coupler")
+        scene.manager.add_object("thumb_ip_coupler", coupler_mesh)
+
+    # Documented thumb IP dowel length fits both pin stacks with >= 2.0 mm engagement in both plates regardless of side
+    assembly = (ROOT / "docs" / "assembly.md").read_text()
+    m = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*\(2x thumb IP\)", assembly)
+    assert m, "docs/assembly.md must state thumb IP dowel length"
+    dowel_len = float(m.group(1))
+    g = parts.thumb_ip(size)
+    coupler_hub_t = (g["face"] - P.CRANK_T - 0.5) - g["coupler_x"]
+    stack_link = coupler_hub_t + 0.5 + P.PLATE_LINK_T
+    stack_crank = coupler_hub_t + 0.5 + P.CRANK_T
+    assert dowel_len <= stack_link + 1e-6 and dowel_len <= stack_crank + 1e-6, (dowel_len, stack_link, stack_crank)
+    assert dowel_len - (coupler_hub_t + 0.5) >= 2.0 - 1e-6, "thumb IP dowel engages < 2.0 mm in crank/tip link"
+    assert dowel_len - (P.CRANK_T + 0.5) >= 2.0 - 1e-6, "thumb IP dowel engages < 2.0 mm in coupler"
+
+
+def test_arm_adapter_m3_holes_have_min_wall_and_full_head_seat():
+    """NEON-R6-3: all four COVER_POST M3 holes in arm_adapter must keep >= MIN_WALL outer edge walls (ideally >= 2.0 mm)
+    and 100% flat seating for ISO 4762 M3x10 socket heads (Ø5.5 mm) with zero overhang and zero neighbor overlap."""
+    aa = parts.arm_adapter()
+    y0, y1 = P.PLATE_Y - 3.5, P.PLATE_Y
+    assert P.PLATE_X[0] - 1e-6 <= P.ADAPTER_X[0] and P.ADAPTER_X[1] <= P.PLATE_X[1] + 1e-6
+
+    for x, z in P.COVER_POSTS:
+        # 1. Full 360-deg MIN_WALL solid annulus around M3_CLEAR through plate thickness
+        wall_ring = parts.cyl_y(P.M3_CLEAR / 2 + P.MIN_WALL, y0 + 0.05, y1 - 0.05, x, z).cut(
+            parts.cyl_y(P.M3_CLEAR / 2 + 0.05, y0, y1, x, z)
+        )
+        assert aa.intersect(wall_ring).val().Volume() == pytest.approx(wall_ring.val().Volume(), rel=1e-3), (
+            f"arm_adapter M3 hole ({x}, {z}) wall < MIN_WALL ({P.MIN_WALL} mm)"
+        )
+        # 2. 100% flat underside seat for ISO 4762 M3x10 socket head (Ø5.5 mm, r=2.75 mm)
+        head_seat = parts.cyl_y(5.5 / 2, y0 + 0.01, y0 + 0.25, x, z).cut(
+            parts.cyl_y(P.M3_CLEAR / 2 + 0.05, y0 - 0.1, y0 + 0.4, x, z)
+        )
+        assert aa.intersect(head_seat).val().Volume() == pytest.approx(head_seat.val().Volume(), rel=1e-3), (
+            f"arm_adapter M3x10 head overhangs plate edge at ({x}, {z})"
+        )
+        # 3. Generous >= 2.0 mm outer edge wall
+        edge_dist = min(x - P.ADAPTER_X[0], P.ADAPTER_X[1] - x)
+        assert edge_dist - P.M3_CLEAR / 2 >= 2.0 - 1e-6, (x, edge_dist)
+
+    # Zero solid overlap with deck, rack_cover, or standin_hand_M
+    for name, other in (("deck", parts.deck()), ("rack_cover", parts.rack_cover()), ("standin_hand_M", parts.standin_hand("M"))):
+        assert aa.intersect(other).val().Volume() < 1e-6, f"arm_adapter overlaps {name}"
+
+
+def test_assembly_doc_mounts_vive_tracker_before_bolting_rack_cover():
+    """NEON-R6-4: docs/assembly.md must instruct bolting the VIVE Tracker onto rack_cover from below BEFORE
+    bolting rack_cover onto deck in Step 4 (or unbolting rack_cover's four M3x6 screws first in Step 7.5),
+    because the middle-row servos, pads, and pushrods block bottom access once rack_cover is fitted."""
+    assembly = (ROOT / "docs" / "assembly.md").read_text()
+    step4 = assembly.split("## 4. Rack and pushrods", 1)[1].split("## 5.", 1)[0]
+    step7 = assembly.split("## 7. Wear", 1)[1].split("## Execution mode", 1)[0]
+    assert "tracker" in step4.lower() and "1/4-20" in step4 and "before" in step4.lower(), (
+        "Step 4 must instruct bolting the VIVE Tracker from below before fitting rack_cover over the rack"
+    )
+    assert "step 4" in step7.lower() or "unbolt" in step7.lower(), (
+        "Step 7.5 must cross-reference Step 4 / unbolting rack_cover rather than bolting from below after Step 4"
+    )
+
+
+def test_carriage_center_horn_relief_leaves_min_wall_rib_bridge():
+    """NEON-R6-5: carriage's mast rib directly above its center horn-screw relief (z = 0) must keep
+    a continuous bridge strictly >= MIN_WALL (1.2 mm) while preserving full horn-screw clearance and
+    leaving the z = 9.0 mm neck geometry untouched."""
+    c = parts.carriage()
+    y0 = P.HORN_TOP_Y
+    # 1. Rib bridge directly over center horn-screw relief at z = 0
+    bridge = c.intersect(parts.box(-P.PLATE_LINK_T / 2 + 0.01, P.PLATE_LINK_T / 2 - 0.01, y0, y0 + 10.0, -0.05, 0.05))
+    bbb = bridge.val().BoundingBox()
+    assert bbb.ylen >= P.MIN_WALL - 1e-6, (
+        f"carriage center horn-screw rib bridge height {bbb.ylen:.3f} mm < MIN_WALL ({P.MIN_WALL} mm)"
+    )
+    # 2. Center horn-screw relief remains fully open through the carriage plate (zero thin crust in crescents)
+    relief = parts.cyl_y(P.M2_CLEAR / 2 + 0.55, y0 - 0.5, y0 + P.CARRIAGE_T - 0.02, 0.0, 0.0)
+    assert c.intersect(relief).val().Volume() < 1e-6, "carriage center horn-screw relief obstructed"
+    # 3. Outer crescents (1.25 < |x| < 1.80) stay open through y = y0 + CARRIAGE_T (no sub-MIN_WALL crust)
+    crescent = parts.box(P.PLATE_LINK_T / 2 + 0.1, P.M2_CLEAR / 2 + 0.55, y0 + 0.05, y0 + P.CARRIAGE_T + 0.2, -0.3, 0.3)
+    assert c.intersect(crescent).val().Volume() < 1e-6, "carriage center relief leaves thin crust outside rib"
+
+
+def test_decisions_m8_thumb_swivel_phi_band_bounds_match_dense_n_phi_61():
+    """NEON-R6-6: Scene.thumb_swivel_band() defaults to dense n_phi >= 61, and docs/decisions.md M8 records
+    conservative bounds (upper bounds rounded UP, lower bounds rounded DOWN) verified against dense n_phi=61."""
+    import inspect
+    import re
+
+    sig = inspect.signature(check.Scene.thumb_swivel_band)
+    assert int(sig.parameters["n_phi"].default) >= 61, (
+        f"thumb_swivel_band default n_phi={sig.parameters['n_phi'].default} < 61"
+    )
+
+    # Probe exact tightest M & L poses at n_phi=61
+    tight_poses = [
+        {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 0.0, "thumb_ip": 0.0},
+        {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 0.0, "thumb_ip": 80.0},
+        {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 60.0, "thumb_ip": 0.0},
+        {"thumb_opp": 80.0, "thumb_abd": 40.0, "thumb_mcp": 0.0, "thumb_ip": 0.0},
+        {"thumb_opp": 80.0, "thumb_abd": 50.0, "thumb_mcp": 0.0, "thumb_ip": 0.0},
+        {"thumb_opp": 80.0, "thumb_abd": 50.0, "thumb_mcp": 60.0, "thumb_ip": 80.0},
+        {"thumb_opp": 80.0, "thumb_abd": 0.0, "thumb_mcp": 60.0, "thumb_ip": 0.0},
+        {"thumb_opp": 15.0, "thumb_abd": 0.0, "thumb_mcp": 0.0, "thumb_ip": 0.0},
+        {"thumb_opp": 15.0, "thumb_abd": 40.0, "thumb_mcp": 0.0, "thumb_ip": 0.0},
+    ]
+    stats: dict[str, dict[str, float]] = {}
+    for size in P.SIZES:
+        sc = check.Scene(size)
+        max_phi = 0.0
+        min_l2 = min_bar = min_oth = min_h = math.inf
+        for q in tight_poses:
+            if not sc.feasible(q):
+                continue
+            b = sc.thumb_swivel_band(q, n_phi=61, cone_deg=22.0, barrel_d=5.0, check_hand=True)
+            assert not b["clashes"] and not b["pinches"], (size, q, b["clashes"], b["pinches"])
+            max_phi = max(max_phi, float(b["phi_max_deg"]))
+            min_l2 = min(min_l2, float(b["min_link2_gap"]))
+            min_bar = min(min_bar, float(b["min_barrel_gap"]))
+            min_oth = min(min_oth, float(b["min_other_gap"]))
+            min_h = min(min_h, float(b["min_hand_gap"]))
+        stats[size] = {"phi": max_phi, "l2": min_l2, "bar": min_bar, "oth": min_oth, "hand": min_h}
+
+    m8 = (ROOT / "docs" / "decisions.md").read_text()
+    m_phi = re.search(r"up to ±(\d+\.\d+) deg on M / ±(\d+\.\d+) deg on L", m8)
+    m_l2 = re.search(r"clear `thumb_link2` \(`>= (\d+\.\d+) mm` M / `>= (\d+\.\d+) mm` L\)", m8)
+    m_bar = re.search(r"ball-link stem barrel \(`>= (\d+\.\d+) mm`\)", m8)
+    m_hand = re.search(r"all hand capsules \(`>= (\d+\.\d+) mm`\)", m8)
+    assert all((m_phi, m_l2, m_bar, m_hand)), "docs/decisions.md M8 missing φ-band clearance numbers"
+    # Upper bounds conservative (>= measured) and tight (within 0.15 deg); lower bounds conservative (<= measured) and tight (within 0.02 mm)
+    assert stats["M"]["phi"] - 1e-6 <= float(m_phi.group(1)) <= stats["M"]["phi"] + 0.15, (m_phi.group(1), stats["M"]["phi"])
+    assert stats["L"]["phi"] - 1e-6 <= float(m_phi.group(2)) <= stats["L"]["phi"] + 0.15, (m_phi.group(2), stats["L"]["phi"])
+    assert stats["M"]["l2"] - 0.02 <= float(m_l2.group(1)) <= stats["M"]["l2"] + 1e-6, (m_l2.group(1), stats["M"]["l2"])
+    assert stats["L"]["l2"] - 0.02 <= float(m_l2.group(2)) <= stats["L"]["l2"] + 1e-6, (m_l2.group(2), stats["L"]["l2"])
+    min_bar_all = min(stats["M"]["bar"], stats["L"]["bar"])
+    min_hand_all = min(stats["M"]["hand"], stats["L"]["hand"])
+    assert min_bar_all - 0.02 <= float(m_bar.group(1)) <= min_bar_all + 1e-6, (m_bar.group(1), min_bar_all)
+    assert min_hand_all - 0.02 <= float(m_hand.group(1)) <= min_hand_all + 1e-6, (m_hand.group(1), min_hand_all)
+
+
+def test_thumb_swivel_assembly_orientation_matches_physical_web_direction():
+    """CARBON-R6-1: thumb_swivel's -Y connecting web is identically orthogonal to +Z_prox (thumb-tip axis)
+    and faces inward toward the thumb cap / palm (+X_prox) across the M/L workspace; assembling 180 deg flipped
+    clashes with the Ø5.0 mm ball-link barrel. docs/assembly.md Step 6.3 must state this true orientation and
+    never say '(toward the thumb tip)' for the -Y web."""
+    for size in P.SIZES:
+        for opp in (15.0, 45.0, 80.0):
+            for abd in (0.0, 25.0, 50.0):
+                for mcp in (0.0, 30.0, 60.0):
+                    fr = A.link_frames(size, {"thumb_opp": opp, "thumb_abd": abd, "thumb_mcp": mcp})
+                    neg_y_sw = -fr["thumb_swivel"][:3, 1]
+                    tp = fr["thumb_proximal"][:3, :3]
+                    assert abs(float(neg_y_sw @ tp[:, 2])) < 1e-12, "(-Y_sw) must be orthogonal to +Z_prox"
+                    assert float(neg_y_sw @ tp[:, 0]) > 0.20, (size, opp, abd, mcp, float(neg_y_sw @ tp[:, 0]))
+
+    # Confirm 180-deg flipped branch really collides with Ø5.0 mm barrel across its ±φ_max band (motivating Step 6.3 cue)
+    sc = check.Scene("M")
+    q_c = {"thumb_opp": 15.0, "thumb_abd": 0.0, "thumb_mcp": 30.0}
+    fr_c = A.link_frames("M", q_c)
+    phi_max_c = float(sc.thumb_swivel_band(q_c, n_phi=3, check_hand=False)["phi_max_deg"])
+    sc._thumb_bar_mgr.set_transform("thumb_ball_barrel", fr_c["thumb_link2"])
+    d_flip = min(
+        float(sc._thumb_bar_mgr.min_distance_single(sc.meshes["thumb_swivel"], fr_c["thumb_swivel"] @ K.rot("z", 180.0 + dphi)))
+        for dphi in (-phi_max_c, 0.0, phi_max_c)
+    )
+    assert d_flip < -0.5, f"expected 180-deg flipped thumb_swivel to collide with barrel, got {d_flip:.3f} mm"
+
+    # Docs must never instruct orienting the -Y web toward the thumb tip
+    assembly = (ROOT / "docs" / "assembly.md").read_text()
+    step6 = assembly.split("## 6. Thumb arm", 1)[1].split("## 7.", 1)[0]
+    assert "toward the thumb tip" not in step6.lower(), "impossible 'toward the thumb tip' cue still in Step 6.3"
+    assert "inward" in step6.lower() and "palm" in step6.lower() and "180" in step6
+
+
+def test_thumb_swivel_collinear_guard_and_full_180_phi_max():
+    """CARBON-R6-2: cad/assembly.py must produce an exact SO(3) thumb_swivel frame (zero shear, zero ZeroDivisionError)
+    even at collinear z_p == +-z_l2 poses inside P.JOINTS, and Scene.thumb_swivel_band() must set phi_max_deg == 180.0
+    (full circle, not clamped at 90.0 deg) whenever sin(a) <= sin(cone_deg) with 0 thumb_link2/barrel/saddle clashes."""
+    home = {j.name: 0.0 for j in P.JOINTS}
+    s_collinear = {**home, "thumb_yaw": -27.639487974871827, "thumb_shoulder": -12.388611241399662, "thumb_elbow": -21.0}
+    q_L = K.hand_angles(P.HANDS["L"], s_collinear)
+    fr = A.link_frames("L", q_L)
+    R = fr["thumb_swivel"][:3, :3]
+    assert np.allclose(R.T @ R, np.eye(3), atol=1e-12), f"non-orthonormal thumb_swivel frame at collinear pose: {R.T @ R}"
+    assert float(np.linalg.det(R)) == pytest.approx(1.0, abs=1e-12)
+
+    # Also verify bit-exact collinear z_p == +z_l2 and z_p == -z_l2 produce exact SO(3) without ZeroDivisionError
+    zp = np.array([0.0, 0.0, 1.0])
+    fb = np.array([1.0, 0.0, 0.0])
+    for zl2 in (zp, -zp):
+        m_exact = A.thumb_swivel_frame(zp, zl2, fb, np.zeros(3))
+        Re = m_exact[:3, :3]
+        assert np.allclose(Re.T @ Re, np.eye(3), atol=1e-15)
+        assert float(np.linalg.det(Re)) == pytest.approx(1.0, abs=1e-15)
+
+    scL = check.Scene("L")
+    b_L = scL.thumb_swivel_band(q_L, n_phi=19, cone_deg=22.0, barrel_d=5.0, check_hand=False)
+    assert b_L["gimbal_margin_deg"] < 1e-4
+    assert b_L["phi_max_deg"] == pytest.approx(180.0, abs=1e-9), (
+        f"phi_max clamped at {b_L['phi_max_deg']} deg instead of 180.0 deg when sin(a) <= sin(cone_deg)"
+    )
+    assert b_L["min_link2_gap"] > 0.0 and b_L["min_barrel_gap"] > 0.0, (b_L["min_link2_gap"], b_L["min_barrel_gap"])
+    # No thumb_link2, thumb_ball_barrel, or thumb_saddle clashes across full +-180 deg at collinear pose
+    local_hits = [c for c in b_L["clashes"] if c[1] in ("thumb_link2", "thumb_ball_barrel", "thumb_saddle")]
+    assert local_hits == [], local_hits
+
 
 
 
