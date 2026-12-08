@@ -164,6 +164,8 @@ class SimHand1:
         self._run()
         cmd, _, args = line.partition(" ")
         now = self.clock_ms()
+        if self.enabled and now - self._last_cmd > HAND1_TIMEOUT_MS:
+            self._stop("timeout")
         if cmd == "E":
             if self.fault == "board":
                 if self.enabled:

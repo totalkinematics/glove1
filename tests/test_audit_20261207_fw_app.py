@@ -3483,3 +3483,45 @@ def test_r13_carbon1_home_json_validation_and_client_vector_guards(tmp_path, mon
         glove_v.torque(good)
     glove_v.position(np.zeros(N, dtype=np.float64))
     glove_v.stop()
+
+
+# --- Round 13 (CARBON-R12-2): SimHand1.request() pre-command HAND1_TIMEOUT_MS check ----------------------
+def test_r13_carbon2_sim_hand1_pre_command_timeout_between_ticks():
+    """SimHand1.request() must enforce HAND1_TIMEOUT_MS before handling Q/P/E even between 10 ms ticks,
+    matching hand1/firmware/src/controller.cpp:handle()."""
+    from app.mapping import HAND1_NAMES
+    from app.teleop import HAND1_TIMEOUT_MS, Hand1, SimHand1
+
+    n = len(HAND1_NAMES)
+    zeros = "P " + " ".join(["0"] * n)
+
+    def setup_past_timeout():
+        now = [0]
+        h = SimHand1(lambda: now[0])
+        assert h.request(zeros) == "OK P clamped=0"
+        now[0] = 5
+        assert h.request("E") == "OK E"
+        # Exact boundary (300 ms idle): still enabled.
+        now[0] = 5 + HAND1_TIMEOUT_MS
+        assert h.request("Q").split()[1:4] == ["1", "none", str(HAND1_TIMEOUT_MS)]
+        # 1 ms past timeout (t=306, between 300 ms and 310 ms tick boundaries): must stop pre-command!
+        now[0] = 5 + HAND1_TIMEOUT_MS + 1
+        return now, h
+
+    # 1. Q past timeout between ticks must report disabled/timeout (not "Q 1 none 301 ...").
+    _, h_q = setup_past_timeout()
+    assert h_q.request("Q").split()[1:4] == ["0", "timeout", str(HAND1_TIMEOUT_MS + 1)]
+    with pytest.raises(RuntimeError, match="timeout"):
+        Hand1(h_q).loads()
+
+    # 2. P past timeout between ticks stops with timeout first, updates goal, and leaves hand1 disabled.
+    _, h_p = setup_past_timeout()
+    assert h_p.request(zeros) == "OK P clamped=0"
+    assert h_p.request("Q").split()[1:4] == ["0", "timeout", "0"]
+    assert not h_p.enabled and h_p.reason == "timeout"
+    assert h_p.request("E") == "OK E"  # fresh P satisfied need_pose
+
+    # 3. E past timeout between ticks stops with timeout (setting need_pose) and refuses without fresh P.
+    _, h_e = setup_past_timeout()
+    assert h_e.request("E") == "ERR send P first: after a stop E needs a new pose"
+    assert not h_e.enabled and h_e.reason == "timeout"
