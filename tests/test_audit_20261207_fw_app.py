@@ -1452,9 +1452,13 @@ def test_carbon_r5_1_serial_link_flushes_dirty_tx_before_stop_on_glove_and_hand1
     ports = {"/dev/glove": WirePort("glove"), "/dev/hand1": WirePort("hand1")}
     monkeypatch.setattr(serial, "Serial", lambda port, baud, timeout=None, write_timeout=None: ports[port])
 
+    from app.link import HOME_COUNTS
+
     glove_link = SerialLink("/dev/glove", timeout_s=0.5)
     hand1_link = SerialLink("/dev/hand1", timeout_s=0.05)
-    bridge = Bridge(GloveClient(glove_link, clock), Hand1(hand1_link))
+    glove = GloveClient(glove_link, clock)
+    glove.set_home([HOME_COUNTS] * N)  # hardware SerialLink Bridge.start() requires homed==1 (CARBON-R17-4)
+    bridge = Bridge(glove, Hand1(hand1_link))
 
     # Case 1: Partial write timeout on glove.torque() -> immediate bridge.stop() must flush with \x00\n and stop BOTH!
     bridge.start()
@@ -6860,6 +6864,527 @@ def test_r18_neon2_mapping_servo_currents_bool_overflow_and_bridge_extreme_gain(
         felt = dict(zip(K.HAND_NAMES, K.jacobian(hand, op).T @ servo_nm))
         assert felt["index_mcp"] < -0.02
         bridge.stop()
+
+
+# --- Round 18 pre-council fold: CARBON-R17-2 remainder, CARBON-R17-3, CARBON-R17-4, OPUS-R17-1 ---
+def test_r18_carbon2_operator_nan_inf_bool_hand1_loads_bounds_and_bridge_step_guards(monkeypatch):
+    """CARBON-R17-2 remainder: servo_currents() validates operator poses against NaN/Inf/bool/non-real
+    BEFORE the zero-torque short-circuit or K.jacobian() Unreachable catch; Hand1.loads() bounds
+    |v| < 2.0e7 matching hand1 Writer::fixed2(); Bridge.step() & Bridge.start() raise ValueError on
+    NaN/Inf/bool operator poses or any non-finite element in currents (never silently zeroing or poisoning)."""
+    from app import mapping as M
+    from app.teleop import HAND1_NAMES, Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+
+    hand = P.HANDS["M"]
+    n_h1 = len(HAND1_NAMES)
+
+    # 1. servo_currents() rejects NaN/Inf/bool/non-real operator poses even with non-zero torque,
+    #    zero torque, or cap_ma=0.0 (never swallows NaN via K.Unreachable into zeros!).
+    for bad_op in (float("nan"), float("inf"), float("-inf"), True, False, None, "10.0", 10**400):
+        for tau in ({"index_mcp": 0.05}, {}):
+            with pytest.raises(ValueError):
+                M.servo_currents(hand, {"index_mcp": bad_op}, tau)
+        with pytest.raises(ValueError):
+            M.servo_currents(hand, {"index_mcp": bad_op}, {"index_mcp": 0.05}, cap_ma=0.0)
+    with pytest.raises(ValueError):
+        M.servo_currents(hand, "not-a-mapping", {"index_mcp": 0.05})  # type: ignore[arg-type]
+
+    # to_hand1() and feedback_torques() also reject non-real strings / overflowing big ints cleanly as ValueError.
+    for bad_val in (True, False, None, "5", 10**400):
+        with pytest.raises(ValueError):
+            M.to_hand1({**K.HAND_HOME, "index_mcp": bad_val})  # type: ignore[dict-item]
+        with pytest.raises(ValueError):
+            M.feedback_torques({"index_mcp_flex": bad_val}, gain=1.0)  # type: ignore[dict-item]
+        with pytest.raises(ValueError):
+            M.feedback_torques({"index_mcp_flex": 0.1}, gain=bad_val)  # type: ignore[arg-type]
+
+    # 2. Hand1.loads() bounds every target and estimate value to |v| < 2.0e7 (matching Writer::fixed2()).
+    zeros = " ".join(["0.00"] * n_h1)
+    for bad_num in ("1e155", "-1e155", "20000000.00", "-20000000.00", "2.0e7", "1e308"):
+        dirty_calls = 0
+
+        class _ExtremeQLink:
+            def __init__(self, reply: str) -> None:
+                self._reply = reply
+
+            def mark_dirty(self) -> None:
+                nonlocal dirty_calls
+                dirty_calls += 1
+
+            def request(self, _line: str) -> str:
+                return self._reply
+
+        bad_target = f"Q 1 none 0 {bad_num} " + " ".join(["0.00"] * (n_h1 - 1)) + f" | {zeros}"
+        bad_est = f"Q 1 none 0 {zeros} | {bad_num} " + " ".join(["0.00"] * (n_h1 - 1))
+        for q_reply in (bad_target, bad_est):
+            dirty_calls = 0
+            with pytest.raises(RuntimeError, match="hand1 Q: malformed reply"):
+                Hand1(_ExtremeQLink(q_reply)).loads()
+            assert dirty_calls == 1
+
+    # 3. Bridge.step() raises ValueError (never silently zeros or poisons Bridge.currents) if K.hand_angles()
+    #    returns NaN/Inf/bool or if any slot (including non-zero index!) of servo_currents() is NaN/Inf/bool.
+    for bad_op in (float("nan"), float("inf"), float("-inf"), True):
+        clock, sim, link, glove = _rig(lambda _t: {})
+        h1 = SimHand1(lambda: clock() // 1_000_000)
+        bridge = Bridge(glove, Hand1(h1))
+        bridge.start()
+        monkeypatch.setattr(K, "hand_angles", lambda _h, _s, v=bad_op: {**K.HAND_HOME, "index_mcp": v})
+        with pytest.raises(ValueError):
+            bridge.step()
+        assert bridge.currents == [0.0] * N
+        bridge.stop()
+        monkeypatch.undo()
+
+    # Non-finite / bool element at index 1 of an arm (where Python max(1.0, nan) == 1.0!) MUST still raise ValueError.
+    from app import teleop as teleop_mod
+
+    for bad_cur in (float("nan"), float("inf"), float("-inf"), True):
+        clock, sim, link, glove = _rig(lambda _t: {})
+        h1 = SimHand1(lambda: clock() // 1_000_000)
+        bridge = Bridge(glove, Hand1(h1))
+        bridge.start()
+        monkeypatch.setattr(
+            teleop_mod,
+            "servo_currents",
+            lambda *_a, v=bad_cur, **_kw: [1.0, v, 0.0] + [0.0] * (N - 3),
+        )
+        with pytest.raises(ValueError, match="finite"):
+            bridge.step()
+        assert bridge.currents == [0.0] * N
+        bridge.stop()
+        monkeypatch.undo()
+
+
+def test_r18_carbon3_controller_and_sim_begin_full_reset_parity(tmp_path):
+    """CARBON-R17-3: Controller::begin() and SimController.begin() must match byte-for-byte across
+    mid-session resets (clearing zero_[] to 2048, bus_errors_ to 0, PD/torque/measured_ma state, and
+    homed=0), both on a live bus and with hub power off; SimLink(sim) reconnect also resets zero/angle."""
+    import subprocess
+
+    from app.link import HOME_COUNTS
+    from app.sim import SimBus, SimController
+    from tests.test_firmware import build
+
+    script = [
+        "Z 2617 " + " ".join(["2048"] * (N - 1)),
+        "Q",
+        "E",
+        "P " + " ".join(["10.0"] * N),
+        "@ 20",
+        "H",
+        "# begin",
+        "Q",
+        "Z ?",
+        "H",
+        "Z 2617 " + " ".join(["2048"] * (N - 1)),
+        "E",
+        "T 100 " + " ".join(["0"] * (N - 1)),
+        "@ 20",
+        "~ 0",
+        "@ 50",
+        "Q",
+        "# begin",
+        "Q",
+        "Z ?",
+        "H",
+        "~ 1",
+        "@ 20",
+        "Q",
+    ]
+    exe = build(tmp_path, "firmware_replay.cpp")
+    fw_run = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60)
+    assert fw_run.returncode == 0 and fw_run.stderr.strip() == "", fw_run.stdout + fw_run.stderr
+    fw_lines = fw_run.stdout.splitlines()
+
+    bus = SimBus()
+    sim, now, py_lines = SimController(bus, False), 0, []
+    py_lines.append("BEGIN ok" if sim.begin(now) else "BEGIN fault")
+    for line in script:
+        if line == "# begin":
+            py_lines.append("BEGIN ok" if sim.begin(now) else "BEGIN fault")
+        elif line.startswith("@"):
+            for _ in range(0, int(line[1:]), P.CONTROL_PERIOD_MS):
+                now += P.CONTROL_PERIOD_MS
+                bus.advance(P.CONTROL_PERIOD_MS)
+                sim.tick(now)
+        elif line.startswith("!"):
+            j, counts = (int(v) for v in line[1:].split())
+            bus.servo[j].position = counts
+        elif line.startswith("~"):
+            bus.power = int(line[1:]) != 0
+        else:
+            py_lines.append(sim.handle(line, now)[1])
+
+    assert fw_lines == py_lines
+    expected_z = "OK " + " ".join([str(HOME_COUNTS)] * N)
+    # After live-bus # begin (index 6): homed=0, bus_err=0, Z ? == 2048 x 13, angle == 0.00.
+    live_idx = py_lines.index("BEGIN ok", 1)
+    assert "homed=0" in py_lines[live_idx + 1] and "bus_err=0" in py_lines[live_idx + 1]
+    assert py_lines[live_idx + 2] == expected_z
+    assert py_lines[live_idx + 3].startswith("S ") and " 0.00 0.00 " in py_lines[live_idx + 3]
+    # After hub-off # begin: matches fresh boot (bus_err=1, reason=fault, homed=0, Z ? == 2048 x 13, measured_ma == 0).
+    fault_idx = py_lines.index("BEGIN fault")
+    assert (
+        "reason=fault" in py_lines[fault_idx + 1]
+        and "bus=down" in py_lines[fault_idx + 1]
+        and "bus_err=1" in py_lines[fault_idx + 1]
+        and "homed=0" in py_lines[fault_idx + 1]
+    )
+    assert py_lines[fault_idx + 2] == expected_z
+    assert " 0.00 0.00 " in py_lines[fault_idx + 3] and py_lines[fault_idx + 3].endswith(" 0" * N)
+
+    # SimLink(sim) USB-reconnect parity: reconnecting resets zero to [2048]*13 and angle[0] to 0.0.
+    clock = ManualClock(1_000_000_000)
+    sg = SimGlove(None)
+    link1 = SimLink(sg, clock)
+    glove1 = GloveClient(link1, clock)
+    glove1.set_home([2617] + [HOME_COUNTS] * (N - 1))
+    assert glove1.query()["homed"] == "1"
+    assert abs(glove1.heartbeat().angles[0]) > 40.0
+    link1.close()
+
+    link2 = SimLink(sg, clock)
+    glove2 = GloveClient(link2, clock)
+    assert glove2.query()["homed"] == "0"
+    assert link2.request("Z ?") == expected_z
+    assert glove2.heartbeat().angles[0] == 0.0
+
+
+def test_r18_carbon4_require_home_on_hardware_serial_link_and_mid_startup_reset(monkeypatch, tmp_path):
+    """CARBON-R17-4: Hardware SerialLink paths enforce homed==1 via GloveClient.check(require_home=True)
+    in GloveClient.check(), Recorder.record(), Bridge.start(), Runner.run(), and CLI hold/record/teleop/run,
+    catching mid-startup controller resets during camera/tracker/hand1 init while keeping --sim / SimLink
+    callers unaffected unless require_home=True is explicitly passed."""
+    import serial
+
+    from app.link import HOME_COUNTS, SerialLink
+    from app.policy import Runner
+    from app.recorder import Recorder
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    clock = ManualClock(5_000_000_000)
+
+    def make_serial_glove(execution_mode: bool = False):
+        sg = SimGlove(lambda _t: {}, execution_mode=execution_mode)
+        sg.begin(clock() // 1_000_000)
+
+        class _SimSerialPort:
+            def __init__(self, *_a, timeout=None, write_timeout=None, **_kw) -> None:
+                self.timeout = timeout
+                self.write_timeout = write_timeout
+                self.rx = bytearray()
+                self.rx_bad = False
+                self.tx: list[bytes] = []
+
+            def reset_input_buffer(self) -> None:
+                pass
+
+            def reset_output_buffer(self) -> None:
+                pass
+
+            def write(self, data: bytes) -> int:
+                for b in data:
+                    if b == ord("\n"):
+                        if self.rx_bad:
+                            rep = "ERR bad byte in line"
+                        else:
+                            rep = sg.handle(self.rx.decode("ascii", "replace"), clock() // 1_000_000)
+                        self.rx.clear()
+                        self.rx_bad = False
+                        self.tx.append((rep + "\r\n").encode("ascii"))
+                    elif b == 0:
+                        self.rx_bad = True
+                    else:
+                        self.rx.append(b)
+                return len(data)
+
+            def readline(self) -> bytes:
+                return self.tx.pop(0) if self.tx else b""
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(serial, "Serial", _SimSerialPort)
+        slink = SerialLink("/dev/glove", timeout_s=0.5)
+        return sg, slink, GloveClient(slink, clock)
+
+    class _ZeroPolicy:
+        def act(self, _obs):
+            return [0.0] * N
+
+    # 1. Direct SerialLink callers refuse homed=0 by default and succeed after set_home().
+    sg, slink, glove = make_serial_glove()
+    assert glove.query()["homed"] == "0"
+    with pytest.raises(GloveError, match="no home set"):
+        glove.check()
+    glove.check(require_home=False)  # explicit opt-out (used pre-set_home by CLI info/home)
+
+    rec = Recorder(glove, clock=clock, sleep=lambda s: clock.advance_ms(max(s, 0.001) * 1000))
+    with pytest.raises(GloveError, match="no home set"):
+        rec.record(0.05)
+    assert len(rec.joint) == 0
+
+    h1 = SimHand1(lambda: clock() // 1_000_000)
+    bridge = Bridge(glove, Hand1(h1))
+    with pytest.raises(GloveError, match="no home set"):
+        bridge.start()
+    assert not sg.controller.enabled and not h1.enabled
+
+    runner = Runner(glove, _ZeroPolicy(), clock=clock, sleep=lambda s: clock.advance_ms(max(s, 0.001) * 1000))
+    with pytest.raises(GloveError, match="no home set"):
+        runner.run(0.05)
+    assert not sg.controller.enabled
+
+    # Once homed via set_home(), all three SerialLink workflows succeed!
+    glove.set_home([HOME_COUNTS] * N)
+    glove.check()
+    rec.record(0.03)
+    assert len(rec.joint) >= 1
+    bridge.start()
+    bridge.stop()
+    states = runner.run(0.03)
+    assert len(states) >= 1 and not sg.controller.enabled
+
+    # 2. SimLink callers stay unaffected when unhomed unless require_home=True is explicitly passed.
+    sim_clk, _, sim_link, sim_glove = _rig(lambda _t: {})
+    assert sim_glove.query()["homed"] == "0"
+    sim_glove.check()
+    with pytest.raises(GloveError, match="no home set"):
+        sim_glove.check(require_home=True)
+    Recorder(sim_glove, clock=sim_clk, sleep=lambda s: sim_clk.advance_ms(max(s, 0.001) * 1000)).record(0.03)
+    with pytest.raises(GloveError, match="no home set"):
+        Recorder(sim_glove, clock=sim_clk, sleep=lambda s: sim_clk.advance_ms(max(s, 0.001) * 1000), require_home=True).record(0.03)
+    b_sim = Bridge(sim_glove, Hand1(SimHand1(lambda: sim_clk() // 1_000_000)))
+    b_sim.start()
+    b_sim.stop()
+    with pytest.raises(GloveError, match="no home set"):
+        Bridge(sim_glove, Hand1(SimHand1(lambda: sim_clk() // 1_000_000)), require_home=True).start()
+    Runner(sim_glove, _ZeroPolicy(), clock=sim_clk, sleep=lambda s: sim_clk.advance_ms(max(s, 0.001) * 1000)).run(0.03)
+    with pytest.raises(GloveError, match="no home set"):
+        Runner(sim_glove, _ZeroPolicy(), clock=sim_clk, sleep=lambda s: sim_clk.advance_ms(max(s, 0.001) * 1000), require_home=True).run(0.03)
+
+    # 3. CLI hardware paths: info --port & home --port succeed with homed=0, while mid-startup controller
+    #    resets during RealSenseCamera / ViveTracker / hand1_link init (or before hold enable) are caught!
+    home_file = tmp_path / "home.json"
+    home_file.write_text(json.dumps([HOME_COUNTS] * N))
+
+    sg_info, slink_info, _ = make_serial_glove()
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: slink_info)
+    assert cli.main(["info", "--port", "/dev/glove"]) == 0
+    out_home = tmp_path / "captured.json"
+    sg_home, slink_home, _ = make_serial_glove()
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: slink_home)
+    assert cli.main(["home", "--port", "/dev/glove", "--home", str(out_home)]) == 0
+    assert json.loads(out_home.read_text()) == [HOME_COUNTS] * N
+
+    # 3a. record --port --camera: OpenRB-150 resets during RealSenseCamera() warmup -> refused before recording!
+    sg_rec, slink_rec, _ = make_serial_glove()
+
+    class _ResettingCamera:
+        blocking = False
+
+        def __init__(self) -> None:
+            assert sg_rec.controller.homed is True  # set_home() already ran
+            sg_rec.controller.begin(clock() // 1_000_000)  # simulated mid-startup OpenRB-150 reset!
+
+        def read(self):
+            return None
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: slink_rec)
+    monkeypatch.setattr(cli, "RealSenseCamera", _ResettingCamera)
+    ep_out = tmp_path / "reset_rec.npz"
+    with pytest.raises(GloveError, match="no home set"):
+        cli.main(["record", str(ep_out), "--port", "/dev/glove", "--home", str(home_file), "--camera", "--seconds", "0.05"])
+    assert not ep_out.exists()
+
+    # 3b. teleop --port --hand1-port: OpenRB-150 resets while opening hand1_link -> refused before enabling!
+    sg_tel, slink_tel, _ = make_serial_glove()
+    h1_tel = SimHand1(lambda: clock() // 1_000_000)
+
+    def _serial_factory(port: str, *_a, **_kw):
+        if port == "/dev/glove":
+            return slink_tel
+        assert sg_tel.controller.homed is True
+        sg_tel.controller.begin(clock() // 1_000_000)  # reset during hand1 port open!
+        return h1_tel
+
+    monkeypatch.setattr(cli, "SerialLink", _serial_factory)
+    with pytest.raises(GloveError, match="no home set"):
+        cli.main(["teleop", "--port", "/dev/glove", "--hand1-port", "/dev/h1", "--home", str(home_file), "--seconds", "0.05"])
+    assert not sg_tel.controller.enabled and not h1_tel.enabled
+
+    # 3c. run --port --camera: OpenRB-150 resets during RealSenseCamera() init -> refused before enabling!
+    sg_run, slink_run, _ = make_serial_glove()
+
+    class _ResettingRunCamera:
+        blocking = False
+
+        def __init__(self) -> None:
+            assert sg_run.controller.homed is True
+            sg_run.controller.begin(clock() // 1_000_000)
+
+        def read(self):
+            return None
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: slink_run)
+    monkeypatch.setattr(cli, "RealSenseCamera", _ResettingRunCamera)
+    monkeypatch.setattr(cli, "load_policy", lambda _s: _ZeroPolicy())
+    with pytest.raises(GloveError, match="no home set"):
+        cli.main(["run", "fake:policy", "--port", "/dev/glove", "--home", str(home_file), "--camera", "--seconds", "0.05"])
+    assert not sg_run.controller.enabled
+
+    # 3d. hold --port: OpenRB-150 resets right after set_home() -> caught before glove.enable()!
+    sg_hold, slink_hold, _ = make_serial_glove()
+    orig_req = slink_hold.request
+
+    def _reset_after_z(line: str, timeout_s=None) -> str:
+        res = orig_req(line, timeout_s=timeout_s)
+        if line.startswith("Z "):
+            sg_hold.controller.begin(clock() // 1_000_000)  # simulated reboot right after Z
+        return res
+
+    slink_hold.request = _reset_after_z  # type: ignore[method-assign]
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: slink_hold)
+    with pytest.raises(GloveError, match="no home set"):
+        cli.main(["hold", "index_pip=50", "--port", "/dev/glove", "--home", str(home_file), "--seconds", "0.05"])
+    assert not sg_hold.controller.enabled
+
+
+def test_r18_opus1_df6_timing_faithful_immediate_heartbeat_and_enable_followup(monkeypatch):
+    """OPUS-R17-1: Timing-faithful regression test (P6b model: slow blocking E, 5 ms per-tick reply spacing,
+    arrival-aware reset_input_buffer() that drops only lines already delivered to host, readline() honouring
+    port.timeout). Immediately after a DF-6 flush-timeout stop() raises LinkError, both a follow-up
+    heartbeat() AND a follow-up enable() on the SAME link must get their own replies with zero
+    'GloveError: H: OK' or 'GloveError: E: OK' mis-pairing."""
+    import time
+
+    import serial
+
+    from app.link import LinkError, SerialLink
+
+    def run_p6b_case(followup: str) -> None:
+        clock = ManualClock(1_000_000_000)
+        sim_glove = SimGlove(lambda _t: {})
+        sim_glove.begin(clock() // 1_000_000)
+
+        class TimedFifoPort:
+            """Faithful timing model of OpenRB-150 USB CDC: lines process in FIFO order, E blocks for
+            `e_busy_s`, subsequent queued lines release one reply every `tick_spacing_s`,
+            reset_input_buffer() drops ONLY already-arrived lines, and readline() honours self.timeout."""
+
+            def __init__(self, *_a, timeout=None, write_timeout=None, **_kw) -> None:
+                self.timeout = 0.10 if timeout is None else timeout
+                self.write_timeout = write_timeout
+                self.e_busy_s = 0.14  # > timeout_s (0.10 s) so DF-6 stop() times out while E is still busy
+                self.tick_spacing_s = 0.005  # 5 ms spacing between queued replies (Opus P6b)
+                self.rx = bytearray()
+                self.rx_bad = False
+                self.device_busy_until = 0.0
+                self.tx: list[tuple[float, bytes]] = []  # (arrival_monotonic_s, line_bytes)
+                self.kbint_on_e_read = False
+                self.fifo_log: list[tuple[str, str]] = []
+
+            def reset_input_buffer(self) -> None:
+                now = time.monotonic()
+                self.tx = [(ts, line) for ts, line in self.tx if ts > now]
+
+            def reset_output_buffer(self) -> None:
+                pass
+
+            def write(self, data: bytes) -> int:
+                now = time.monotonic()
+                for b in data:
+                    if b == ord("\n"):
+                        start = max(now, self.device_busy_until)
+                        if self.rx_bad:
+                            cmd_label = "<NUL>"
+                            finish = start + self.tick_spacing_s
+                            reply = "ERR bad byte in line"
+                        else:
+                            cmd_str = self.rx.decode("ascii", "replace")
+                            cmd_label = cmd_str.split()[0] if cmd_str.split() else ""
+                            duration = self.e_busy_s if cmd_label == "E" else self.tick_spacing_s
+                            finish = start + duration
+                            clock.advance_ms(max(1.0, duration * 1000.0))
+                            reply = sim_glove.handle(cmd_str, clock() // 1_000_000)
+                        self.rx.clear()
+                        self.rx_bad = False
+                        self.device_busy_until = finish
+                        self.tx.append((finish, (reply + "\r\n").encode("ascii")))
+                        self.fifo_log.append((cmd_label, reply))
+                    elif b == 0:
+                        self.rx_bad = True
+                    else:
+                        self.rx.append(b)
+                return len(data)
+
+            def readline(self) -> bytes:
+                if self.kbint_on_e_read:
+                    self.kbint_on_e_read = False
+                    raise KeyboardInterrupt("Ctrl-C during slow E")
+                deadline = time.monotonic() + (self.timeout or 0.0)
+                while True:
+                    now = time.monotonic()
+                    if self.tx and self.tx[0][0] <= now:
+                        return self.tx.pop(0)[1]
+                    if now >= deadline:
+                        return b""
+                    if self.tx:
+                        wait = min(self.tx[0][0] - now, deadline - now, 0.005)
+                    else:
+                        wait = min(deadline - now, 0.005)
+                    if wait > 0.0:
+                        time.sleep(wait)
+
+            def close(self) -> None:
+                pass
+
+        port_ref: list[TimedFifoPort] = []
+
+        def _make_port(*a, **kw):
+            p = TimedFifoPort(*a, **kw)
+            port_ref.append(p)
+            return p
+
+        monkeypatch.setattr(serial, "Serial", _make_port)
+        link = SerialLink("/dev/glove", timeout_s=0.10)
+        glove = GloveClient(link, clock)
+        assert glove.version().startswith("glove1 ")
+
+        # Ctrl-C during slow E -> immediate stop() hits DF-6 flush timeout and queues X\n behind \x00\nV <seq1>\n.
+        port_ref[0].kbint_on_e_read = True
+        with pytest.raises(KeyboardInterrupt, match="Ctrl-C during slow E"):
+            glove.enable()
+        with pytest.raises(LinkError, match="dirty-TX flush"):
+            glove.stop()
+        assert link._dirty_tx is True
+
+        # Immediately issue follow-up BEFORE slow E finishes (exact P6b race window!):
+        # must NEVER raise 'GloveError: H: OK' or 'GloveError: E: OK'.
+        if followup == "heartbeat":
+            state = glove.heartbeat()
+            assert state.enabled is False and state.fresh is True
+            assert not sim_glove.controller.enabled and sim_glove.controller.reason == "stop"
+        else:
+            state = glove.enable()
+            assert state.enabled is True and state.fresh is True
+            assert sim_glove.controller.enabled is True
+            glove.stop()
+            assert not sim_glove.controller.enabled and sim_glove.controller.reason == "stop"
+        assert link._dirty_tx is False
+        assert port_ref[0].tx == []
+
+    run_p6b_case("heartbeat")
+    run_p6b_case("enable")
+
 
 
 

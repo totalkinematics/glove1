@@ -299,7 +299,12 @@ class SimController:
     def begin(self, now_ms: int) -> bool:
         now_ms &= 0xFFFFFFFF
         self.last_cmd_ms = self.last_tick_ms = self.last_read_ms = now_ms
-        self.enabled, self.fault, self.homed = False, False, False
+        self.enabled = self.fault = self.position_mode = self.fresh = self.homed = False
+        self.bus_errors = 0
+        self.off = [False] * N
+        self.zero, self.pos = [HOME_COUNTS] * N, [HOME_COUNTS] * N
+        self.angle, self.rate, self.want_ma = [0.0] * N, [0.0] * N, [0.0] * N
+        self.goal, self.target, self.measured_ma = [0.0] * N, [0.0] * N, [0] * N
         self.bus.write_currents([0] * N)  # a reset under a live hub: every goal to zero first
         for j, joint in enumerate(P.JOINTS):
             self.off[j] = not self.configure(joint.dxl_id)  # retried by tick(), which polls nobody meanwhile

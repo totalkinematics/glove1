@@ -21,7 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
-from app.link import GloveClient, GloveError
+from app.link import GloveClient, GloveError, SerialLink
 from cad import kinematics as K
 from cad import parameters as P
 
@@ -225,12 +225,14 @@ class Recorder:
     """Samples the three streams at their own rates from one loop, all stamped by `clock` (nanoseconds)."""
 
     def __init__(self, glove: GloveClient, camera=None, tracker=None, size: str = "M",
-                 clock: Callable[[], int] = time.monotonic_ns, sleep: Callable[[float], None] = time.sleep) -> None:  # fmt: skip
+                 clock: Callable[[], int] = time.monotonic_ns, sleep: Callable[[float], None] = time.sleep,
+                 require_home: bool | None = None) -> None:  # fmt: skip
         if not isinstance(size, str) or size not in P.HANDS:
             raise ValueError(f"unknown hand size {size!r}; expected one of {', '.join(P.SIZES)}")
         self.glove, self.camera, self.tracker, self.size = glove, camera, tracker, size
         self.hand = P.HANDS[size]
         self.clock, self.sleep = clock, sleep
+        self.require_home = require_home
         self._cam_thread: threading.Thread | None = None
         self.reset()
 
@@ -287,7 +289,10 @@ class Recorder:
         q_init = self.glove.query()
         if q_init.get("en") != "0":
             self._abort_enabled()
-        self.glove.check(allow_execution=False)  # recording is worn: refuse execution mode or mismatched limits (safety S1)
+        self.glove.check(
+            allow_execution=False,
+            require_home=isinstance(self.glove.link, SerialLink) if self.require_home is None else self.require_home,
+        )  # recording is worn: refuse execution mode, mismatched limits, or unhomed hardware (safety S1, DF-M1)
         if q_init.get("bus") != "ok":
             raise GloveError("servo bus is down (hub switched off?): refusing to record empty joint samples")
         joint_start = len(self.joint)

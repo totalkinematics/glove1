@@ -23,7 +23,7 @@ import struct
 from collections.abc import Mapping
 from decimal import Decimal
 
-from app.link import _ASCII_FLOAT_RE, _ASCII_UINT_RE, GloveClient, GloveError, LinkError, State
+from app.link import _ASCII_FLOAT_RE, _ASCII_UINT_RE, GloveClient, GloveError, LinkError, SerialLink, State
 from app.mapping import HAND1, HAND1_NAMES, feedback_torques, servo_currents, to_hand1
 from app.sim import fixed2
 from cad import kinematics as K
@@ -133,7 +133,15 @@ class Hand1:
                 code, name, lo, hi, home = tokens[0], tokens[1], *(float(v) for v in tokens[2:])
             except ValueError:
                 raise self._protocol_error(f"hand1 L: malformed reply {reply[:60]!r}") from None
-            if name in out or not (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(home) and lo < hi):
+            if name in out or not (
+                math.isfinite(lo)
+                and math.isfinite(hi)
+                and math.isfinite(home)
+                and abs(lo) < 2.0e7
+                and abs(hi) < 2.0e7
+                and abs(home) < 2.0e7
+                and lo < hi
+            ):
                 raise self._protocol_error(f"hand1 L: malformed reply {reply[:60]!r}")
             out[name] = (code, lo, hi)
         if len(out) != len(HAND1_NAMES):
@@ -165,7 +173,7 @@ class Hand1:
             estimate = [float(v) for v in est_tokens]
         except ValueError:
             raise self._protocol_error(f"hand1 Q: malformed reply {reply[:60]!r}") from None
-        if not all(math.isfinite(v) for v in target + estimate):
+        if not all(math.isfinite(v) and abs(v) < 2.0e7 for v in target + estimate):
             raise self._protocol_error(f"hand1 Q: malformed reply {reply[:60]!r}")
         if head[1] != "1":  # hand1 stopped itself (timeout, host, rail, board): stop, not drive a limp hand
             raise RuntimeError(f"hand1 is not enabled: {head[2]}")
@@ -325,13 +333,15 @@ class Bridge:
     """One operator, one glove, one hand1."""
 
     def __init__(self, glove: GloveClient, hand1: Hand1, size: str = "M", feedback_gain: float = 1.0,
-                 allow_curled: bool = False, start_tol_deg: float = START_HOME_TOL_DEG) -> None:  # fmt: skip
+                 allow_curled: bool = False, start_tol_deg: float = START_HOME_TOL_DEG,
+                 require_home: bool | None = None) -> None:  # fmt: skip
         if isinstance(feedback_gain, bool) or not (math.isfinite(feedback_gain) and feedback_gain >= 0.0):
             raise ValueError(f"feedback_gain {feedback_gain!r} must be a non-negative finite number")
         if isinstance(start_tol_deg, bool) or not (math.isfinite(start_tol_deg) and start_tol_deg >= 0.0):
             raise ValueError(f"start_tol_deg {start_tol_deg!r} must be a non-negative finite number")
         self.glove, self.hand1, self.hand, self.gain = glove, hand1, P.HANDS[size], float(feedback_gain)
         self.allow_curled, self.start_tol_deg = allow_curled, float(start_tol_deg)
+        self.require_home = require_home
         self.currents = [0.0] * len(P.JOINTS)
         self.cap_ma = float(P.WORN_CURRENT_CAP_MA)
         self._glove_enabled = False
@@ -352,7 +362,10 @@ class Bridge:
                 pass
 
     def start(self) -> None:
-        self.glove.check()  # teleop is worn: an execution-mode controller (D2 jumper left on) is refused here
+        # Teleop is worn: refuse execution mode, mismatched limits, and unhomed hardware (safety S1, DF-M1).
+        self.glove.check(
+            require_home=isinstance(self.glove.link, SerialLink) if self.require_home is None else self.require_home
+        )
         self.currents = [0.0] * len(P.JOINTS)  # a reused bridge sends no feedback left over from its last run
         flashed = self.hand1.limits()  # before anything is enabled: a hand1 flashed from another table is refused
         if list(flashed.items()) != list(HAND1.items()):  # in order too: P's angles go in hand1's joint order
@@ -368,6 +381,7 @@ class Bridge:
         if not state.fresh:
             raise GloveError("the glove's servo bus is down (hub switched off?): cannot read starting pose")
         operator = K.hand_angles(self.hand, state.named())
+        goals = to_hand1(operator)  # validate finite non-bool operator pose before curled check and hand1 command
         if not self.allow_curled:
             curled = [n for n in K.HAND_NAMES if abs(operator[n] - K.HAND_HOME[n]) > self.start_tol_deg]
             if curled:
@@ -377,7 +391,7 @@ class Bridge:
                 )
         self._glove_enabled = False
         self._hand1_enabled = False
-        self.hand1.command(to_hand1(operator))  # verify hand1 link and pose while unpowered (E jumps to this pose)
+        self.hand1.command(goals)  # verify hand1 link and pose while unpowered (E jumps to this pose)
         try:
             # Enable glove BEFORE hand1: glove.enable() may commit XL330 EEPROM (up to 3.5 s >> hand1's 300 ms
             # timeout) and finishes at 0 mA with a fresh link clock, while hand1.enable() takes ~7 ms (max 50 ms
@@ -400,9 +414,9 @@ class Bridge:
         torque = feedback_torques(self.hand1.loads(), self.gain)
         currents = servo_currents(self.hand, operator, torque, cap_ma=self.cap_ma)
         for arm in ARM_JOINTS:  # one arm's servos share a linkage: scale them together
-            peak = max(abs(currents[j]) for j in arm)
-            if not math.isfinite(peak):
+            if not all(not isinstance(currents[j], bool) and math.isfinite(currents[j]) for j in arm):
                 raise ValueError("servo currents must be finite")
+            peak = max(abs(currents[j]) for j in arm)
             if peak > self.cap_ma:
                 for j in arm:
                     currents[j] *= self.cap_ma / peak

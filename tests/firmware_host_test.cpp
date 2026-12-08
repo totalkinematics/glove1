@@ -2285,10 +2285,13 @@ static void test_r17_deep_fold_single_clock_z_integers_bounds_fresh_and_homed() 
     make_z("2617", zbuf, sizeof zbuf);
     CHECK(r.cmd(zbuf) && !strcmp(reply, "OK 2617 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
 
-    // Re-begin simulates reboot: homed resets to 0.
+    // Re-begin simulates reboot: homed resets to 0 AND zero_[] resets to HOME_COUNTS (2048),
+    // angle_[] resets to 0.0 (CARBON-R17-3, docs/wiring.md:77).
     r.bus.servo[0].position = glove1::HOME_COUNTS;
     CHECK(r.c.begin(r.now));
-    CHECK(r.cmd("Q") && strstr(reply, "homed=0"));
+    CHECK(r.cmd("Q") && strstr(reply, "homed=0") && strstr(reply, "bus_err=0"));
+    CHECK(r.cmd("Z ?") && !strcmp(reply, "OK 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
+    CHECK(r.c.angle(0) == 0.0);
 
     // Z <13 counts> while fresh_ == false (bus power off): updates zero_ & homed=1, does NOT overwrite stale angle_.
     r.bus.servo[2].position = glove1::HOME_COUNTS + 100;
@@ -2381,7 +2384,64 @@ static void test_r18_neon1_v_seq_tag_echo_and_rejection() {
   }
 }
 
+static void test_r18_carbon3_begin_resets_zero_bus_errors_pd_and_feed_state() {
+  // CARBON-R17-3: Controller::begin() must reset zero_[] to HOME_COUNTS (2048), bus_errors_ to 0,
+  // PD/torque state (position_mode_, want_ma_, goal_, target_, measured_ma_, angle_, rate_),
+  // and partial feed() RX state (line_len_, overlong_, bad_byte_) alongside homed_ = false.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    // Mutate home zero, position/torque PD state, measured_ma_, and bus_errors_.
+    CHECK(r.cmd("Z 2617 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
+    CHECK(r.cmd("Q") && strstr(reply, "homed=1"));
+    CHECK(r.cmd("E") && r.c.enabled());
+    CHECK(r.cmd("P 10 10 10 10 10 10 10 10 10 10 10 10 10"));
+    r.run(20);
+    // Feed partial bad-byte line BEFORE reset (without '\n'): must NOT poison the first clean V\n after begin().
+    CHECK(!r.c.feed('T', r.now, reply, sizeof reply));
+    CHECK(!r.c.feed('\0', r.now, reply, sizeof reply));
+    // Re-begin on live bus: zero_[], angle_[], measured_ma_[], PD state, and feed() buffer are all clean.
+    r.bus.servo[0].position = glove1::HOME_COUNTS;
+    CHECK(r.c.begin(r.now));
+    CHECK(r.cmd("Q") && strstr(reply, "homed=0") && strstr(reply, "bus=ok") && strstr(reply, "bus_err=0"));
+    CHECK(r.cmd("Z ?") && !strcmp(reply, "OK 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
+    CHECK(r.c.angle(0) == 0.0);
+    // First clean V\n fed byte-by-byte after begin() must succeed (not ERR bad byte in line).
+    CHECK(!r.c.feed('V', r.now, reply, sizeof reply));
+    CHECK(r.c.feed('\n', r.now, reply, sizeof reply));
+    CHECK(!strncmp(reply, "OK " GLOVE1_NAME " ", 10));
+
+    // Also verify overlong partial feed() line is cleared by begin().
+    for (int i = 0; i < 600; i++) CHECK(!r.c.feed('A', r.now, reply, sizeof reply));
+    CHECK(r.c.begin(r.now));
+    CHECK(!r.c.feed('V', r.now, reply, sizeof reply));
+    CHECK(r.c.feed('\n', r.now, reply, sizeof reply));
+    CHECK(!strncmp(reply, "OK " GLOVE1_NAME " ", 10));
+  }
+
+  // Hub-off re-begin after 3 prior bus errors must match fresh boot (bus_err=1, angle=0.0, zero=2048, measured_ma=0).
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    CHECK(r.cmd("Z 2617 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
+    CHECK(r.cmd("E") && r.c.enabled());
+    CHECK(r.cmd("T 100 0 0 0 0 0 0 0 0 0 0 0 0"));
+    r.run(20);
+    r.bus.power = false;
+    r.run(50);  // saturates bus_errors_ == 3
+    CHECK(r.cmd("Q") && strstr(reply, "bus_err=3"));
+
+    CHECK(!r.c.begin(r.now));  // re-begin with hub off: must match fresh boot exactly
+    CHECK(r.cmd("Q") && strstr(reply, "reason=fault") && strstr(reply, "bus=down") && strstr(reply, "bus_err=1") &&
+          strstr(reply, "homed=0"));
+    CHECK(r.cmd("Z ?") && !strcmp(reply, "OK 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048"));
+    CHECK(r.c.angle(0) == 0.0);
+    CHECK(r.cmd("H") && strstr(reply, " 0.00 0.00 ") && strstr(reply, " 0 0 0 0 0 0 0 0 0 0 0 0 0"));
+  }
+}
+
 int main() {
+  test_r18_carbon3_begin_resets_zero_bus_errors_pd_and_feed_state();
   test_r18_neon1_v_seq_tag_echo_and_rejection();
   test_r17_deep_fold_single_clock_z_integers_bounds_fresh_and_homed();
   test_r17_deep_audit_drain_budget_pump_negative_read_and_limit_guards();

@@ -191,7 +191,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         glove = GloveClient(link)
         print(glove.version())
-        glove.check(allow_execution=allow_execution)  # record and teleop are worn and always refuse execution mode (safety S1)
+        # Pre-set_home check: info/home work before Z, while record/teleop/run/hold enforce require_home=True after device init (CARBON-R17-4).
+        glove.check(allow_execution=allow_execution, require_home=False)  # record and teleop are worn and always refuse execution mode (safety S1)
         if args.command == "home":
             assert home_path is not None
             if args.arm:  # this arm's present pose; the other arms keep FILE's home, or mid travel
@@ -241,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
                     camera = SimCamera(lambda: glove.heartbeat().angles) if args.sim else RealSenseCamera()
                 if args.tracker:
                     tracker = SimTracker(time.monotonic_ns) if args.sim else ViveTracker()
-                recorder = Recorder(glove, camera, tracker, args.size)
+                recorder = Recorder(glove, camera, tracker, args.size, require_home=not args.sim)
                 recorder.record(seconds)
                 try:
                     saved = recorder.save(record_out)
@@ -297,7 +298,9 @@ def main(argv: list[str] | None = None) -> int:
                           else SerialLink(args.hand1_port, 115200, timeout_s=HAND1_SERIAL_TIMEOUT_S))  # fmt: skip
             goals: dict[str, float] | None = None
             try:  # hand1's port is freed whatever happens, as the glove's is below
-                bridge = Bridge(glove, Hand1(hand1_link), args.size, gain, allow_curled=args.allow_curled)
+                bridge = Bridge(
+                    glove, Hand1(hand1_link), args.size, gain, allow_curled=args.allow_curled, require_home=not args.sim
+                )
                 print("hand1 measures no load: the glove gives no force feedback from it (decisions A3)")
                 started = False
                 try:  # whatever ends the loop, both hands get their stop without masking startup/loop errors
@@ -328,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("last hand1 goals:", {k: round(v, 1) for k, v in goals.items()})
         elif args.command == "hold":  # one joint's current for the bench checks; the others at zero
             assert hold_joint is not None
+            if not args.sim:
+                glove.check(allow_execution=args.execution, require_home=True)
             currents = [hold_ma if n == hold_joint else 0.0 for n in P.JOINT_NAMES]
             state = None
             try:
@@ -358,7 +363,15 @@ def main(argv: list[str] | None = None) -> int:
                     camera = SimCamera(lambda: glove.heartbeat().angles) if args.sim else RealSenseCamera()
                 if args.tracker:
                     tracker = SimTracker(time.monotonic_ns) if args.sim else ViveTracker()
-                runner = Runner(glove, policy, camera=camera, tracker=tracker, size=args.size, allow_execution=args.execution)
+                runner = Runner(
+                    glove,
+                    policy,
+                    camera=camera,
+                    tracker=tracker,
+                    size=args.size,
+                    allow_execution=args.execution,
+                    require_home=not args.sim,
+                )
                 states = runner.run(seconds)
             except BaseException as exc:
                 run_err = exc

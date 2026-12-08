@@ -187,7 +187,19 @@ bool Controller::configure(uint8_t id) {
 bool Controller::begin(uint32_t now_ms) {
   enabled_ = false;
   fault_ = false;
+  position_mode_ = false;
+  fresh_ = false;
   homed_ = false;
+  bus_errors_ = 0;
+  line_len_ = 0;
+  overlong_ = false;
+  bad_byte_ = false;
+  for (int j = 0; j < NUM_JOINTS; j++) {
+    zero_[j] = pos_[j] = HOME_COUNTS;
+    angle_[j] = rate_[j] = want_ma_[j] = goal_[j] = target_[j] = 0.0;
+    measured_ma_[j] = 0;
+    off_[j] = false;
+  }
   bus_.write_currents(ZERO_MA);
   for (int j = 0; j < NUM_JOINTS; j++) {
     off_[j] = !configure(JOINTS[j].id);

@@ -47,17 +47,23 @@ MATRIX = np.array([[MAP[h].get(o, 0.0) for o in K.HAND_NAMES] for h in HAND1_NAM
 FEEDBACK = np.array([[0.0 if h in COPIES else MAP[h].get(o, 0.0) for o in K.HAND_NAMES] for h in HAND1_NAMES])
 
 
+def _finite_real(v, what: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (numbers.Real, Decimal)):
+        raise ValueError(f"{what} must be a finite number, got {v!r}")
+    try:
+        fv = float(v)
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError(f"{what} must be a finite number, got {v!r}") from None
+    if not math.isfinite(fv):
+        raise ValueError(f"{what} must be finite, got {v!r}")
+    return fv
+
+
 def to_hand1(operator: Mapping[str, float]) -> dict[str, float]:
     """Operator joint angles (cad.kinematics names) -> hand1's 18 joint goals, inside hand1's limits."""
-    vals: list[float] = []
-    for o in K.HAND_NAMES:
-        v = operator[o]
-        if isinstance(v, bool):
-            raise ValueError(f"operator joint {o!r} angle must be a finite number, got {v!r}")
-        fv = float(v)
-        if not math.isfinite(fv):
-            raise ValueError(f"operator joint {o!r} angle must be finite, got {v!r}")
-        vals.append(fv)
+    if not isinstance(operator, Mapping):
+        raise ValueError(f"operator pose must be a mapping, got {operator!r}")
+    vals = [_finite_real(operator[o], f"operator joint {o!r} angle") for o in K.HAND_NAMES]
     with np.errstate(over="ignore"):
         raw = MATRIX @ np.array(vals, dtype=np.float64)
     return {h: float(min(max(v, HAND1[h][1]), HAND1[h][2])) for h, v in zip(HAND1_NAMES, raw)}
@@ -67,20 +73,10 @@ def feedback_torques(hand1_load: Mapping[str, float], gain: float) -> dict[str, 
     """hand1 joint loads (N.m, + when the joint is held back from where it was sent) -> torque to put on the
     operator's joints (N.m, opposing the motion that loaded hand1). A load comes back on the joint that
     commanded it, weighted as the command was."""
-    if isinstance(gain, bool):
-        raise ValueError(f"feedback gain must be a finite number, got {gain!r}")
-    gain_f = float(gain)
-    if not math.isfinite(gain_f):
-        raise ValueError(f"feedback gain must be finite, got {gain!r}")
-    vals: list[float] = []
-    for h in HAND1_NAMES:
-        v = hand1_load.get(h, 0.0)
-        if isinstance(v, bool):
-            raise ValueError(f"hand1 load for {h!r} must be a finite number, got {v!r}")
-        fv = float(v)
-        if not math.isfinite(fv):
-            raise ValueError(f"hand1 load for {h!r} must be finite, got {v!r}")
-        vals.append(fv)
+    gain_f = _finite_real(gain, "feedback gain")
+    if not isinstance(hand1_load, Mapping):
+        raise ValueError(f"hand1_load must be a mapping, got {hand1_load!r}")
+    vals = [_finite_real(hand1_load.get(h, 0.0), f"hand1 load for {h!r}") for h in HAND1_NAMES]
     if gain_f == 0.0:
         return dict.fromkeys(K.HAND_NAMES, 0.0)
     load = np.array(vals, dtype=np.float64)
@@ -137,35 +133,25 @@ def servo_currents(
     """
     cap_ma_f: float | None = None
     if cap_ma is not None:
-        if isinstance(cap_ma, bool) or not isinstance(cap_ma, (numbers.Real, Decimal)):
-            raise ValueError(f"cap_ma must be a non-negative finite number, got {cap_ma!r}")
-        try:
-            cap_ma_f = float(cap_ma)
-        except (OverflowError, TypeError, ValueError):
-            raise ValueError(f"cap_ma must be a non-negative finite number, got {cap_ma!r}") from None
-        if not (math.isfinite(cap_ma_f) and cap_ma_f >= 0.0):
+        cap_ma_f = _finite_real(cap_ma, "cap_ma")
+        if cap_ma_f < 0.0:
             raise ValueError(f"cap_ma must be a non-negative finite number, got {cap_ma!r}")
 
-    vals: list[float] = []
-    for o in K.HAND_NAMES:
-        v = torque.get(o, 0.0)
-        if isinstance(v, bool) or not isinstance(v, (numbers.Real, Decimal)):
-            raise ValueError(f"requested joint torque for {o!r} must be a finite number, got {v!r}")
-        try:
-            fv = float(v)
-        except (OverflowError, TypeError, ValueError):
-            raise ValueError(f"requested joint torque for {o!r} must be a finite number, got {v!r}") from None
-        if not math.isfinite(fv):
-            raise ValueError(f"requested joint torque for {o!r} must be finite, got {v!r}")
-        vals.append(fv)
+    if not isinstance(operator, Mapping):
+        raise ValueError(f"operator pose must be a mapping, got {operator!r}")
+    op_clean = {o: _finite_real(operator[o], f"operator joint {o!r} angle") for o in K.HAND_NAMES if o in operator}
+
+    if not isinstance(torque, Mapping):
+        raise ValueError(f"torque must be a mapping, got {torque!r}")
+    vals = [_finite_real(torque.get(o, 0.0), f"requested joint torque for {o!r}") for o in K.HAND_NAMES]
     want = np.array(vals, dtype=np.float64)
     if not np.any(want) or cap_ma_f == 0.0:
         return [0.0] * len(P.JOINTS)
     try:
-        j = K.jacobian(hand, operator)
+        j = K.jacobian(hand, op_clean)
     except K.Unreachable:
         try:
-            j = _fallback_jacobian(hand, operator)
+            j = _fallback_jacobian(hand, op_clean)
         except K.Unreachable:
             return [0.0] * len(P.JOINTS)
     out = [0.0] * len(P.JOINTS)

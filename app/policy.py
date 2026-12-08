@@ -21,7 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
-from app.link import GloveClient, State
+from app.link import GloveClient, SerialLink, State
 from app.recorder import CAMERA_HZ, CAMERA_JOIN_TIMEOUT_S
 from cad import kinematics as K
 from cad import parameters as P
@@ -144,7 +144,7 @@ def load_policy(spec: str):
 class Runner:
     def __init__(self, glove: GloveClient, policy, camera=None, tracker=None, size: str = "M", hz: float = 50.0,
                  clock: Callable[[], int] = time.monotonic_ns, sleep: Callable[[float], None] = time.sleep,
-                 allow_execution: bool = False) -> None:  # fmt: skip
+                 allow_execution: bool = False, require_home: bool | None = None) -> None:  # fmt: skip
         """allow_execution: accept a controller in execution mode, for a bench run with nothing in the glove.
         hz must be above 1000 / LINK_TIMEOUT_MS: a slower runner would have the controller release between steps."""
         if not callable(getattr(policy, "act", None)):
@@ -153,6 +153,7 @@ class Runner:
             raise ValueError(f"hz {hz} must be above {1000.0 / P.LINK_TIMEOUT_MS:g}: the controller releases after {P.LINK_TIMEOUT_MS} ms")
         self.glove, self.policy, self.camera, self.tracker = glove, policy, camera, tracker
         self.allow_execution = allow_execution
+        self.require_home = require_home
         self.hand, self.period_ns, self.clock, self.sleep = P.HANDS[size], 1e9 / hz, clock, sleep
         self._cam_thread: threading.Thread | None = None
         self._cam_lock = threading.Lock()
@@ -190,7 +191,10 @@ class Runner:
             raise ValueError(f"seconds must be a finite positive number, got {seconds!r}")
         if self.camera_thread_alive:
             raise RuntimeError("previous camera reader thread is still running")
-        self.glove.check(allow_execution=self.allow_execution)
+        self.glove.check(
+            allow_execution=self.allow_execution,
+            require_home=isinstance(self.glove.link, SerialLink) if self.require_home is None else self.require_home,
+        )
         states: list[State] = []
         async_cam = self.camera is not None and getattr(self.camera, "blocking", True) and self.clock is time.monotonic_ns
         cam_stop = threading.Event()

@@ -436,10 +436,13 @@ class GloveClient:
             raise self._protocol_error(f"L: expected {N} joint limits, got {len(out)}")
         return out
 
-    def check(self, allow_execution: bool = False, require_home: bool = False) -> None:
+    def check(self, allow_execution: bool = False, require_home: bool | None = None) -> None:
         """Refuse to run against a controller whose joint table or cap differs from this checkout's, and, unless
         allow_execution, one in execution mode: its cap is for the bench with nothing in the glove (safety S1).
-        When require_home is True, also refuse a controller that has not received Z since boot (DF-M1)."""
+        When require_home is True (or None on a hardware SerialLink), also refuse a controller that has not
+        received Z since boot (DF-M1, CARBON-R17-4)."""
+        if require_home is None:
+            require_home = isinstance(self.link, SerialLink)
         want = [(j.name, (j.lo, j.hi)) for j in P.JOINTS]
         if list(self.limits().items()) != want:
             raise GloveError("the controller's joint limits or joint order differ from cad/parameters.py: reflash it")

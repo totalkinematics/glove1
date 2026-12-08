@@ -25,7 +25,9 @@ int main() {
       printf("%s\n", c->begin(now) ? "BEGIN ok" : "BEGIN fault");
       if (line[0] == '#') continue;
     }
-    if (line[0] == '@') {
+    if (!strcmp(line, "# begin")) {
+      printf("%s\n", c->begin(now) ? "BEGIN ok" : "BEGIN fault");
+    } else if (line[0] == '@') {
       for (long left = atol(line + 1); left > 0; left -= CONTROL_PERIOD_MS) {
         now += CONTROL_PERIOD_MS;
         bus.advance(CONTROL_PERIOD_MS);
