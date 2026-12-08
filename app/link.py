@@ -411,13 +411,15 @@ class GloveClient:
             raise self._protocol_error(f"{line[:1]}: {reply}")
         return reply[2:].strip()
 
-    def _state(self, line: str, timeout_s: float | None = None) -> State:
+    def _state(self, line: str, timeout_s: float | None = None, *, require_enabled: bool = False) -> State:
         t0 = self.clock()
         reply = self._request(line, timeout_s=timeout_s)
         t1 = self.clock()
         tokens = reply.split()
         if len(tokens) != 4 + 2 * N or tokens[0] != "S" or tokens[2] not in ("0", "1") or tokens[3] not in ("0", "1"):
             raise self._protocol_error(f"{line[:1]}: {reply}")
+        if require_enabled and tokens[2] != "1":
+            raise self._protocol_error(f"{line[:1]}: unexpected disabled state reply: {reply}")
         if not _ASCII_UINT_RE.fullmatch(tokens[1]) or not all(_ASCII_FLOAT_RE.fullmatch(t) for t in tokens[4:]):
             raise self._protocol_error(f"{line[:1]}: {reply}")
         try:
@@ -515,6 +517,20 @@ class GloveClient:
             raise GloveError("the controller has no home set (rebooted?): pass --home FILE or call set_home() first (docs/calibration.md section 1)")
         return got_cap
 
+    def _abort_enabled(self) -> None:
+        try:
+            self.stop()
+        except Exception:
+            pass
+        raise GloveError("the glove's joints are already enabled: release the glove (X) before starting")
+
+    def _disarm_if_enabled(self) -> None:
+        try:
+            if self.query().get("en") != "0":
+                self.stop()
+        except Exception:
+            pass
+
     def check(
         self,
         allow_execution: bool = False,
@@ -525,25 +541,30 @@ class GloveClient:
         """Refuse to run against a controller whose joint table or cap differs from this checkout's, and, unless
         allow_execution, one in execution mode: its cap is for the bench with nothing in the glove (safety S1).
         When require_home is True (or None on a hardware SerialLink), also refuse a controller that has not
-        received Z since boot (DF-M1, CARBON-R17-4). When refuse_enabled is True, disarm via X and refuse if
-        the status query shows en != '0'. Returns the validated Q status dict."""
+        received Z since boot (DF-M1, CARBON-R17-4). When refuse_enabled is True, query and disarm via X
+        before checking limits (and disarm if limits() fails or mismatches after a mid-handshake enable) so L
+        never refreshes the 100 ms link timer on an already-enabled controller. Returns the validated Q status dict."""
         if require_home is None:
             require_home = isinstance(self.link, SerialLink)
-        want = [(j.name, (j.lo, j.hi)) for j in P.JOINTS]
-        if list(self.limits().items()) != want:
-            raise GloveError("the controller's joint limits or joint order differ from cad/parameters.py: reflash it")
         status = self.query()
         if refuse_enabled and status.get("en") != "0":
-            try:
-                self.stop()
-            except Exception:
-                pass
-            raise GloveError("the glove's joints are already enabled: release the glove (X) before starting")
+            self._abort_enabled()
+        want = [(j.name, (j.lo, j.hi)) for j in P.JOINTS]
+        try:
+            got_limits = list(self.limits().items())
+        except Exception:
+            if refuse_enabled:
+                self._disarm_if_enabled()
+            raise
+        if got_limits != want:
+            if refuse_enabled:
+                self._disarm_if_enabled()
+            raise GloveError("the controller's joint limits or joint order differ from cad/parameters.py: reflash it")
         self._validate_status(status, allow_execution=allow_execution, require_home=require_home)
         return status
 
     def enable(self) -> State:
-        return self._state("E", timeout_s=ENABLE_TIMEOUT_S)
+        return self._state("E", timeout_s=ENABLE_TIMEOUT_S, require_enabled=True)
 
     def stop(self) -> None:
         reply = self._request("X")
@@ -560,13 +581,13 @@ class GloveClient:
         """Ask for joint currents (mA, joint sign). The controller clamps them to its cap; the clip here only
         keeps a wild request inside what the protocol can carry."""
         vec = self._finite_vector(ma, "torque")
-        return self._state("T " + " ".join(f"{min(max(v, -9999.0), 9999.0):.1f}" for v in vec))
+        return self._state("T " + " ".join(f"{min(max(v, -9999.0), 9999.0):.1f}" for v in vec), require_enabled=True)
 
     def position(self, deg) -> State:
         """Ask for servo-angle goals (degrees from home). The controller clamps them to the joint limits; the clip
         here only keeps a wild request inside what the protocol can carry."""
         vec = self._finite_vector(deg, "position")
-        return self._state("P " + " ".join(f"{min(max(v, -9999.0), 9999.0):.2f}" for v in vec))
+        return self._state("P " + " ".join(f"{min(max(v, -9999.0), 9999.0):.2f}" for v in vec), require_enabled=True)
 
     def _parse_counts(self, body: str) -> list[int]:
         tokens = body.split()
@@ -588,6 +609,8 @@ class GloveClient:
         state = self.heartbeat()
         if not state.fresh:
             raise GloveError("servo bus is down (hub switched off?): cannot read present servo counts")
+        if self._parse_counts(self._ok("Z ?")) != zero:
+            raise GloveError("controller home counts changed mid-read (rebooted?): retry reading present servo counts")
         angles = state.angles
         return [z + round(j.sign * a * P.SERVO_COUNTS_PER_REV / 360.0) for z, j, a in zip(zero, P.JOINTS, angles)]
 

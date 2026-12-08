@@ -668,9 +668,9 @@ def test_cross07_live_bridge_against_tkhand_simulated_hand():
     tk_link = TkHandLink()
     bridge = Bridge(glove, Hand1(tk_link))
 
-    # 1 & 2. Startup: L handshake + P + E on open HAND_HOME pose.
+    # 1 & 2. Startup: L handshake + Q disabled check + P + E on open HAND_HOME pose.
     bridge.start()
-    assert tk_link.sent == ["L", "P", "E"]
+    assert tk_link.sent == ["L", "Q", "P", "E"]
     assert tk_link.hand.enabled and sum(1 for s in sim_glove.bus.servo if s.torque) == N
 
     # 3. Closed-loop motion for 1.5 s: verify driven joints track with exact signs and zero spurious feedback.
@@ -738,7 +738,7 @@ def test_neon1_bridge_start_survives_slow_glove_enable_without_hand1_timeout():
     slow_glove = GloveClient(SlowEnableLink(), clock)
     bridge = Bridge(slow_glove, Hand1(SpyHand1Link()))
     bridge.start()
-    assert sent_hand1 == ["L", "P", "E"]
+    assert sent_hand1 == ["L", "Q", "P", "E"]
     assert hand1.enabled and sim.controller.enabled and sum(1 for s in sim.bus.servo if s.torque) == N
     # Immediate step must succeed (hand1 did NOT time out during glove.enable()).
     clock.advance_ms(P.CONTROL_PERIOD_MS)
@@ -3973,7 +3973,7 @@ def test_r14_carbon1_recorder_refuses_enabled_torque_and_cli_record_refuses_exec
     # 3a. Tail Q reports en=1 after clean loop sample.
     good_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS)
     tclk = ManualClock(1_000_000_000)
-    seq_q = _SeqLink([ok_q, good_l, ok_q, fresh_s, enabled_q])
+    seq_q = _SeqLink([ok_q, good_l, fresh_s, enabled_q])
     rec_q = Recorder(GloveClient(seq_q, tclk), clock=tclk, sleep=lambda s: tclk.advance_ms(max(10.0, s * 1000)))
     with pytest.raises(GloveError, match="enabled"):
         rec_q.record(0.005)
@@ -3981,7 +3981,7 @@ def test_r14_carbon1_recorder_refuses_enabled_torque_and_cli_record_refuses_exec
 
     # 3b. Tail Q reports bus=down (bus_err=1) and tail H poll reports enabled=1.
     tclk2 = ManualClock(1_000_000_000)
-    seq_h = _SeqLink([ok_q, good_l, ok_q, fresh_s, stale_q, enabled_s])
+    seq_h = _SeqLink([ok_q, good_l, fresh_s, stale_q, enabled_s])
     rec_h = Recorder(GloveClient(seq_h, tclk2), clock=tclk2, sleep=lambda s: tclk2.advance_ms(max(10.0, s * 1000)))
     with pytest.raises(GloveError, match="enabled"):
         rec_h.record(0.005)
@@ -8261,12 +8261,16 @@ def test_r20_neon_r19_2_glove_client_limits_magnitude_bound_and_mark_dirty():
     _protocol_error() on out-of-range bounds (matching Hand1.limits(), Hand1.loads(), and GloveClient._state())."""
     from app.link import GloveClient, GloveError
 
+    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0 homed=0"
+
     class _ReplySpyLink:
         def __init__(self, reply: str):
             self.reply = reply
             self.dirty_calls = 0
 
         def request(self, line: str, timeout_s: float | None = None) -> str:
+            if line == "Q":
+                return good_q
             assert line == "L"
             return self.reply
 
@@ -9868,8 +9872,8 @@ def test_r25_carbon2_and_opus_r24_recorder_state_mutants_and_guards(monkeypatch)
     def _query4():
         q_count4[0] += 1
         res = orig_query4()
-        # 1st Q = q_init, 2nd Q = glove.check(), 3rd Q = post-loop q_tail (while loop has exited!)
-        if q_count4[0] == 3:
+        # 1st Q = glove.check(), 2nd Q = post-loop q_tail (while loop has exited!)
+        if q_count4[0] == 2:
             release_second_read.set()
         return res
 
@@ -10041,7 +10045,7 @@ def test_r26_carbon1_enabled_glove_at_entry_disarmed_across_all_workflows(monkey
     from app.sim import SimGlove
     from app.teleop import Bridge, Hand1, SimHand1
 
-    def make_enabled_rig(*, execution_mode: bool = False):
+    def make_enabled_rig(*, execution_mode: bool = False, age_ms: int = 10):
         clock = ManualClock(5_000_000_000)
         sg = SimGlove(None, execution_mode=execution_mode)
         link = SimLink(sg, clock)
@@ -10049,7 +10053,7 @@ def test_r26_carbon1_enabled_glove_at_entry_disarmed_across_all_workflows(monkey
         glove.set_home([HOME_COUNTS] * N)
         sg.handle("E", clock() // 1_000_000)
         sg.handle("T " + " ".join(["155.0"] * N), clock() // 1_000_000)
-        clock.advance_ms(90)
+        clock.advance_ms(age_ms)
         link.poll()
         assert sum(s.torque for s in sg.bus.servo) == N
         return clock, sg, link, glove
@@ -10065,17 +10069,13 @@ def test_r26_carbon1_enabled_glove_at_entry_disarmed_across_all_workflows(monkey
     c0e, sg0e, l0e, g0e = make_enabled_rig(execution_mode=True)
     with pytest.raises(GloveError, match="already enabled"):
         g0e.check(allow_execution=False, require_home=True, refuse_enabled=True)
-    c0e.advance_ms(20)
-    l0e.poll()
-    assert sum(s.torque for s in sg0e.bus.servo) == 0 and not sg0e.controller.enabled
+    assert sum(s.torque for s in sg0e.bus.servo) == 0 and not sg0e.controller.enabled and sg0e.controller.reason == "stop"
 
     # 1. Bridge.start() when exec+en=1 and when bad-hand1-limits+en=1 -> disarms immediately via X!
     c1, sg1, l1, g1 = make_enabled_rig(execution_mode=True)
     with pytest.raises(GloveError, match="already enabled"):
         Bridge(g1, Hand1(SimHand1(lambda: c1() // 1_000_000))).start()
-    c1.advance_ms(20)
-    l1.poll()
-    assert sum(s.torque for s in sg1.bus.servo) == 0 and not sg1.controller.enabled
+    assert sum(s.torque for s in sg1.bus.servo) == 0 and not sg1.controller.enabled and sg1.controller.reason == "stop"
 
     c2, sg2, l2, g2 = make_enabled_rig(execution_mode=False)
     h1_2 = SimHand1(lambda: c2() // 1_000_000)
@@ -10085,9 +10085,7 @@ def test_r26_carbon1_enabled_glove_at_entry_disarmed_across_all_workflows(monkey
     h1_2.request = lambda ln: (h1_2_cmds.append(ln), orig_h1_2(ln))[1]
     with pytest.raises(GloveError, match="already enabled"):
         Bridge(g2, Hand1(h1_2)).start()
-    c2.advance_ms(20)
-    l2.poll()
-    assert sum(s.torque for s in sg2.bus.servo) == 0 and not sg2.controller.enabled and h1_2_cmds == []
+    assert sum(s.torque for s in sg2.bus.servo) == 0 and not sg2.controller.enabled and sg2.controller.reason == "stop" and h1_2_cmds == []
 
     # 2. Runner.run() when exec+en=1 AND when worn+en=1 -> explicitly refuses, disarms via X, 0 policy calls!
     for exec_mode in (True, False):
@@ -10096,18 +10094,15 @@ def test_r26_carbon1_enabled_glove_at_entry_disarmed_across_all_workflows(monkey
         pol = type("Pol", (), {"act": lambda _s, _o: (calls.__setitem__(0, calls[0] + 1), [0.0] * N)[1]})()
         with pytest.raises(GloveError, match="already enabled"):
             Runner(gr, pol, clock=cr, sleep=lambda _s: (cr.advance_ms(20), lr.poll())).run(0.04)
-        cr.advance_ms(20)
-        lr.poll()
-        assert sum(s.torque for s in sgr.bus.servo) == 0 and not sgr.controller.enabled and calls[0] == 0
+        assert sum(s.torque for s in sgr.bus.servo) == 0 and not sgr.controller.enabled and sgr.controller.reason == "stop" and calls[0] == 0
 
-    # 3. Direct GloveClient.set_home() (both bare Z and Z <counts>) on enabled glove disarms via X before raising!
-    for counts in (None, [HOME_COUNTS] * N):
-        cz, sgz, lz, gz = make_enabled_rig(execution_mode=False)
-        with pytest.raises(GloveError, match="release the joints first"):
-            gz.set_home() if counts is None else gz.set_home(counts)
-        cz.advance_ms(20)
-        lz.poll()
-        assert sum(s.torque for s in sgz.bus.servo) == 0 and not sgz.controller.enabled
+    # 3. Direct GloveClient.set_home() (both bare Z and Z <counts>) on enabled glove disarms immediately via X (no clock advance)!
+    for age_ms in (10, 90):
+        for counts in (None, [HOME_COUNTS] * N):
+            cz, sgz, lz, gz = make_enabled_rig(execution_mode=False, age_ms=age_ms)
+            with pytest.raises(GloveError, match="release the joints first"):
+                gz.set_home() if counts is None else gz.set_home(counts)
+            assert sum(s.torque for s in sgz.bus.servo) == 0 and not sgz.controller.enabled and sgz.controller.reason == "stop"
 
     # 4. CLI home, record, teleop, run, hold, and info --home on hardware with en=1 (worn & exec) all send X and refuse!
     home_file = tmp_path / "home.json"
@@ -10140,9 +10135,7 @@ def test_r26_carbon1_enabled_glove_at_entry_disarmed_across_all_workflows(monkey
         monkeypatch.setattr(cli, "SerialLink", _EnSer)
         with pytest.raises(GloveError, match="already enabled"):
             cli.main(argv)
-        cc.advance_ms(20)
-        lc.poll()
-        assert sum(s.torque for s in sgc.bus.servo) == 0 and not sgc.controller.enabled, (argv, exec_mode)
+        assert sum(s.torque for s in sgc.bus.servo) == 0 and not sgc.controller.enabled and sgc.controller.reason == "stop", (argv, exec_mode)
 
     # 5. Contrast: CLI info WITHOUT --home stays non-destructive on an enabled controller!
     ci, sgi, li, _ = make_enabled_rig(execution_mode=False)
@@ -10578,8 +10571,736 @@ def test_r26_carbon3_neon1_neon3_opus1_recorder_tail_settle_latch_and_24d_reset(
     l5.request = lambda ln, timeout_s=None: (q_calls5.__setitem__(0, q_calls5[0] + 1) if ln == "Q" else None, orig_l5(ln, timeout_s=timeout_s))[1]  # type: ignore[method-assign]
     rec5 = Recorder(g5, clock=h5, sleep=lambda s: (h5.advance_ms(max(s * 1000.0, 10.0)), c5.advance_ms(max(s * 1000.0, 10.0)), l5.poll()), require_home=True)
     rec5.record(0.06)
-    assert len(rec5.joint) >= 5 and q_calls5[0] == 3  # only q_init, check(), and q_tail (0 extra in-loop Q)
+    assert len(rec5.joint) >= 5 and q_calls5[0] == 2  # only check() and q_tail (0 extra in-loop Q)
     assert rec5.joint[0][1] >= 0xFFFFFFE0 and rec5.joint[-1][1] < 0x100
 
 
+# --- Round 27 (NEON-R26-1..5, CARBON-R26-1..3, OPUS-R26-1..2): Q-before-L, _state require_enabled,
+#     recorder bus/skew/tail timestamps, Hand1.check_disabled, present_counts reboot guard ---
+def test_r27_check_q_before_l_disarms_en1_on_tampered_and_malformed_l(monkeypatch, tmp_path):
+    """NEON-R26-1 / CARBON-R26-1 / OPUS-R26-2:
+    1. GloveClient.check(refuse_enabled=True) queries Q and disarms via X BEFORE sending L, so tampered or
+       malformed L replies on an en=1 rig (at both age_ms=10 and 90 ms) never refresh the 100 ms link timer
+       and always disarm immediately (enabled=False, reason='stop', torque=0, NO clock advance).
+    2. Covers GloveClient.check(), Bridge.start(), Runner.run(), Recorder.record(), and CLI record, hold, home, teleop, run, and info --home.
+    3. Even when an outside E arrives mid-handshake between Q and L, limits() mismatch or error still disarms via X."""
+    from app import main as cli
+    from app.link import HOME_COUNTS, GloveClient, ManualClock, SerialLink, SimLink
+    from app.policy import Runner
+    from app.recorder import Recorder
+    from app.sim import SimGlove
+    from app.teleop import Bridge, Hand1, SimHand1
 
+    def _tweak_l(reply: str) -> str:
+        toks = reply.split()
+        name, span = toks[1].split("=", 1)
+        lo, hi = span.split(":", 1)
+        toks[1] = f"{name}={float(lo) - 1.0:.2f}:{hi}"
+        return " ".join(toks)
+
+    def _corrupt_l(mode: str, reply: str) -> str:
+        if mode == "tampered":
+            return _tweak_l(reply)
+        if mode == "err_unknown":
+            return "ERR unknown command"
+        if mode == "short_l":
+            return "OK index_abd=-17.00:19.00"
+        raise AssertionError(mode)
+
+    def _make_en1_l_rig(*, l_mode: str, age_ms: int, execution_mode: bool = False):
+        clock = ManualClock(5_000_000_000)
+        sg = SimGlove(None, execution_mode=execution_mode)
+        link = SimLink(sg, clock)
+        glove = GloveClient(link, clock)
+        glove.set_home([HOME_COUNTS] * N)
+        sg.handle("E", clock() // 1_000_000)
+        sg.handle("T " + " ".join(["155.0"] * N), clock() // 1_000_000)
+        clock.advance_ms(age_ms)
+        link.poll()
+        assert sum(s.torque for s in sg.bus.servo) == N
+        cmds: list[str] = []
+        orig_req = link.request
+
+        def _req(line: str, timeout_s=None) -> str:
+            cmds.append(line.split()[0])
+            res = orig_req(line, timeout_s=timeout_s)
+            if line == "L":
+                return _corrupt_l(l_mode, res)
+            return res
+
+        link.request = _req  # type: ignore[method-assign]
+        return clock, sg, link, glove, cmds
+
+    # 1. Direct GloveClient.check(refuse_enabled=True) across age_ms=(10, 90) and all L fault kinds.
+    for age_ms in (10, 90):
+        for l_mode in ("tampered", "err_unknown", "short_l"):
+            _, sg, _, glove, cmds = _make_en1_l_rig(l_mode=l_mode, age_ms=age_ms)
+            with pytest.raises(GloveError, match="already enabled"):
+                glove.check(require_home=True, refuse_enabled=True)
+            assert cmds == ["Q", "X"], (age_ms, l_mode, cmds)
+            assert not sg.controller.enabled and sg.controller.reason == "stop" and sum(s.torque for s in sg.bus.servo) == 0
+
+    # 2. Bridge.start(), Runner.run(), Recorder.record(), and CLI record, hold, home, teleop, run, and info --home with tampered & malformed L.
+    home_file = tmp_path / "home_r27.json"
+    home_file.write_text(json.dumps([HOME_COUNTS] * N))
+    monkeypatch.setattr(cli, "load_policy", lambda _s: type("Pol", (), {"act": lambda _s, _o: [0.0] * N})())
+
+    for age_ms in (10, 90):
+        for l_mode in ("tampered", "err_unknown"):
+            # Bridge.start()
+            cb, sgb, _, gb, cmdsb = _make_en1_l_rig(l_mode=l_mode, age_ms=age_ms)
+            h1b = SimHand1(lambda: cb() // 1_000_000)
+            with pytest.raises(GloveError, match="already enabled"):
+                Bridge(gb, Hand1(h1b)).start()
+            assert cmdsb == ["Q", "X"] and not sgb.controller.enabled and sgb.controller.reason == "stop"
+            assert sum(s.torque for s in sgb.bus.servo) == 0 and not h1b.enabled
+
+            # Runner.run()
+            cr, sgr, lr, gr, cmdsr = _make_en1_l_rig(l_mode=l_mode, age_ms=age_ms)
+            calls_r = [0]
+            pol_r = type("Pol", (), {"act": lambda _s, _o: (calls_r.__setitem__(0, calls_r[0] + 1), [0.0] * N)[1]})()
+            with pytest.raises(GloveError, match="already enabled"):
+                Runner(gr, pol_r, clock=cr, sleep=lambda _s: (cr.advance_ms(20), lr.poll())).run(0.04)
+            assert cmdsr == ["Q", "X"] and not sgr.controller.enabled and sgr.controller.reason == "stop"
+            assert sum(s.torque for s in sgr.bus.servo) == 0 and calls_r[0] == 0
+
+            # Recorder.record()
+            crec, sgrec, lrec, grec, cmdsrec = _make_en1_l_rig(l_mode=l_mode, age_ms=age_ms)
+            rec = Recorder(grec, clock=crec, sleep=lambda _s: (crec.advance_ms(10), lrec.poll()))
+            with pytest.raises(GloveError, match="already enabled"):
+                rec.record(0.05)
+            assert cmdsrec == ["Q", "X"] and not sgrec.controller.enabled and sgrec.controller.reason == "stop"
+            assert sum(s.torque for s in sgrec.bus.servo) == 0 and len(rec.joint) == 0
+
+            # CLI record / hold / home / teleop / run / info --home
+            for argv in (
+                ["record", str(tmp_path / "r27_rec.npz"), "--port", "/dev/fake", "--home", str(home_file), "--seconds", "0.05"],
+                ["hold", "index_pip=50", "--port", "/dev/fake", "--home", str(home_file), "--seconds", "0.05"],
+                ["home", "--port", "/dev/fake", "--home", str(tmp_path / "r27_home.json")],
+                ["teleop", "--port", "/dev/fake", "--hand1-port", "/dev/h1", "--home", str(home_file), "--seconds", "0.05"],
+                ["run", "fake:pol", "--port", "/dev/fake", "--home", str(home_file), "--seconds", "0.05"],
+                ["info", "--port", "/dev/fake", "--home", str(home_file)],
+            ):
+                _, sgc, lc, _, cmdsc = _make_en1_l_rig(l_mode=l_mode, age_ms=age_ms)
+
+                class _LSer(SerialLink):
+                    def __init__(self, *_a, **_kw) -> None:
+                        pass
+
+                    def request(self, line: str, timeout_s=None) -> str:
+                        return lc.request(line, timeout_s=timeout_s)
+
+                    def close(self) -> None:
+                        pass
+
+                monkeypatch.setattr(cli, "SerialLink", _LSer)
+                with pytest.raises(GloveError, match="already enabled"):
+                    cli.main(argv)
+                assert cmdsc == ["Q", "X"], (argv, age_ms, l_mode, cmdsc)
+                assert not sgc.controller.enabled and sgc.controller.reason == "stop" and sum(s.torque for s in sgc.bus.servo) == 0
+
+    # 3. Mid-handshake outside E arriving between Q and L inside check(refuse_enabled=True):
+    #    both tampered L and malformed L still disarm immediately via _disarm_if_enabled().
+    for l_mode, match_re in (("tampered", "joint limits or joint order differ"), ("err_unknown", "L: ERR unknown command")):
+        clock_m = ManualClock(5_000_000_000)
+        sg_m = SimGlove(None)
+        link_m = SimLink(sg_m, clock_m)
+        glove_m = GloveClient(link_m, clock_m)
+        glove_m.set_home([HOME_COUNTS] * N)
+        orig_m = link_m.request
+        cmds_m: list[str] = []
+
+        def _mid_e_req(line: str, timeout_s=None, _orig=orig_m, _sg=sg_m, _c=clock_m, _lm=l_mode, _cmds=cmds_m) -> str:
+            _cmds.append(line.split()[0])
+            if line == "L":
+                _sg.handle("E", _c() // 1_000_000)
+                _sg.handle("T " + " ".join(["155.0"] * N), _c() // 1_000_000)
+                _c.advance_ms(10)
+                link_m.poll()
+                return _corrupt_l(_lm, _orig(line, timeout_s=timeout_s))
+            return _orig(line, timeout_s=timeout_s)
+
+        link_m.request = _mid_e_req  # type: ignore[method-assign]
+        with pytest.raises(GloveError, match=match_re):
+            glove_m.check(require_home=True, refuse_enabled=True)
+        assert cmds_m == ["Q", "L", "Q", "X"], (l_mode, cmds_m)
+        assert not sg_m.controller.enabled and sg_m.controller.reason == "stop" and sum(s.torque for s in sg_m.bus.servo) == 0
+
+    # 4. Outside E arriving right after set_home() in CLI hold -> hold's q_pre disarms immediately via X (kills M15)!
+    clock_h = ManualClock(5_000_000_000)
+    sg_h = SimGlove(None)
+    link_h = SimLink(sg_h, clock_h)
+    cmds_h: list[str] = []
+
+    class _PostZEnSer(SerialLink):
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def request(self, line: str, timeout_s=None) -> str:
+            cmds_h.append(line.split()[0])
+            res = link_h.request(line, timeout_s=timeout_s)
+            if line.startswith("Z "):
+                sg_h.handle("E", clock_h() // 1_000_000)
+                sg_h.handle("T " + " ".join(["155.0"] * N), clock_h() // 1_000_000)
+                clock_h.advance_ms(10)
+                link_h.poll()
+            return res
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "SerialLink", _PostZEnSer)
+    with pytest.raises(GloveError, match="already enabled"):
+        cli.main(["hold", "index_pip=50", "--port", "/dev/fake", "--home", str(home_file), "--seconds", "0.05"])
+    assert "E" not in cmds_h and cmds_h[-1] == "X"
+    assert not sg_h.controller.enabled and sg_h.controller.reason == "stop" and sum(s.torque for s in sg_h.bus.servo) == 0
+
+
+def test_r27_carbon2_state_require_enabled_rejects_disabled_s_replies(monkeypatch, tmp_path):
+    """CARBON-R26-2: GloveClient.enable(), torque(), and position() must reject disabled 'S <ms> 0 1 ...'
+    replies with GloveError + mark_dirty(), propagating cleanly into Bridge.step(), Runner.run(), and CLI hold,
+    while heartbeat() continues to accept disabled state lines without marking dirty."""
+    from app import main as cli
+    from app.link import HOME_COUNTS, GloveClient, ManualClock, SerialLink, SimLink
+    from app.policy import Runner
+    from app.sim import SimGlove
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    disabled_s = "S 100 0 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N)
+
+    class _DirtyCannedLink:
+        def __init__(self, reply: str) -> None:
+            self.reply = reply
+            self.dirty_calls = 0
+
+        def request(self, line: str, timeout_s=None) -> str:
+            return self.reply
+
+        def mark_dirty(self) -> None:
+            self.dirty_calls += 1
+
+    # 1. heartbeat() accepts S <ms> 0 1 ... cleanly with dirty_calls == 0.
+    hb_link = _DirtyCannedLink(disabled_s)
+    st_hb = GloveClient(hb_link).heartbeat()
+    assert st_hb.enabled is False and st_hb.fresh is True and hb_link.dirty_calls == 0
+
+    # 2. enable(), torque(), and position() all reject S <ms> 0 1 ... and call mark_dirty().
+    for name, fn in (
+        ("enable", lambda g: g.enable()),
+        ("torque", lambda g: g.torque([0.0] * N)),
+        ("position", lambda g: g.position([0.0] * N)),
+    ):
+        link = _DirtyCannedLink(disabled_s)
+        with pytest.raises(GloveError, match="unexpected disabled state reply"):
+            fn(GloveClient(link))
+        assert link.dirty_calls == 1, name
+
+    # 3. Bridge.step(): disabled S reply to T raises GloveError, marks dirty, sends no P to hand1, and stop() disarms both.
+    cb = ManualClock(5_000_000_000)
+    sgb = SimGlove(None)
+    lb = SimLink(sgb, cb)
+    dirty_b = [0]
+    orig_lb = lb.request
+
+    def _req_b(line: str, timeout_s=None) -> str:
+        if line.startswith("T "):
+            orig_lb(line, timeout_s=timeout_s)
+            return disabled_s
+        return orig_lb(line, timeout_s=timeout_s)
+
+    lb.request = _req_b  # type: ignore[method-assign]
+    lb.mark_dirty = lambda: dirty_b.__setitem__(0, dirty_b[0] + 1)  # type: ignore[method-assign]
+    gb = GloveClient(lb, cb)
+    h1b = SimHand1(lambda: cb() // 1_000_000)
+    h1b_cmds: list[str] = []
+    orig_h1b = h1b.request
+    h1b.request = lambda ln: (h1b_cmds.append(ln.split()[0]), orig_h1b(ln))[1]
+    bridge = Bridge(gb, Hand1(h1b))
+    bridge.start()
+    h1b_cmds.clear()
+    with pytest.raises(GloveError, match="unexpected disabled state reply"):
+        bridge.step()
+    assert dirty_b[0] == 1 and h1b_cmds == []
+    bridge.stop()
+    assert not sgb.controller.enabled and sum(s.torque for s in sgb.bus.servo) == 0 and not h1b.enabled
+
+    # 4. Runner.run(): disabled S reply to E AND to P both raise GloveError, mark dirty, and roll back via X!
+    for bad_cmd in ("E", "P"):
+        cr = ManualClock(5_000_000_000)
+        sgr = SimGlove(None)
+        lr = SimLink(sgr, cr)
+        dirty_r = [0]
+        sent_r: list[str] = []
+        orig_lr = lr.request
+
+        def _req_r(line: str, timeout_s=None, _orig=orig_lr, _bc=bad_cmd, _sr=sent_r) -> str:
+            _sr.append(line.split()[0])
+            res = _orig(line, timeout_s=timeout_s)
+            if line.split()[0] == _bc:
+                return disabled_s
+            return res
+
+        lr.request = _req_r  # type: ignore[method-assign]
+        lr.mark_dirty = lambda _d=dirty_r: _d.__setitem__(0, _d[0] + 1)  # type: ignore[method-assign]
+        gr = GloveClient(lr, cr)
+        pol_r = type("Pol", (), {"act": lambda _s, _o: [0.0] * N})()
+        with pytest.raises(GloveError, match="unexpected disabled state reply"):
+            Runner(gr, pol_r, clock=cr, sleep=lambda _s: (cr.advance_ms(20), lr.poll())).run(0.06)
+        assert dirty_r[0] == 1 and sent_r[-1] == "X", (bad_cmd, dirty_r, sent_r)
+        assert not sgr.controller.enabled and sgr.controller.reason == "stop" and sum(s.torque for s in sgr.bus.servo) == 0
+
+    # 5. CLI hold: disabled S reply to T raises GloveError, marks dirty, and sends X rollback!
+    home_file = tmp_path / "home_c2.json"
+    home_file.write_text(json.dumps([HOME_COUNTS] * N))
+    sg_h = SimGlove(None)
+    inner_h = SimLink(sg_h)
+    sent_h: list[str] = []
+    dirty_h = [0]
+
+    class _BadTSer(SerialLink):
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def request(self, line: str, timeout_s=None) -> str:
+            sent_h.append(line.split()[0])
+            res = inner_h.request(line, timeout_s=timeout_s)
+            if line.startswith("T "):
+                return disabled_s
+            return res
+
+        def mark_dirty(self) -> None:
+            dirty_h[0] += 1
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "SerialLink", _BadTSer)
+    with pytest.raises(GloveError, match="unexpected disabled state reply"):
+        cli.main(["hold", "index_pip=50", "--port", "/dev/fake", "--home", str(home_file), "--seconds", "0.05"])
+    assert dirty_h[0] == 1 and sent_h[-1] == "X"
+    assert not sg_h.controller.enabled and sg_h.controller.reason == "stop" and sum(s.torque for s in sg_h.bus.servo) == 0
+
+
+def test_r27_carbon3_remaining_survivors_bridge_hb_and_recorder_tail_timestamps():
+    """CARBON-R26-3: Kill all 4 remaining R26 mutant survivors:
+    1. app/teleop.py:401 (if state.enabled in Bridge.start() when E arrives between status and heartbeat()).
+    2. app/recorder.py:365 (q_chk.get('homed') == '1' latch in Recorder.record()).
+    3. app/recorder.py:481-482 (tail-settle recovered _last_glove_ms/_last_host_ns update).
+    4. app/recorder.py:508-509 (tail-settle recovery_span_ms _last_glove_ms/_last_host_ns update).
+    5. app/recorder.py:451/468/477 (consistent _effective_require_homed() when _saw_homed latches mid-record)."""
+    from app.link import HOME_COUNTS, GloveClient, ManualClock, SimLink
+    from app.recorder import Recorder
+    from app.sim import SimGlove
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    # 1. app/teleop.py:401: outside E arrives between status Q and heartbeat() H (both open & curled hand).
+    for curled in (False, True):
+        op = (lambda _t: {"index_mcp": 70.0, "index_pip": 60.0}) if curled else None
+        c1 = ManualClock(5_000_000_000)
+        sg1 = SimGlove(op)
+        l1 = SimLink(sg1, c1)
+        g1 = GloveClient(l1, c1)
+        g1.set_home([HOME_COUNTS] * N)
+        c1.advance_ms(10)
+        l1.poll()
+        orig_l1 = l1.request
+
+        def _inject_e_before_h(line: str, timeout_s=None, _orig=orig_l1, _sg=sg1, _c=c1, _l=l1) -> str:
+            if line == "H":
+                _sg.handle("E", _c() // 1_000_000)
+                _sg.handle("T " + " ".join(["155.0"] * N), _c() // 1_000_000)
+                _c.advance_ms(10)
+                _l.poll()
+            return _orig(line, timeout_s=timeout_s)
+
+        l1.request = _inject_e_before_h  # type: ignore[method-assign]
+        h1_1 = SimHand1(lambda: c1() // 1_000_000)
+        h1_cmds: list[str] = []
+        orig_h1 = h1_1.request
+        h1_1.request = lambda ln, _o=orig_h1, _hc=h1_cmds: (_hc.append(ln.split()[0]), _o(ln))[1]
+        with pytest.raises(GloveError, match="already enabled"):
+            Bridge(g1, Hand1(h1_1), allow_curled=False).start()
+        assert not sg1.controller.enabled and sg1.controller.reason == "stop" and sum(s.torque for s in sg1.bus.servo) == 0
+        assert h1_cmds == ["L"] and not h1_1.enabled, (curled, h1_cmds)
+
+    # 2. app/recorder.py:365: q_chk['homed'] == '1' latches homed under require_home=False so mid-record reset fails closed!
+    c2 = ManualClock(1_000_000_000)
+    sg2 = SimGlove(None)
+    l2 = SimLink(sg2, c2)
+    g2 = GloveClient(l2, c2)
+    g2.set_home([HOME_COUNTS] * N)
+    step2 = [0]
+
+    def _sleep2(sec: float) -> None:
+        step2[0] += 1
+        c2.advance_ms(max(sec * 1000.0, 10.0))
+        if step2[0] == 2:
+            sg2.controller.begin(c2() // 1_000_000)  # reset drops home right before q_tail
+        else:
+            l2.poll()
+
+    rec2 = Recorder(g2, clock=c2, sleep=_sleep2, require_home=False)
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec2.record(0.02)
+    assert len(rec2.joint) == 0 and rec2._saw_homed is False
+
+    # 3. app/recorder.py:481-482: tail-settle `recovered` branch updates BOTH _last_glove_ms and _last_host_ns!
+    h3 = ManualClock(1_000_000_000)
+    c3 = ManualClock(1_000_000_000)
+    sg3 = SimGlove(None)
+    l3 = SimLink(sg3, c3)
+    g3 = GloveClient(l3, h3)
+    h_count3 = [0]
+    tail_h_ts: list[tuple[int, int]] = []
+    orig_l3 = l3.request
+
+    def _req3(line: str, timeout_s=None) -> str:
+        if line == "H":
+            h_count3[0] += 1
+            if h_count3[0] == 2:
+                # Poll 0 in tail settle: stale H at a distinct later (glove_ms, host_ns), then recover before Q!
+                t0 = h3()
+                h3.advance_ms(10)
+                c3.advance_ms(10)
+                sg3.bus.fail_reads = 1
+                l3.poll()
+                rep = orig_l3(line, timeout_s=timeout_s)
+                tail_h_ts.append((int(rep.split()[1]), (t0 + h3()) // 2))
+                c3.advance_ms(10)
+                l3.poll()  # recovers bus to ok before _check_stale_or_abort's Q!
+                return rep
+        return orig_l3(line, timeout_s=timeout_s)
+
+    l3.request = _req3  # type: ignore[method-assign]
+
+    def _sleep3(_sec: float) -> None:
+        h3.advance_ms(10)
+        c3.advance_ms(10)
+        sg3.bus.fail_reads = 1  # enters q_tail with bus=down, bus_err=1
+        l3.poll()
+
+    rec3 = Recorder(g3, clock=h3, sleep=_sleep3, require_home=False)
+    rec3.record(0.01)
+    assert len(rec3.joint) == 1 and len(tail_h_ts) == 1
+    assert rec3._last_glove_ms == tail_h_ts[0][0] and rec3._last_glove_ms != rec3.joint[-1][1]
+    assert rec3._last_host_ns == tail_h_ts[0][1] and rec3._last_host_ns != rec3.joint[-1][0]
+
+    # 4. app/recorder.py:508-509: tail-settle `recovery_span_ms` branch updates BOTH _last_glove_ms and _last_host_ns!
+    h4 = ManualClock(1_000_000_000)
+    c4 = ManualClock(1_000_000_000)
+    sg4 = SimGlove(None)
+    l4 = SimLink(sg4, c4)
+    g4 = GloveClient(l4, h4)
+    last_h4: list[tuple[int, int]] = []
+    orig_l4 = l4.request
+
+    def _spy_l4(line: str, timeout_s=None) -> str:
+        rep = orig_l4(line, timeout_s=timeout_s)
+        if line == "H":
+            last_h4.append((int(rep.split()[1]), h4()))
+        return rep
+
+    l4.request = _spy_l4  # type: ignore[method-assign]
+    sleep4_n = [0]
+
+    def _sleep4(_sec: float) -> None:
+        sleep4_n[0] += 1
+        if sleep4_n[0] == 1:
+            # End the 0.01 s loop with a 1-tick miss -> q_tail sees bus=down, bus_err=1.
+            h4.advance_ms(10)
+            c4.advance_ms(10)
+            sg4.bus.fail_reads = 1
+            l4.poll()
+        else:
+            # Separated 1-tick misses (1 good tick + 1 bad tick every 20 ms): bus_err stays 1, never fresh on H!
+            h4.advance_ms(20)
+            c4.advance_ms(10)
+            l4.poll()  # good tick resets bus_err -> 0
+            sg4.bus.fail_reads = 1
+            c4.advance_ms(10)
+            l4.poll()  # bad tick -> bus_err=1, s.fresh=False
+
+    rec4 = Recorder(g4, clock=h4, sleep=_sleep4, require_home=False)
+    rec4.record(0.01)
+    assert len(rec4.joint) == 1 and len(last_h4) >= 4
+    assert rec4._last_glove_ms == last_h4[-1][0] and rec4._last_glove_ms != rec4.joint[-1][1]
+    assert rec4._last_host_ns == last_h4[-1][1] and rec4._last_host_ns != rec4.joint[-1][0]
+
+    # 5. app/recorder.py:451/468/477: consistent _effective_require_homed() catches home loss even if _saw_homed
+    #    latched mid-record (after starting unhomed under require_home=False)!
+    for tail_branch in ("q_tail", "q_fresh", "q_poll"):
+        h5 = ManualClock(1_000_000_000)
+        c5 = ManualClock(1_000_000_000)
+        sg5 = SimGlove(None)
+        l5 = SimLink(sg5, c5)
+        g5 = GloveClient(l5, h5)
+        h_n5 = [0]
+        s_n5 = [0]
+        orig_l5 = l5.request
+
+        def _req5(line: str, timeout_s=None, _orig=orig_l5, _sg=sg5, _c=c5, _l=l5, _hn=h_n5, _tb=tail_branch) -> str:
+            if line == "H":
+                _hn[0] += 1
+                if _hn[0] == 1:
+                    # Mid-loop: external Z homes controller, plus 1-tick stale forces _check_stale_or_abort -> _saw_homed=True!
+                    _sg.handle("Z " + " ".join([str(HOME_COUNTS)] * N), _c() // 1_000_000)
+                    _sg.bus.fail_reads = 1
+                    _c.advance_ms(10)
+                    _l.poll()
+                elif _hn[0] == 2 and _tb in ("q_fresh", "q_poll"):
+                    # Right at tail settle poll 0: controller resets (drops home)!
+                    _sg.controller.begin(_c() // 1_000_000)
+                    if _tb == "q_poll":
+                        _sg.bus.fail_reads = 1
+                        _c.advance_ms(10)
+                        _l.poll()
+            return _orig(line, timeout_s=timeout_s)
+
+        l5.request = _req5  # type: ignore[method-assign]
+
+        def _sleep5(_sec: float, _h=h5, _c=c5, _l=l5, _sg=sg5, _tb=tail_branch, _sn=s_n5) -> None:
+            _sn[0] += 1
+            _h.advance_ms(10)
+            _c.advance_ms(10)
+            if _tb == "q_tail":
+                if _sn[0] == 1:
+                    _l.poll()  # recover bus so step 2 captures a fresh joint sample (len(joint) == 1 > 0)
+                else:
+                    _sg.controller.begin(_c() // 1_000_000)  # drop home right before q_tail (bus=ok, len(joint)==1!)
+            else:
+                _sg.bus.fail_reads = 1  # enters tail settle loop with bus_err=1
+                _l.poll()
+
+        rec5 = Recorder(g5, clock=h5, sleep=_sleep5, require_home=False)
+        with pytest.raises(GloveError, match="controller reset during recording"):
+            rec5.record(0.02 if tail_branch == "q_tail" else 0.01)
+        assert len(rec5.joint) == 0 and rec5._saw_homed is False, tail_branch
+
+
+def test_r27_neon3_and_neon4_recorder_bus_down_entry_and_two_sided_clock_skew():
+    """NEON-R26-3 & NEON-R26-4:
+    1. Recorder.record() refuses up front when q_chk shows bus='down' (BOTH bus_err=1 and bus_err=3),
+       before starting camera capture or sending any H / logging any joint samples.
+    2. Recorder.sample_joints() two-sided clock-skew check catches low-uptime reboots (e.g. glove_ms 80->120
+       across 250 ms host elapsed) immediately on step 2 (not waiting for q_tail), and tail-settle also
+       re-anchors on two-sided skew; healthy streams (including matching 250 ms pauses and 32-bit rollovers)
+       incur zero extra Q calls."""
+    from app.link import HOME_COUNTS, GloveClient, ManualClock, SimLink
+    from app.recorder import Recorder
+    from app.sim import SimGlove
+
+    # 1. NEON-R26-3: bus='down' at q_chk with BOTH bus_err=1 and bus_err=3 refuses up front (0 cam reads, 0 H).
+    for fail_ticks in (1, 3):
+        c1 = ManualClock(1_000_000_000)
+        sg1 = SimGlove(None)
+        l1 = SimLink(sg1, c1)
+        g1 = GloveClient(l1, c1)
+        sg1.bus.fail_reads = fail_ticks
+        for _ in range(fail_ticks):
+            c1.advance_ms(10)
+            l1.poll()
+        assert g1.query()["bus"] == "down" and int(g1.query()["bus_err"]) == fail_ticks
+        h_calls1 = [0]
+        orig_l1 = l1.request
+        l1.request = lambda ln, timeout_s=None, _o=orig_l1, _hc=h_calls1: (_hc.__setitem__(0, _hc[0] + 1) if ln == "H" else None, _o(ln, timeout_s=timeout_s))[1]  # type: ignore[method-assign]
+        cam_reads = [0]
+        spy_cam = type("SpyCam", (), {"blocking": False, "read": lambda _s, _cr=cam_reads: (_cr.__setitem__(0, _cr[0] + 1), None)[1]})()
+        rec1 = Recorder(g1, camera=spy_cam, clock=c1, sleep=lambda _s: (c1.advance_ms(10), l1.poll()))
+        with pytest.raises(GloveError, match="refusing to record empty joint samples"):
+            rec1.record(0.05)
+        assert cam_reads[0] == 0 and h_calls1[0] == 0 and len(rec1.joint) == 0, fail_ticks
+
+    # 2. NEON-R26-4 (Probe 3): low-uptime reboot (glove_ms 80 -> 120 across 250 ms host elapsed) aborts IMMEDIATELY on step 2!
+    for reboot_kind in ("home_lost", "exec_unhomed"):
+        h2 = ManualClock(80_000_000)
+        c2 = ManualClock(80_000_000)
+        sg2 = SimGlove(None)
+        l2 = SimLink(sg2, c2)
+        g2 = GloveClient(l2, h2)
+        if reboot_kind == "home_lost":
+            g2.set_home([HOME_COUNTS] * N)
+        h_calls2 = [0]
+        orig_l2 = l2.request
+        l2.request = lambda ln, timeout_s=None, _o=orig_l2, _hc=h_calls2: (_hc.__setitem__(0, _hc[0] + 1) if ln == "H" else None, _o(ln, timeout_s=timeout_s))[1]  # type: ignore[method-assign]
+        step2 = [0]
+
+        def _sleep2(sec: float, _st=step2, _h=h2, _c=c2, _l=l2, _sg=sg2, _rk=reboot_kind) -> None:
+            _st[0] += 1
+            if _st[0] == 1:
+                _h.advance_ms(250)  # host elapsed 250 ms while controller reboots and resumes at glove_ms=120 ms!
+                _c.now_ns = 120_000_000
+                _l._last_ms = 120
+                if _rk == "exec_unhomed":
+                    _sg.controller.execution = True
+                    _sg.controller.cap_ma = P.EXEC_CURRENT_CAP_MA
+                _sg.controller.begin(120)
+            else:
+                dt = max(sec * 1000.0, 10.0)
+                _h.advance_ms(dt)
+                _c.advance_ms(dt)
+                _l.poll()
+
+        rec2 = Recorder(g2, clock=h2, sleep=_sleep2, require_home=(reboot_kind == "home_lost"))
+        with pytest.raises(GloveError, match="controller reset during recording" if reboot_kind == "home_lost" else "execution"):
+            rec2.record(1.0)
+        assert h_calls2[0] == 2, (reboot_kind, h_calls2[0])
+        assert len(rec2.joint) == 0 and rec2._last_glove_ms is None and rec2._last_host_ns is None
+
+    # 3. Tail-settle two-sided skew (app/recorder.py:494): low-uptime reboot (glove_ms 80->120, host +250 ms)
+    #    must re-anchor first_stale rather than falsely satisfying recovery_span_ms!
+    h3 = ManualClock(80_000_000)
+    c3 = ManualClock(80_000_000)
+    sg3 = SimGlove(None)
+    l3 = SimLink(sg3, c3)
+    g3 = GloveClient(l3, h3)
+    step3 = [0]
+
+    def _sleep3(sec: float) -> None:
+        step3[0] += 1
+        if step3[0] == 1:
+            h3.advance_ms(10)
+            c3.advance_ms(10)
+            sg3.bus.fail_reads = 1
+            l3.poll()  # enters tail settle at glove_ms=90 ms, bus_err=1
+        elif step3[0] == 2:
+            # Reboot during tail settle: host +250 ms, controller resumes at 130 ms (elapsed_ms=40 == recovery_span_ms!)
+            h3.advance_ms(250)
+            c3.now_ns = 130_000_000
+            l3._last_ms = 130
+            sg3.controller.begin(130)
+            sg3.bus.power = False
+            c3.advance_ms(10)
+            l3.poll()  # bus_err=1, elapsed_ms=50 >= 40, host_elapsed_ms=250 >= 40, |50-250|=200 > 100!
+        else:
+            dt = max(sec * 1000.0, 10.0)
+            h3.advance_ms(dt)
+            c3.advance_ms(dt)
+            l3.poll()
+
+    rec3 = Recorder(g3, clock=h3, sleep=_sleep3, require_home=False)
+    with pytest.raises(GloveError, match="servo bus went down"):
+        rec3.record(0.01)
+    assert len(rec3.joint) == 0
+
+    # 4. Positive contrast: healthy stream with matching 250 ms pause AND 32-bit rollover incurs 0 extra Q calls!
+    h4 = ManualClock(0xFFFFFFA0 * 1_000_000)
+    c4 = ManualClock(0xFFFFFFA0 * 1_000_000)
+    sg4 = SimGlove(None)
+    l4 = SimLink(sg4, c4)
+    g4 = GloveClient(l4, h4)
+    g4.set_home([HOME_COUNTS] * N)
+    q_calls4 = [0]
+    orig_l4 = l4.request
+    l4.request = lambda ln, timeout_s=None: (q_calls4.__setitem__(0, q_calls4[0] + 1) if ln == "Q" else None, orig_l4(ln, timeout_s=timeout_s))[1]  # type: ignore[method-assign]
+    step4 = [0]
+
+    def _sleep4(sec: float) -> None:
+        step4[0] += 1
+        dt = 250.0 if step4[0] == 2 else max(sec * 1000.0, 10.0)
+        h4.advance_ms(dt)
+        c4.advance_ms(dt)
+        l4.poll()
+
+    rec4 = Recorder(g4, clock=h4, sleep=_sleep4, require_home=True)
+    rec4.record(0.30)
+    assert len(rec4.joint) >= 5 and q_calls4[0] == 2  # only check() and q_tail
+    assert rec4.joint[0][1] >= 0xFFFFFFA0 and rec4.joint[-1][1] < 0x200
+
+
+def test_r27_neon5_hand1_check_disabled_and_present_counts_mid_read_reboot():
+    """NEON-R26-5:
+    1. Hand1.check_disabled() is read-only (Q does not refresh hand1's 300 ms timer), rejects malformed Q
+       with mark_dirty(), and sends X + raises GloveError when hand1 is already enabled.
+    2. Bridge.start() calls Hand1.check_disabled() BEFORE Hand1.command(goals), so an already-enabled hand1
+       is disarmed immediately via X without ever receiving P or moving to a new goal.
+    3. GloveClient.present_counts() re-reads Z ? after H and raises GloveError if a controller reboot
+       changed the stored home counts mid-read (instead of silently corrupting counts)."""
+    from app.link import HOME_COUNTS, GloveClient, ManualClock, SimLink
+    from app.mapping import HAND1_NAMES
+    from app.sim import SimGlove
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    # 1. Direct Hand1.check_disabled(): disabled ok (no timer refresh), enabled -> X + GloveError, malformed -> dirty.
+    now_ms = [100]
+    sh1 = SimHand1(lambda: now_ms[0])
+    sh1_cmds: list[str] = []
+    orig_sh1 = sh1.request
+    sh1.request = lambda ln: (sh1_cmds.append(ln.split()[0]), orig_sh1(ln))[1]
+    Hand1(sh1).check_disabled()
+    assert sh1_cmds == ["Q"] and not sh1.enabled
+
+    # Enable hand1, advance 50 ms, verify check_disabled() sends Q then X and raises GloveError immediately.
+    sh1.request("P " + " ".join(["0.00"] * len(HAND1_NAMES)))
+    sh1.request("E")
+    now_ms[0] += 50
+    assert sh1.enabled
+    sh1_cmds.clear()
+    with pytest.raises(GloveError, match="hand1 is already enabled"):
+        Hand1(sh1).check_disabled()
+    assert sh1_cmds == ["Q", "X"] and not sh1.enabled and sh1.reason == "host"
+
+    # Malformed Q marks link dirty and raises RuntimeError.
+    dirty_h1 = [0]
+
+    class _BadHand1Q:
+        def request(self, line: str) -> str:
+            return "Q 1 none 0 bad"
+
+        def mark_dirty(self) -> None:
+            dirty_h1[0] += 1
+
+    with pytest.raises(RuntimeError, match="hand1 Q"):
+        Hand1(_BadHand1Q()).check_disabled()
+    assert dirty_h1[0] == 1
+
+    # 2. Bridge.start() when hand1 is ALREADY enabled (including non-zero operator pose): disarms hand1 via X, NEVER sends P!
+    c2 = ManualClock(5_000_000_000)
+    sg2 = SimGlove(lambda _t: {"index_mcp": 10.0})
+    l2 = SimLink(sg2, c2)
+    g2 = GloveClient(l2, c2)
+    g2.set_home([HOME_COUNTS] * N)
+    c2.advance_ms(20)
+    l2.poll()
+    h1_2 = SimHand1(lambda: c2() // 1_000_000)
+    h1_2.request("P " + " ".join(["0.00"] * len(HAND1_NAMES)))
+    h1_2.request("E")
+    assert h1_2.enabled and h1_2.goal["index_mcp_flex"] == 0.0
+    h1_cmds2: list[str] = []
+    orig_h1_2 = h1_2.request
+    h1_2.request = lambda ln: (h1_cmds2.append(ln.split()[0]), orig_h1_2(ln))[1]
+    with pytest.raises(GloveError, match="hand1 is already enabled"):
+        Bridge(g2, Hand1(h1_2)).start()
+    assert h1_cmds2 == ["L", "Q", "X"] and not h1_2.enabled and h1_2.reason == "host"
+    assert h1_2.goal["index_mcp_flex"] == 0.0
+    assert not sg2.controller.enabled and sum(s.torque for s in sg2.bus.servo) == 0
+
+    # 3. GloveClient.present_counts() mid-read reboot between Z ? and H raises GloveError (Neon Probe 5)!
+    c3 = ManualClock(5_000_000_000)
+    sg3 = SimGlove(None)
+    target_counts = [2300] + [HOME_COUNTS] * (N - 1)
+
+    def _place3() -> None:
+        for s, pos in zip(sg3.bus.servo, target_counts):
+            s.position = pos
+
+    sg3._place = _place3
+    sg3.begin(c3() // 1_000_000)
+    l3 = SimLink(sg3, c3)
+    g3 = GloveClient(l3, c3)
+    g3.set_home(target_counts)
+    # Positive control: stable controller returns exact [2300, 2048, ...].
+    assert g3.present_counts() == target_counts
+    # Inject reboot right after first "Z ?" before "H": zero resets to [2048]*13, angles shift +22.15 deg!
+    orig_l3 = l3.request
+    armed3 = [True]
+
+    def _reboot_after_z_query(line: str, timeout_s=None) -> str:
+        res = orig_l3(line, timeout_s=timeout_s)
+        if line == "Z ?" and armed3[0]:
+            armed3[0] = False
+            sg3.controller.begin(c3() // 1_000_000)
+        return res
+
+    l3.request = _reboot_after_z_query  # type: ignore[method-assign]
+    with pytest.raises(GloveError, match="home counts changed mid-read"):
+        g3.present_counts()

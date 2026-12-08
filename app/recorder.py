@@ -313,7 +313,7 @@ class Recorder:
             clock_jump = elapsed_ms >= 0x80000000
             if not clock_jump and self._last_host_ns is not None:
                 host_elapsed_ms = (s.host_ns - self._last_host_ns) / 1e6
-                clock_jump = host_elapsed_ms < 0.0 or elapsed_ms > host_elapsed_ms + _MAX_CLOCK_SKEW_MS
+                clock_jump = host_elapsed_ms < 0.0 or abs(elapsed_ms - host_elapsed_ms) > _MAX_CLOCK_SKEW_MS
         home_was_known = self._record_require_homed or clock_jump or self._saw_homed
         if not s.fresh:
             _, _, q = self._check_stale_or_abort(
@@ -350,19 +350,15 @@ class Recorder:
             raise ValueError(f"seconds must be a finite positive number, got {_preview(seconds)}")
         if self.camera_thread_alive:
             raise RuntimeError("previous camera reader thread is still running")
-        q_init = self.glove.query()
-        if q_init.get("en") != "0":
-            self._abort_enabled()
         require_home = self._effective_require_homed()
-        was_homed = require_home or q_init.get("homed") == "1"
         q_chk = self.glove.check(
             allow_execution=False,
-            require_home=was_homed,
+            require_home=require_home,
             refuse_enabled=True,
-        )  # recording is worn: refuse execution mode, mismatched limits, or unhomed hardware (safety S1, DF-M1)
-        if q_init.get("bus") != "ok":
+        )  # recording is worn: refuse enabled/execution/mismatched-limits/unhomed controller (safety S1, DF-M1)
+        if q_chk.get("bus") != "ok":
             raise GloveError("servo bus is down (hub switched off?): refusing to record empty joint samples")
-        was_homed = was_homed or q_chk.get("homed") == "1"
+        was_homed = require_home or q_chk.get("homed") == "1"
         saw_homed_before = self._saw_homed
         last_glove_ms_before = self._last_glove_ms
         last_host_ns_before = self._last_host_ns
@@ -448,7 +444,7 @@ class Recorder:
             #   aborting on any sustained outage (`bus_err >= MAX_CONSECUTIVE_STALE`) or stalled controller.
             q_tail = self.glove.query()
             self._validate_worn_query(q_tail)
-            if was_homed and q_tail.get("homed") != "1":
+            if self._effective_require_homed() and q_tail.get("homed") != "1":
                 raise GloveError("controller reset during recording (home lost)")
             if q_tail["bus"] != "ok" and int(q_tail["bus_err"]) >= MAX_CONSECUTIVE_STALE:
                 raise GloveError("servo bus went down during recording")
@@ -465,7 +461,7 @@ class Recorder:
                     if s.fresh:
                         q_fresh = self.glove.query()
                         self._validate_worn_query(q_fresh)
-                        if was_homed and q_fresh.get("homed") != "1":
+                        if self._effective_require_homed() and q_fresh.get("homed") != "1":
                             raise GloveError("controller reset during recording (home lost)")
                         if len(self.joint) == joint_start:
                             self._append_joint(s)
@@ -474,7 +470,7 @@ class Recorder:
                         break
                     recovered, err_ticks, q_poll = self._check_stale_or_abort(
                         "servo bus went down during recording",
-                        require_homed=was_homed,
+                        require_homed=self._effective_require_homed(),
                     )
                     if recovered:
                         if len(self.joint) > joint_start:
@@ -491,7 +487,7 @@ class Recorder:
                         if (
                             elapsed_ms >= 0x80000000
                             or host_elapsed_ms < 0.0
-                            or elapsed_ms > host_elapsed_ms + _MAX_CLOCK_SKEW_MS
+                            or abs(elapsed_ms - host_elapsed_ms) > _MAX_CLOCK_SKEW_MS
                         ):
                             # Signed backward glove_ms jump or large forward clock skew (e.g. >=24.85 d uptime reboot
                             # wraparound): re-anchor and keep polling so wraparound never satisfies recovery_span_ms.

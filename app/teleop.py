@@ -149,7 +149,7 @@ class Hand1:
             raise self._protocol_error(f"hand1 L: malformed reply {reply[:60]!r}")
         return out
 
-    def loads(self) -> dict[str, float]:
+    def _query(self) -> tuple[bool, str, list[float], list[float]]:
         reply = self._ok("Q", ("Q ",))
         halves = reply.split("|")
         if len(halves) != 2:
@@ -175,8 +175,22 @@ class Hand1:
             raise self._protocol_error(f"hand1 Q: malformed reply {reply[:60]!r}") from None
         if not all(math.isfinite(v) and abs(v) < 2.0e7 for v in target + estimate):
             raise self._protocol_error(f"hand1 Q: malformed reply {reply[:60]!r}")
-        if head[1] != "1":  # hand1 stopped itself (timeout, host, rail, board): stop, not drive a limp hand
-            raise RuntimeError(f"hand1 is not enabled: {head[2]}")
+        return head[1] == "1", head[2], target, estimate
+
+    def check_disabled(self) -> None:
+        """Read-only Q check before teleop starts: disarm via X and refuse if hand1 is already enabled."""
+        enabled, _, _, _ = self._query()
+        if enabled:
+            try:
+                self.stop()
+            except Exception:
+                pass
+            raise GloveError("hand1 is already enabled: stop hand1 (X) before starting teleop")
+
+    def loads(self) -> dict[str, float]:
+        enabled, reason, target, estimate = self._query()
+        if not enabled:  # hand1 stopped itself (timeout, host, rail, board): stop, not drive a limp hand
+            raise RuntimeError(f"hand1 is not enabled: {reason}")
         self._settled = [s or abs(t - e) < 0.005 for s, t, e in zip(self._settled, target, estimate)]  # Q prints 2 decimals
         return {name: self.STIFFNESS_NM_PER_DEG * (t - e) if s else 0.0
                 for name, t, e, s in zip(HAND1_NAMES, target, estimate, self._settled)}  # fmt: skip
@@ -372,16 +386,12 @@ class Bridge:
         raise GloveError("the glove's joints are already enabled: release the glove (X) before starting teleop")
 
     def start(self) -> None:
-        # Teleop is worn: refuse an already-enabled glove, execution mode, mismatched limits, and unhomed hardware
-        # (safety S1, DF-M1, CARBON-R25-1). Query first so an unexpectedly enabled glove is disarmed via X before
-        # L/Q/hand1.limits() can refresh the 100 ms link timer and raise without releasing torque.
-        q_init = self.glove.query()
-        if q_init.get("en") != "0":
-            self._abort_glove_enabled()
+        # Teleop is worn: refuse an already-enabled glove (disarming via X before L), execution mode,
+        # mismatched limits, and unhomed hardware (safety S1, DF-M1, CARBON-R25-1, OPUS-R26-2).
         req_home = isinstance(self.glove.link, SerialLink) if self.require_home is None else bool(self.require_home)
+        q_init = self.glove.check(require_home=req_home, refuse_enabled=True)
         if q_init.get("homed") == "1" and self.require_home is not False:
             req_home = True
-        self.glove.check(require_home=req_home, refuse_enabled=True)
         self.currents = [0.0] * len(P.JOINTS)  # a reused bridge sends no feedback left over from its last run
         flashed = self.hand1.limits()  # before anything is enabled: a hand1 flashed from another table is refused
         if list(flashed.items()) != list(HAND1.items()):  # in order too: P's angles go in hand1's joint order
@@ -413,6 +423,7 @@ class Bridge:
                 )
         self._glove_enabled = False
         self._hand1_enabled = False
+        self.hand1.check_disabled()  # verify hand1 is unpowered before P can refresh its 300 ms timer or move servos
         self.hand1.command(goals)  # verify hand1 link and pose while unpowered (E jumps to this pose)
         # Re-verify glove after hand1.command() before energizing either device (CARBON-R24-1).
         pre_en = self.glove.query()

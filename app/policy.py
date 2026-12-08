@@ -205,13 +205,6 @@ class Runner:
             "pose": np.array(pose_raw) if pose_raw is not None else None,
         }  # fmt: skip
 
-    def _abort_glove_enabled(self) -> None:
-        try:
-            self.glove.stop()
-        except Exception:
-            pass
-        raise GloveError("the glove's joints are already enabled: release the glove (X) before running a policy")
-
     def run(self, seconds: float) -> list[State]:
         """Run the policy for `seconds`, then release the joints. Returns the states seen.
         Decouples blocking real-time camera reads onto a background thread so 50 Hz position commands never
@@ -221,19 +214,16 @@ class Runner:
             raise ValueError(f"seconds must be a finite positive number, got {_preview(seconds)}")
         if self.camera_thread_alive:
             raise RuntimeError("previous camera reader thread is still running")
-        # Query first so an unexpectedly enabled glove is disarmed via X before check() refreshes the 100 ms link
-        # timer and raises, and latch homed=1 before enable() so mid-handshake resets fail closed (CARBON-R25-1/2).
-        q_init = self.glove.query()
-        if q_init.get("en") != "0":
-            self._abort_glove_enabled()
+        # Check first so an unexpectedly enabled glove is disarmed via X before L can refresh the 100 ms link
+        # timer, and latch homed=1 before enable() so mid-handshake resets fail closed (CARBON-R25-1/2, OPUS-R26-2).
         req_home = isinstance(self.glove.link, SerialLink) if self.require_home is None else bool(self.require_home)
-        if q_init.get("homed") == "1" and self.require_home is not False:
-            req_home = True
-        self.glove.check(
+        q_init = self.glove.check(
             allow_execution=self.allow_execution,
             require_home=req_home,
             refuse_enabled=True,
         )
+        if q_init.get("homed") == "1" and self.require_home is not False:
+            req_home = True
         states: list[State] = []
         async_cam = self.camera is not None and getattr(self.camera, "blocking", True) and self.clock is time.monotonic_ns
         cam_stop = threading.Event()

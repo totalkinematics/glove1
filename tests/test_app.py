@@ -380,7 +380,7 @@ def test_teleop_poses_hand1_before_enabling_it_and_stops_when_hand1_stops():
     sent = []
     bridge = Bridge(rig.glove, Hand1(type("Log", (), {"request": lambda _, line: sent.append(line[0]) or hand1.request(line)})()))
     bridge.start()
-    assert sent == ["L", "P", "E"]  # its limits checked; hand1's E goes to the last pose it was sent: the operator's
+    assert sent == ["L", "Q", "P", "E"]  # limits checked, disabled verified; hand1's E goes to the last pose it was sent: the operator's
     bridge.step()
     hand1.enabled, hand1.reason = False, "timeout"
     with pytest.raises(RuntimeError, match="timeout"):

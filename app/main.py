@@ -88,13 +88,6 @@ def _validate_home_output_path(path: str | Path) -> Path:
     return p
 
 
-def _abort_glove_enabled(glove: GloveClient, command: str) -> None:
-    """Release an unexpectedly enabled controller via X before aborting a CLI command (CARBON-R25-1)."""
-    with contextlib.suppress(Exception):
-        glove.stop()
-    raise GloveError(f"the glove's joints are already enabled: release the glove (X) before {command}")
-
-
 def demo_operator(t: float) -> dict[str, float]:
     """A hand that opens and closes once every four seconds, for --sim."""
     k = 0.5 - 0.5 * math.cos(math.tau * t / 4.0)
@@ -211,17 +204,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         glove = GloveClient(link)
         refuse_enabled = args.command != "info" or saved_home is not None
-        if refuse_enabled:
-            q_entry = glove.query()
-            if q_entry.get("en") != "0":
-                _abort_glove_enabled(glove, args.command)
-        print(glove.version())
-        # Pre-set_home check: info/home work before Z, while record/teleop/run/hold enforce require_home=True after device init (CARBON-R17-4).
+        # Check first so any unexpectedly enabled controller is disarmed via X before V or L can refresh
+        # the 100 ms link timer; info/home work before Z, while record/teleop/run/hold enforce require_home=True
+        # after device init (CARBON-R17-4, CARBON-R25-1, OPUS-R26-2).
         q_init = glove.check(
             allow_execution=allow_execution,
             require_home=False,
             refuse_enabled=refuse_enabled,
         )  # record and teleop are worn and always refuse execution mode (safety S1)
+        print(glove.version())
         if args.command == "home":
             assert home_path is not None
             if args.arm:  # this arm's present pose; the other arms keep FILE's home, or mid travel
