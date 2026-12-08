@@ -2845,20 +2845,23 @@ def test_neon_r9_1_and_carbon_r9_2_recorder_stale_reset_empty_episode_and_second
 
     glove.heartbeat = flaky_tail_hb
     rec.record(0.04)
-    assert rec._consecutive_stale == 0
-    # One more real failed tick right after confirmed bus=ok must be tolerated (bus_err=1, not abort).
+    assert not hasattr(rec, "_consecutive_stale") and not hasattr(rec, "_clear_stale")
+    n_after_rec1 = len(rec.joint)
+    assert n_after_rec1 == 2  # only the 2 fresh ticks were logged; the 2 stale tail ticks were skipped
+    # One more real failed tick right after confirmed bus=ok must be tolerated (bus_err=1, not abort, nothing appended).
     glove.heartbeat = orig_hb
     sg.bus.fail_reads = 1
     clock.advance_ms(P.CONTROL_PERIOD_MS)
     link.poll()
+    assert glove.query()["bus_err"] == "1"
     rec.sample_joints()
-    assert rec._consecutive_stale == 1
-    # Starting a new recording after bus recovers resets stale state even if left nonzero.
+    assert len(rec.joint) == n_after_rec1
+    # Starting a new recording after bus recovers appends fresh samples cleanly.
     clock.advance_ms(P.CONTROL_PERIOD_MS)
     link.poll()
-    rec._consecutive_stale = 2
+    assert glove.query()["bus"] == "ok" and glove.query()["bus_err"] == "0"
     rec.record(0.03)
-    assert rec._consecutive_stale == 0
+    assert len(rec.joint) > n_after_rec1
 
     # 3) CARBON-R9-2: short record(0.015) whose 1..2 loop ticks are transiently stale must still capture
     #    a fresh joint sample once the bus recovers so ReplayPolicy accepts the saved episode.
@@ -3001,12 +3004,12 @@ def test_opus_r10_1_2_3_z_parity_bus_err_saturation_and_path_a_b_recorder() -> N
     g2.heartbeat = lambda: type(st2)(st2.host_ns, st2.glove_ms + 10, st2.enabled, st2.angles, st2.currents, False)
     rec.sample_joints()  # 20 ms span from first stale, STILL bus_err=2 -> must NOT abort!
     g2.heartbeat = orig_hb
-    assert rec._consecutive_stale == 2
-    # Next tick succeeds -> recovers cleanly.
+    assert g2.query()["bus_err"] == "2" and len(rec.joint) == 0  # stale samples skipped, no abort
+    # Next tick succeeds -> recovers cleanly and appends the fresh sample.
     c2.advance_ms(P.CONTROL_PERIOD_MS)
     l2.poll()
     rec.sample_joints()
-    assert rec._consecutive_stale == 0 and len(rec.joint) == 1
+    assert g2.query()["bus_err"] == "0" and len(rec.joint) == 1
 
     # Path B: miss at D, good tick at D+10 (unobserved by host), miss at D+20 -> bus_err=1 -> must NOT abort!
     sg2.bus.fail_reads = 1
@@ -3019,7 +3022,7 @@ def test_opus_r10_1_2_3_z_parity_bus_err_saturation_and_path_a_b_recorder() -> N
     c2.advance_ms(P.CONTROL_PERIOD_MS)
     l2.poll()  # miss #2 at D+20 -> firmware sets bus_errors to 1 (20 ms after miss #1!)
     rec.sample_joints()  # must NOT abort!
-    assert rec._consecutive_stale == 1
+    assert g2.query()["bus_err"] == "1" and len(rec.joint) == 1
 
     # Exact 3 consecutive misses (bus_err == MAX_CONSECUTIVE_STALE == 3) MUST abort immediately.
     sg2.bus.fail_reads = MAX_CONSECUTIVE_STALE
@@ -3030,6 +3033,7 @@ def test_opus_r10_1_2_3_z_parity_bus_err_saturation_and_path_a_b_recorder() -> N
     l2.poll()
     with pytest.raises(GloveError, match="bus|stale"):
         rec.sample_joints()
+    assert len(rec.joint) == 1
 
 
 def test_r11_tail_recovery_pending_off_bus_err_and_required_bus_err():

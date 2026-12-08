@@ -200,15 +200,10 @@ class Recorder:
     def camera_thread_alive(self) -> bool:
         return self._cam_thread is not None and self._cam_thread.is_alive()
 
-    def _clear_stale(self) -> None:
-        self._consecutive_stale = 0
-
     def reset(self) -> None:
         self.joint, self.frames, self.poses = [], [], []
-        self._clear_stale()
 
     def _append_joint(self, s) -> None:
-        self._clear_stale()
         hand = K.hand_angles(P.HANDS[self.size], s.named())
         self.joint.append((s.host_ns, s.glove_ms, s.angles, tuple(hand[n] for n in K.HAND_NAMES), s.currents))
 
@@ -228,10 +223,8 @@ class Recorder:
         if q.get("en") != "0":
             self._abort_enabled()
         if q["bus"] == "ok":
-            self._clear_stale()
             return True, 0
         err_ticks = int(q["bus_err"])
-        self._consecutive_stale = err_ticks
         if err_ticks >= MAX_CONSECUTIVE_STALE:
             raise GloveError(msg)
         return False, err_ticks
@@ -258,7 +251,6 @@ class Recorder:
             self._abort_enabled()
         if q_init.get("bus") != "ok":
             raise GloveError("servo bus is down (hub switched off?): refusing to record empty joint samples")
-        self._clear_stale()
         joint_start = len(self.joint)
         start = self.clock()
         end_ns = start + seconds * 1e9
@@ -331,9 +323,7 @@ class Recorder:
             q_tail = self.glove.query()
             if q_tail.get("en") != "0":
                 self._abort_enabled()
-            if q_tail["bus"] == "ok":
-                self._clear_stale()
-            elif int(q_tail["bus_err"]) >= MAX_CONSECUTIVE_STALE:
+            if q_tail["bus"] != "ok" and int(q_tail["bus_err"]) >= MAX_CONSECUTIVE_STALE:
                 raise GloveError("servo bus went down during recording")
             if q_tail["bus"] != "ok" or len(self.joint) == joint_start:
                 max_polls = 16
@@ -346,7 +336,6 @@ class Recorder:
                     if s.enabled:
                         self._abort_enabled()
                     if s.fresh:
-                        self._clear_stale()
                         if len(self.joint) == joint_start:
                             self._append_joint(s)
                         break
