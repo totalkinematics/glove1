@@ -10,6 +10,7 @@ Times are integer milliseconds supplied by the caller.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable, Mapping
 
 from cad import kinematics as K
@@ -25,6 +26,7 @@ RETURN_DELAY_2US = 5  # firmware/src/controller.h; tests/test_firmware.py holds 
 ADDR = {"hw_error": 70, "return_delay": 9, "drive": 10, "mode": 11, "current_limit": 38, "torque": 64, "watchdog": 98, "goal": 102, "position": 132}
 CURRENT_MODE = 0
 BLANK = " \t\r\n,"
+_V_SEQ_RE = re.compile(r"\A[0-9A-Za-z]{1,64}\Z", re.ASCII)
 
 
 def fixed2(v: float) -> str:
@@ -421,8 +423,14 @@ class SimController:
         ok, state, reply = True, False, ""
         if cmd and args and args[0] not in BLANK:
             ok, reply = False, "ERR unknown command"
-        elif cmd == "V" and bare:
-            reply = f"OK {P.FIRMWARE_NAME} {P.FIRMWARE_VERSION} {P.SERVO_MODEL} {mode} cap_ma={self.cap_ma}"
+        elif cmd == "V":
+            seq = args.strip(BLANK)
+            if not seq:
+                reply = f"OK {P.FIRMWARE_NAME} {P.FIRMWARE_VERSION} {P.SERVO_MODEL} {mode} cap_ma={self.cap_ma}"
+            elif _V_SEQ_RE.fullmatch(seq):
+                reply = f"OK {P.FIRMWARE_NAME} {P.FIRMWARE_VERSION} {P.SERVO_MODEL} {mode} cap_ma={self.cap_ma} {seq}"
+            else:
+                ok, reply = False, "ERR unknown command"
         elif cmd == "H" and bare:
             state = True
         elif cmd == "X" and bare:

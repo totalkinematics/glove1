@@ -14,6 +14,21 @@ from cad import parameters as P
 N = len(P.JOINTS)
 
 
+def _sync_replies(data: bytes, *, hand1: bool = False) -> list[bytes]:
+    """Build [ERR bad byte in line, V <seq>] replies for SerialLink's b'\\x00\\nV <seq>\\n' dirty-TX flush."""
+    if not (data.startswith(b"\x00\nV ") and data.endswith(b"\n")):
+        return []
+    seq = data[len(b"\x00\nV ") : -1]
+    v_line = (
+        b"V hand1 0.1.0 " + seq + b"\r\n"
+        if hand1
+        else f"OK {P.FIRMWARE_NAME} {P.FIRMWARE_VERSION} {P.SERVO_MODEL} worn cap_ma={P.WORN_CURRENT_CAP_MA} ".encode("ascii")
+        + seq
+        + b"\r\n"
+    )
+    return [b"ERR bad byte in line\r\n", v_line]
+
+
 def _rig(operator=None, execution_mode: bool = False, size: str = "M"):
     clock = ManualClock(5_000_000_000)
     sim = SimGlove(operator, size, execution_mode)
@@ -144,18 +159,20 @@ def test_fwa3_serial_link_uses_extended_timeout_for_enable_and_restores_default(
             self.timeout = timeout
             self.write_timeout = write_timeout
             self._last_write = b""
+            self._sync: list[bytes] = []
 
         def reset_input_buffer(self):
             pass
 
         def write(self, data):
             self._last_write = bytes(data)
+            self._sync.extend(_sync_replies(self._last_write))
             return len(data)
 
         def readline(self):
             seen_timeouts.append((self._last_write, self.timeout))
-            if self._last_write == b"\x00\n":
-                return b"ERR bad byte in line\r\n"
+            if self._sync:
+                return self._sync.pop(0)
             return ("S 10 1 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N) + "\n").encode()
 
         def close(self):
@@ -1454,7 +1471,7 @@ def test_carbon_r5_1_serial_link_flushes_dirty_tx_before_stop_on_glove_and_hand1
     bridge.stop()
     assert not sim_glove.controller.enabled and sum(1 for s in sim_glove.bus.servo if s.torque) == 0
     assert not sim_hand1.enabled
-    assert b"\x00\n" in ports["/dev/glove"].writes
+    assert any(w.startswith(b"\x00\nV ") and w.endswith(b"\n") for w in ports["/dev/glove"].writes)
 
     # Case 2: Partial write timeout on hand1.command() + ReplyTx blank CR/LF -> immediate bridge.stop() stops BOTH!
     bridge.start()
@@ -1466,7 +1483,7 @@ def test_carbon_r5_1_serial_link_flushes_dirty_tx_before_stop_on_glove_and_hand1
     assert sim_hand1.enabled
     bridge.stop()
     assert not sim_glove.controller.enabled and not sim_hand1.enabled
-    assert b"\x00\n" in ports["/dev/hand1"].writes
+    assert any(w.startswith(b"\x00\nV ") and w.endswith(b"\n") for w in ports["/dev/hand1"].writes)
 
     # Case 3: Short write return (< len(data)) raises LinkError, marks dirty TX, and next stop() poisons & succeeds.
     bridge.start()
@@ -1505,7 +1522,7 @@ def test_carbon_r5_1_serial_link_skips_replytx_blank_crlf_and_handles_timeout_an
             self.kbint_on_read = False
             self.return_zero_write = False
             self.auto_poison = True
-            self._poison_pending = False
+            self._sync: list[bytes] = []
 
         @property
         def timeout(self):
@@ -1529,17 +1546,16 @@ def test_carbon_r5_1_serial_link_skips_replytx_blank_crlf_and_handles_timeout_an
             if self.return_zero_write:
                 self.return_zero_write = False
                 return 0
-            if self.auto_poison and data == b"\x00\n":
-                self._poison_pending = True
+            if self.auto_poison:
+                self._sync.extend(_sync_replies(data, hand1=True))
             return len(data)
 
         def readline(self) -> bytes:
             if self.kbint_on_read:
                 self.kbint_on_read = False
                 raise KeyboardInterrupt("Ctrl-C during readline")
-            if self._poison_pending:
-                self._poison_pending = False
-                return b"ERR bad byte in line\r\n"
+            if self._sync:
+                return self._sync.pop(0)
             return self.replies.pop(0) if self.replies else b""
 
         def close(self) -> None:
@@ -1562,19 +1578,28 @@ def test_carbon_r5_1_serial_link_skips_replytx_blank_crlf_and_handles_timeout_an
     with pytest.raises(LinkError, match="cut short"):
         link.request("P 0")
 
-    # 3. Zero-byte short write raises LinkError and marks _dirty_tx; owed poison ERR from a timed-out flush is skipped.
+    # 3. Zero-byte short write raises LinkError and marks _dirty_tx; tagged V <seq> drains stale prior replies and ERRs.
     link._port.replies = [b"OK\r\n"]
     assert link.request("X") == "OK"  # resync cleanly after section 2's cut-short reply (DF-1)
     link._port.auto_poison = False
     link._port.return_zero_write = True
     with pytest.raises(LinkError, match="short serial write"):
         link.request("H")
-    # First recovery flush times out (no reply to \x00\n) -> leaves _dirty_tx=True and _owed_poison_errs>=1.
+    # First recovery flush times out (no reply to \x00\nV <seq1>\n) -> leaves _dirty_tx=True.
     link._port.replies = [b""]
     with pytest.raises(LinkError, match="dirty-TX flush"):
         link.request("X")
-    # Second recovery flush drains a stale prior reply before the poison ERR, and skips a late second poison ERR before OK X!
-    link._port.replies = [b"S 100 1 1 " + b"0.00 " * 13 + b"0 " * 12 + b"0\r\n", b"ERR bad byte in line\r\n", b"ERR bad byte in line\r\n", b"OK X\r\n"]
+    seq1 = link._sync_seq
+    seq2 = seq1 + 1
+    # Second recovery flush drains stale S, flush #1's ERR and V <seq1>, flush #2's ERR, and syncs on exact V <seq2>!
+    link._port.replies = [
+        b"S 100 1 1 " + b"0.00 " * 13 + b"0 " * 12 + b"0\r\n",
+        b"ERR bad byte in line\r\n",
+        f"V hand1 0.1.0 {seq1}\r\n".encode("ascii"),
+        b"ERR bad byte in line\r\n",
+        f"V hand1 0.1.0 {seq2}\r\n".encode("ascii"),
+        b"OK X\r\n",
+    ]
     assert link.request("X") == "OK X"
 
     # 4. Unplugged port failing self._port.timeout restore in finally: must NOT mask KeyboardInterrupt!
@@ -1622,7 +1647,8 @@ def test_r6_serial_link_never_swallows_genuine_err_line_too_long_as_owed_poison(
                 self.fail_next_write = False
                 raise serial.SerialTimeoutException("partial write")
             if self.on_write_replies:
-                self.rx_queue.extend(self.on_write_replies.pop(0))
+                nxt = self.on_write_replies.pop(0)
+                self.rx_queue.extend(nxt(data) if callable(nxt) else nxt)
             return len(data)
 
         def readline(self) -> bytes:
@@ -1635,46 +1661,49 @@ def test_r6_serial_link_never_swallows_genuine_err_line_too_long_as_owed_poison(
     link = SerialLink("/dev/glove", timeout_s=0.2)
     port = link._port
     # Complete open-time resync (DF-2) before testing mid-session flush recovery.
-    port.on_write_replies = [[b"ERR bad byte in line\r\n"], [b"OK\r\n"]]
-    assert link.request("X") == "OK" and not link._dirty_tx and link._owed_poison_errs == 0
+    port.on_write_replies = [_sync_replies, [b"OK\r\n"]]
+    assert link.request("X") == "OK" and not link._dirty_tx
 
-    # Case 1: Dirty TX -> flush attempt 1 times out (_owed_poison_errs == 1) -> attempt 1's late ERR arrives
-    # and is cleared by attempt 2's reset_input_buffer() -> attempt 2's flush consumes attempt 2's ERR
-    # (leaving _owed_poison_errs == 1) -> recovery request sends an overlong line and gets genuine
-    # "ERR line too long": MUST return "ERR line too long", NOT swallow it into LinkError!
+    # Case 1: Dirty TX -> flush attempt 1 times out -> attempt 1's late ERR arrives and is cleared/drained
+    # by attempt 2's V <seq> flush -> recovery request sends an overlong line and gets genuine
+    # "ERR line too long": MUST return "ERR line too long", NOT swallow it!
     port.fail_next_write = True
     with pytest.raises(LinkError, match="partial write"):
         link.request("T 0")
     port.on_write_replies = [[]]  # flush attempt 1 gets no reply before timeout
     with pytest.raises(LinkError, match="dirty-TX flush"):
         link.request("X")
-    # Attempt 1's late ERR arrives in OS buffer before attempt 2, so attempt 2's reset_input_buffer() drops it.
     port.rx_queue.append(b"ERR bad byte in line\r\n")
     port.on_write_replies = [
-        [b"ERR bad byte in line\r\n"],  # reply to attempt 2's b"\x00\n"
+        _sync_replies,  # reply to attempt 2's b"\x00\nV <seq2>\n"
         [b"ERR line too long\r\n"],  # genuine reply to the overlong command
     ]
     assert link.request("A" * 600) == "ERR line too long"
-    assert link._owed_poison_errs == 0
+    assert not link._dirty_tx
 
-    # Case 2: Dirty >510B partial -> flush attempt 1 times out -> attempt 2's flush receives attempt 1's
-    # "ERR line too long", then attempt 2's late "ERR bad byte in line" arrives ahead of genuine "ERR line too long":
-    # skips the late "ERR bad byte in line" and returns the genuine "ERR line too long"!
+    # Case 2: Dirty >510B partial -> flush attempt 1 times out -> attempt 2's V <seq2> flush drains attempt 1's
+    # "ERR line too long" + stale V <seq1> + attempt 2's "ERR bad byte in line" and syncs on V <seq2>,
+    # then returns genuine "ERR line too long" verbatim!
     port.fail_next_write = True
     with pytest.raises(LinkError, match="partial write"):
         link.request("A" * 600)
     port.on_write_replies = [[]]
     with pytest.raises(LinkError, match="dirty-TX flush"):
         link.request("X")
+    seq1 = link._sync_seq
     port.on_write_replies = [
-        [b"ERR line too long\r\n"],  # R1 (from >510B dirty partial + P1) consumed by _flush_dirty_tx()
-        [b"ERR bad byte in line\r\n", b"ERR line too long\r\n"],  # late R2 skipped, then genuine ERR line too long
+        lambda d: [
+            b"ERR line too long\r\n",
+            f"OK glove1 0.1.0 XL330-M077-T worn cap_ma={P.WORN_CURRENT_CAP_MA} {seq1}\r\n".encode("ascii"),
+            *_sync_replies(d),
+        ],
+        [b"ERR line too long\r\n"],
     ]
     assert link.request("B" * 600) == "ERR line too long"
-    assert link._owed_poison_errs == 0
+    assert not link._dirty_tx
 
-    # Case 3: With _owed_poison_errs == 1 after attempt 1's late ERR was flushed, a request containing NUL ("\x00")
-    # is rejected with ValueError BEFORE touching the wire or altering dirty-TX state; the next valid request flushes cleanly.
+    # Case 3: With _dirty_tx armed after a timed-out flush, a request containing NUL ("\x00") is rejected
+    # with ValueError BEFORE touching the wire or altering dirty-TX state; the next valid request flushes cleanly.
     port.fail_next_write = True
     with pytest.raises(LinkError, match="partial write"):
         link.request("T 0")
@@ -1684,14 +1713,14 @@ def test_r6_serial_link_never_swallows_genuine_err_line_too_long_as_owed_poison(
     writes_before = len(port.writes)
     with pytest.raises(ValueError):
         link.request("H\x00bad")
-    assert len(port.writes) == writes_before and link._dirty_tx and link._owed_poison_errs == 1
+    assert len(port.writes) == writes_before and link._dirty_tx
     port.rx_queue.append(b"ERR bad byte in line\r\n")
     port.on_write_replies = [
-        [b"ERR bad byte in line\r\n"],
+        _sync_replies,
         [b"OK\r\n"],
     ]
     assert link.request("X") == "OK"
-    assert link._owed_poison_errs == 0
+    assert not link._dirty_tx
 
 
 # --- Council R5 fixes: CARBON-R5-2 (fresh_ cleared on failed E pose read, dead-bus release/Z, unconfirmed X) ---
@@ -2557,7 +2586,7 @@ def test_carbon_r8_1_mid_line_dropped_replies_poisoned_and_rejected_end_to_end(t
             self.timeout = timeout
             self.write_timeout = write_timeout
             self.lines: list[bytes] = []
-            self._poison = False
+            self._sync: list[bytes] = []
 
         def reset_input_buffer(self) -> None:
             pass
@@ -2566,14 +2595,12 @@ def test_carbon_r8_1_mid_line_dropped_replies_poisoned_and_rejected_end_to_end(t
             pass
 
         def write(self, data: bytes) -> int:
-            if data == b"\x00\n":
-                self._poison = True
+            self._sync.extend(_sync_replies(data))
             return len(data)
 
         def readline(self) -> bytes:
-            if self._poison:
-                self._poison = False
-                return b"ERR bad byte in line\r\n"
+            if self._sync:
+                return self._sync.pop(0)
             return self.lines.pop(0) if self.lines else b""
 
         def close(self) -> None:
@@ -2641,12 +2668,16 @@ def test_carbon_r8_1_client_and_link_reject_poison_newlines_and_truncated_replie
             link.request(bad_req)
     assert link._port.writes == [] and link._dirty_tx
 
-    # 2. _flush_dirty_tx() skips standalone b"\x00\r\n" and rejects a poisoned aborted ERR line until clean ERR arrives.
+    # 2. _flush_dirty_tx() skips standalone b"\x00\r\n" and rejects poisoned aborted sync lines until clean V <seq> arrives.
     link._dirty_tx = True
-    link._port.replies = [b"\x00\r\n", b"ERR bad byte in line\x00\r\n", b"ERR bad byte in line\r\n", b"OK\r\n"]
+    next_seq = link._sync_seq + 1
+    v_ok = f"OK glove1 0.1.0 XL330-M077-T worn cap_ma={P.WORN_CURRENT_CAP_MA} {next_seq}".encode("ascii")
+    link._port.replies = [b"\x00\r\n", b"ERR bad byte in line\r\n", v_ok + b"\x00\r\n", v_ok + b"\r\n", b"OK\r\n"]
     assert link.request("X") == "OK"
     link._dirty_tx = True
-    link._port.replies = [b"ERR bad byte in line\x00\r\n"]
+    next_seq2 = link._sync_seq + 1
+    v_ok2 = f"OK glove1 0.1.0 XL330-M077-T worn cap_ma={P.WORN_CURRENT_CAP_MA} {next_seq2}".encode("ascii")
+    link._port.replies = [v_ok2 + b"\x00\r\n"]
     with pytest.raises(LinkError, match="dirty-TX flush"):
         link.request("X")
     link._dirty_tx = False
@@ -4111,13 +4142,16 @@ def test_r15_hand1_strict_ascii_wire_reply_validation(monkeypatch):
     Hand1(_ReplyLink("OK P clamped=0")).command(zeros)
     Hand1(_ReplyLink(f"OK P clamped={n}")).command(zeros)
 
-    # 2. High bytes (0x80..0xFF -> U+FFFD) and control bytes (0x07, 0x0b, 0x1f, extra \r) over SerialLink.
+    # 2. High bytes (0x80..0xFF) and control bytes (0x07, 0x0b, 0x1f, extra \r) over SerialLink are rejected
+    #    at SerialLink.request() BEFORE clearing _dirty_tx (NEON-R17-1); non-SerialLink GloveClient still raises GloveError.
+    from app.link import LinkError
+
     class _RawPort:
         def __init__(self, *_a, **_kw) -> None:
             self.timeout = 0.05
             self.write_timeout = 0.05
             self.raw_reply = b""
-            self._poison = False
+            self._sync: list[bytes] = []
 
         def reset_input_buffer(self) -> None:
             pass
@@ -4126,14 +4160,12 @@ def test_r15_hand1_strict_ascii_wire_reply_validation(monkeypatch):
             pass
 
         def write(self, data: bytes) -> int:
-            if data == b"\x00\n":
-                self._poison = True
+            self._sync.extend(_sync_replies(data, hand1=True))
             return len(data)
 
         def readline(self) -> bytes:
-            if self._poison:
-                self._poison = False
-                return b"ERR bad byte in line\r\n"
+            if self._sync:
+                return self._sync.pop(0)
             return self.raw_reply
 
         def close(self) -> None:
@@ -4144,22 +4176,29 @@ def test_r15_hand1_strict_ascii_wire_reply_validation(monkeypatch):
     h = Hand1(slink)
     for raw_e in (b"OK E\x80\r\n", b"OK E\xff\r\n", b"OK E\x07\r\n", b"OK E\x0b\r\n", b"OK E\x1f\r\n", b"OK E\r\r\n"):
         slink._port.raw_reply = raw_e
-        with pytest.raises(RuntimeError, match="hand1 E"):
+        with pytest.raises(LinkError):
             h.enable()
+        assert slink._dirty_tx is True
     for raw_x in (b"OK X\x80\r\n", b"OK X\x07\r\n", b"OK X\x0b\r\n", b"OK X\r\r\n"):
         slink._port.raw_reply = raw_x
-        with pytest.raises(RuntimeError, match="hand1 X"):
+        with pytest.raises(LinkError):
             h.stop()
+        assert slink._dirty_tx is True
     for raw_p in (b"OK P\x80\r\n", b"OK P clamped=0\x80\r\n", b"OK P clamped=0\x0b\r\n", b"OK P clamped=0\x07\r\n"):
         slink._port.raw_reply = raw_p
-        with pytest.raises(RuntimeError, match="hand1 P"):
+        with pytest.raises(LinkError):
             h.command(zeros)
-    # GloveClient also rejects control bytes surviving SerialLink line-ending stripping (e.g. \x0b, \x07).
+        assert slink._dirty_tx is True
+    # GloveClient over SerialLink rejects with LinkError retaining _dirty_tx; over non-SerialLink raises GloveError.
     g = GloveClient(slink)
     for raw_g in (b"OK\x0b\r\n", b"OK\x07\r\n", b"OK\x80\r\n", b"OK\r\r\n"):
         slink._port.raw_reply = raw_g
-        with pytest.raises(GloveError):
+        with pytest.raises(LinkError):
             g.stop()
+        assert slink._dirty_tx is True
+    for bad_g in ("OK\x0b", "OK\x07", "OK\ufffd", "OK\r"):
+        with pytest.raises(GloveError):
+            GloveClient(_ReplyLink(bad_g)).stop()
 
     # 3. Hand1.limits() rejects underscored/Unicode floats, control/non-ASCII chars, reversed bounds, and truncated rows.
     good_l = "L" + ";".join(f" {code} {name} {lo:.2f} {hi:.2f} 0.00" for name, (code, lo, hi) in HAND1.items())
@@ -4230,7 +4269,7 @@ def test_r15_link_validation_parity_and_sim_hand1_vs_tkhand_cpp(tmp_path, monkey
             self.timeout = 0.2
             self.write_timeout = 0.2
             self.writes: list[bytes] = []
-            self._poison = False
+            self._sync: list[bytes] = []
 
         def reset_input_buffer(self) -> None:
             pass
@@ -4240,14 +4279,12 @@ def test_r15_link_validation_parity_and_sim_hand1_vs_tkhand_cpp(tmp_path, monkey
 
         def write(self, data: bytes) -> int:
             self.writes.append(bytes(data))
-            if data == b"\x00\n":
-                self._poison = True
+            self._sync.extend(_sync_replies(data))
             return len(data)
 
         def readline(self) -> bytes:
-            if self._poison:
-                self._poison = False
-                return b"ERR bad byte in line\r\n"
+            if self._sync:
+                return self._sync.pop(0)
             return b"OK glove1 0.1.0 XL330-M077-T worn cap_ma=155\r\n"
 
         def close(self) -> None:
@@ -4287,7 +4324,8 @@ def test_r15_link_validation_parity_and_sim_hand1_vs_tkhand_cpp(tmp_path, monkey
     assert ser_link._port.writes == [] and ser_link._dirty_tx
     assert sim_link._last_ms == last_ms_before  # rejected before poll()
     assert ser_link.request("V").startswith("OK glove1 ")
-    assert ser_link._port.writes == [b"\x00\n", b"V\n"] and not ser_link._dirty_tx
+    assert len(ser_link._port.writes) == 2 and ser_link._port.writes[0].startswith(b"\x00\nV ") and ser_link._port.writes[1] == b"V\n"
+    assert not ser_link._dirty_tx
     assert sim_link.request("V").startswith("OK glove1 ")
 
     # 2. SimHand1 LINE_MAX_LEN = 256, overlong > NUL precedence, empty line -> LinkError, and float32 narrowing.
@@ -5707,7 +5745,7 @@ def test_r17_deep_audit_serial_dirty_tx_state_angle_bounds_and_sim_limit(monkeyp
             self.write_timeout = 0.2
             self.replies: list[bytes] = []
             self.raise_on_read: BaseException | None = None
-            self._poison = False
+            self._sync: list[bytes] = []
 
         def reset_input_buffer(self) -> None:
             pass
@@ -5716,14 +5754,12 @@ def test_r17_deep_audit_serial_dirty_tx_state_angle_bounds_and_sim_limit(monkeyp
             pass
 
         def write(self, data: bytes) -> int:
-            if data == b"\x00\n":
-                self._poison = True
+            self._sync.extend(_sync_replies(data))
             return len(data)
 
         def readline(self) -> bytes:
-            if self._poison:
-                self._poison = False
-                return b"ERR bad byte in line\r\n"
+            if self._sync:
+                return self._sync.pop(0)
             dirty_during_read.append(link_ref[0]._dirty_tx)
             if self.raise_on_read is not None:
                 exc, self.raise_on_read = self.raise_on_read, None
@@ -6308,9 +6344,9 @@ def test_r17_deep_df1_df2_df3_df6_serial_link_resync_timeout_and_slow_e_ctrlc_x(
     link = SerialLink("/dev/glove", timeout_s=0.5)
     assert link._dirty_tx is True
     glove = GloveClient(link, clock)
-    # First request V resyncs with b"\x00\n", discards stale partial + stale reply, and returns valid V!
+    # First request V resyncs with b"\x00\nV <seq>\n", discards stale partial + stale reply, and returns valid V!
     assert glove.version().startswith("glove1 ")
-    assert link._port.writes[0] == b"\x00\n" and link._port.writes[1] == b"V\n"
+    assert link._port.writes[0].startswith(b"\x00\nV ") and link._port.writes[0].endswith(b"\n") and link._port.writes[1] == b"V\n"
     assert link._dirty_tx is False
 
     # 2. DF-1: timed-out / cut-short / aborted-mid-line replies keep _dirty_tx = True so next request resyncs.
@@ -6329,8 +6365,9 @@ def test_r17_deep_df1_df2_df3_df6_serial_link_resync_timeout_and_slow_e_ctrlc_x(
 
         def write(self, data: bytes) -> int:
             self.writes.append(bytes(data))
-            if data == b"\x00\n":
-                self.replies.insert(0, b"ERR bad byte in line\r\n")
+            sync = _sync_replies(data)
+            if sync:
+                self.replies = [*sync, *self.replies]
             return len(data)
 
         def readline(self) -> bytes:
@@ -6354,24 +6391,24 @@ def test_r17_deep_df1_df2_df3_df6_serial_link_resync_timeout_and_slow_e_ctrlc_x(
         with pytest.raises(LinkError, match=pat):
             flink.request("H")
         assert flink._dirty_tx is True
-        # Next request MUST resync via b"\x00\n" and drop a late reply sitting ahead of the poison ERR!
+        # Next request MUST resync via b"\x00\nV <seq>\n" and drop a late reply sitting ahead of the sync reply!
         flink._port.writes.clear()
-        flink._port.replies = [b"S 10 1 1 late_stale_reply\r\n", b"OK\r\n"]
-        # Note: write(b"\x00\n") inserts poison ERR at index 0; put late reply ahead of it manually to verify draining.
         orig_write = flink._port.write
 
-        def write_late_then_poison(data: bytes) -> int:
+        def write_late_then_sync(data: bytes) -> int:
             flink._port.writes.append(bytes(data))
-            if data == b"\x00\n":
-                flink._port.replies = [b"S 10 1 1 late_stale_reply\r\n", b"ERR bad byte in line\r\n", b"OK\r\n"]
+            sync = _sync_replies(data)
+            if sync:
+                flink._port.replies = [b"S 10 1 1 late_stale_reply\r\n", *sync, b"OK\r\n"]
             return len(data)
 
-        flink._port.write = write_late_then_poison
+        flink._port.write = write_late_then_sync
         assert flink.request("X") == "OK"
-        assert flink._port.writes == [b"\x00\n", b"X\n"] and not flink._dirty_tx
+        assert len(flink._port.writes) == 2 and flink._port.writes[0].startswith(b"\x00\nV ") and flink._port.writes[1] == b"X\n"
+        assert not flink._dirty_tx
         flink._port.write = orig_write
 
-    # 3. DF-6: Ctrl-C during a slow E -> cleanup glove.stop() still writes b"\x00\n" then b"X\n" to wire,
+    # 3. DF-6: Ctrl-C during a slow E -> cleanup glove.stop() still writes b"\x00\nV <seq>\n" then b"X\n" to wire,
     #    so once E completes on firmware, X executes immediately in FIFO order and releases all 13 joints!
     link._port.writes.clear()
     link._port.kbint_on_e_read = True
@@ -6381,8 +6418,9 @@ def test_r17_deep_df1_df2_df3_df6_serial_link_resync_timeout_and_slow_e_ctrlc_x(
     assert link._dirty_tx is True
     with pytest.raises(LinkError, match="dirty-TX flush"):
         glove.stop()
-    assert b"\x00\n" in link._port.writes and b"X\n" in link._port.writes
-    assert link._port.writes.index(b"\x00\n") < link._port.writes.index(b"X\n")
+    flush_idx = next(i for i, w in enumerate(link._port.writes) if w.startswith(b"\x00\nV ") and w.endswith(b"\n"))
+    x_idx = link._port.writes.index(b"X\n")
+    assert flush_idx < x_idx
     assert link._dirty_tx is True
     # Firmware finishes slow E and drains its USB RX FIFO -> X executes immediately and releases every joint!
     link._port.finish_slow_e()
@@ -6497,5 +6535,331 @@ def test_r17_deep_dfm1_df8_hardware_home_required_homed_field_and_docs_honesty(t
     assert "30" in safety[safety.index("## S5.") :] and "thumb" in safety[safety.index("## S5.") :].lower()
     assert "3.5 s" in readme and "thumb" in readme[readme.index("Open-hand teleop start") :].lower()
     assert "matching `hand1`'s resting open pose" not in safety
+
+
+# --- Round 18 fixes: NEON-R17-1 (tagged V <seq> resync & mark_dirty) & NEON-R17-2 (servo_currents bool/overflow) ---
+def test_r18_neon1_v_seq_cpp_sim_and_docs_parity(tmp_path):
+    """NEON-R17-1: glove1 C++ Controller and Python SimController must match byte-for-byte on bare V,
+    optional alphanumeric V <seq> (1..64 chars), and invalid V tags in both worn and execution modes."""
+    import subprocess
+    from pathlib import Path
+
+    from app.sim import SimBus, SimController
+    from tests.test_firmware import build
+
+    seq64 = "0123456789abcdef" * 4
+    seq65 = seq64 + "0"
+    script = [
+        "V",
+        "V 1",
+        "V 1099511627777",
+        "V abcXYZ09",
+        f"V {seq64}",
+        "  V   42  ",
+        "V,42,",
+        "V123",
+        "V 1 2",
+        "V 1,2",
+        "V 12-34",
+        "V 12_34",
+        "V 12.34",
+        f"V {seq65}",
+    ]
+    exe = build(tmp_path, "firmware_replay.cpp")
+    for execution in (False, True):
+        full_script = (["# execution"] if execution else []) + script
+        fw_run = subprocess.run([str(exe)], input="\n".join(full_script) + "\n", capture_output=True, text=True, timeout=60)
+        assert fw_run.returncode == 0 and fw_run.stderr.strip() == "", fw_run.stdout + fw_run.stderr
+        fw_lines = fw_run.stdout.splitlines()
+
+        bus = SimBus()
+        sim = SimController(bus, execution)
+        py_lines = ["BEGIN ok" if sim.begin(0) else "BEGIN fault"]
+        for line in script:
+            py_lines.append(sim.handle(line, 0)[1])
+        assert fw_lines == py_lines
+        mode_str = f"execution cap_ma={P.EXEC_CURRENT_CAP_MA}" if execution else f"worn cap_ma={P.WORN_CURRENT_CAP_MA}"
+        base = f"OK {P.FIRMWARE_NAME} {P.FIRMWARE_VERSION} {P.SERVO_MODEL} {mode_str}"
+        assert py_lines[1] == base
+        assert py_lines[2] == f"{base} 1"
+        assert py_lines[3] == f"{base} 1099511627777"
+        assert py_lines[4] == f"{base} abcXYZ09"
+        assert py_lines[5] == f"{base} {seq64}"
+        assert py_lines[6] == f"{base} 42"
+        assert py_lines[7] == f"{base} 42"
+        for bad_idx in range(8, len(py_lines)):
+            assert py_lines[bad_idx] == "ERR unknown command", (bad_idx, py_lines[bad_idx])
+
+    root = Path(__file__).resolve().parents[1]
+    wiring = (root / "docs" / "wiring.md").read_text()
+    hdr = (root / "firmware" / "src" / "controller.h").read_text()
+    assert "seq" in next(line for line in wiring.splitlines() if line.startswith("| `V`"))
+    assert "seq" in next(line for line in hdr.splitlines() if line.startswith("//   V"))
+
+
+def test_r18_neon1_serial_link_tagged_sync_closes_df2_df6_and_corrupt_reply_desync(monkeypatch):
+    """NEON-R17-1: Tagged V <seq> resync with session-unique non-repeating _sync_seq eliminates
+    (1A) DF-6 slow-E Ctrl-C -> stop() -> retry stop()/query() 2-reply desync,
+    (1B) DF-2 open-time failure on stale ERR bad byte in line or prior-session V <old_seq> in device EP3 (glove1 & hand1),
+    (1C) corrupt non-ASCII/control replies clearing _dirty_tx, and GloveClient/Hand1 failing to call mark_dirty()."""
+    import serial
+
+    from app.link import LinkError, SerialLink
+    from app.teleop import HAND1, Hand1, SimHand1
+
+    clock, sim_glove, _, _ = _rig(lambda _t: {})
+    sim_hand1 = SimHand1(lambda: clock() // 1_000_000)
+
+    class DeviceEP3Port:
+        """Models SAMD21/Pico USB CDC EP3/ReplyTx where host reset_input_buffer() cannot clear device TX FIFO."""
+
+        def __init__(self, kind: str, initial_tx: list[bytes] | None = None, initial_rx: bytes = b"") -> None:
+            self.kind = kind
+            self.timeout = 0.5
+            self.write_timeout = 0.5
+            self.rx_line = bytearray(initial_rx)
+            self.rx_bad = False
+            self.tx_queue: list[bytes] = list(initial_tx or [])
+            self.writes: list[bytes] = []
+            self.slow_e_busy = False
+            self.kbint_on_e_read = False
+            self.deferred_rx = bytearray()
+
+        def reset_input_buffer(self) -> None:
+            pass  # device-side EP3 Bank 1 / ReplyTx survives host tcflush
+
+        def reset_output_buffer(self) -> None:
+            pass
+
+        def _process_bytes(self, data: bytes) -> None:
+            for b in data:
+                if b == ord("\n"):
+                    if self.rx_bad:
+                        reply = "ERR bad byte in line"
+                    else:
+                        cmd_str = self.rx_line.decode("ascii", "replace")
+                        if self.kind == "glove":
+                            reply = sim_glove.handle(cmd_str, clock() // 1_000_000)
+                        else:
+                            reply = sim_hand1.request(cmd_str)
+                    self.rx_line.clear()
+                    self.rx_bad = False
+                    self.tx_queue.append((reply + "\r\n").encode("ascii"))
+                elif b == 0:
+                    self.rx_bad = True
+                else:
+                    self.rx_line.append(b)
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(bytes(data))
+            if self.slow_e_busy:
+                self.deferred_rx.extend(data)
+                return len(data)
+            self._process_bytes(data)
+            return len(data)
+
+        def readline(self) -> bytes:
+            if self.kbint_on_e_read:
+                self.kbint_on_e_read = False
+                self.slow_e_busy = True
+                raise KeyboardInterrupt("Ctrl-C during slow E")
+            if self.slow_e_busy:
+                return b""
+            return self.tx_queue.pop(0) if self.tx_queue else b""
+
+        def finish_slow_e(self) -> None:
+            self.slow_e_busy = False
+            buf = bytes(self.deferred_rx)
+            self.deferred_rx.clear()
+            self._process_bytes(buf)
+
+        def close(self) -> None:
+            pass
+
+    # --- PROBE 1A: DF-6 slow-E Ctrl-C -> stop() -> retry stop() -> query() with zero stranded replies ---
+    port_1a = DeviceEP3Port("glove")
+    monkeypatch.setattr(serial, "Serial", lambda *_a, **_kw: port_1a)
+    link_1a = SerialLink("/dev/glove", timeout_s=0.1)
+    glove_1a = GloveClient(link_1a, clock)
+    assert glove_1a.version().startswith("glove1 ")
+    assert port_1a.tx_queue == []
+
+    port_1a.kbint_on_e_read = True
+    with pytest.raises(KeyboardInterrupt):
+        glove_1a.enable()
+    assert sim_glove.controller.enabled and link_1a._dirty_tx is True
+    with pytest.raises(LinkError, match="dirty-TX flush"):
+        glove_1a.stop()
+    assert link_1a._dirty_tx is True
+
+    # Slow E finishes: device processes deferred \x00\n, V <seq1>\n, X\n -> releases servos, leaves unread replies in EP3.
+    port_1a.finish_slow_e()
+    assert not sim_glove.controller.enabled and sim_glove.controller.reason == "stop"
+    assert len(port_1a.tx_queue) >= 3  # S..., ERR bad byte in line, OK glove1 ... <seq1>, OK
+
+    # Retry stop() on the SAME link while stale replies sit in device EP3: must drain all of them cleanly!
+    glove_1a.stop()
+    assert link_1a._dirty_tx is False
+    assert port_1a.tx_queue == []  # ZERO stranded replies left in EP3!
+    status_1a = glove_1a.query()
+    assert status_1a["en"] == "0" and status_1a["reason"] == "stop"
+    assert port_1a.tx_queue == []
+
+    # --- PROBE 1B: Port open with stale ERR bad byte in line AND prior-session V <old_seq> in EP3 ---
+    old_seq = link_1a._sync_seq
+    stale_v = f"OK glove1 0.1.0 XL330-M077-T worn cap_ma={P.WORN_CURRENT_CAP_MA} {old_seq}\r\n".encode("ascii")
+    port_1b = DeviceEP3Port(
+        "glove",
+        initial_tx=[b"ERR bad byte in line\r\n", stale_v],
+        initial_rx=b"T 10 20",
+    )
+    monkeypatch.setattr(serial, "Serial", lambda *_a, **_kw: port_1b)
+    link_1b = SerialLink("/dev/glove", timeout_s=0.1)
+    assert link_1b._sync_seq != old_seq and link_1b._sync_seq > old_seq
+    glove_1b = GloveClient(link_1b, clock)
+    assert glove_1b.version().startswith("glove1 ")
+    assert link_1b._dirty_tx is False and port_1b.tx_queue == []
+    assert glove_1b.query()["bus"] == "ok"
+    assert port_1b.tx_queue == []
+
+    # Same stale-EP3 check for hand1 over glove1's SerialLink (stale ERR + stale prior-session V hand1 <old_seq>).
+    stale_h1_v = f"V hand1 0.1.0 {link_1b._sync_seq}\r\n".encode("ascii")
+    port_h1 = DeviceEP3Port(
+        "hand1",
+        initial_tx=[b"ERR bad byte in line\r\n", stale_h1_v],
+        initial_rx=b"P 1 2",
+    )
+    monkeypatch.setattr(serial, "Serial", lambda *_a, **_kw: port_h1)
+    link_h1 = SerialLink("/dev/hand1", timeout_s=0.05)
+    assert link_h1._sync_seq != link_1b._sync_seq
+    h1 = Hand1(link_h1)
+    assert h1.limits() == HAND1
+    assert link_h1._dirty_tx is False and port_h1.tx_queue == []
+
+    # --- PROBE 1C: Corrupt non-ASCII/control replies retain _dirty_tx=True; GloveClient & Hand1 mark_dirty() ---
+    class CorruptablePort(DeviceEP3Port):
+        def __init__(self, kind: str) -> None:
+            super().__init__(kind)
+            self.inject_next_reply: bytes | None = None
+
+        def write(self, data: bytes) -> int:
+            if self.inject_next_reply is not None and not data.startswith(b"\x00\nV "):
+                self.writes.append(bytes(data))
+                self.tx_queue.append(self.inject_next_reply)
+                self.inject_next_reply = None
+                return len(data)
+            return super().write(data)
+
+    port_1c = CorruptablePort("glove")
+    monkeypatch.setattr(serial, "Serial", lambda *_a, **_kw: port_1c)
+    link_1c = SerialLink("/dev/glove", timeout_s=0.1)
+    glove_1c = GloveClient(link_1c, clock)
+    assert glove_1c.version().startswith("glove1 ") and link_1c._dirty_tx is False
+
+    for corrupt in (b"\x01\x80\xff\r\n", b"OK\x07\r\n", b"OK\x7f\r\n", b"OK\r\r\n"):
+        port_1c.inject_next_reply = corrupt
+        with pytest.raises(LinkError):
+            glove_1c.query()
+        assert link_1c._dirty_tx is True  # MUST stay dirty before clearing!
+        # Next call resyncs via V <seq> automatically and succeeds cleanly.
+        assert glove_1c.query()["bus"] == "ok" and link_1c._dirty_tx is False
+
+    # Clean-ASCII wrong-command / malformed replies on GloveClient must arm mark_dirty()!
+    for wrong_reply, call in (
+        (b"OK glove1 0.1.0 XL330-M077-T worn cap_ma=155\r\n", glove_1c.query),  # V reply to Q
+        (b"OK\r\n", glove_1c.version),  # X reply to V
+        (b"OK en=0 reason=boot\r\n", glove_1c.stop),  # non-exact X reply
+        (b"OK\r\n", glove_1c.heartbeat),  # OK reply to H (expected S)
+        (b"OK bad\r\n", glove_1c.limits),  # malformed L
+        (b"OK 1 2 3\r\n", lambda: glove_1c.set_home()),  # malformed Z
+    ):
+        port_1c.inject_next_reply = wrong_reply
+        with pytest.raises(GloveError):
+            call()
+        assert link_1c._dirty_tx is True, (wrong_reply, call)
+        assert glove_1c.query()["bus"] == "ok" and link_1c._dirty_tx is False
+
+    # Clean-ASCII wrong-command / malformed replies on Hand1 must arm mark_dirty()!
+    port_h1c = CorruptablePort("hand1")
+    monkeypatch.setattr(serial, "Serial", lambda *_a, **_kw: port_h1c)
+    link_h1c = SerialLink("/dev/hand1", timeout_s=0.05)
+    h1c = Hand1(link_h1c)
+    assert h1c.limits() == HAND1 and link_h1c._dirty_tx is False
+
+    zeros_h1 = dict.fromkeys(HAND1, 0.0)
+    for wrong_reply, call in (
+        (b"OK P clamped=0\r\n", h1c.enable),
+        (b"OK P clamped=0\r\n", h1c.stop),
+        (b"OK P clamped=999\r\n", lambda: h1c.command(zeros_h1)),
+        (b"L J01 bad\r\n", h1c.limits),
+        (b"Q 1 none 0 bad\r\n", h1c.loads),
+    ):
+        port_h1c.inject_next_reply = wrong_reply
+        with pytest.raises(RuntimeError):
+            call()
+        assert link_h1c._dirty_tx is True, (wrong_reply, call)
+        assert h1c.limits() == HAND1 and link_h1c._dirty_tx is False
+
+
+def test_r18_neon2_mapping_servo_currents_bool_overflow_and_bridge_extreme_gain():
+    """NEON-R17-2: servo_currents() rejects bool/non-real torques, rejects overflowing huge finite torques
+    cleanly with ValueError (never inf or raw OverflowError), supports overflow-free torque-space capping
+    via cap_ma, and Bridge.step() stays finite & direction-preserving under extreme finite feedback_gain."""
+    import math
+
+    import numpy as np
+
+    from app import mapping as M
+    from app.teleop import Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+
+    hand = P.HANDS["M"]
+    q_home = K.HAND_HOME
+
+    # 1. bool (True and False) and non-real torque inputs must raise ValueError.
+    for bad_tau in (True, False, None, "0.1", 1 + 2j, 10**400):
+        with pytest.raises(ValueError):
+            M.servo_currents(hand, q_home, {"index_mcp": bad_tau})
+
+    # 2. Direct un-capped servo_currents() with huge finite torques that overflow servo_current_ma() or solve()
+    #    must raise ValueError (never return inf/NaN, never raise raw OverflowError, never silently zero at 1e308).
+    for huge in (1e152, -1e152, 1e153, 1e200, 1e308, -1e308):
+        with pytest.raises(ValueError, match="overflow|finite"):
+            M.servo_currents(hand, q_home, {"index_mcp": huge})
+
+    # 3. Capped servo_currents(..., cap_ma=cap) scales in torque space before squaring: finite & exact cap even at 1e308!
+    cap = float(P.WORN_CURRENT_CAP_MA)
+    ref_small = M.servo_currents(hand, q_home, {"index_mcp": -0.5}, cap_ma=cap)
+    assert max(abs(v) for v in ref_small[:3]) == pytest.approx(cap)
+    for huge in (-1e152, -1e200, -1e308):
+        capped = M.servo_currents(hand, q_home, {"index_mcp": huge}, cap_ma=cap)
+        assert len(capped) == N and all(math.isfinite(v) for v in capped)
+        assert max(abs(v) for v in capped[:3]) == pytest.approx(cap)
+        assert capped[3:] == [0.0] * (N - 3)
+        assert capped[:3] == pytest.approx(ref_small[:3], rel=1e-9, abs=1e-9)
+
+    # 4. End-to-end Bridge.step() with extreme finite feedback_gain (1e154, 1e250) on a blocked SimHand1:
+    #    never produces NaN/inf, never crashes with GloveError, keeps currents capped and direction-preserving!
+    for gain in (1e154, 1e250):
+        clock, sim, link, glove = _rig(
+            lambda t: {"index_mcp": 80.0 * min(t / 1.0, 1.0), "index_pip": 70.0 * min(t / 1.0, 1.0)}
+        )
+        hand1 = SimHand1(lambda: clock() // 1_000_000, blocked={"index_mcp_flex": 30.0})
+        bridge = Bridge(glove, Hand1(hand1), feedback_gain=gain)
+        bridge.start()
+        for _ in range(80):
+            state, _, _ = bridge.step()
+            assert all(math.isfinite(c) and abs(c) <= bridge.cap_ma + 1e-9 for c in bridge.currents)
+            clock.advance_ms(P.CONTROL_PERIOD_MS)
+            link.poll()
+        # Index arm hit obstacle and must saturate cleanly at exact worn cap with zero NaN and correct opposing sign.
+        assert max(abs(c) for c in bridge.currents[:3]) == pytest.approx(P.WORN_CURRENT_CAP_MA)
+        assert max(abs(c) for c in state.currents[:3]) == P.WORN_CURRENT_CAP_MA
+        servo_nm = np.array([P.servo_torque_nm(ma) for ma in bridge.currents])
+        op = K.hand_angles(hand, state.named())
+        felt = dict(zip(K.HAND_NAMES, K.jacobian(hand, op).T @ servo_nm))
+        assert felt["index_mcp"] < -0.02
+        bridge.stop()
+
 
 

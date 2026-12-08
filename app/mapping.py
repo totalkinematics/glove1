@@ -8,7 +8,9 @@ when one is beside this repo. MAP gives, for each hand1 joint, the operator join
 from __future__ import annotations
 
 import math
+import numbers
 from collections.abc import Mapping
+from decimal import Decimal
 
 import numpy as np
 
@@ -119,16 +121,45 @@ def _fallback_jacobian(hand: P.Hand, operator: Mapping[str, float], step: float 
     return np.array(cols).T
 
 
-def servo_currents(hand: P.Hand, operator: Mapping[str, float], torque: Mapping[str, float]) -> list[float]:
+def servo_currents(
+    hand: P.Hand,
+    operator: Mapping[str, float],
+    torque: Mapping[str, float],
+    *,
+    cap_ma: float | None = None,
+) -> list[float]:
     """Operator joint torques (N.m) -> the 13 servo currents (mA, joint order) that produce them at this pose.
 
     Virtual work through the linkage: torque on the hand = J^T (servo torque), J = d servo / d hand.
     Short-circuits immediately to zeros when requested torques are all zero (GLOVE1-FWA-8).
+    When cap_ma is provided, each arm whose peak servo torque exceeds the cap is rescaled in torque space
+    before squaring into supply current so extreme finite torques stay finite and direction-preserving (NEON-R17-2).
     """
-    want = np.array([float(torque.get(o, 0.0)) for o in K.HAND_NAMES])
-    if not np.all(np.isfinite(want)):
-        raise ValueError("requested joint torques must be finite")
-    if not np.any(want):
+    cap_ma_f: float | None = None
+    if cap_ma is not None:
+        if isinstance(cap_ma, bool) or not isinstance(cap_ma, (numbers.Real, Decimal)):
+            raise ValueError(f"cap_ma must be a non-negative finite number, got {cap_ma!r}")
+        try:
+            cap_ma_f = float(cap_ma)
+        except (OverflowError, TypeError, ValueError):
+            raise ValueError(f"cap_ma must be a non-negative finite number, got {cap_ma!r}") from None
+        if not (math.isfinite(cap_ma_f) and cap_ma_f >= 0.0):
+            raise ValueError(f"cap_ma must be a non-negative finite number, got {cap_ma!r}")
+
+    vals: list[float] = []
+    for o in K.HAND_NAMES:
+        v = torque.get(o, 0.0)
+        if isinstance(v, bool) or not isinstance(v, (numbers.Real, Decimal)):
+            raise ValueError(f"requested joint torque for {o!r} must be a finite number, got {v!r}")
+        try:
+            fv = float(v)
+        except (OverflowError, TypeError, ValueError):
+            raise ValueError(f"requested joint torque for {o!r} must be a finite number, got {v!r}") from None
+        if not math.isfinite(fv):
+            raise ValueError(f"requested joint torque for {o!r} must be finite, got {v!r}")
+        vals.append(fv)
+    want = np.array(vals, dtype=np.float64)
+    if not np.any(want) or cap_ma_f == 0.0:
         return [0.0] * len(P.JOINTS)
     try:
         j = K.jacobian(hand, operator)
@@ -137,18 +168,50 @@ def servo_currents(hand: P.Hand, operator: Mapping[str, float], torque: Mapping[
             j = _fallback_jacobian(hand, operator)
         except K.Unreachable:
             return [0.0] * len(P.JOINTS)
-    servo_nm = np.zeros(len(P.JOINTS))
+    out = [0.0] * len(P.JOINTS)
+    cap_nm = abs(P.servo_torque_nm(cap_ma_f)) if cap_ma_f is not None else None
     for blk in _ARM_BLOCKS:
         tau_arm = want[blk]
         if not np.any(tau_arm):
             continue
         j_arm = j[blk, blk]
+        tau_scale = float(np.max(np.abs(tau_arm)))
+        unit_tau = tau_arm / tau_scale
         try:
             if not np.isfinite(np.linalg.cond(j_arm)) or np.linalg.cond(j_arm) > _MAX_ARM_COND:
                 continue
-            sol = np.linalg.solve(j_arm.T, tau_arm)
+            unit_sol = np.linalg.solve(j_arm.T, unit_tau)
         except np.linalg.LinAlgError:
             continue
-        if np.all(np.isfinite(sol)):
-            servo_nm[blk] = sol
-    return [P.servo_current_ma(float(nm)) for nm in servo_nm]
+        if not np.all(np.isfinite(unit_sol)):
+            continue
+        s_peak = float(np.max(np.abs(unit_sol)))
+        if s_peak <= 0.0:
+            continue
+        if cap_ma_f is not None and cap_nm is not None:
+            with np.errstate(over="ignore", under="ignore"):
+                peak_nm = tau_scale * s_peak
+            if not math.isfinite(peak_nm) or peak_nm > cap_nm:
+                for idx, sv in zip(range(blk.start, blk.stop), unit_sol):
+                    fv = float(sv)
+                    out[idx] = math.copysign(cap_ma_f * (fv / s_peak) ** 2, fv) if fv != 0.0 else 0.0
+                continue
+        with np.errstate(over="ignore", invalid="ignore"):
+            sol = tau_scale * unit_sol
+        if not np.all(np.isfinite(sol)):
+            raise ValueError("servo currents overflowed to non-finite values")
+        for idx, nm in zip(range(blk.start, blk.stop), sol):
+            try:
+                ma = P.servo_current_ma(float(nm))
+            except OverflowError:
+                raise ValueError("servo currents overflowed to non-finite values") from None
+            if not math.isfinite(ma):
+                raise ValueError("servo currents overflowed to non-finite values")
+            out[idx] = ma
+        if cap_ma_f is not None:
+            arm_peak = max(abs(out[idx]) for idx in range(blk.start, blk.stop))
+            if arm_peak > cap_ma_f:
+                scale = cap_ma_f / arm_peak
+                for idx in range(blk.start, blk.stop):
+                    out[idx] *= scale
+    return out

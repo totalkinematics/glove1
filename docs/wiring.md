@@ -64,7 +64,7 @@ One line per command over USB serial; one line back. Values are in joint order G
 
 | Command | Does | Reply |
 |---|---|---|
-| `V` | Name, version, servo, mode, cap | `OK glove1 0.1.0 XL330-M077-T worn cap_ma=155` |
+| `V` | Name, version, servo, mode, cap; optional alphanumeric `V <seq>` (1–64 chars) echoes `<seq>` at the end for host link resync | `OK glove1 0.1.0 XL330-M077-T worn cap_ma=155` (plus ` <seq>` when given) |
 | `E` | Set and check every servo's mode, Current Limit and a goal of zero, and that it reports no hardware error (a servo in overload, overheat or voltage shutdown answers `ERR fault` until it is power-cycled), read every angle afresh, then enable torque and read each servo's Torque Enable back. Needed after boot, `X` or a release. `ERR bus` if the angles cannot be read: no torque comes on | state line, with the angles just read |
 | `X` | Release: torque off on every joint | `OK` |
 | `H` | Heartbeat | state line |

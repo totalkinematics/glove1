@@ -19,6 +19,10 @@ void put(char *&p, char *end, const char *s) {
   while (*s && p < end) *p++ = *s++;
 }
 
+void put_n(char *&p, char *end, const char *s, size_t n) {
+  for (size_t i = 0; i < n && p < end; i++) *p++ = s[i];
+}
+
 void put_uint(char *&p, char *end, unsigned long v) {
   char tmp[24];  // 20 digits hold a 64-bit unsigned long on the host
   int n = 0;
@@ -71,6 +75,22 @@ bool number(const char *&s, double &out) {
 bool at_end(const char *s) {
   while (blank(*s)) s++;
   return !*s;
+}
+
+const size_t MAX_V_SEQ_LEN = 64;
+
+bool is_ascii_alnum(char c) {
+  const unsigned char u = (unsigned char)c;
+  return (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z');
+}
+
+// One ASCII alphanumeric sync tag (1..MAX_V_SEQ_LEN chars) and nothing after it (NEON-R17-1).
+bool alnum_token(const char *s, const char *&start, size_t &len) {
+  while (blank(*s)) s++;
+  start = s;
+  while (is_ascii_alnum(*s)) s++;
+  len = (size_t)(s - start);
+  return len > 0 && len <= MAX_V_SEQ_LEN && at_end(s);
 }
 
 // Exactly NUM_JOINTS numbers and nothing after them.
@@ -364,10 +384,23 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
   if (cmd && !blank(*args) && *args) {
     ok = false;
     put(p, end, "ERR unknown command");
-  } else if (cmd == 'V' && at_end(args)) {
-    put(p, end, "OK " GLOVE1_NAME " " GLOVE1_VERSION " " GLOVE1_SERVO);
-    put(p, end, execution_ ? " execution cap_ma=" : " worn cap_ma=");
-    put_int(p, end, cap_ma_);
+  } else if (cmd == 'V') {
+    const char *seq = nullptr;
+    size_t seq_len = 0;
+    if (at_end(args)) {
+      put(p, end, "OK " GLOVE1_NAME " " GLOVE1_VERSION " " GLOVE1_SERVO);
+      put(p, end, execution_ ? " execution cap_ma=" : " worn cap_ma=");
+      put_int(p, end, cap_ma_);
+    } else if (alnum_token(args, seq, seq_len)) {
+      put(p, end, "OK " GLOVE1_NAME " " GLOVE1_VERSION " " GLOVE1_SERVO);
+      put(p, end, execution_ ? " execution cap_ma=" : " worn cap_ma=");
+      put_int(p, end, cap_ma_);
+      put(p, end, " ");
+      put_n(p, end, seq, seq_len);
+    } else {
+      ok = false;
+      put(p, end, "ERR unknown command");
+    }
   } else if (cmd == 'H' && at_end(args)) {
     state = true;
   } else if (cmd == 'X' && at_end(args)) {

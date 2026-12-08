@@ -2308,7 +2308,81 @@ static void test_r17_deep_fold_single_clock_z_integers_bounds_fresh_and_homed() 
   }
 }
 
+static void test_r18_neon1_v_seq_tag_echo_and_rejection() {
+  // 1. Bare V and V <seq> echo exact alphanumeric tag in both worn and execution modes (NEON-R17-1).
+  for (int exec = 0; exec <= 1; exec++) {
+    Rig r(exec != 0);
+    CHECK(r.c.begin(r.now));
+    char base[128];
+    snprintf(base, sizeof base, "OK " GLOVE1_NAME " " GLOVE1_VERSION " " GLOVE1_SERVO " %s cap_ma=%d",
+             exec ? "execution" : "worn", exec ? EXEC_CURRENT_CAP_MA : WORN_CURRENT_CAP_MA);
+    CHECK(r.cmd("V") && !strcmp(reply, base));
+    CHECK(r.cmd("  V   ") && !strcmp(reply, base));
+
+    const char *const valid_seqs[] = {
+        "1",
+        "1099511627777",
+        "abcXYZ09",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",  // exact 64 chars
+    };
+    for (const char *seq : valid_seqs) {
+      char cmd_buf[128], want[256];
+      snprintf(cmd_buf, sizeof cmd_buf, "V %s", seq);
+      snprintf(want, sizeof want, "%s %s", base, seq);
+      CHECK(r.cmd(cmd_buf) && !strcmp(reply, want));
+    }
+    // Leading/trailing blanks and comma separator are accepted (matches blank() in controller.cpp).
+    char want42[256];
+    snprintf(want42, sizeof want42, "%s 42", base);
+    CHECK(r.cmd("  V  42 \t ") && !strcmp(reply, want42));
+    CHECK(r.cmd("V,42,") && !strcmp(reply, want42));
+
+    // Invalid V tags: extra tokens, punctuation, non-ASCII, >64 chars, or no separator.
+    const char *const bad_cmds[] = {
+        "V123",
+        "V 1 2",
+        "V 1,2",
+        "V 12-34",
+        "V 12_34",
+        "V 12.34",
+        "V !@#",
+        "V \x80",
+        "V 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",  // 65 chars (> 64)
+    };
+    for (const char *bad : bad_cmds) {
+      CHECK(!r.cmd(bad) && !strcmp(reply, "ERR unknown command"));
+    }
+  }
+
+  // 2. Rejected V <bad> does NOT refresh link timeout; late valid V <seq> past LINK_TIMEOUT_MS still releases first.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+    r.run(90);
+    CHECK(!r.cmd("V bad!tag") && !strcmp(reply, "ERR unknown command"));
+    r.run(20);  // 110 ms since E -> rejected V did not keep link alive
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+
+    CHECK(r.cmd("E") && r.c.enabled());
+    r.now += LINK_TIMEOUT_MS + 1;
+    CHECK(r.c.handle("V 777", r.now, reply, sizeof reply));
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+    CHECK(strstr(reply, " 777") != nullptr);
+  }
+
+  // 3. Small/zero reply buffers with V <seq> never write out of bounds (ASan+UBSan).
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    CHECK(r.c.handle("V 987654321", r.now, nullptr, 0));
+    char tiny[16] = {};
+    CHECK(r.c.handle("V 987654321", r.now, tiny, sizeof tiny));
+    CHECK(tiny[sizeof tiny - 1] == '\0' && !strncmp(tiny, "OK " GLOVE1_NAME, 9));
+  }
+}
+
 int main() {
+  test_r18_neon1_v_seq_tag_echo_and_rejection();
   test_r17_deep_fold_single_clock_z_integers_bounds_fresh_and_homed();
   test_r17_deep_audit_drain_budget_pump_negative_read_and_limit_guards();
   test_out_of_order_read_dt_clamped_to_zero();

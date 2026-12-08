@@ -11,6 +11,8 @@ from __future__ import annotations
 import math
 import numbers
 import re
+import secrets
+import threading
 import time
 from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass
@@ -23,13 +25,29 @@ HOME_COUNTS = P.SERVO_COUNTS_PER_REV // 2
 ZERO_TRIM_LIMIT_COUNTS = round(P.ZERO_TRIM_LIMIT_DEG * P.SERVO_COUNTS_PER_REV / 360)
 # E configures all 13 servos and may commit up to 4 XL330 EEPROM writes per servo (2.14-2.79 s worst case; DF-3).
 ENABLE_TIMEOUT_S = 3.5
-_FLUSH_POISON_ERR_PREFIXES = (b"ERR bad byte in line", b"ERR line too long")
-_LATE_POISON_ERR_PREFIX = b"ERR bad byte in line"
 _QUERY_REQUIRED_KEYS = frozenset({"en", "reason", "mode", "cap_ma", "age_ms", "bus", "read_us", "bus_err", "homed"})
 _CAPTURE = object()
 _NON_VECTOR_TYPES = (str, bytes, bytearray, memoryview, Mapping, Set)
 _ASCII_UINT_RE = re.compile(r"\A[0-9]{1,20}\Z", re.ASCII)  # firmware put_uint() emits at most 20 ASCII digits (uint64)
 _ASCII_FLOAT_RE = re.compile(r"\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z", re.ASCII)
+_GLOVE1_NAME_BYTES = P.FIRMWARE_NAME.encode("ascii")
+_HAND1_NAME_BYTES = b"hand1"
+_SEMVER_BYTES_RE = re.compile(rb"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
+_IDENT_BYTES_RE = re.compile(rb"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_ASCII_UINT_BYTES_RE = re.compile(rb"\A[0-9]{1,20}\Z")
+_SYNC_SEQ_LOCK = threading.Lock()
+_SYNC_SESSION = 0
+
+
+def _fresh_sync_seq() -> int:
+    """Start each SerialLink session in a fresh, non-repeating numeric band so a stale
+    prior-session V <seq> reply surviving in device EP3/ReplyTx can never false-match
+    the new session's startup resync (NEON-R17-1)."""
+    global _SYNC_SESSION
+    with _SYNC_SEQ_LOCK:
+        _SYNC_SESSION += 1
+        session = _SYNC_SESSION
+    return (session << 40) | (secrets.randbelow(1 << 39) + 1)
 
 
 def _validate_request_line(line: str) -> bytes:
@@ -39,15 +57,32 @@ def _validate_request_line(line: str) -> bytes:
     return (line + "\n").encode("ascii")
 
 
-def _is_flush_poison_err(raw: bytes) -> bool:
-    """Any clean ERR reply the first dirty-TX poison b'\\x00\\n' can elicit (overlong takes precedence over NUL)."""
-    return b"\x00" not in raw and raw.startswith(_FLUSH_POISON_ERR_PREFIXES)
-
-
-def _is_late_poison_err(raw: bytes) -> bool:
-    """Any clean late owed poison reply arriving after _flush_dirty_tx() has already consumed one poison ERR:
-    subsequent b'\\x00\\n' retries start on an empty firmware buffer and can ONLY elicit 'ERR bad byte in line'."""
-    return b"\x00" not in raw and raw.startswith(_LATE_POISON_ERR_PREFIX)
+def _is_sync_reply(stripped: bytes, seq_bytes: bytes) -> bool:
+    """Match an exact clean printable-ASCII V <seq> sync reply from either glove1 or hand1."""
+    if not stripped or not all(0x20 <= b < 0x7F for b in stripped):
+        return False
+    parts = stripped.split(b" ")
+    if (
+        len(parts) == 7
+        and parts[0] == b"OK"
+        and parts[1] == _GLOVE1_NAME_BYTES
+        and _SEMVER_BYTES_RE.fullmatch(parts[2]) is not None
+        and _IDENT_BYTES_RE.fullmatch(parts[3]) is not None
+        and parts[4] in (b"worn", b"execution")
+        and parts[5].startswith(b"cap_ma=")
+        and _ASCII_UINT_BYTES_RE.fullmatch(parts[5][7:]) is not None
+        and parts[6] == seq_bytes
+    ):
+        return True
+    if (
+        len(parts) == 4
+        and parts[0] == b"V"
+        and parts[1] == _HAND1_NAME_BYTES
+        and _SEMVER_BYTES_RE.fullmatch(parts[2]) is not None
+        and parts[3] == seq_bytes
+    ):
+        return True
+    return False
 
 
 class LinkError(RuntimeError):
@@ -98,6 +133,9 @@ class SimLink:
             raise LinkError("link down")
         return self.sim.handle(line, now)
 
+    def mark_dirty(self) -> None:
+        pass
+
     def close(self) -> None:
         self.connected = False
 
@@ -107,7 +145,7 @@ class SerialLink:
 
     _dirty_tx: bool = True
     _first_flush: bool = False
-    _owed_poison_errs: int = 0
+    _sync_seq: int = 0
 
     def __init__(self, port: str, baud: int = P.USB_BAUD, timeout_s: float = 0.5) -> None:  # E configures 13 servos
         import serial  # pyserial
@@ -122,7 +160,7 @@ class SerialLink:
         self._timeout_s = timeout_s
         self._dirty_tx = True  # resync any stale device-side partial line or unread reply on port open (DF-2)
         self._first_flush = True
-        self._owed_poison_errs = 0
+        self._sync_seq = _fresh_sync_seq()
         try:  # a write that cannot go out times out as a read does, rather than block the caller's release
             self._port = serial.Serial(port, baud, timeout=timeout_s, write_timeout=timeout_s)
         except self._serial_error as e:
@@ -130,6 +168,10 @@ class SerialLink:
 
     def poll(self) -> None:
         pass
+
+    def mark_dirty(self) -> None:
+        """Arm V <seq> resync before the next command (NEON-R17-1)."""
+        self._dirty_tx = True
 
     def _reset_output_buffer(self) -> None:
         reset_out = getattr(self._port, "reset_output_buffer", None)
@@ -144,11 +186,10 @@ class SerialLink:
         if written is not None and written < len(data):
             raise OSError(f"short serial write ({written}/{len(data)})")
 
-    def _readline_nonempty(self, timeout_s: float | None = None, *, skip_late_poison: bool = False) -> bytes:
+    def _readline_nonempty(self, timeout_s: float | None = None) -> bytes:
         """Read one newline-terminated non-empty reply line within the deadline, skipping standalone
-        blank CR/LF or NUL+CR/LF framing separators (e.g. glove1/hand1 ReplyTx recovery separator) and,
-        when requested, any late owed 'ERR bad byte in line' poison replies. Non-empty poisoned prefixes
-        (b'<prefix>\\x00\\r\\n') are returned so request() rejects them immediately."""
+        blank CR/LF or NUL+CR/LF framing separators (e.g. glove1/hand1 ReplyTx recovery separator).
+        Non-empty poisoned prefixes (b'<prefix>\\x00\\r\\n') are returned so request() rejects them immediately."""
         budget = self._timeout_s if timeout_s is None else timeout_s
         deadline = time.monotonic() + budget
         prev = getattr(self._port, "timeout", self._timeout_s)
@@ -162,10 +203,7 @@ class SerialLink:
                 if not raw.endswith(b"\n"):
                     return raw
                 if raw.strip(b"\x00\r\n"):
-                    if skip_late_poison and self._owed_poison_errs > 0 and _is_late_poison_err(raw):
-                        self._owed_poison_errs -= 1
-                    else:
-                        return raw
+                    return raw
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     return b""
@@ -179,32 +217,49 @@ class SerialLink:
                 except self._serial_error:
                     pass
 
-    def _flush_dirty_tx(self, *, reset_out: bool = True) -> None:
+    def _flush_dirty_tx(self, *, timeout_s: float | None = None, reset_out: bool = True) -> None:
         """Poison and discard any partial line left in glove1's Controller::feed or hand1's LineReader
-        after port open or a failed/short/interrupted/timed-out transaction using b'\\x00\\n' (never bare
-        b'\\n', which could run a valid prefix), then drain until its guaranteed ERR reply arrives."""
+        after port open or a failed/short/interrupted/timed-out/corrupt transaction using b'\\x00\\n'
+        (never bare b'\\n', which could run a valid prefix), then send a monotonic session-unique sync
+        tag 'V <seq>\\n' and drain replies until the exact tagged V reply arrives (NEON-R17-1)."""
         self._port.reset_input_buffer()
-        self._owed_poison_errs = min(self._owed_poison_errs + 1, 64)
-        self._write_all(b"\x00\n")
-        budget = self._timeout_s
+        if self._sync_seq == 0:
+            self._sync_seq = _fresh_sync_seq()
+        self._sync_seq += 1
+        seq_bytes = str(self._sync_seq).encode("ascii")
+        self._write_all(b"\x00\nV " + seq_bytes + b"\n")
+        budget = self._timeout_s if timeout_s is None else timeout_s
         if self._first_flush:
             self._first_flush = False
             if self._timeout_s >= 0.5:
-                budget = max(self._timeout_s, ENABLE_TIMEOUT_S)
+                budget = max(budget, ENABLE_TIMEOUT_S)
         deadline = time.monotonic() + budget
-        wait: float | None = budget if budget != self._timeout_s else None
-        for _ in range(64):
-            raw = self._readline_nonempty(wait)
-            if not raw.endswith(b"\n") or not raw.strip(b"\x00\r\n"):
-                break
-            if _is_flush_poison_err(raw):
-                self._owed_poison_errs = max(0, self._owed_poison_errs - 1)
-                self._port.reset_input_buffer()
-                self._dirty_tx = False
-                return
-            wait = deadline - time.monotonic()
-            if wait <= 0.0:
-                break
+        prev = getattr(self._port, "timeout", self._timeout_s)
+        timeout_changed = False
+        try:
+            if budget != prev:
+                timeout_changed = True
+                self._port.timeout = budget
+            for _ in range(1024):
+                raw = self._port.readline()
+                if not raw.endswith(b"\n"):
+                    break
+                stripped = raw[:-2] if raw.endswith(b"\r\n") else raw[:-1]
+                if _is_sync_reply(stripped, seq_bytes):
+                    self._port.reset_input_buffer()
+                    self._dirty_tx = False
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                timeout_changed = True
+                self._port.timeout = remaining
+        finally:
+            if timeout_changed:
+                try:
+                    self._port.timeout = prev
+                except self._serial_error:
+                    pass
         if reset_out:
             self._reset_output_buffer()
         raise LinkError("no reply to dirty-TX flush")
@@ -214,11 +269,11 @@ class SerialLink:
         try:
             if self._dirty_tx:
                 try:
-                    self._flush_dirty_tx(reset_out=(line != "X"))
+                    self._flush_dirty_tx(timeout_s=timeout_s, reset_out=(line != "X"))
                 except LinkError:
                     if line == "X":
-                        # _flush_dirty_tx() already wrote b"\x00\n" to poison any partial line; even if the
-                        # controller is still busy (e.g. Ctrl-C during a slow E), put X\n on the wire right
+                        # _flush_dirty_tx() already wrote b"\x00\nV <seq>\n" to poison any partial line; even if
+                        # the controller is still busy (e.g. Ctrl-C during a slow E), put X\n on the wire right
                         # behind it so release runs in FIFO order as soon as the controller finishes (DF-6).
                         try:
                             self._write_all(wire)
@@ -228,7 +283,7 @@ class SerialLink:
             self._port.reset_input_buffer()
             self._dirty_tx = True
             self._write_all(wire)
-            raw = self._readline_nonempty(timeout_s, skip_late_poison=self._owed_poison_errs > 0)
+            raw = self._readline_nonempty(timeout_s)
         except LinkError:
             self._dirty_tx = True
             raise
@@ -247,11 +302,15 @@ class SerialLink:
         if b"\x00" in raw:  # ReplyTx aborted this reply mid-line with the NUL+CR/LF poison separator (CARBON-R8-1)
             raise LinkError(f"reply to {line[:1]!r} aborted mid-line: {raw[:40]!r}")
         line_bytes = raw[:-2] if raw.endswith(b"\r\n") else raw[:-1]
-        reply = line_bytes.decode("ascii", errors="replace")
+        try:
+            reply = line_bytes.decode("ascii")
+        except UnicodeDecodeError:
+            raise LinkError(f"non-ASCII reply to {line[:1]!r}: {raw[:40]!r}") from None
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reply):
+            raise LinkError(f"control byte in reply to {line[:1]!r}: {raw[:40]!r}")
         if not reply.strip():
             raise LinkError(f"no reply to {line[:1]!r}")
         self._dirty_tx = False
-        self._owed_poison_errs = 0  # FIFO wire: a genuine reply to `line` means all earlier poison ERRs are gone
         return reply
 
     def close(self) -> None:
@@ -275,21 +334,30 @@ class GloveClient:
     def __init__(self, link, clock: Callable[[], int] = time.monotonic_ns) -> None:
         self.link, self.clock = link, clock
 
+    def _mark_link_dirty(self) -> None:
+        mark = getattr(self.link, "mark_dirty", None)
+        if callable(mark):
+            mark()
+
+    def _protocol_error(self, message: str) -> GloveError:
+        self._mark_link_dirty()
+        return GloveError(message)
+
     def _request(self, line: str, timeout_s: float | None = None) -> str:
         if timeout_s is not None and isinstance(self.link, SerialLink):
             reply = self.link.request(line, timeout_s=timeout_s)
         else:
             reply = self.link.request(line)
         if "\x00" in reply:
-            raise GloveError(f"{line[:1]}: reply aborted mid-line: {reply[:40]!r}")
+            raise self._protocol_error(f"{line[:1]}: reply aborted mid-line: {reply[:40]!r}")
         if not reply.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reply):
-            raise GloveError(f"{line[:1]}: non-ASCII or control reply: {reply[:40]!r}")
+            raise self._protocol_error(f"{line[:1]}: non-ASCII or control reply: {reply[:40]!r}")
         return reply
 
     def _ok(self, line: str) -> str:
         reply = self._request(line)
         if reply != "OK" and not reply.startswith("OK "):
-            raise GloveError(f"{line[:1]}: {reply}")
+            raise self._protocol_error(f"{line[:1]}: {reply}")
         return reply[2:].strip()
 
     def _state(self, line: str, timeout_s: float | None = None) -> State:
@@ -298,26 +366,26 @@ class GloveClient:
         t1 = self.clock()
         tokens = reply.split()
         if len(tokens) != 4 + 2 * N or tokens[0] != "S" or tokens[2] not in ("0", "1") or tokens[3] not in ("0", "1"):
-            raise GloveError(f"{line[:1]}: {reply}")
+            raise self._protocol_error(f"{line[:1]}: {reply}")
         if not _ASCII_UINT_RE.fullmatch(tokens[1]) or not all(_ASCII_FLOAT_RE.fullmatch(t) for t in tokens[4:]):
-            raise GloveError(f"{line[:1]}: {reply}")
+            raise self._protocol_error(f"{line[:1]}: {reply}")
         try:
             glove_ms = int(tokens[1])
             values = [float(t) for t in tokens[4:]]
         except ValueError:
-            raise GloveError(f"{line[:1]}: {reply}") from None
+            raise self._protocol_error(f"{line[:1]}: {reply}") from None
         if not (0 <= glove_ms <= 0xFFFFFFFF) or not all(math.isfinite(v) and abs(v) < 2.0e7 for v in values):
-            raise GloveError(f"{line[:1]}: invalid state value in {reply}")
+            raise self._protocol_error(f"{line[:1]}: invalid state value in {reply}")
         return State((t0 + t1) // 2, glove_ms, tokens[2] == "1", tuple(values[:N]), tuple(values[N:]), fresh=tokens[3] == "1")
 
     def version(self) -> str:
         body = self._ok("V")
         tokens = body.split()
         if len(tokens) != 5 or tokens[3] not in ("worn", "execution") or not tokens[4].startswith("cap_ma="):
-            raise GloveError(f"V: malformed reply {body!r}")
+            raise self._protocol_error(f"V: malformed reply {body!r}")
         cap_val = tokens[4].split("=", 1)[1]
         if not _ASCII_UINT_RE.fullmatch(cap_val):
-            raise GloveError(f"V: malformed reply {body!r}")
+            raise self._protocol_error(f"V: malformed reply {body!r}")
         return body
 
     def query(self) -> dict[str, str]:
@@ -325,24 +393,24 @@ class GloveClient:
         out: dict[str, str] = {}
         for item in body.split():
             if "=" not in item:
-                raise GloveError(f"Q: malformed field {item!r} in {body!r}")
+                raise self._protocol_error(f"Q: malformed field {item!r} in {body!r}")
             key, val = item.split("=", 1)
             if not key or not val or key in out:
-                raise GloveError(f"Q: invalid or duplicate field {item!r} in {body!r}")
+                raise self._protocol_error(f"Q: invalid or duplicate field {item!r} in {body!r}")
             out[key] = val
         if not (_QUERY_REQUIRED_KEYS <= out.keys()):
             missing = sorted(_QUERY_REQUIRED_KEYS - out.keys())
-            raise GloveError(f"Q: missing required fields {missing} in {body!r}")
+            raise self._protocol_error(f"Q: missing required fields {missing} in {body!r}")
         if (
             out["en"] not in ("0", "1")
             or out["mode"] not in ("worn", "execution")
             or out["bus"] not in ("ok", "down")
             or out["homed"] not in ("0", "1")
         ):
-            raise GloveError(f"Q: malformed status fields in {body!r}")
+            raise self._protocol_error(f"Q: malformed status fields in {body!r}")
         for num_key in ("cap_ma", "age_ms", "read_us", "bus_err"):
             if not _ASCII_UINT_RE.fullmatch(out[num_key]):
-                raise GloveError(f"Q: non-integer {num_key}={out[num_key]!r} in {body!r}")
+                raise self._protocol_error(f"Q: non-integer {num_key}={out[num_key]!r} in {body!r}")
         return out
 
     def limits(self) -> dict[str, tuple[float, float]]:
@@ -350,22 +418,22 @@ class GloveClient:
         out: dict[str, tuple[float, float]] = {}
         for item in body.split():
             if "=" not in item:
-                raise GloveError(f"L: malformed item {item!r}")
+                raise self._protocol_error(f"L: malformed item {item!r}")
             name, span = item.split("=", 1)
             parts = span.split(":")
             if not name or name in out or len(parts) != 2:
-                raise GloveError(f"L: invalid or duplicate limit {item!r}")
+                raise self._protocol_error(f"L: invalid or duplicate limit {item!r}")
             if not (_ASCII_FLOAT_RE.fullmatch(parts[0]) and _ASCII_FLOAT_RE.fullmatch(parts[1])):
-                raise GloveError(f"L: non-numeric limit {item!r}")
+                raise self._protocol_error(f"L: non-numeric limit {item!r}")
             try:
                 lo, hi = float(parts[0]), float(parts[1])
             except ValueError:
-                raise GloveError(f"L: non-numeric limit {item!r}") from None
+                raise self._protocol_error(f"L: non-numeric limit {item!r}") from None
             if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
-                raise GloveError(f"L: invalid limit bounds {item!r}")
+                raise self._protocol_error(f"L: invalid limit bounds {item!r}")
             out[name] = (lo, hi)
         if len(out) != N:
-            raise GloveError(f"L: expected {N} joint limits, got {len(out)}")
+            raise self._protocol_error(f"L: expected {N} joint limits, got {len(out)}")
         return out
 
     def check(self, allow_execution: bool = False, require_home: bool = False) -> None:
@@ -399,7 +467,7 @@ class GloveClient:
     def stop(self) -> None:
         reply = self._request("X")
         if reply != "OK":
-            raise GloveError(f"X: {reply}")
+            raise self._protocol_error(f"X: {reply}")
 
     def heartbeat(self) -> State:
         return self._state("H")
@@ -441,13 +509,13 @@ class GloveClient:
     def _parse_counts(self, body: str) -> list[int]:
         tokens = body.split()
         if len(tokens) != N:
-            raise GloveError(f"Z: expected {N} counts, got {len(tokens)}")
+            raise self._protocol_error(f"Z: expected {N} counts, got {len(tokens)}")
         if not all(_ASCII_UINT_RE.fullmatch(t) for t in tokens):
-            raise GloveError(f"Z: malformed counts {body!r}")
+            raise self._protocol_error(f"Z: malformed counts {body!r}")
         counts = [int(t) for t in tokens]
         lo, hi = HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS, HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
         if not all(lo <= c <= hi for c in counts):
-            raise GloveError(f"Z: home counts outside trim limit [{lo}, {hi}]: {counts!r}")
+            raise self._protocol_error(f"Z: home counts outside trim limit [{lo}, {hi}]: {counts!r}")
         return counts
 
     def present_counts(self) -> list[int]:
@@ -479,5 +547,5 @@ class GloveClient:
             raise GloveError(f"home counts outside trim limit [{lo}, {hi}]: {ints!r}")
         got = self._parse_counts(self._ok("Z " + " ".join(str(c) for c in ints)))
         if got != ints:
-            raise GloveError(f"Z: controller stored {got}, sent {ints}")
+            raise self._protocol_error(f"Z: controller stored {got}, sent {ints}")
         return got

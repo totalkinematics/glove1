@@ -70,15 +70,24 @@ class Hand1:
         self.link = link
         self._settled = [False] * len(HAND1_NAMES)  # per joint: its estimate has reached its target since E
 
+    def _mark_link_dirty(self) -> None:
+        mark = getattr(self.link, "mark_dirty", None)
+        if callable(mark):
+            mark()
+
+    def _protocol_error(self, message: str) -> RuntimeError:
+        self._mark_link_dirty()
+        return RuntimeError(message)
+
     def _ok(self, line: str, prefixes: tuple[str, ...] = (), *, exact: str | None = None) -> str:  # each command's own reply, so a stray line is no answer
         reply = self.link.request(line)
         if "\x00" in reply or not reply.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reply):
-            raise RuntimeError(f"hand1 {line[:1]}: invalid reply {reply[:60]!r}")
+            raise self._protocol_error(f"hand1 {line[:1]}: invalid reply {reply[:60]!r}")
         if exact is not None:
             if reply != exact:
-                raise RuntimeError(f"hand1 {line[:1]}: {reply}")
+                raise self._protocol_error(f"hand1 {line[:1]}: {reply}")
         elif not reply.startswith(prefixes):
-            raise RuntimeError(f"hand1 {line[:1]}: {reply}")
+            raise self._protocol_error(f"hand1 {line[:1]}: {reply}")
         return reply
 
     def enable(self) -> None:
@@ -108,7 +117,7 @@ class Hand1:
         reply = self._ok("P " + " ".join(f"{v:.2f}" for v in vals), ("OK P clamped=",))
         clamped_raw = reply[len("OK P clamped=") :]
         if not _ASCII_UINT_RE.fullmatch(clamped_raw) or int(clamped_raw) > len(HAND1_NAMES):
-            raise RuntimeError(f"hand1 P: malformed reply {reply[:60]!r}")
+            raise self._protocol_error(f"hand1 P: malformed reply {reply[:60]!r}")
 
     def limits(self) -> dict[str, tuple[str, float, float]]:
         """The joint table flashed on hand1, as app.mapping.HAND1 holds it: name -> (code, lo, hi), in hand1's joint
@@ -119,23 +128,23 @@ class Hand1:
         for row in reply[1:].split(";"):
             tokens = row.split()
             if len(tokens) != 5 or not all(_ASCII_FLOAT_RE.fullmatch(v) for v in tokens[2:]):
-                raise RuntimeError(f"hand1 L: malformed reply {reply[:60]!r}")
+                raise self._protocol_error(f"hand1 L: malformed reply {reply[:60]!r}")
             try:
                 code, name, lo, hi, home = tokens[0], tokens[1], *(float(v) for v in tokens[2:])
             except ValueError:
-                raise RuntimeError(f"hand1 L: malformed reply {reply[:60]!r}") from None
+                raise self._protocol_error(f"hand1 L: malformed reply {reply[:60]!r}") from None
             if name in out or not (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(home) and lo < hi):
-                raise RuntimeError(f"hand1 L: malformed reply {reply[:60]!r}")
+                raise self._protocol_error(f"hand1 L: malformed reply {reply[:60]!r}")
             out[name] = (code, lo, hi)
         if len(out) != len(HAND1_NAMES):
-            raise RuntimeError(f"hand1 L: malformed reply {reply[:60]!r}")
+            raise self._protocol_error(f"hand1 L: malformed reply {reply[:60]!r}")
         return out
 
     def loads(self) -> dict[str, float]:
         reply = self._ok("Q", ("Q ",))
         halves = reply.split("|")
         if len(halves) != 2:
-            raise RuntimeError(f"hand1 Q: malformed reply {reply[:60]!r}")
+            raise self._protocol_error(f"hand1 Q: malformed reply {reply[:60]!r}")
         head = halves[0].split()
         est_tokens = halves[1].split()
         n = len(HAND1_NAMES)
@@ -150,14 +159,14 @@ class Hand1:
             or not all(_ASCII_FLOAT_RE.fullmatch(v) for v in head[4:])
             or not all(_ASCII_FLOAT_RE.fullmatch(v) for v in est_tokens)
         ):
-            raise RuntimeError(f"hand1 Q: malformed reply {reply[:60]!r}")
+            raise self._protocol_error(f"hand1 Q: malformed reply {reply[:60]!r}")
         try:  # a reply cut short by a timeout, or carrying nan, is not a load on fewer joints
             target = [float(v) for v in head[4:]]
             estimate = [float(v) for v in est_tokens]
         except ValueError:
-            raise RuntimeError(f"hand1 Q: malformed reply {reply[:60]!r}") from None
+            raise self._protocol_error(f"hand1 Q: malformed reply {reply[:60]!r}") from None
         if not all(math.isfinite(v) for v in target + estimate):
-            raise RuntimeError(f"hand1 Q: malformed reply {reply[:60]!r}")
+            raise self._protocol_error(f"hand1 Q: malformed reply {reply[:60]!r}")
         if head[1] != "1":  # hand1 stopped itself (timeout, host, rail, board): stop, not drive a limp hand
             raise RuntimeError(f"hand1 is not enabled: {head[2]}")
         self._settled = [s or abs(t - e) < 0.005 for s, t, e in zip(self._settled, target, estimate)]  # Q prints 2 decimals
@@ -197,6 +206,9 @@ class SimHand1:
         else:
             self.rail_v = HAND1_RAIL_NOMINAL_V
             self._low_rail = 0
+
+    def mark_dirty(self) -> None:
+        pass
 
     def close(self) -> None:
         """Nothing to free: here so teleop closes a simulated hand1 as it does a serial one."""
@@ -386,9 +398,11 @@ class Bridge:
         goals = to_hand1(operator)
         self.hand1.command(goals)
         torque = feedback_torques(self.hand1.loads(), self.gain)
-        currents = servo_currents(self.hand, operator, torque)
+        currents = servo_currents(self.hand, operator, torque, cap_ma=self.cap_ma)
         for arm in ARM_JOINTS:  # one arm's servos share a linkage: scale them together
             peak = max(abs(currents[j]) for j in arm)
+            if not math.isfinite(peak):
+                raise ValueError("servo currents must be finite")
             if peak > self.cap_ma:
                 for j in arm:
                     currents[j] *= self.cap_ma / peak

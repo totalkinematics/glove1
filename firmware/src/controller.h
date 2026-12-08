@@ -10,7 +10,7 @@
 // own bus watchdog runs out. With no valid command for LINK_TIMEOUT_MS every joint is released until E.
 //
 // Commands, one per line; values are in joint order G01..G13:
-//   V                 name, version, servo, mode, cap
+//   V [seq]           name, version, servo, mode, cap (echoes optional alphanumeric seq tag for link resync)
 //   E                 configure every servo again, then enable torque (needed after boot, X, or a release)
 //   X                 release: torque off on every joint
 //   H                 heartbeat

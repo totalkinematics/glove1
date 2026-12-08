@@ -155,7 +155,7 @@ def test_serial_link_turns_port_faults_and_cut_lines_into_link_errors(monkeypatc
             if port == "/dev/gone":
                 raise OSError(2, "No such file or directory")
             self.replies, self.fail_write, self.fail_read, self.fail_reset = [], False, False, False
-            self._poison = False
+            self._sync = []
 
         def reset_input_buffer(self):
             if self.fail_reset:  # pyserial's POSIX tcflush on an unplugged port (Neon re-check, glove1-code-6 F2)
@@ -166,16 +166,19 @@ def test_serial_link_turns_port_faults_and_cut_lines_into_link_errors(monkeypatc
         def write(self, data):
             if self.fail_write:
                 raise serial.SerialTimeoutException("Write timeout")
-            if data == b"\x00\n":
-                self._poison = True
+            if data.startswith(b"\x00\nV ") and data.endswith(b"\n"):
+                seq = data[len(b"\x00\nV ") : -1]
+                self._sync.extend([
+                    b"ERR bad byte in line\r\n",
+                    f"OK glove1 0.1.0 XL330-M077-T worn cap_ma={P.WORN_CURRENT_CAP_MA} ".encode("ascii") + seq + b"\r\n",
+                ])
             return len(data)
 
         def readline(self):
             if self.fail_read:
                 raise serial.SerialException("device reports readiness to read but returned no data")
-            if self._poison:
-                self._poison = False
-                return b"ERR bad byte in line\r\n"
+            if self._sync:
+                return self._sync.pop(0)
             return self.replies.pop(0) if self.replies else b""
 
         def close(self):
