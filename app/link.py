@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import re
 import time
 from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass
@@ -27,6 +28,8 @@ _LATE_POISON_ERR_PREFIX = b"ERR bad byte in line"
 _QUERY_REQUIRED_KEYS = frozenset({"en", "reason", "mode", "cap_ma", "age_ms", "bus", "read_us", "bus_err"})
 _CAPTURE = object()
 _NON_VECTOR_TYPES = (str, bytes, bytearray, memoryview, Mapping, Set)
+_ASCII_UINT_RE = re.compile(r"\A[0-9]{1,20}\Z", re.ASCII)  # firmware put_uint() emits at most 20 ASCII digits (uint64)
+_ASCII_FLOAT_RE = re.compile(r"\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z", re.ASCII)
 
 
 def _is_flush_poison_err(raw: bytes) -> bool:
@@ -245,6 +248,8 @@ class GloveClient:
             reply = self.link.request(line)
         if "\x00" in reply:
             raise GloveError(f"{line[:1]}: reply aborted mid-line: {reply[:40]!r}")
+        if not reply.isascii():
+            raise GloveError(f"{line[:1]}: non-ASCII reply: {reply[:40]!r}")
         return reply
 
     def _ok(self, line: str) -> str:
@@ -259,6 +264,8 @@ class GloveClient:
         t1 = self.clock()
         tokens = reply.split()
         if len(tokens) != 4 + 2 * N or tokens[0] != "S" or tokens[2] not in ("0", "1") or tokens[3] not in ("0", "1"):
+            raise GloveError(f"{line[:1]}: {reply}")
+        if not _ASCII_UINT_RE.fullmatch(tokens[1]) or not all(_ASCII_FLOAT_RE.fullmatch(t) for t in tokens[4:]):
             raise GloveError(f"{line[:1]}: {reply}")
         try:
             glove_ms = int(tokens[1])
@@ -275,7 +282,7 @@ class GloveClient:
         if len(tokens) != 5 or tokens[3] not in ("worn", "execution") or not tokens[4].startswith("cap_ma="):
             raise GloveError(f"V: malformed reply {body!r}")
         cap_val = tokens[4].split("=", 1)[1]
-        if not cap_val.isdigit():
+        if not _ASCII_UINT_RE.fullmatch(cap_val):
             raise GloveError(f"V: malformed reply {body!r}")
         return body
 
@@ -295,7 +302,7 @@ class GloveClient:
         if out["en"] not in ("0", "1") or out["mode"] not in ("worn", "execution") or out["bus"] not in ("ok", "down"):
             raise GloveError(f"Q: malformed status fields in {body!r}")
         for num_key in ("cap_ma", "age_ms", "read_us", "bus_err"):
-            if not out[num_key].isdigit():
+            if not _ASCII_UINT_RE.fullmatch(out[num_key]):
                 raise GloveError(f"Q: non-integer {num_key}={out[num_key]!r} in {body!r}")
         return out
 
@@ -309,6 +316,8 @@ class GloveClient:
             parts = span.split(":")
             if not name or name in out or len(parts) != 2:
                 raise GloveError(f"L: invalid or duplicate limit {item!r}")
+            if not (_ASCII_FLOAT_RE.fullmatch(parts[0]) and _ASCII_FLOAT_RE.fullmatch(parts[1])):
+                raise GloveError(f"L: non-numeric limit {item!r}")
             try:
                 lo, hi = float(parts[0]), float(parts[1])
             except ValueError:
@@ -329,7 +338,7 @@ class GloveClient:
         status = self.query()
         mode_name = status.get("mode")
         cap_raw = status.get("cap_ma")
-        if mode_name not in ("worn", "execution") or cap_raw is None:
+        if mode_name not in ("worn", "execution") or not isinstance(cap_raw, str) or not _ASCII_UINT_RE.fullmatch(cap_raw):
             raise GloveError(f"Q: missing or invalid mode/cap_ma in {status!r}")
         try:
             got_cap = int(cap_raw)
@@ -366,7 +375,10 @@ class GloveClient:
         for v in items:
             if isinstance(v, bool) or not isinstance(v, numbers.Real):
                 raise GloveError(f"{what} must be {N} finite numbers")
-            fv = float(v)
+            try:
+                fv = float(v)
+            except (OverflowError, ValueError, TypeError):
+                raise GloveError(f"{what} must be {N} finite numbers") from None
             if not math.isfinite(fv):
                 raise GloveError(f"{what} must be {N} finite numbers")
             vec.append(fv)
@@ -388,7 +400,7 @@ class GloveClient:
         tokens = body.split()
         if len(tokens) != N:
             raise GloveError(f"Z: expected {N} counts, got {len(tokens)}")
-        if not all(t.isdigit() for t in tokens):
+        if not all(_ASCII_UINT_RE.fullmatch(t) for t in tokens):
             raise GloveError(f"Z: malformed counts {body!r}")
         counts = [int(t) for t in tokens]
         lo, hi = HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS, HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS

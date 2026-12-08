@@ -49,7 +49,9 @@ def load_policy(spec: str):
     """'path/to/episode.npz' for a replay, or 'package.module:factory' for a factory that returns a policy."""
     if spec.endswith(".npz"):
         return ReplayPolicy(Path(spec))
-    module, _, factory = spec.partition(":")
+    module, sep, factory = spec.partition(":")
+    if not sep or not module.strip() or not factory.strip() or ":" in factory:
+        raise ValueError(f"invalid policy spec {spec!r}: expected 'path/to/episode.npz' or 'package.module:factory'")
     return getattr(importlib.import_module(module), factory)()
 
 

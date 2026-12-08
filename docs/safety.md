@@ -64,11 +64,12 @@ A host that stops talking (an app that crashed or hung, or Ctrl-C) is this case.
 
 ## S5. Before wearing: every time
 
-1. No jumper on D2. `uv run python -m app.main info --port PORT` prints `worn cap_ma=155` and `bus=ok`.
+1. No jumper on D2. `uv run python -m app.main info --port PORT` prints `worn cap_ma=155` and `'bus': 'ok'`.
 2. The 3 A fuse is fitted.
 3. On the bench with nothing in the glove, run `uv run python -m app.main hold index_pip=5000 --seconds 30 --port PORT` and press Ctrl-C: the arm goes limp at once. Run it again and pull the USB cable instead: the arm goes limp at once.
 4. Hub on, joints released: `info` and recording never enable torque. Put the glove on. No step with torque on is done on a hand until C24 and link 2's bending are settled (README, What is left). Open and close the hand fully. Nothing touches a finger except the caps.
-5. Keep the other hand near the hub's switch from here on.
+5. **Before running `teleop`:** hold your hand open and flat/neutral (`K.HAND_HOME` ± 15 deg) matching `hand1`'s resting open pose. `Bridge.start()` enforces this open-hand guard by default and refuses a curled hand because `hand1` jumps unslewed at full servo speed (458–1285 deg/s) to the first commanded pose on `E`; pass `--allow-curled` only for an intentional curled start.
+6. Keep the other hand near the hub's switch from here on.
 
 ## Not yet proven on hardware
 

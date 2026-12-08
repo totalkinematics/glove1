@@ -455,7 +455,7 @@ def test_teleop_closes_both_serial_links(monkeypatch):  # Neon review 2026-12-02
 
 
 def test_simulated_hand1_answers_as_hand1s_firmware_does():  # Neon review 2026-12-02, cross-repo; Audit 2026-12-07 CROSS-07
-    """tkhand firmware/src/controller.cpp at 0ddae41: E from off goes straight to the latest pose, and after a stop only
+    """tkhand firmware/src/controller.cpp at ef18ba1: E from off goes straight to the latest pose, and after a stop only
     once a new P has come; P refuses a value that is not a number; Q neither drives nor keeps the hand on, and reports
     the ms since the last command; a board fault stops in 1 period and a rail fault debounces across 3 periods."""
     now = [0]

@@ -1890,7 +1890,7 @@ static void test_reply_tx_poisons_mid_line_drops_for_all_replies() {  // Council
   CHECK(r.cmd("X"));
   verify_mid_line_poison(reply, glove1::ReplyTx::CAPACITY - 2, 2);  // OK split right before "\r\n"
 
-  // Z reply (70 bytes): wrap at head_ == CAPACITY - 67 so prefix is 67? Wait: max chunk is 63; head_ == CAPACITY - 66 -> 63 B prefix.
+  // Z reply ("OK" + 13 * " 2348" = 67 bytes, 69 with "\r\n"): a 63-byte chunk truncates G13 mid-count.
   char z_cmd[256] = "Z";
   for (int j = 0; j < NUM_JOINTS; ++j) strcat(z_cmd, " 2348");
   CHECK(r.cmd(z_cmd) && strlen(reply) == 67);  // "OK" + 13 * " 2348" = 67 bytes (+ "\r\n" = 69)

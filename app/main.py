@@ -23,7 +23,7 @@ import math
 import time
 from pathlib import Path
 
-from app.link import HOME_COUNTS, ZERO_TRIM_LIMIT_COUNTS, GloveClient, SerialLink, SimLink
+from app.link import HOME_COUNTS, ZERO_TRIM_LIMIT_COUNTS, GloveClient, GloveError, SerialLink, SimLink
 from app.policy import Runner, load_policy
 from app.recorder import RealSenseCamera, Recorder, SimCamera, SimTracker, ViveTracker
 from app.sim import SimGlove
@@ -35,15 +35,15 @@ from cad import parameters as P
 def _load_home_counts(path: Path) -> list[int]:
     """Read and validate a saved home-counts JSON file before touching the controller."""
     try:
-        raw = json.loads(path.read_text())
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"invalid home file {path}: {exc}") from exc
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise GloveError(f"cannot read home file {path}: {exc}") from exc
     n = len(P.JOINTS)
     if not isinstance(raw, list) or len(raw) != n or not all(isinstance(c, int) and not isinstance(c, bool) for c in raw):
-        raise ValueError(f"home file {path} must contain a JSON list of {n} integers")
+        raise GloveError(f"home file {path} must contain a JSON list of {n} integers")
     lo, hi = HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS, HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
     if not all(lo <= c <= hi for c in raw):
-        raise ValueError(f"home file {path} counts outside trim limit [{lo}, {hi}]: {raw!r}")
+        raise GloveError(f"home file {path} counts outside trim limit [{lo}, {hi}]: {raw!r}")
     return raw
 
 
@@ -100,12 +100,25 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("home needs --home FILE to write")
     if args.arm and args.command != "home":
         ap.error("--arm is only used by home")
+    if args.command == "record" and not args.target:
+        ap.error("record needs an output file")
+    if args.command == "teleop" and not args.sim and not args.hand1_port:
+        ap.error("teleop needs --hand1-port, or --sim")
+    if args.command == "run" and not args.target:
+        ap.error("run needs a policy")
     saved_home: list[int] | None = None
-    if args.command == "home":
-        if args.arm and args.home.exists():
+    try:
+        if args.command == "home":
+            assert args.home is not None
+            if args.home.exists() and args.home.is_dir():
+                ap.error(f"home path {args.home} is a directory")
+            if args.arm and args.home.exists():
+                saved_home = _load_home_counts(args.home)
+        elif args.home:
             saved_home = _load_home_counts(args.home)
-    elif args.home:
-        saved_home = _load_home_counts(args.home)
+    except (OSError, ValueError, GloveError) as exc:
+        ap.error(str(exc))
+    policy = load_policy(args.target) if args.command == "run" else None
     torque = args.command in ("teleop", "run", "hold")
     operator = None if args.command == "run" else demo_operator  # a policy runs with nothing in the glove
     link = SimLink(SimGlove(operator, args.size, execution_mode=args.execution)) if args.sim else SerialLink(args.port)
@@ -147,8 +160,7 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         print("operator joints, deg:", {name: round(v) for name, v in hand.items()})
         elif args.command == "record":
-            if not args.target:
-                ap.error("record needs an output file")
+            assert args.target is not None
             camera = tracker = recorder = None
             rec_err: BaseException | None = None
             try:
@@ -180,8 +192,6 @@ def main(argv: list[str] | None = None) -> int:
                 if rec_err is None and close_err is not None:
                     raise close_err
         elif args.command == "teleop":
-            if not args.sim and not args.hand1_port:
-                ap.error("teleop needs --hand1-port, or --sim")
             hand1_link = (SimHand1(lambda: time.monotonic_ns() // 1_000_000) if args.sim
                           else SerialLink(args.hand1_port, 115200, timeout_s=HAND1_SERIAL_TIMEOUT_S))  # fmt: skip
             goals: dict[str, float] | None = None
@@ -234,9 +244,7 @@ def main(argv: list[str] | None = None) -> int:
             if state is not None:
                 print(f"{hold_joint}: {state.currents[P.JOINT_NAMES.index(hold_joint)]:.0f} mA measured at the end")
         elif args.command == "run":
-            if not args.target:
-                ap.error("run needs a policy")
-            policy = load_policy(args.target)
+            assert policy is not None
             camera = tracker = runner = None
             run_err: BaseException | None = None
             try:

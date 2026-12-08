@@ -100,7 +100,7 @@ class Hand1:
 
 class SimHand1:
     """A stand-in for hand1 that answers the bridge's commands (E, X, P <18 deg>, Q, L) as hand1's firmware does
-    (tkhand firmware/src/controller.cpp at 0ddae41): goals slew at hand1's rate and the estimate follows them at
+    (tkhand firmware/src/controller.cpp at ef18ba1): goals slew at hand1's rate and the estimate follows them at
     servo speed; E from off goes straight to the latest pose, unslewed, and after a stop only once a new P has come;
     P refuses a value that is not a number and changes nothing; only E and P keep the hand on, not Q, whose third
     field is the ms since the last of them; fail("board") stops within one period and fail("rail") debounces across

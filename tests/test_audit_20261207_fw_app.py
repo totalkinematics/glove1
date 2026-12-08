@@ -3373,26 +3373,32 @@ def test_r13_carbon1_home_json_validation_and_client_vector_guards(tmp_path, mon
         p = tmp_path / fname
         p.write_text(raw_text)
 
-        # 1a. teleop (curled, NO --allow-curled!) must refuse bad --home and never re-zero or enable torque.
+        # 1a. Direct _load_home_counts raises GloveError; teleop (curled, NO --allow-curled!) exits cleanly via ap.error
+        #     without touching controller.zero or enabling torque.
+        with pytest.raises(GloveError):
+            cli._load_home_counts(p)
         _, sim_t, link_t, _ = make_curled_link()
         monkeypatch.setattr(cli, "SimLink", lambda *_a, _l=link_t, **_kw: _l)
-        with pytest.raises((ValueError, GloveError)):
+        with pytest.raises(SystemExit) as exc_t:
             cli.main(["teleop", "--sim", "--home", str(p), "--seconds", "0.05"])
+        assert exc_t.value.code == 2
         assert sim_t.controller.zero == [HOME_COUNTS] * N, f"{fname} mutated controller.zero in teleop!"
         assert sum(1 for s in sim_t.bus.servo if s.torque) == 0
 
-        # 1b. info must refuse bad --home and never mutate controller.zero.
+        # 1b. info must refuse bad --home cleanly via ap.error and never mutate controller.zero.
         _, sim_i, link_i, _ = make_curled_link()
         monkeypatch.setattr(cli, "SimLink", lambda *_a, _l=link_i, **_kw: _l)
-        with pytest.raises((ValueError, GloveError)):
+        with pytest.raises(SystemExit) as exc_i:
             cli.main(["info", "--sim", "--home", str(p)])
+        assert exc_i.value.code == 2
         assert sim_i.controller.zero == [HOME_COUNTS] * N, f"{fname} mutated controller.zero in info!"
 
-        # 1c. home --arm must refuse bad --home, leave controller.zero untouched, and NOT overwrite file!
+        # 1c. home --arm must refuse bad --home cleanly via ap.error, leave controller.zero untouched, and NOT overwrite file!
         _, sim_h, link_h, _ = make_curled_link()
         monkeypatch.setattr(cli, "SimLink", lambda *_a, _l=link_h, **_kw: _l)
-        with pytest.raises((ValueError, GloveError)):
+        with pytest.raises(SystemExit) as exc_h:
             cli.main(["home", "--sim", "--arm", "index", "--home", str(p)])
+        assert exc_h.value.code == 2
         assert sim_h.controller.zero == [HOME_COUNTS] * N, f"{fname} mutated controller.zero in home --arm!"
         assert p.read_text() == raw_text, f"{fname} was overwritten by home --arm!"
 
@@ -3679,4 +3685,151 @@ def test_r14_opus1_host_cpp_disables_fma_contraction_and_matches_sim_across_opt_
     py_fuzz = run_sim(fuzz_script)
     for label, exe in exes:
         assert run_cpp(exe, fuzz_script) == py_fuzz, f"{label} high-precision fuzz diverged"
+
+
+# --- Round 14 (NEON-R13-1, NEON-R13-2, CARBON-R13-2, OPUS-R13-2): ASCII wire, OverflowError, CLI order, policy, docs ---
+def test_r14_ascii_wire_parsing_overflow_cli_ordering_policy_spec_and_docs(tmp_path, monkeypatch, capsys):
+    """GloveClient must enforce strict ASCII wire tokens and map OverflowError to GloveError;
+    app.main must validate required args, --home, and run policy BEFORE opening any link or sending Z;
+    load_policy must raise ValueError on specs lacking ':' or empty module/factory; stale docs/comments fixed."""
+    from fractions import Fraction
+    from pathlib import Path
+
+    from app.link import HOME_COUNTS
+    from app.policy import load_policy
+    from app.recorder import Recorder
+
+    # 1. Strict ASCII wire parsing in GloveClient (reject superscript ², Arabic-Indic ١, fullwidth, underscores, signs, huge ints).
+    for bad_v in (
+        "OK glove1 0.1.0 XL330-M077-T worn cap_ma=\u00b2",
+        "OK glove1 0.1.0 XL330-M077-T worn cap_ma=15\u00b2",
+        "OK glove1 0.1.0 XL330-M077-T worn cap_ma=\u0661\u0665\u0665",
+        "OK glove1 0.1.0 XL330-M077-T worn cap_ma=1_55",
+        "OK glove1 0.1.0 XL330-M077-T worn cap_ma=+155",
+        "OK glove1 0.1.0 XL330-M077-T worn cap_ma=" + "9" * 5000,
+    ):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"V": bad_v})).version()
+
+    for bad_q in (
+        "OK en=0 reason=boot mode=worn cap_ma=155 age_ms=0 bus=down read_us=0 bus_err=\u00b2",
+        "OK en=0 reason=boot mode=worn cap_ma=\u0661\u0665\u0665 age_ms=0 bus=ok read_us=0 bus_err=0",
+        "OK en=0 reason=boot mode=worn cap_ma=155 age_ms=1_0 bus=ok read_us=0 bus_err=0",
+        "OK en=0 reason=boot mode=worn cap_ma=155 age_ms=0 bus=ok read_us=\uff10 bus_err=0",
+        "OK en=0 reason=boot mode=worn cap_ma=155 age_ms=0 bus=ok read_us=0 bus_err=-1",
+        "OK en=0 reason=boot mode=worn cap_ma=155 age_ms=0 bus=ok read_us=0 bus_err=" + "9" * 5000,
+        "OK en=0 reason=bo\u00b2t mode=worn cap_ma=155 age_ms=0 bus=ok read_us=0 bus_err=0",
+    ):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"Q": bad_q})).query()
+
+    good_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS)
+    arabic_q = "OK en=0 reason=boot mode=worn cap_ma=\u0661\u0665\u0665 age_ms=0 bus=ok read_us=0 bus_err=0"
+    with pytest.raises(GloveError):
+        GloveClient(_CannedLink({"L": good_l, "Q": arabic_q})).check()
+
+    # Recorder outage check with superscript bus_err must raise GloveError, never raw ValueError.
+    stale_s = "S 10 0 0 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N)
+    sup_q = "OK en=0 reason=boot mode=worn cap_ma=155 age_ms=0 bus=down read_us=0 bus_err=\u00b2"
+    with pytest.raises(GloveError):
+        Recorder(GloveClient(_CannedLink({"H": stale_s, "Q": sup_q}))).sample_joints()
+
+    for bad_z in (
+        "OK " + " ".join(["204\u00b2"] * N),
+        "OK " + " ".join(["\u0662\u0660\u0664\u0668"] * N),
+        "OK " + " ".join(["2_048"] * N),
+        "OK " + " ".join(["+2048"] * N),
+        "OK " + " ".join(["9" * 5000] * N),
+    ):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"Z": bad_z})).set_home()
+
+    for bad_s in (
+        "S \u0661\u0660 0 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
+        "S 1_0 0 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
+        "S +10 0 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
+        "S " + "9" * 5000 + " 0 1 " + " ".join(["0.00"] * N) + " " + " ".join(["0"] * N),
+        "S 10 0 1 " + " ".join(["1_0.00"] + ["0.00"] * (N - 1)) + " " + " ".join(["0"] * N),
+        "S 10 0 1 " + " ".join(["\u0661.00"] + ["0.00"] * (N - 1)) + " " + " ".join(["0"] * N),
+        "S 10 0 1 " + " ".join(["0.00"] * N) + " " + " ".join(["1_0"] + ["0"] * (N - 1)),
+    ):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"H": bad_s})).heartbeat()
+
+    for bad_l in (
+        "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS).replace("-16.00", "-1_6.00"),
+        "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS).replace("19.00", "\u0661\u0669.00"),
+    ):
+        with pytest.raises(GloveError):
+            GloveClient(_CannedLink({"L": bad_l})).limits()
+
+    # 2. _finite_vector() maps OverflowError (10**400, Fraction(10**400, 1)) to GloveError.
+    _, _, _, glove = _rig(None)
+    glove.enable()
+    for huge in ([10**400] * N, [-10**400] * N, [Fraction(10**400, 1)] * N):
+        with pytest.raises(GloveError):
+            glove.torque(huge)
+        with pytest.raises(GloveError):
+            glove.position(huge)
+    glove.stop()
+
+    # 3. load_policy() raises clean ValueError when ':' is absent or module/callable is empty.
+    for bad_spec in ("app.policy", "", ":factory", "app.policy:", " : ", "a:b:c"):
+        with pytest.raises(ValueError, match="policy"):
+            load_policy(bad_spec)
+
+    # 4. Pre-link CLI validation: record/run/teleop missing args, invalid policy spec, and missing/dir --home
+    #    must fail BEFORE opening any link or sending Z.
+    valid_home = tmp_path / "valid_home.json"
+    valid_home.write_text(json.dumps([HOME_COUNTS] * N))
+    link_opens: list[str] = []
+
+    def fail_if_sim_opened(*_a, **_kw):
+        link_opens.append("sim")
+        raise AssertionError("SimLink must not be opened before CLI argument validation")
+
+    def fail_if_serial_opened(*_a, **_kw):
+        link_opens.append("serial")
+        raise AssertionError("SerialLink must not be opened before CLI argument validation")
+
+    monkeypatch.setattr(cli, "SimLink", fail_if_sim_opened)
+    monkeypatch.setattr(cli, "SerialLink", fail_if_serial_opened)
+
+    for argv in (
+        ["record", "--sim", "--home", str(valid_home)],
+        ["run", "--sim", "--home", str(valid_home)],
+        ["teleop", "--port", "/dev/fake", "--home", str(valid_home)],
+        ["info", "--sim", "--home", str(tmp_path / "does_not_exist.json")],
+        ["info", "--sim", "--home", str(tmp_path)],
+        ["home", "--sim", "--arm", "index", "--home", str(tmp_path)],
+        ["home", "--sim", "--home", str(tmp_path)],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(argv)
+        assert exc_info.value.code == 2, (argv, exc_info.value.code)
+    err_out = capsys.readouterr().err
+    assert "does_not_exist.json" in err_out
+    assert link_opens == []
+
+    # Direct _load_home_counts on missing file or directory raises GloveError, never raw FileNotFoundError/IsADirectoryError.
+    with pytest.raises(GloveError):
+        cli._load_home_counts(tmp_path / "does_not_exist.json")
+    with pytest.raises(GloveError):
+        cli._load_home_counts(tmp_path)
+
+    # Invalid policy spec on `run` fails with ValueError BEFORE opening link or sending Z.
+    with pytest.raises(ValueError, match="policy"):
+        cli.main(["run", "app.policy", "--sim", "--home", str(valid_home), "--seconds", "0.1"])
+    assert link_opens == []
+
+    # 5. Stale text & docs cleanup (OPUS-R13-2).
+    root = Path(__file__).resolve().parents[1]
+    assert "so prefix is 67? Wait:" not in (root / "tests" / "firmware_host_test.cpp").read_text()
+    safety_md = (root / "docs" / "safety.md").read_text()
+    assert "'bus': 'ok'" in safety_md and "and `bus=ok`" not in safety_md
+    assert "--allow-curled" in safety_md
+    assert "--allow-curled" in (root / "README.md").read_text()
+    for rel in ("app/teleop.py", "app/mapping.py", "tests/test_app.py"):
+        assert "0ddae41" not in (root / rel).read_text(), f"stale tkhand pin in {rel}"
+
 
