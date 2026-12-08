@@ -380,7 +380,7 @@ def test_teleop_poses_hand1_before_enabling_it_and_stops_when_hand1_stops():
     sent = []
     bridge = Bridge(rig.glove, Hand1(type("Log", (), {"request": lambda _, line: sent.append(line[0]) or hand1.request(line)})()))
     bridge.start()
-    assert sent == ["L", "Q", "P", "E"]  # limits checked, disabled verified; hand1's E goes to the last pose it was sent: the operator's
+    assert sent == ["Q", "L", "Q", "P", "E"]  # disabled checked at entry & pre-P; limits verified; hand1's E goes to operator pose
     bridge.step()
     hand1.enabled, hand1.reason = False, "timeout"
     with pytest.raises(RuntimeError, match="timeout"):
@@ -485,7 +485,7 @@ def test_bridge_checks_hand1s_flashed_limits_before_it_enables_anything():  # Ne
 
     with pytest.raises(RuntimeError, match="limits"):
         Bridge(rig.glove, Hand1(Log())).start()
-    assert sent == ["L"] and rig.torque_on() == 0 and not hand1.enabled
+    assert sent == ["Q", "L", "Q"] and rig.torque_on() == 0 and not hand1.enabled
     with pytest.raises(RuntimeError, match="hand1 L"):
         Hand1(type("Cut", (), {"request": lambda _, line: "L J01 index_mcp_abd -15.00"})()).limits()
     # Neon re-check 2026-12-02, glove1-code-5 R1: P's angles go in hand1's joint order, so a table with the same rows in

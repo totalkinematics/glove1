@@ -219,7 +219,7 @@ class Runner:
         req_home = isinstance(self.glove.link, SerialLink) if self.require_home is None else bool(self.require_home)
         q_init = self.glove.check(
             allow_execution=self.allow_execution,
-            require_home=req_home,
+            require_home=self.require_home,
             refuse_enabled=True,
         )
         if q_init.get("homed") == "1" and self.require_home is not False:

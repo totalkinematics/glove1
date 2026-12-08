@@ -8,6 +8,7 @@ stamps everything with (decisions A2).
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 import secrets
@@ -526,10 +527,12 @@ class GloveClient:
 
     def _disarm_if_enabled(self) -> None:
         try:
-            if self.query().get("en") != "0":
-                self.stop()
+            should_stop = self.query().get("en") != "0"
         except Exception:
-            pass
+            should_stop = True
+        if should_stop:
+            with contextlib.suppress(Exception):
+                self.stop()
 
     def check(
         self,
@@ -541,14 +544,23 @@ class GloveClient:
         """Refuse to run against a controller whose joint table or cap differs from this checkout's, and, unless
         allow_execution, one in execution mode: its cap is for the bench with nothing in the glove (safety S1).
         When require_home is True (or None on a hardware SerialLink), also refuse a controller that has not
-        received Z since boot (DF-M1, CARBON-R17-4). When refuse_enabled is True, query and disarm via X
-        before checking limits (and disarm if limits() fails or mismatches after a mid-handshake enable) so L
-        never refreshes the 100 ms link timer on an already-enabled controller. Returns the validated Q status dict."""
-        if require_home is None:
-            require_home = isinstance(self.link, SerialLink)
-        status = self.query()
-        if refuse_enabled and status.get("en") != "0":
-            self._abort_enabled()
+        received Z since boot (DF-M1, CARBON-R17-4). When refuse_enabled is True, query, disarm via X (including
+        fail-closed on a failed or unparseable Q), and validate status before checking limits, disarm if limits()
+        fails or mismatches, then re-query Q after limits() to verify en==0 and return fresh status."""
+        explicit_no_home = require_home is False
+        req_home = isinstance(self.link, SerialLink) if require_home is None else bool(require_home)
+        was_homed = False
+        if refuse_enabled:
+            try:
+                pre_status = self.query()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    self.stop()
+                raise
+            if pre_status.get("en") != "0":
+                self._abort_enabled()
+            self._validate_status(pre_status, allow_execution=allow_execution, require_home=req_home)
+            was_homed = pre_status.get("homed") == "1"
         want = [(j.name, (j.lo, j.hi)) for j in P.JOINTS]
         try:
             got_limits = list(self.limits().items())
@@ -560,7 +572,20 @@ class GloveClient:
             if refuse_enabled:
                 self._disarm_if_enabled()
             raise GloveError("the controller's joint limits or joint order differ from cad/parameters.py: reflash it")
-        self._validate_status(status, allow_execution=allow_execution, require_home=require_home)
+        try:
+            status = self.query()
+        except Exception:
+            if refuse_enabled:
+                with contextlib.suppress(Exception):
+                    self.stop()
+            raise
+        if refuse_enabled and status.get("en") != "0":
+            self._abort_enabled()
+        self._validate_status(
+            status,
+            allow_execution=allow_execution,
+            require_home=req_home or (was_homed and not explicit_no_home),
+        )
         return status
 
     def enable(self) -> State:

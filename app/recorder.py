@@ -314,7 +314,7 @@ class Recorder:
             if not clock_jump and self._last_host_ns is not None:
                 host_elapsed_ms = (s.host_ns - self._last_host_ns) / 1e6
                 clock_jump = host_elapsed_ms < 0.0 or abs(elapsed_ms - host_elapsed_ms) > _MAX_CLOCK_SKEW_MS
-        home_was_known = self._record_require_homed or clock_jump or self._saw_homed
+        home_was_known = self._record_require_homed or self._saw_homed
         if not s.fresh:
             _, _, q = self._check_stale_or_abort(
                 "servo bus went down during recording (stale joint sample)",
@@ -353,7 +353,7 @@ class Recorder:
         require_home = self._effective_require_homed()
         q_chk = self.glove.check(
             allow_execution=False,
-            require_home=require_home,
+            require_home=True if require_home else self.require_home,
             refuse_enabled=True,
         )  # recording is worn: refuse enabled/execution/mismatched-limits/unhomed controller (safety S1, DF-M1)
         if q_chk.get("bus") != "ok":
@@ -446,6 +446,8 @@ class Recorder:
             self._validate_worn_query(q_tail)
             if self._effective_require_homed() and q_tail.get("homed") != "1":
                 raise GloveError("controller reset during recording (home lost)")
+            if q_tail.get("homed") == "1":
+                self._saw_homed = True
             if q_tail["bus"] != "ok" and int(q_tail["bus_err"]) >= MAX_CONSECUTIVE_STALE:
                 raise GloveError("servo bus went down during recording")
             if q_tail["bus"] != "ok" or len(self.joint) == joint_start:
@@ -463,6 +465,8 @@ class Recorder:
                         self._validate_worn_query(q_fresh)
                         if self._effective_require_homed() and q_fresh.get("homed") != "1":
                             raise GloveError("controller reset during recording (home lost)")
+                        if q_fresh.get("homed") == "1":
+                            self._saw_homed = True
                         if len(self.joint) == joint_start:
                             self._append_joint(s)
                         self._last_glove_ms = s.glove_ms
@@ -472,6 +476,8 @@ class Recorder:
                         "servo bus went down during recording",
                         require_homed=self._effective_require_homed(),
                     )
+                    if q_poll.get("homed") == "1":
+                        self._saw_homed = True
                     if recovered:
                         if len(self.joint) > joint_start:
                             self._last_glove_ms = s.glove_ms

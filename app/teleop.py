@@ -16,6 +16,7 @@ load, and the feedback, are zero. Only SimHand1's `blocked` makes them otherwise
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 import struct
@@ -177,14 +178,27 @@ class Hand1:
             raise self._protocol_error(f"hand1 Q: malformed reply {reply[:60]!r}")
         return head[1] == "1", head[2], target, estimate
 
-    def check_disabled(self) -> None:
-        """Read-only Q check before teleop starts: disarm via X and refuse if hand1 is already enabled."""
-        enabled, _, _, _ = self._query()
-        if enabled:
-            try:
+    def _disarm_if_enabled(self) -> None:
+        try:
+            should_stop = self._query()[0]
+        except Exception:
+            should_stop = True
+        if should_stop:
+            with contextlib.suppress(Exception):
                 self.stop()
-            except Exception:
-                pass
+
+    def check_disabled(self) -> None:
+        """Read-only Q check before teleop starts: disarm via X and refuse if hand1 is already enabled
+        (failing closed by sending X if Q itself fails or is malformed/non-18-joint)."""
+        try:
+            enabled, _, _, _ = self._query()
+        except Exception:
+            with contextlib.suppress(Exception):
+                self.stop()
+            raise
+        if enabled:
+            with contextlib.suppress(Exception):
+                self.stop()
             raise GloveError("hand1 is already enabled: stop hand1 (X) before starting teleop")
 
     def loads(self) -> dict[str, float]:
@@ -389,12 +403,18 @@ class Bridge:
         # Teleop is worn: refuse an already-enabled glove (disarming via X before L), execution mode,
         # mismatched limits, and unhomed hardware (safety S1, DF-M1, CARBON-R25-1, OPUS-R26-2).
         req_home = isinstance(self.glove.link, SerialLink) if self.require_home is None else bool(self.require_home)
-        q_init = self.glove.check(require_home=req_home, refuse_enabled=True)
+        q_init = self.glove.check(require_home=self.require_home, refuse_enabled=True)
         if q_init.get("homed") == "1" and self.require_home is not False:
             req_home = True
         self.currents = [0.0] * len(P.JOINTS)  # a reused bridge sends no feedback left over from its last run
-        flashed = self.hand1.limits()  # before anything is enabled: a hand1 flashed from another table is refused
+        self.hand1.check_disabled()  # disarm any already-enabled hand1 before checking limits or pose (CARBON-R27-2)
+        try:
+            flashed = self.hand1.limits()  # before anything is enabled: a hand1 flashed from another table is refused
+        except Exception:
+            self.hand1._disarm_if_enabled()
+            raise
         if list(flashed.items()) != list(HAND1.items()):  # in order too: P's angles go in hand1's joint order
+            self.hand1._disarm_if_enabled()
             wrong = sorted(n for n in set(flashed) | set(HAND1) if flashed.get(n) != HAND1.get(n)) or ["the joint order"]
             raise RuntimeError(f"hand1's flashed limits differ from app/mapping.py HAND1 on {', '.join(wrong)}: "
                                "reflash hand1 or update the table")  # fmt: skip

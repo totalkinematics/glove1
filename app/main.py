@@ -204,10 +204,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         glove = GloveClient(link)
         refuse_enabled = args.command != "info" or saved_home is not None
-        # Check first so any unexpectedly enabled controller is disarmed via X before V or L can refresh
-        # the 100 ms link timer; info/home work before Z, while record/teleop/run/hold enforce require_home=True
-        # after device init (CARBON-R17-4, CARBON-R25-1, OPUS-R26-2).
-        q_init = glove.check(
+        # Check first so any unexpectedly enabled controller is disarmed via X right after the first Q
+        # (and before V or any later command); info/home work before Z, while record/teleop/run/hold
+        # enforce require_home=True after device init (CARBON-R17-4, CARBON-R25-1, OPUS-R26-2, OPUS-R27-1).
+        glove.check(
             allow_execution=allow_execution,
             require_home=False,
             refuse_enabled=refuse_enabled,
@@ -366,10 +366,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("last hand1 goals:", {k: round(v, 1) for k, v in goals.items()})
         elif args.command == "hold":  # one joint's current for the bench checks; the others at zero
             assert hold_joint is not None
-            req_home = (not args.sim) or (saved_home is not None) or (q_init.get("homed") == "1")
-            q_pre = glove.check(allow_execution=args.execution, require_home=req_home, refuse_enabled=True)
-            if q_pre.get("homed") == "1":
-                req_home = True
+            req_home = (not args.sim) or (saved_home is not None)
+            glove.check(allow_execution=args.execution, require_home=req_home, refuse_enabled=True)
             currents = [hold_ma if n == hold_joint else 0.0 for n in P.JOINT_NAMES]
             state = None
             try:
