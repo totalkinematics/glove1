@@ -2304,6 +2304,8 @@ def test_opus_r7_2_recorder_aborts_immediately_on_subsecond_servo_bus_outage():
     for _ in range(MAX_CONSECUTIVE_STALE - 1):
         rec_direct.sample_joints()
         assert rec_direct.joint == []
+        clock2.advance_ms(P.CONTROL_PERIOD_MS)
+        link2.poll()
     with pytest.raises(GloveError, match="bus|stale"):
         rec_direct.sample_joints()
     assert rec_direct.joint == []
@@ -2738,3 +2740,191 @@ def test_carbon_r8_4_bridge_validates_gain_and_tol_and_vive_tracker_guards_lifec
     assert tracker.read() is None
     assert post_shutdowns == [1]
 
+
+
+def test_carbon_r9_1_bare_z_refuses_without_polling_when_torque_off_unconfirmed() -> None:
+    """CARBON-R9-1: while any servo has an unconfirmed torque-off pending, bare Z must refuse
+    with 'ERR home: servo bus down' without issuing bus.read() (which would reset the XL330
+    Bus Watchdog and capture home on a still-driving joint while Q reports bus=down)."""
+    from app.sim import HOME_COUNTS
+
+    clock, sg, link, _glove = _rig(None)
+    now_ms = lambda: clock() // 1_000_000  # noqa: E731
+    ok, _ = sg.controller.handle("E", now_ms())
+    assert ok
+    ok, _ = sg.controller.handle("T " + " ".join(["100"] * len(P.JOINTS)), now_ms())
+    assert ok
+    for _ in range(2):
+        clock.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+
+    sg.bus.deaf = 5
+    sg.bus.deaf_writes = 100000
+    sg.bus.fail_frames = 1
+    ok, rep = sg.controller.handle("X", now_ms())
+    assert ok and rep == "OK"
+    assert sg.bus.servo[5].driving() and sg.bus.servo[5].goal == 100
+
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    link.poll()
+    ok, q_rep = sg.controller.handle("Q", now_ms())
+    assert ok and "bus=down" in q_rep
+
+    zeros_before = list(sg.controller.zero)
+    sg.bus.servo[5].position = HOME_COUNTS + 40
+    # Repeated bare Z attempts every 40 ms must refuse, leave zero unchanged, and never reset quiet_ms.
+    for _ in range(3):
+        ok, z_rep = sg.controller.handle("Z", now_ms())
+        assert not ok and z_rep == "ERR home: servo bus down"
+        assert sg.controller.zero == zeros_before
+        ok_q, q_z = sg.controller.handle("Z ?", now_ms())
+        assert ok_q and q_z.startswith("OK ")
+        for _ in range(4):
+            clock.advance_ms(P.CONTROL_PERIOD_MS)
+            link.poll()
+
+    assert not sg.bus.servo[5].driving(), (
+        f"servo 5 stayed driving past {P.SERVO_BUS_WATCHDOG_MS} ms watchdog during bare Z attempts"
+    )
+    # Explicit Z <13 counts> still works without polling when hub/bus is down.
+    explicit = " ".join(str(HOME_COUNTS + 1) for _ in P.JOINTS)
+    ok, z_set = sg.controller.handle(f"Z {explicit}", now_ms())
+    assert ok and z_set == f"OK {explicit}"
+
+
+def test_neon_r9_1_and_carbon_r9_2_recorder_stale_reset_empty_episode_and_seconds_validation(
+    tmp_path,
+) -> None:
+    """NEON-R9-1 & CARBON-R9-2:
+    - Recorder.record() resets stale-tick tracking on startup & confirmed bus=ok tail so stale
+      counts never bleed across recordings or confirmed recovery.
+    - Short record(seconds) encountering 1..2 transient misses still captures >= 1 fresh joint
+      sample (so saved .npz always loads in ReplayPolicy) or raises if the bus stays down.
+    - Recorder.record(seconds) and Runner.run(seconds) reject bool/non-finite/<=0 durations
+      before energizing servo torque."""
+    from app.policy import ReplayPolicy, Runner
+    from app.recorder import Recorder
+
+    clock, sg, link, glove = _rig(cli.demo_operator)
+    rec = Recorder(glove, clock=clock, sleep=lambda s: (clock.advance_ms(max(s, 0.001) * 1000), link.poll()))
+
+    # 1) Programmatic seconds validation on both Recorder.record and Runner.run (zero torque on failure).
+    class ZeroPolicy:
+        def act(self, _obs):
+            return [0.0] * len(P.JOINTS)
+
+    runner = Runner(glove, ZeroPolicy(), clock=clock, sleep=lambda s: (clock.advance_ms(max(s, 0.001) * 1000), link.poll()))
+    for bad in (0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ValueError, match="seconds"):
+            rec.record(bad)
+        with pytest.raises(ValueError, match="seconds"):
+            runner.run(bad)
+        assert sum(s.torque for s in sg.bus.servo) == 0
+
+    # 2) NEON-R9-1 / CARBON-R9-2: 2 stale ticks at tail of recording 1 recover before tail query();
+    #    stale tracking must reset so a single stale tick afterwards does not falsely abort.
+    clock.advance_ms(20)
+    link.poll()
+    orig_hb = glove.heartbeat
+    hb_count = 0
+
+    def flaky_tail_hb():
+        nonlocal hb_count
+        hb_count += 1
+        st = orig_hb()
+        if hb_count in (3, 4):  # last 2 ticks of 0.04 s record are stale, then bus is ok
+            return type(st)(st.host_ns, st.glove_ms, st.enabled, st.angles, st.currents, False)
+        return st
+
+    glove.heartbeat = flaky_tail_hb
+    rec.record(0.04)
+    assert rec._consecutive_stale == 0 and rec._first_stale_ms is None
+    # One more stale sample right after confirmed bus=ok must be tolerated (not abort at 1).
+    st_ok = orig_hb()
+    glove.heartbeat = lambda: type(st_ok)(st_ok.host_ns, st_ok.glove_ms, st_ok.enabled, st_ok.angles, st_ok.currents, False)
+    rec.sample_joints()
+    assert rec._consecutive_stale == 1
+    # Starting a new recording after confirmed bus=ok resets stale state even if left nonzero.
+    glove.heartbeat = orig_hb
+    rec._consecutive_stale = 2
+    rec._first_stale_ms = 0
+    rec.record(0.03)
+    assert rec._consecutive_stale == 0 and rec._first_stale_ms is None
+
+    # 3) CARBON-R9-2: short record(0.015) whose 1..2 loop ticks are transiently stale must still capture
+    #    a fresh joint sample once the bus recovers so ReplayPolicy accepts the saved episode.
+    rec2 = Recorder(glove, clock=clock, sleep=lambda s: (clock.advance_ms(max(s, 0.001) * 1000), link.poll()))
+    calls = 0
+
+    def transient_two_miss_hb():
+        nonlocal calls
+        calls += 1
+        st = orig_hb()
+        if calls <= 2:
+            return type(st)(st.host_ns, st.glove_ms, st.enabled, st.angles, st.currents, False)
+        return st
+
+    glove.heartbeat = transient_two_miss_hb
+    rec2.record(0.015)
+    assert len(rec2.joint) >= 1
+    ep = rec2.save(tmp_path / "short_ep.npz")
+    pol = ReplayPolicy(ep)
+    assert len(pol.t) == len(rec2.joint)
+
+    # 4) If the bus stays down through the tail check, record() must raise GloveError.
+    rec3 = Recorder(glove, clock=clock, sleep=lambda s: (clock.advance_ms(max(s, 0.001) * 1000), link.poll()))
+    glove.heartbeat = orig_hb
+    sg.bus.power = False
+    clock.advance_ms(20)
+    link.poll()
+    with pytest.raises(GloveError, match="servo bus is down"):
+        rec3.record(0.02)
+    sg.bus.power = True
+    clock.advance_ms(20)
+    link.poll()
+
+
+def test_opus_r9_1_recorder_tolerates_two_tick_glitch_under_phase_and_jitter() -> None:
+    """OPUS-R9-1: counting stale ticks by controller glove_ms (not host sample count) means a 2-tick
+    bus glitch never aborts across host phase x pre-glitch sample lateness, while a sustained 4-tick
+    outage always aborts."""
+    from app.recorder import Recorder
+
+    def run_case(phase_ms: float, late_ms: float, fail_ticks: int) -> int:
+        clock, sim, link, glove = _rig(cli.demo_operator)
+        # Align controller tick on 10 ms boundaries and start host loop offset by phase_ms.
+        clock.advance_ms(phase_ms)
+        start_ns = clock()
+        glitch_at_ms = 100
+        injected = [False]
+        late_done = [False]
+
+        def jitter_sleep(s: float) -> None:
+            dt_ms = max(s, 0.001) * 1000.0
+            cur_ms = (clock() - start_ns) / 1e6
+            # Make the sample just before the glitch run late by late_ms.
+            if not late_done[0] and cur_ms + dt_ms >= glitch_at_ms - 10.0:
+                late_done[0] = True
+                clock.advance_ms(dt_ms + late_ms)
+            else:
+                clock.advance_ms(dt_ms)
+            if not injected[0] and (clock() - start_ns) / 1e6 >= glitch_at_ms - 10.0:
+                injected[0] = True
+                sim.bus.fail_reads = fail_ticks
+            link.poll()
+
+        rec = Recorder(glove, clock=clock, sleep=jitter_sleep)
+        rec.record(0.30)
+        return len(rec.joint)
+
+    # Sweep host phase x pre-glitch lateness: 2-tick glitches MUST NEVER abort (0/100 aborts).
+    for phase in (0.0, 1.0, 3.0, 5.0, 7.0, 9.0, 9.5):
+        for late in (0.0, 0.5, 1.0, 3.0, 5.0, 7.0, 9.0, 9.5):
+            n = run_case(phase, late, fail_ticks=2)
+            assert n >= 20, (phase, late, n)
+
+    # Sustained outage (4+ failed ticks) MUST ALWAYS abort across phases and lateness.
+    for phase in (0.0, 5.0, 9.5):
+        for late in (0.0, 5.0, 9.5):
+            with pytest.raises(GloveError, match="bus|stale"):
+                run_case(phase, late, fail_ticks=4)

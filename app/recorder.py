@@ -181,7 +181,8 @@ class ViveTracker:
 
 
 MAX_CONSECUTIVE_STALE = 3
-"""Consecutive stale (`fresh=0`) joint reads before Recorder aborts, matching firmware BUS_ERROR_LIMIT (OPUS-R8-1)."""
+"""Stale controller ticks (10 ms each, derived from S-line `glove_ms`) before Recorder aborts on a sustained bus
+outage: never aborts on 1-2 missed ticks regardless of host sampling jitter (OPUS-R9-1)."""
 
 
 class Recorder:
@@ -198,29 +199,48 @@ class Recorder:
     def camera_thread_alive(self) -> bool:
         return self._cam_thread is not None and self._cam_thread.is_alive()
 
+    def _clear_stale(self) -> None:
+        self._first_stale_ms: int | None = None
+        self._consecutive_stale = 0
+
+    def _note_stale(self, glove_ms: int) -> int:
+        if self._first_stale_ms is None:
+            self._first_stale_ms = glove_ms
+            self._consecutive_stale = 1
+        else:
+            elapsed_ms = (glove_ms - self._first_stale_ms) & 0xFFFFFFFF
+            self._consecutive_stale = 1 + elapsed_ms // P.CONTROL_PERIOD_MS
+        return self._consecutive_stale
+
     def reset(self) -> None:
         self.joint, self.frames, self.poses = [], [], []
-        self._consecutive_stale = 0
+        self._clear_stale()
+
+    def _append_joint(self, s) -> None:
+        self._clear_stale()
+        hand = K.hand_angles(P.HANDS[self.size], s.named())
+        self.joint.append((s.host_ns, s.glove_ms, s.angles, tuple(hand[n] for n in K.HAND_NAMES), s.currents))
 
     def sample_joints(self) -> None:
         s = self.glove.heartbeat()  # also keeps the link alive: recording never drives the joints
         if not s.fresh:
-            self._consecutive_stale += 1
-            if self._consecutive_stale >= MAX_CONSECUTIVE_STALE:
+            if self._note_stale(s.glove_ms) >= MAX_CONSECUTIVE_STALE:
                 raise GloveError("servo bus went down during recording (stale joint sample)")
-            return  # tolerate 1..2 transient read misses without logging frozen angles (OPUS-R8-1)
-        self._consecutive_stale = 0
-        hand = K.hand_angles(P.HANDS[self.size], s.named())
-        self.joint.append((s.host_ns, s.glove_ms, s.angles, tuple(hand[n] for n in K.HAND_NAMES), s.currents))
+            return  # tolerate 1..2 transient missed firmware ticks without logging frozen angles (OPUS-R8-1/R9-1)
+        self._append_joint(s)
 
     def record(self, seconds: float) -> None:
         """Run the loop for `seconds` of the clock. Each stream is taken when its next time comes up.
         Refuses to record when the servo bus is down, skips invalid tracker poses, and decouples blocking
         real-time camera reads onto a background thread so 100 Hz joint logging never stalls (GLOVE1-FWA-9)."""
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not (math.isfinite(seconds) and seconds > 0.0):
+            raise ValueError(f"seconds must be a finite positive number, got {seconds!r}")
         if self.camera_thread_alive:
             raise RuntimeError("previous camera reader thread is still running")
         if self.glove.query().get("bus") != "ok":
             raise GloveError("servo bus is down (hub switched off?): refusing to record empty joint samples")
+        self._clear_stale()
+        joint_start = len(self.joint)
         start = self.clock()
         end_ns = start + seconds * 1e9
         async_cam = self.camera is not None and getattr(self.camera, "blocking", True) and self.clock is time.monotonic_ns
@@ -283,17 +303,26 @@ class Recorder:
                     due[stream] = max(due[stream] + period[stream], now)  # a slow read is no burst of catch-up samples
                 self.sleep(max(0.0, (min(due.values()) - self.clock()) / 1e9))
             # Final tail check catches a bus drop during the last sleep after the final joint sample,
-            # while giving the same transient-glitch tolerance (MAX_CONSECUTIVE_STALE ticks) as sample_joints().
+            # seeded from the same controller-clock stale span as sample_joints() (OPUS-R9-1).
             if self.glove.query().get("bus") != "ok":
-                stale = max(self._consecutive_stale, 1)
-                while stale < MAX_CONSECUTIVE_STALE:
-                    self.sleep(1.0 / JOINT_HZ)
-                    if self.glove.heartbeat().fresh:
-                        self._consecutive_stale = 0
+                for _ in range(MAX_CONSECUTIVE_STALE):
+                    s = self.glove.heartbeat()
+                    if s.fresh:
+                        self._clear_stale()
+                        if len(self.joint) == joint_start:
+                            self._append_joint(s)
                         break
-                    stale += 1
+                    if self._note_stale(s.glove_ms) >= MAX_CONSECUTIVE_STALE:
+                        raise GloveError("servo bus went down during recording")
+                    self.sleep(1.0 / JOINT_HZ)
                 else:
                     raise GloveError("servo bus went down during recording")
+            else:
+                self._clear_stale()
+                if len(self.joint) == joint_start:
+                    self.sample_joints()
+                    if len(self.joint) == joint_start:
+                        raise GloveError("servo bus went down during recording (no fresh joint samples)")
         finally:
             if cam_thread is not None:
                 cam_stop.set()

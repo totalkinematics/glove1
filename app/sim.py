@@ -421,6 +421,8 @@ class SimController:
                 v = None if bare else numbers(args)
                 ok = bare or v is not None
                 bus_down = False
+                if v is None and any(self.off):
+                    bus_down, ok = True, False
                 zero = []
                 for j, joint in enumerate(P.JOINTS):
                     if not ok:

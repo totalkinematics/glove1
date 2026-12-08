@@ -443,6 +443,18 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
       const bool given = !at_end(args);
       bool bus_down = false;
       ok = given ? numbers(args, v) : true;
+      if (!given) {
+        // Safety S2 / Decision F3 (CARBON-R9-1): while any servo has an unconfirmed torque-off
+        // pending, keep the bus silent so bare Z neither resets the XL330 Bus Watchdog nor
+        // captures home on a still-driving joint while Q reports bus=down.
+        for (int j = 0; j < NUM_JOINTS; j++) {
+          if (off_[j]) {
+            bus_down = true;
+            ok = false;
+            break;
+          }
+        }
+      }
       for (int j = 0; ok && j < NUM_JOINTS; j++) {
         if (given) {
           zero[j] = (int32_t)v[j];

@@ -96,6 +96,8 @@ class Runner:
         """Run the policy for `seconds`, then release the joints. Returns the states seen.
         Decouples blocking real-time camera reads onto a background thread so 50 Hz position commands never
         stall or trip the controller's 100 ms link timeout (Council R6, CARBON-R6-2)."""
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not (math.isfinite(seconds) and seconds > 0.0):
+            raise ValueError(f"seconds must be a finite positive number, got {seconds!r}")
         if self.camera_thread_alive:
             raise RuntimeError("previous camera reader thread is still running")
         self.glove.check(allow_execution=self.allow_execution)

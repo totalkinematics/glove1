@@ -114,8 +114,18 @@ static void test_a_servo_deaf_to_its_release_stops_by_its_own_watchdog() {  // r
   CHECK(r.bus.servo[5].driving() && r.bus.servo[5].goal == 100);
   r.run(CONTROL_PERIOD_MS);
   CHECK(r.cmd("Q") && strstr(reply, "bus=down"));  // not polled: the angles are stale and say so
-  r.run(SERVO_BUS_WATCHDOG_MS + CONTROL_PERIOD_MS);  // the controller polls nobody, so the bus goes quiet
-  CHECK(!r.bus.servo[5].driving());
+  // CARBON-R9-1: bare Z while torque-off is unconfirmed must refuse without polling the bus
+  // (otherwise INST_READ would reset servo 5's Bus Watchdog and capture home on a driving joint).
+  CHECK(r.cmd("Z ?"));
+  char zeros_before[256];
+  snprintf(zeros_before, sizeof zeros_before, "%s", reply);
+  r.bus.servo[5].position = glove1::HOME_COUNTS + 40;
+  for (int i = 0; i < 3; i++) {
+    CHECK(!r.cmd("Z") && strstr(reply, "ERR home: servo bus down"));
+    CHECK(r.cmd("Z ?") && strcmp(reply, zeros_before) == 0);
+    r.run(40);
+  }
+  CHECK(!r.bus.servo[5].driving());  // watchdog still tripped despite repeated bare Z attempts
   r.bus.deaf_writes = 0;
   r.run(CONTROL_PERIOD_MS);
   CHECK(r.cmd("Q") && strstr(reply, "bus=ok") && r.torque_on() == 0);
