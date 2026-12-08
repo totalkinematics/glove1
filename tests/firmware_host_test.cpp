@@ -305,6 +305,56 @@ static void test_position_goals_are_clamped_slewed_and_capped() {
     CHECK(r.bus.servo[j].goal == JOINTS[j].sign * (pd < WORN_CURRENT_CAP_MA ? pd : WORN_CURRENT_CAP_MA));
   }
   CHECK(r.bus.max_goal == WORN_CURRENT_CAP_MA);
+  // NEON-R25-4: verify goal_[] was actually clamped to JOINTS[j].hi (not left at 500 deg with target_ at 183.6 deg).
+  // Placing every servo at hi - 1.0 deg for two ticks (rate_ == 0) yields pure Kp * 1 deg ~= 30 mA, never 155 mA.
+  for (int j = 0; j < NUM_JOINTS; j++) {
+    r.bus.servo[j].position =
+        glove1::HOME_COUNTS + (int)lround(JOINTS[j].sign * (JOINTS[j].hi - 1.0) * COUNTS_PER_REV / 360.0);
+  }
+  CHECK(r.cmd("H"));
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("H"));
+  r.run(CONTROL_PERIOD_MS);
+  for (int j = 0; j < NUM_JOINTS; j++) {
+    const int signed_goal = JOINTS[j].sign * r.bus.servo[j].goal;
+    CHECK(signed_goal >= 25 && signed_goal <= 35);
+  }
+  // Returning from clamped hi (max 73 deg) to 0 deg finishes within ceil(73 / 3.6) = 21 ticks (unclamped takes >50).
+  for (int j = 0; j < NUM_JOINTS; j++) r.bus.servo[j].position = glove1::HOME_COUNTS;
+  r.all("P", 0.0, line);
+  CHECK(r.cmd(line));
+  for (int i = 0; i < 22; i++) {
+    CHECK(r.cmd("H"));
+    r.run(CONTROL_PERIOD_MS);
+  }
+  for (int j = 0; j < NUM_JOINTS; j++) CHECK(r.bus.servo[j].goal == 0);
+  // Symmetrically verify lower-limit clamping (P -500.0 clamped to JOINTS[j].lo, not left at -500 deg).
+  r.all("P", -500.0, line);
+  CHECK(r.cmd(line));
+  for (int i = 0; i < 50; i++) {
+    CHECK(r.cmd("H"));
+    r.run(CONTROL_PERIOD_MS);
+  }
+  for (int j = 0; j < NUM_JOINTS; j++) {
+    r.bus.servo[j].position =
+        glove1::HOME_COUNTS + (int)lround(JOINTS[j].sign * (JOINTS[j].lo + 1.0) * COUNTS_PER_REV / 360.0);
+  }
+  CHECK(r.cmd("H"));
+  r.run(CONTROL_PERIOD_MS);
+  CHECK(r.cmd("H"));
+  r.run(CONTROL_PERIOD_MS);
+  for (int j = 0; j < NUM_JOINTS; j++) {
+    const int signed_goal = JOINTS[j].sign * r.bus.servo[j].goal;
+    CHECK(signed_goal <= -25 && signed_goal >= -35);
+  }
+  for (int j = 0; j < NUM_JOINTS; j++) r.bus.servo[j].position = glove1::HOME_COUNTS;
+  r.all("P", 0.0, line);
+  CHECK(r.cmd(line));
+  for (int i = 0; i < 18; i++) {
+    CHECK(r.cmd("H"));
+    r.run(CONTROL_PERIOD_MS);
+  }
+  for (int j = 0; j < NUM_JOINTS; j++) CHECK(r.bus.servo[j].goal == 0);
 }
 
 static void test_home_capture_and_parsing() {

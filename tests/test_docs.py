@@ -288,3 +288,57 @@ def test_usb_pulled_bench_gate_and_info_homed_cli_parity(tmp_path, capsys):  # C
     assert cli.main(["info", "--sim", "--home", str(home_file)]) == 0
     out_with_home = capsys.readouterr().out
     assert "'reason': 'boot'" in out_with_home and "'homed': '1'" in out_with_home, out_with_home
+
+
+def test_carbon_r25_4_hardware_hold_examples_require_home_and_w4_order(tmp_path, monkeypatch, capsys):
+    """CARBON-R25-4: Every hardware `hold JOINT=mA` command in README.md and docs/*.md must include `--home` and
+    `--port`, and docs/wiring.md step W4 must state the bench sequence (Servo bus -> firmware -> calibration section 1
+    -> hold thumb_ip=5000 --seconds 30 --home home.json --port PORT, near home below +73 deg, ~155 mA)."""
+    import json
+    import time
+
+    import app.main as cli
+    from app.link import HOME_COUNTS, SerialLink, SimLink
+    from app.sim import SimGlove
+
+    hold_examples: list[tuple[str, str]] = []
+    for name, text in [("README.md", README), *((f"docs/{k}.md", v) for k, v in DOCS.items())]:
+        for cmd in re.findall(r"`([^`]*\bhold\s+[a-z_]+=[+-]?\d+(?:\.\d+)?[^`]*)`", text):
+            if "--sim" not in cmd:
+                hold_examples.append((name, cmd))
+                assert "--home" in cmd, f"{name} hardware hold example missing --home: {cmd!r}"
+                assert "--port" in cmd, f"{name} hardware hold example missing --port: {cmd!r}"
+    assert len(hold_examples) >= 3, f"expected >= 3 hardware hold examples across docs, got {hold_examples!r}"
+
+    w4_row = next(line for line in DOCS["wiring"].splitlines() if line.startswith("| W4 |"))
+    assert "## Servo bus" in w4_row
+    assert "docs/calibration.md" in w4_row and "section 1" in w4_row
+    assert "uv run python -m app.main hold thumb_ip=5000 --seconds 30 --home home.json --port PORT" in w4_row
+    thumb_ip = next(j for j in P.JOINTS if j.name == "thumb_ip")
+    assert f"+{thumb_ip.hi:.0f} deg" in w4_row
+    assert f"{P.WORN_CURRENT_CAP_MA} mA" in w4_row
+
+    # Verify CLI rejects bare hardware hold without --home (exit 2) and runs W4's exact command shape with --home.
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["hold", "thumb_ip=5000", "--port", "/dev/fake"])
+    assert exc_info.value.code == 2
+
+    home_file = tmp_path / "home.json"
+    home_file.write_text(json.dumps([HOME_COUNTS] * len(P.JOINTS)))
+    sg = SimGlove(None)
+    inner = SimLink(sg, time.monotonic_ns)
+
+    class _FakeSer(SerialLink):
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def request(self, line: str, timeout_s=None) -> str:
+            return inner.request(line, timeout_s=timeout_s)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "SerialLink", _FakeSer)
+    assert cli.main(["hold", "thumb_ip=5000", "--seconds", "0.03", "--home", str(home_file), "--port", "/dev/fake"]) == 0
+    out = capsys.readouterr().out
+    assert f"thumb_ip: {P.WORN_CURRENT_CAP_MA} mA measured at the end" in out, out

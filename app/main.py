@@ -88,6 +88,13 @@ def _validate_home_output_path(path: str | Path) -> Path:
     return p
 
 
+def _abort_glove_enabled(glove: GloveClient, command: str) -> None:
+    """Release an unexpectedly enabled controller via X before aborting a CLI command (CARBON-R25-1)."""
+    with contextlib.suppress(Exception):
+        glove.stop()
+    raise GloveError(f"the glove's joints are already enabled: release the glove (X) before {command}")
+
+
 def demo_operator(t: float) -> dict[str, float]:
     """A hand that opens and closes once every four seconds, for --sim."""
     k = 0.5 - 0.5 * math.cos(math.tau * t / 4.0)
@@ -203,9 +210,18 @@ def main(argv: list[str] | None = None) -> int:
     link_err: BaseException | None = None
     try:
         glove = GloveClient(link)
+        refuse_enabled = args.command != "info" or saved_home is not None
+        if refuse_enabled:
+            q_entry = glove.query()
+            if q_entry.get("en") != "0":
+                _abort_glove_enabled(glove, args.command)
         print(glove.version())
         # Pre-set_home check: info/home work before Z, while record/teleop/run/hold enforce require_home=True after device init (CARBON-R17-4).
-        glove.check(allow_execution=allow_execution, require_home=False)  # record and teleop are worn and always refuse execution mode (safety S1)
+        q_init = glove.check(
+            allow_execution=allow_execution,
+            require_home=False,
+            refuse_enabled=refuse_enabled,
+        )  # record and teleop are worn and always refuse execution mode (safety S1)
         if args.command == "home":
             assert home_path is not None
             if args.arm:  # this arm's present pose; the other arms keep FILE's home, or mid travel
@@ -255,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
                     camera = SimCamera(lambda: glove.heartbeat().angles) if args.sim else RealSenseCamera()
                 if args.tracker:
                     tracker = SimTracker(time.monotonic_ns) if args.sim else ViveTracker()
-                recorder = Recorder(glove, camera, tracker, args.size, require_home=not args.sim)
+                recorder = Recorder(glove, camera, tracker, args.size, require_home=(not args.sim) or (saved_home is not None))
                 recorder.record(seconds)
                 try:
                     saved = recorder.save(record_out)
@@ -313,7 +329,12 @@ def main(argv: list[str] | None = None) -> int:
             teleop_err: BaseException | None = None
             try:  # hand1's port is freed whatever happens, as the glove's is below
                 bridge = Bridge(
-                    glove, Hand1(hand1_link), args.size, gain, allow_curled=args.allow_curled, require_home=not args.sim
+                    glove,
+                    Hand1(hand1_link),
+                    args.size,
+                    gain,
+                    allow_curled=args.allow_curled,
+                    require_home=(not args.sim) or (saved_home is not None),
                 )
                 print("hand1 measures no load: the glove gives no force feedback from it (decisions A3)")
                 started = False
@@ -354,12 +375,18 @@ def main(argv: list[str] | None = None) -> int:
                 print("last hand1 goals:", {k: round(v, 1) for k, v in goals.items()})
         elif args.command == "hold":  # one joint's current for the bench checks; the others at zero
             assert hold_joint is not None
-            if not args.sim:
-                glove.check(allow_execution=args.execution, require_home=True)
+            req_home = (not args.sim) or (saved_home is not None) or (q_init.get("homed") == "1")
+            q_pre = glove.check(allow_execution=args.execution, require_home=req_home, refuse_enabled=True)
+            if q_pre.get("homed") == "1":
+                req_home = True
             currents = [hold_ma if n == hold_joint else 0.0 for n in P.JOINT_NAMES]
             state = None
             try:
                 glove.enable()
+                q_en = glove.query()
+                if q_en.get("en") != "1":
+                    raise GloveError(f"the glove did not stay enabled ({q_en.get('reason', 'unknown')}): aborting hold")
+                glove._validate_status(q_en, allow_execution=args.execution, require_home=req_home)
                 period = P.CONTROL_PERIOD_MS / 1000.0
                 next_t = time.monotonic()
                 end = next_t + seconds
@@ -393,7 +420,7 @@ def main(argv: list[str] | None = None) -> int:
                     tracker=tracker,
                     size=args.size,
                     allow_execution=args.execution,
-                    require_home=not args.sim,
+                    require_home=(not args.sim) or (saved_home is not None),
                 )
                 states = runner.run(seconds)
             except BaseException as exc:

@@ -10027,3 +10027,559 @@ def test_r25_carbon2_and_opus_r24_recorder_state_mutants_and_guards(monkeypatch)
     assert len(rec9.joint) == 1
 
 
+# --- Round 26 (CARBON-R25-1..4, NEON-R25-1..4, OPUS-R25-1..3): en=1 disarm, mid-handshake latches, hold, recorder & mutants ---
+def test_r26_carbon1_enabled_glove_at_entry_disarmed_across_all_workflows(monkeypatch, tmp_path):
+    """CARBON-R25-1 & NEON-R25-4:
+    1. Unexpected en=1 at entry to Bridge.start(), Runner.run(), GloveClient.set_home(), and CLI
+       home/record/teleop/run/hold/info --home ALWAYS sends X (disarms torque immediately) before raising,
+       even when mode=execution or hand1.limits() mismatches, and Runner.run() explicitly refuses en=1 in worn mode too.
+    2. GloveClient.check() returns the validated Q status dict, and refuse_enabled=True disarms en=1 even on exec mode.
+    3. CLI info without --home stays non-destructive on an enabled glove."""
+    from app import main as cli
+    from app.link import HOME_COUNTS, GloveClient, ManualClock, SerialLink, SimLink
+    from app.policy import Runner
+    from app.sim import SimGlove
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    def make_enabled_rig(*, execution_mode: bool = False):
+        clock = ManualClock(5_000_000_000)
+        sg = SimGlove(None, execution_mode=execution_mode)
+        link = SimLink(sg, clock)
+        glove = GloveClient(link, clock)
+        glove.set_home([HOME_COUNTS] * N)
+        sg.handle("E", clock() // 1_000_000)
+        sg.handle("T " + " ".join(["155.0"] * N), clock() // 1_000_000)
+        clock.advance_ms(90)
+        link.poll()
+        assert sum(s.torque for s in sg.bus.servo) == N
+        return clock, sg, link, glove
+
+    # 0. GloveClient.check() returns validated status dict, and refuse_enabled=True disarms en=1 even when mode=execution.
+    c0, sg0, l0, g0 = make_enabled_rig(execution_mode=False)
+    st0 = g0.check(require_home=True)
+    assert isinstance(st0, dict) and st0["en"] == "1" and st0["homed"] == "1"
+    g0.stop()
+    st0_off = g0.check(require_home=True, refuse_enabled=True)
+    assert st0_off["en"] == "0" and st0_off["homed"] == "1"
+
+    c0e, sg0e, l0e, g0e = make_enabled_rig(execution_mode=True)
+    with pytest.raises(GloveError, match="already enabled"):
+        g0e.check(allow_execution=False, require_home=True, refuse_enabled=True)
+    c0e.advance_ms(20)
+    l0e.poll()
+    assert sum(s.torque for s in sg0e.bus.servo) == 0 and not sg0e.controller.enabled
+
+    # 1. Bridge.start() when exec+en=1 and when bad-hand1-limits+en=1 -> disarms immediately via X!
+    c1, sg1, l1, g1 = make_enabled_rig(execution_mode=True)
+    with pytest.raises(GloveError, match="already enabled"):
+        Bridge(g1, Hand1(SimHand1(lambda: c1() // 1_000_000))).start()
+    c1.advance_ms(20)
+    l1.poll()
+    assert sum(s.torque for s in sg1.bus.servo) == 0 and not sg1.controller.enabled
+
+    c2, sg2, l2, g2 = make_enabled_rig(execution_mode=False)
+    h1_2 = SimHand1(lambda: c2() // 1_000_000)
+    h1_2.limits = dict(reversed(list(h1_2.limits.items())))
+    h1_2_cmds: list[str] = []
+    orig_h1_2 = h1_2.request
+    h1_2.request = lambda ln: (h1_2_cmds.append(ln), orig_h1_2(ln))[1]
+    with pytest.raises(GloveError, match="already enabled"):
+        Bridge(g2, Hand1(h1_2)).start()
+    c2.advance_ms(20)
+    l2.poll()
+    assert sum(s.torque for s in sg2.bus.servo) == 0 and not sg2.controller.enabled and h1_2_cmds == []
+
+    # 2. Runner.run() when exec+en=1 AND when worn+en=1 -> explicitly refuses, disarms via X, 0 policy calls!
+    for exec_mode in (True, False):
+        cr, sgr, lr, gr = make_enabled_rig(execution_mode=exec_mode)
+        calls = [0]
+        pol = type("Pol", (), {"act": lambda _s, _o: (calls.__setitem__(0, calls[0] + 1), [0.0] * N)[1]})()
+        with pytest.raises(GloveError, match="already enabled"):
+            Runner(gr, pol, clock=cr, sleep=lambda _s: (cr.advance_ms(20), lr.poll())).run(0.04)
+        cr.advance_ms(20)
+        lr.poll()
+        assert sum(s.torque for s in sgr.bus.servo) == 0 and not sgr.controller.enabled and calls[0] == 0
+
+    # 3. Direct GloveClient.set_home() (both bare Z and Z <counts>) on enabled glove disarms via X before raising!
+    for counts in (None, [HOME_COUNTS] * N):
+        cz, sgz, lz, gz = make_enabled_rig(execution_mode=False)
+        with pytest.raises(GloveError, match="release the joints first"):
+            gz.set_home() if counts is None else gz.set_home(counts)
+        cz.advance_ms(20)
+        lz.poll()
+        assert sum(s.torque for s in sgz.bus.servo) == 0 and not sgz.controller.enabled
+
+    # 4. CLI home, record, teleop, run, hold, and info --home on hardware with en=1 (worn & exec) all send X and refuse!
+    home_file = tmp_path / "home.json"
+    home_file.write_text(json.dumps([HOME_COUNTS] * N))
+    monkeypatch.setattr(cli, "load_policy", lambda _s: type("Pol", (), {"act": lambda _s, _o: [0.0] * N})())
+
+    cli_cases = [
+        (["home", "--port", "/dev/fake", "--home", str(tmp_path / "out_home.json")], False),
+        (["record", str(tmp_path / "out.npz"), "--port", "/dev/fake", "--home", str(home_file), "--seconds", "0.05"], False),
+        (["record", str(tmp_path / "out_e.npz"), "--port", "/dev/fake", "--home", str(home_file), "--seconds", "0.05"], True),
+        (["teleop", "--port", "/dev/fake", "--hand1-port", "/dev/h1", "--home", str(home_file), "--seconds", "0.05"], False),
+        (["run", "fake:pol", "--port", "/dev/fake", "--home", str(home_file), "--seconds", "0.05"], False),
+        (["run", "fake:pol", "--port", "/dev/fake", "--home", str(home_file), "--seconds", "0.05"], True),
+        (["hold", "index_pip=50", "--port", "/dev/fake", "--home", str(home_file), "--seconds", "0.05"], False),
+        (["info", "--port", "/dev/fake", "--home", str(home_file)], False),
+    ]
+    for argv, exec_mode in cli_cases:
+        cc, sgc, lc, _ = make_enabled_rig(execution_mode=exec_mode)
+
+        class _EnSer(SerialLink):
+            def __init__(self, *_a, **_kw) -> None:
+                pass
+
+            def request(self, line: str, timeout_s=None) -> str:
+                return lc.request(line, timeout_s=timeout_s)
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(cli, "SerialLink", _EnSer)
+        with pytest.raises(GloveError, match="already enabled"):
+            cli.main(argv)
+        cc.advance_ms(20)
+        lc.poll()
+        assert sum(s.torque for s in sgc.bus.servo) == 0 and not sgc.controller.enabled, (argv, exec_mode)
+
+    # 5. Contrast: CLI info WITHOUT --home stays non-destructive on an enabled controller!
+    ci, sgi, li, _ = make_enabled_rig(execution_mode=False)
+
+    class _InfoSer(SerialLink):
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def request(self, line: str, timeout_s=None) -> str:
+            return li.request(line, timeout_s=timeout_s)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "SerialLink", _InfoSer)
+    assert cli.main(["info", "--port", "/dev/fake"]) == 0
+    assert sgi.controller.enabled and sum(s.torque for s in sgi.bus.servo) == N
+
+
+def test_r26_carbon2_opus2_neon2_and_opus3_mid_handshake_resets_cli_hold_and_start_refusals(monkeypatch, tmp_path):
+    """CARBON-R25-2 + OPUS-R25-2 + NEON-R25-2 + OPUS-R25-3:
+    1. Homed SimLink with require_home=None latches req_home before hand1.limits() (Bridge, kills T05) and before E
+       (Runner), while explicit require_home=False honors the opt-out (kills T04).
+    2. CLI hold re-verifies en, mode, cap_ma, and homed after glove.enable() (inside try..except Exception: stop())
+       while preserving Ctrl-C KeyboardInterrupt leaving without X (DF-5 bench gate).
+    3. All five OPUS-R25-3 start-time refusals (T14, Q03, T07, T10, Q01) fail closed with hand1 off and 0 policy calls."""
+    import time
+
+    from app import main as cli
+    from app.link import HOME_COUNTS, GloveClient, ManualClock, SerialLink, SimLink
+    from app.policy import Runner
+    from app.sim import SimGlove
+    from app.teleop import Bridge, Hand1, SimHand1
+
+    trimmed = [HOME_COUNTS + 114] + [HOME_COUNTS] * (N - 1)
+
+    def make_sim_rig(*, homed: bool = True, execution_mode: bool = False):
+        clock = ManualClock(5_000_000_000)
+        sg = SimGlove(None, execution_mode=execution_mode)
+
+        def _place():
+            for s, c in zip(sg.bus.servo, trimmed):
+                s.position = c
+
+        sg._place = _place
+        sg.begin(clock() // 1_000_000)
+        link = SimLink(sg, clock)
+        glove = GloveClient(link, clock)
+        if homed:
+            glove.set_home(trimmed)
+        return clock, sg, link, glove
+
+    # --- 1. OPUS-R25-2 / CARBON-R25-2: Bridge & Runner homed SimLink latches (kills T04 and T05) ---
+    # 1A. Bridge require_home=None: reset during hand1.limits() -> REFUSED (kills T05)!
+    c_b1, sg_b1, _, g_b1 = make_sim_rig(homed=True)
+    h1_b1 = SimHand1(lambda: c_b1() // 1_000_000)
+    orig_h1_b1 = h1_b1.request
+    h1_b1.request = lambda ln: (sg_b1.controller.begin(c_b1() // 1_000_000) if ln == "L" else None, orig_h1_b1(ln))[1]
+    with pytest.raises(GloveError, match="no home set"):
+        Bridge(g_b1, Hand1(h1_b1), require_home=None).start()
+    assert not sg_b1.controller.enabled and sum(s.torque for s in sg_b1.bus.servo) == 0 and not h1_b1.enabled
+
+    # 1B. Bridge require_home=False: explicit opt-out allows unhomed start even if reset during hand1.limits() (kills T04)!
+    c_b2, sg_b2, _, g_b2 = make_sim_rig(homed=True)
+    h1_b2 = SimHand1(lambda: c_b2() // 1_000_000)
+    orig_h1_b2 = h1_b2.request
+    h1_b2.request = lambda ln: (sg_b2.controller.begin(c_b2() // 1_000_000) if ln == "L" else None, orig_h1_b2(ln))[1]
+    br_b2 = Bridge(g_b2, Hand1(h1_b2), allow_curled=True, require_home=False)
+    br_b2.start()
+    assert sg_b2.controller.enabled and not sg_b2.controller.homed and h1_b2.enabled
+    br_b2.stop()
+
+    # 1C. Runner require_home=None (both worn & allow_execution=True): reset right before E -> REFUSED, 0 policy calls!
+    for allow_exec in (False, True):
+        c_r1, sg_r1, l_r1, g_r1 = make_sim_rig(homed=True, execution_mode=allow_exec)
+        orig_l_r1 = l_r1.request
+        armed_r1 = [True]
+
+        def _req_r1(ln: str, timeout_s=None, _orig=orig_l_r1, _sg=sg_r1, _c=c_r1, _armed=armed_r1) -> str:
+            if ln == "E" and _armed[0]:
+                _armed[0] = False
+                _sg.controller.begin(_c() // 1_000_000)
+            return _orig(ln, timeout_s=timeout_s)
+
+        l_r1.request = _req_r1  # type: ignore[method-assign]
+        calls_r1 = [0]
+        pol_r1 = type("Pol", (), {"act": lambda _s, _o, _c=calls_r1: (_c.__setitem__(0, _c[0] + 1), [0.0] * N)[1]})()
+        with pytest.raises(GloveError, match="no home set"):
+            Runner(g_r1, pol_r1, clock=c_r1, sleep=lambda _s: c_r1.advance_ms(20), allow_execution=allow_exec, require_home=None).run(0.05)
+        assert not sg_r1.controller.enabled and sum(s.torque for s in sg_r1.bus.servo) == 0 and calls_r1[0] == 0
+
+    # 1D. Runner require_home=False: explicit opt-out allows unhomed run even if reset before E!
+    c_r2, sg_r2, l_r2, g_r2 = make_sim_rig(homed=True)
+    orig_l_r2 = l_r2.request
+    armed_r2 = [True]
+    l_r2.request = lambda ln, timeout_s=None: (  # type: ignore[method-assign]
+        (armed_r2.__setitem__(0, False), sg_r2.controller.begin(c_r2() // 1_000_000)) if ln == "E" and armed_r2[0] else None,
+        orig_l_r2(ln, timeout_s=timeout_s),
+    )[1]
+    pol_r2 = type("Pol", (), {"act": lambda _s, _o: [0.0] * N})()
+    st_r2 = Runner(g_r2, pol_r2, clock=c_r2, sleep=lambda _s: c_r2.advance_ms(20), require_home=False).run(0.05)
+    assert len(st_r2) >= 2 and not sg_r2.controller.homed and not sg_r2.controller.enabled
+
+    # --- 2. NEON-R25-2 / CARBON-R25-2: CLI hold post-enable() status re-verification + DF-5 Ctrl-C check ---
+    home_file = tmp_path / "home.json"
+    home_file.write_text(json.dumps(trimmed))
+
+    for fault_kind, match_re in (
+        ("reset_exec", "execution"),
+        ("reset_worn", "no home set"),
+        ("drop_after_e", "did not stay enabled"),
+    ):
+        sg_h = SimGlove(None, execution_mode=False)
+
+        def _place_h(_sg=sg_h):
+            for s, c in zip(_sg.bus.servo, trimmed):
+                s.position = c
+
+        sg_h._place = _place_h
+        inner_h = SimLink(sg_h, time.monotonic_ns)
+        sent_h: list[str] = []
+
+        class _HoldSer(SerialLink):
+            def __init__(self, *_a, **_kw) -> None:
+                self._armed = True
+                self._after_e = False
+
+            def request(self, line: str, timeout_s=None) -> str:
+                sent_h.append(line.split()[0])
+                if line == "E" and self._armed:
+                    self._armed = False
+                    if fault_kind == "reset_exec":
+                        sg_h.controller.execution = True
+                        sg_h.controller.cap_ma = P.EXEC_CURRENT_CAP_MA
+                        sg_h.controller.begin(time.monotonic_ns() // 1_000_000)
+                    elif fault_kind == "reset_worn":
+                        sg_h.controller.begin(time.monotonic_ns() // 1_000_000)
+                    elif fault_kind == "drop_after_e":
+                        self._after_e = True
+                res = inner_h.request(line, timeout_s=timeout_s)
+                if line == "E" and self._after_e:
+                    self._after_e = False
+                    sg_h.bus.power = False
+                    sg_h.controller.tick((time.monotonic_ns() // 1_000_000) + 10)
+                    sg_h.controller.tick((time.monotonic_ns() // 1_000_000) + 20)
+                    sg_h.controller.tick((time.monotonic_ns() // 1_000_000) + 30)
+                return res
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(cli, "SerialLink", _HoldSer)
+        with pytest.raises(GloveError, match=match_re):
+            cli.main(["hold", "index_pip=5000", "--port", "/dev/fake", "--home", str(home_file), "--seconds", "0.04"])
+        assert not sg_h.controller.enabled and "X" in sent_h
+        if fault_kind != "drop_after_e":
+            assert sum(s.torque for s in sg_h.bus.servo) == 0
+        assert sg_h.bus.max_goal == 0 and "T" not in sent_h, (fault_kind, sent_h)
+
+    # CLI hold --sim --home also catches a reset right before E!
+    sg_sh = SimGlove(None)
+    orig_simlink = cli.SimLink
+
+    class _ResetSimLink(orig_simlink):
+        def __init__(self, sim, clock=time.monotonic_ns) -> None:
+            super().__init__(sg_sh, clock)
+            self._armed = True
+
+        def request(self, line: str, timeout_s=None) -> str:
+            if line == "E" and self._armed:
+                self._armed = False
+                sg_sh.controller.begin(self.clock() // 1_000_000)
+            return super().request(line, timeout_s=timeout_s)
+
+    monkeypatch.setattr(cli, "SimLink", _ResetSimLink)
+    with pytest.raises(GloveError, match="no home set"):
+        cli.main(["hold", "index_pip=5000", "--sim", "--home", str(home_file), "--seconds", "0.04"])
+    monkeypatch.setattr(cli, "SimLink", orig_simlink)
+    assert not sg_sh.controller.enabled and sg_sh.bus.max_goal == 0
+
+    # Contrast: CLI hold Ctrl-C (KeyboardInterrupt) during torque loop STILL leaves without sending X (DF-5)!
+    sg_ki = SimGlove(None)
+    inner_ki = SimLink(sg_ki, time.monotonic_ns)
+    sent_ki: list[str] = []
+
+    class _KiSer(SerialLink):
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def request(self, line: str, timeout_s=None) -> str:
+            sent_ki.append(line.split()[0])
+            if line.startswith("T "):
+                res = inner_ki.request(line, timeout_s=timeout_s)
+                raise KeyboardInterrupt()
+            return inner_ki.request(line, timeout_s=timeout_s)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "SerialLink", _KiSer)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["hold", "index_pip=5000", "--port", "/dev/fake", "--home", str(home_file), "--seconds", "0.5"])
+    assert "X" not in sent_ki and sg_ki.controller.enabled
+
+    # --- 3. OPUS-R25-3: Five start-time refusals (killing T14, Q03, T07, T10, Q01) ---
+    # G1 (T14) & G2 (Q03): glove joint table 1 deg off on Bridge.start() and Runner.run().
+    def _tweak_l(reply: str) -> str:
+        toks = reply.split()
+        name, span = toks[1].split("=", 1)
+        lo, hi = span.split(":", 1)
+        toks[1] = f"{name}={float(lo) - 1.0:.2f}:{hi}"
+        return " ".join(toks)
+
+    c_g1, sg_g1, l_g1, g_g1 = make_sim_rig(homed=True)
+    orig_g1 = l_g1.request
+    l_g1.request = lambda ln, timeout_s=None: _tweak_l(orig_g1(ln, timeout_s=timeout_s)) if ln == "L" else orig_g1(ln, timeout_s=timeout_s)  # type: ignore[method-assign]
+    h1_g1 = SimHand1(lambda: c_g1() // 1_000_000)
+    with pytest.raises(GloveError, match="joint limits or joint order differ"):
+        Bridge(g_g1, Hand1(h1_g1)).start()
+    assert not sg_g1.controller.enabled and not h1_g1.enabled
+
+    c_g2, sg_g2, l_g2, g_g2 = make_sim_rig(homed=True)
+    orig_g2 = l_g2.request
+    l_g2.request = lambda ln, timeout_s=None: _tweak_l(orig_g2(ln, timeout_s=timeout_s)) if ln == "L" else orig_g2(ln, timeout_s=timeout_s)  # type: ignore[method-assign]
+    calls_g2 = [0]
+    pol_g2 = type("Pol", (), {"act": lambda _s, _o: (calls_g2.__setitem__(0, calls_g2[0] + 1), [0.0] * N)[1]})()
+    with pytest.raises(GloveError, match="joint limits or joint order differ"):
+        Runner(g_g2, pol_g2, clock=c_g2, sleep=lambda _s: c_g2.advance_ms(20)).run(0.05)
+    assert not sg_g2.controller.enabled and calls_g2[0] == 0
+
+    # G3 (T07): outside E arrives during hand1.command() -> pre_en refuses, stops glove, hand1 stays off!
+    c_g3, sg_g3, _, g_g3 = make_sim_rig(homed=True)
+    h1_g3 = SimHand1(lambda: c_g3() // 1_000_000)
+    orig_h1_g3 = h1_g3.request
+    h1_g3.request = lambda ln: (sg_g3.handle("E", c_g3() // 1_000_000) if ln.startswith("P ") else None, orig_h1_g3(ln))[1]
+    with pytest.raises(GloveError, match="already enabled"):
+        Bridge(g_g3, Hand1(h1_g3)).start()
+    assert not sg_g3.controller.enabled and sum(s.torque for s in sg_g3.bus.servo) == 0 and not h1_g3.enabled
+
+    # G4 (T10): glove releases (bus fault) between E and post-E Q in Bridge.start() -> refused, hand1 stays off!
+    c_g4, sg_g4, l_g4, g_g4 = make_sim_rig(homed=True)
+    orig_l_g4 = l_g4.request
+
+    def _req_g4(ln: str, timeout_s=None) -> str:
+        res = orig_l_g4(ln, timeout_s=timeout_s)
+        if ln == "E":
+            sg_g4.bus.power = False
+            for _ in range(3):
+                c_g4.advance_ms(10)
+                l_g4.poll()
+        return res
+
+    l_g4.request = _req_g4  # type: ignore[method-assign]
+    h1_g4 = SimHand1(lambda: c_g4() // 1_000_000)
+    with pytest.raises(GloveError, match="did not stay enabled"):
+        Bridge(g_g4, Hand1(h1_g4)).start()
+    assert not sg_g4.controller.enabled and not h1_g4.enabled
+
+    # G5 (Q01): glove releases (bus fault) between E and post-E Q in Runner.run() -> refused, 0 policy calls!
+    c_g5, sg_g5, l_g5, g_g5 = make_sim_rig(homed=True)
+    orig_l_g5 = l_g5.request
+
+    def _req_g5(ln: str, timeout_s=None) -> str:
+        res = orig_l_g5(ln, timeout_s=timeout_s)
+        if ln == "E":
+            sg_g5.bus.power = False
+            for _ in range(3):
+                c_g5.advance_ms(10)
+                l_g5.poll()
+        return res
+
+    l_g5.request = _req_g5  # type: ignore[method-assign]
+    calls_g5 = [0]
+    pol_g5 = type("Pol", (), {"act": lambda _s, _o: (calls_g5.__setitem__(0, calls_g5[0] + 1), [0.0] * N)[1]})()
+    with pytest.raises(GloveError, match="did not stay enabled"):
+        Runner(g_g5, pol_g5, clock=c_g5, sleep=lambda _s: c_g5.advance_ms(20)).run(0.05)
+    assert not sg_g5.controller.enabled and calls_g5[0] == 0
+
+
+def test_r26_carbon3_neon1_neon3_opus1_recorder_tail_settle_latch_and_24d_reset():
+    """CARBON-R25-3 + NEON-R25-1 + NEON-R25-3 + OPUS-R25-1:
+    1. Recorder.sample_joints() under require_home=False latches _saw_homed identically on stale-first AND fresh-first
+       ticks (kills OPUS-R25-1 mutants P01 and P02).
+    2. Recorder.record() tail-settle s.fresh ALWAYS validates worn mode/cap even when was_homed=False and updates
+       _last_glove_ms and _last_host_ns on tail-captured samples (and rolls them back on error).
+    3. Recorder.sample_joints() catches >=24.85 d uptime live-bus resets immediately mid-record() (at step 2 of a
+       100-step recording, not waiting until q_tail), while genuine forward 32-bit rollover still runs cleanly."""
+    from app.link import HOME_COUNTS, GloveClient, ManualClock, SimLink
+    from app.recorder import Recorder
+    from app.sim import SimGlove
+
+    trimmed = [HOME_COUNTS + 100] + [HOME_COUNTS] * (N - 1)
+
+    # 1. OPUS-R25-1 / NEON-R25-3 / CARBON-R25-3: stale-first vs fresh-first _saw_homed parity under require_home=False!
+    for stale_first in (False, True):
+        c1 = ManualClock(100_000_000)
+        sg1 = SimGlove(None)
+
+        def _place1(_sg=sg1):
+            for s, v in zip(_sg.bus.servo, trimmed):
+                s.position = v
+
+        sg1._place = _place1
+        sg1.begin(100)
+        l1 = SimLink(sg1, c1)
+        g1 = GloveClient(l1, c1)
+        g1.set_home(trimmed)
+        if stale_first:
+            sg1.bus.fail_reads = 1
+        c1.advance_ms(10)
+        l1.poll()
+        r1 = Recorder(g1, clock=c1, require_home=False)
+        r1.sample_joints()
+        assert r1._saw_homed is True, stale_first
+        expected_rows = 0 if stale_first else 1
+        assert len(r1.joint) == expected_rows
+        # Reset controller (drops home); next fresh sample MUST raise 'home lost' and append nothing!
+        c1.now_ns = 150_000_000
+        l1._last_ms = 150
+        sg1.controller.begin(150)
+        with pytest.raises(GloveError, match="controller reset during recording"):
+            r1.sample_joints()
+        assert len(r1.joint) == expected_rows
+
+    # 2A. NEON-R25-1 / CARBON-R25-3: unhomed tail-settle flip to execution mode (and cap drift) MUST abort & roll back!
+    for flip_mode in ("execution", "cap_drift"):
+        c2 = ManualClock(1_000_000_000)
+        sg2 = SimGlove(None)
+        l2 = SimLink(sg2, c2)
+        g2 = GloveClient(l2, c2)
+        orig_l2 = l2.request
+        h_n = [0]
+
+        def _req2(ln: str, timeout_s=None, _orig=orig_l2, _sg=sg2, _c=c2, _l=l2, _hn=h_n, _fm=flip_mode) -> str:
+            if ln == "H":
+                _hn[0] += 1
+                if _hn[0] == 1:
+                    _sg.bus.fail_reads = 1
+                    _c.advance_ms(10)
+                    _l.poll()
+                elif _hn[0] == 2:
+                    if _fm == "execution":
+                        _sg.controller.execution = True
+                        _sg.controller.cap_ma = P.EXEC_CURRENT_CAP_MA
+                    else:
+                        _sg.controller.cap_ma = 999
+                    _sg.controller.begin(50)
+            return _orig(ln, timeout_s=timeout_s)
+
+        l2.request = _req2  # type: ignore[method-assign]
+        rec2 = Recorder(g2, clock=c2, sleep=lambda _s: c2.advance_ms(20), require_home=False)
+        with pytest.raises(GloveError, match="execution" if flip_mode == "execution" else "cap"):
+            rec2.record(0.01)
+        assert len(rec2.joint) == 0 and rec2._last_glove_ms is None and rec2._last_host_ns is None
+
+    # 2B. NEON-R25-1 / CARBON-R25-3: tail-only captured sample updates BOTH _last_glove_ms and _last_host_ns!
+    c3 = ManualClock(1_000_000_000)
+    sg3 = SimGlove(None)
+    l3 = SimLink(sg3, c3)
+    g3 = GloveClient(l3, c3)
+    orig_l3 = l3.request
+    h_n3 = [0]
+
+    def _req3(ln: str, timeout_s=None) -> str:
+        if ln == "H":
+            h_n3[0] += 1
+            if h_n3[0] == 1:
+                sg3.bus.fail_reads = 1
+                c3.advance_ms(10)
+                l3.poll()
+        return orig_l3(ln, timeout_s=timeout_s)
+
+    l3.request = _req3  # type: ignore[method-assign]
+    rec3 = Recorder(g3, clock=c3, sleep=lambda _s: (c3.advance_ms(10), l3.poll()), require_home=False)
+    rec3.record(0.01)
+    assert len(rec3.joint) == 1
+    assert rec3._last_glove_ms == rec3.joint[0][1]
+    assert rec3._last_host_ns == rec3.joint[0][0]
+
+    # 3A. NEON-R25-3: >=24.85 d (0x90000000 ms) live-bus reboot mid-record() aborts IMMEDIATELY at step 2!
+    for reboot_mode in ("home_lost", "exec_unhomed"):
+        start_ms = 0x90000000
+        h4 = ManualClock(start_ms * 1_000_000)
+        c4 = ManualClock(start_ms * 1_000_000)
+        sg4 = SimGlove(None)
+        l4 = SimLink(sg4, c4)
+        g4 = GloveClient(l4, h4)
+        if reboot_mode == "home_lost":
+            g4.set_home([HOME_COUNTS] * N)
+        h_calls = [0]
+        orig_l4 = l4.request
+
+        def _spy4(ln: str, timeout_s=None, _orig=orig_l4, _hc=h_calls) -> str:
+            if ln == "H":
+                _hc[0] += 1
+            return _orig(ln, timeout_s=timeout_s)
+
+        l4.request = _spy4  # type: ignore[method-assign]
+        step4 = [0]
+
+        def _sleep4(sec: float, _st=step4, _h=h4, _c=c4, _l=l4, _sg=sg4, _rm=reboot_mode) -> None:
+            _st[0] += 1
+            dt = max(sec * 1000.0, 10.0)
+            _h.advance_ms(dt)
+            if _st[0] == 2:
+                _c.now_ns = 50_000_000
+                _l._last_ms = 50
+                if _rm == "exec_unhomed":
+                    _sg.controller.execution = True
+                    _sg.controller.cap_ma = P.EXEC_CURRENT_CAP_MA
+                _sg.controller.begin(50)
+            else:
+                _c.advance_ms(dt)
+                _l.poll()
+
+        rec4 = Recorder(g4, clock=h4, sleep=_sleep4, require_home=(reboot_mode == "home_lost"))
+        expected_re = "controller reset during recording" if reboot_mode == "home_lost" else "execution"
+        with pytest.raises(GloveError, match=expected_re):
+            rec4.record(1.0)  # 100-step recording must abort at step 2, NOT run all 100 steps!
+        assert h_calls[0] <= 4, (reboot_mode, h_calls[0])
+        assert len(rec4.joint) == 0 and rec4._last_glove_ms is None and rec4._last_host_ns is None
+
+    # 3B. Positive contrast: genuine forward 32-bit rollover across 0xFFFFFFF0 -> 0x00000020 runs with 0 extra in-loop Q!
+    roll_start_ms = 0xFFFFFFE0
+    h5 = ManualClock(roll_start_ms * 1_000_000)
+    c5 = ManualClock(roll_start_ms * 1_000_000)
+    sg5 = SimGlove(None)
+    l5 = SimLink(sg5, c5)
+    g5 = GloveClient(l5, h5)
+    g5.set_home([HOME_COUNTS] * N)
+    q_calls5 = [0]
+    orig_l5 = l5.request
+    l5.request = lambda ln, timeout_s=None: (q_calls5.__setitem__(0, q_calls5[0] + 1) if ln == "Q" else None, orig_l5(ln, timeout_s=timeout_s))[1]  # type: ignore[method-assign]
+    rec5 = Recorder(g5, clock=h5, sleep=lambda s: (h5.advance_ms(max(s * 1000.0, 10.0)), c5.advance_ms(max(s * 1000.0, 10.0)), l5.poll()), require_home=True)
+    rec5.record(0.06)
+    assert len(rec5.joint) >= 5 and q_calls5[0] == 3  # only q_init, check(), and q_tail (0 extra in-loop Q)
+    assert rec5.joint[0][1] >= 0xFFFFFFE0 and rec5.joint[-1][1] < 0x100
+
+
+

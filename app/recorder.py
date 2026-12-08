@@ -186,6 +186,7 @@ MAX_CONSECUTIVE_STALE = 3
 """Consecutive failed firmware ticks (`bus_err` from `Q`, matching firmware `BUS_ERROR_LIMIT = 3`) before Recorder
 aborts on a sustained bus outage: never aborts on 1-2 missed ticks regardless of host phase, 20 ms span, or
 separated single-tick misses (OPUS-R9-1, OPUS-R10-2)."""
+_MAX_CLOCK_SKEW_MS = 100.0
 
 
 def validate_episode_output_path(path: str | Path) -> Path:
@@ -239,6 +240,7 @@ class Recorder:
         self._record_require_homed: bool = False
         self._saw_homed: bool = False
         self._last_glove_ms: int | None = None
+        self._last_host_ns: int | None = None
         self.reset()
 
     @property
@@ -248,6 +250,7 @@ class Recorder:
     def reset(self) -> None:
         self.joint, self.frames, self.poses = [], [], []
         self._last_glove_ms = None
+        self._last_host_ns = None
         self._saw_homed = False
 
     def _effective_require_homed(self) -> bool:
@@ -304,22 +307,27 @@ class Recorder:
         if s.enabled:
             self._abort_enabled()
         req_homed = self._effective_require_homed()
-        backward_jump = (
-            self._last_glove_ms is not None and ((s.glove_ms - self._last_glove_ms) & 0xFFFFFFFF) >= 0x80000000
-        )
-        home_was_known = self._record_require_homed or backward_jump or self._saw_homed
+        clock_jump = False
+        if self._last_glove_ms is not None:
+            elapsed_ms = (s.glove_ms - self._last_glove_ms) & 0xFFFFFFFF
+            clock_jump = elapsed_ms >= 0x80000000
+            if not clock_jump and self._last_host_ns is not None:
+                host_elapsed_ms = (s.host_ns - self._last_host_ns) / 1e6
+                clock_jump = host_elapsed_ms < 0.0 or elapsed_ms > host_elapsed_ms + _MAX_CLOCK_SKEW_MS
+        home_was_known = self._record_require_homed or clock_jump or self._saw_homed
         if not s.fresh:
             _, _, q = self._check_stale_or_abort(
                 "servo bus went down during recording (stale joint sample)",
                 require_homed=req_homed,
                 home_was_known=home_was_known,
             )
-            if q.get("homed") == "1" and self.require_home is not False:
+            if q.get("homed") == "1":
                 self._saw_homed = True
             self._last_glove_ms = s.glove_ms
+            self._last_host_ns = s.host_ns
             return  # tolerate 1..2 transient missed firmware ticks without logging frozen angles (OPUS-R8-1/R10-2)
         observed_homed = False
-        if not self._in_record or backward_jump:
+        if not self._in_record or clock_jump:
             q = self.glove.query()
             self._validate_worn_query(q)
             if req_homed and q.get("homed") != "1":
@@ -331,6 +339,7 @@ class Recorder:
         if observed_homed:
             self._saw_homed = True
         self._last_glove_ms = s.glove_ms
+        self._last_host_ns = s.host_ns
 
     def record(self, seconds: float) -> None:
         """Run the loop for `seconds` of the clock. Each stream is taken when its next time comes up.
@@ -345,15 +354,18 @@ class Recorder:
         if q_init.get("en") != "0":
             self._abort_enabled()
         require_home = self._effective_require_homed()
-        self.glove.check(
+        was_homed = require_home or q_init.get("homed") == "1"
+        q_chk = self.glove.check(
             allow_execution=False,
-            require_home=require_home,
+            require_home=was_homed,
+            refuse_enabled=True,
         )  # recording is worn: refuse execution mode, mismatched limits, or unhomed hardware (safety S1, DF-M1)
         if q_init.get("bus") != "ok":
             raise GloveError("servo bus is down (hub switched off?): refusing to record empty joint samples")
-        was_homed = require_home or q_init.get("homed") == "1"
+        was_homed = was_homed or q_chk.get("homed") == "1"
         saw_homed_before = self._saw_homed
         last_glove_ms_before = self._last_glove_ms
+        last_host_ns_before = self._last_host_ns
         joint_start = len(self.joint)
         frames_start = len(self.frames)
         poses_start = len(self.poses)
@@ -406,6 +418,7 @@ class Recorder:
             if was_homed:
                 self._saw_homed = True
             self._last_glove_ms = None
+            self._last_host_ns = None
             while (now := self.clock()) < end_ns:
                 with cam_lock:
                     loop_err = cam_err[0] if cam_err else None
@@ -443,7 +456,6 @@ class Recorder:
                 max_polls = 16
                 first_stale: tuple[int, int] | None = None
                 recovery_span_ms = (MAX_CONSECUTIVE_STALE + 1) * P.CONTROL_PERIOD_MS
-                max_clock_skew_ms = 100.0
                 for poll_idx in range(max_polls):
                     if poll_idx > 0:
                         self.sleep(1.0 / JOINT_HZ)
@@ -451,13 +463,14 @@ class Recorder:
                     if s.enabled:
                         self._abort_enabled()
                     if s.fresh:
-                        if was_homed:
-                            q_fresh = self.glove.query()
-                            self._validate_worn_query(q_fresh)
-                            if q_fresh.get("homed") != "1":
-                                raise GloveError("controller reset during recording (home lost)")
+                        q_fresh = self.glove.query()
+                        self._validate_worn_query(q_fresh)
+                        if was_homed and q_fresh.get("homed") != "1":
+                            raise GloveError("controller reset during recording (home lost)")
                         if len(self.joint) == joint_start:
                             self._append_joint(s)
+                        self._last_glove_ms = s.glove_ms
+                        self._last_host_ns = s.host_ns
                         break
                     recovered, err_ticks, q_poll = self._check_stale_or_abort(
                         "servo bus went down during recording",
@@ -465,6 +478,8 @@ class Recorder:
                     )
                     if recovered:
                         if len(self.joint) > joint_start:
+                            self._last_glove_ms = s.glove_ms
+                            self._last_host_ns = s.host_ns
                             break
                         first_stale = None
                         continue
@@ -476,10 +491,10 @@ class Recorder:
                         if (
                             elapsed_ms >= 0x80000000
                             or host_elapsed_ms < 0.0
-                            or elapsed_ms > host_elapsed_ms + max_clock_skew_ms
+                            or elapsed_ms > host_elapsed_ms + _MAX_CLOCK_SKEW_MS
                         ):
-                            # Signed backward glove_ms jump or >=24.85 d uptime reboot wraparound: re-anchor and keep
-                            # polling; never let 32-bit wraparound satisfy recovery_span_ms (NEON-R20-1, CARBON-R22-1).
+                            # Signed backward glove_ms jump or large forward clock skew (e.g. >=24.85 d uptime reboot
+                            # wraparound): re-anchor and keep polling so wraparound never satisfies recovery_span_ms.
                             first_stale = (s.glove_ms, s.host_ns)
                         elif (
                             len(self.joint) > joint_start
@@ -490,6 +505,8 @@ class Recorder:
                         ):
                             # At least MAX_CONSECUTIVE_STALE ticks elapsed on both controller and host monotonic clocks
                             # yet bus_err < 3: at least one good firmware tick occurred in between (separated misses).
+                            self._last_glove_ms = s.glove_ms
+                            self._last_host_ns = s.host_ns
                             break
                 else:
                     msg = (
@@ -524,6 +541,7 @@ class Recorder:
                     del self.poses[poses_start:]
                     self._saw_homed = saw_homed_before
                     self._last_glove_ms = last_glove_ms_before
+                    self._last_host_ns = last_host_ns_before
         if err is not None:
             raise err
         if cam_hung:

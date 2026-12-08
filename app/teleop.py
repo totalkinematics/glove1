@@ -372,9 +372,16 @@ class Bridge:
         raise GloveError("the glove's joints are already enabled: release the glove (X) before starting teleop")
 
     def start(self) -> None:
-        # Teleop is worn: refuse execution mode, mismatched limits, and unhomed hardware (safety S1, DF-M1).
+        # Teleop is worn: refuse an already-enabled glove, execution mode, mismatched limits, and unhomed hardware
+        # (safety S1, DF-M1, CARBON-R25-1). Query first so an unexpectedly enabled glove is disarmed via X before
+        # L/Q/hand1.limits() can refresh the 100 ms link timer and raise without releasing torque.
+        q_init = self.glove.query()
+        if q_init.get("en") != "0":
+            self._abort_glove_enabled()
         req_home = isinstance(self.glove.link, SerialLink) if self.require_home is None else bool(self.require_home)
-        self.glove.check(require_home=req_home)
+        if q_init.get("homed") == "1" and self.require_home is not False:
+            req_home = True
+        self.glove.check(require_home=req_home, refuse_enabled=True)
         self.currents = [0.0] * len(P.JOINTS)  # a reused bridge sends no feedback left over from its last run
         flashed = self.hand1.limits()  # before anything is enabled: a hand1 flashed from another table is refused
         if list(flashed.items()) != list(HAND1.items()):  # in order too: P's angles go in hand1's joint order
@@ -388,8 +395,6 @@ class Bridge:
         cap_ma = self.glove._validate_status(status, allow_execution=False, require_home=req_home)
         if status.get("bus") != "ok":
             raise GloveError("the glove's servo bus is down (hub switched off?): cannot read starting pose")
-        if status.get("homed") == "1" and self.require_home is not False:
-            req_home = True
         self.cap_ma = float(cap_ma)
         # Read operator pose while both hands are still unpowered (GLOVE1-FWA-7, CROSS-03).
         state = self.glove.heartbeat()

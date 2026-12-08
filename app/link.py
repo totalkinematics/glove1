@@ -515,17 +515,32 @@ class GloveClient:
             raise GloveError("the controller has no home set (rebooted?): pass --home FILE or call set_home() first (docs/calibration.md section 1)")
         return got_cap
 
-    def check(self, allow_execution: bool = False, require_home: bool | None = None) -> None:
+    def check(
+        self,
+        allow_execution: bool = False,
+        require_home: bool | None = None,
+        *,
+        refuse_enabled: bool = False,
+    ) -> dict[str, str]:
         """Refuse to run against a controller whose joint table or cap differs from this checkout's, and, unless
         allow_execution, one in execution mode: its cap is for the bench with nothing in the glove (safety S1).
         When require_home is True (or None on a hardware SerialLink), also refuse a controller that has not
-        received Z since boot (DF-M1, CARBON-R17-4)."""
+        received Z since boot (DF-M1, CARBON-R17-4). When refuse_enabled is True, disarm via X and refuse if
+        the status query shows en != '0'. Returns the validated Q status dict."""
         if require_home is None:
             require_home = isinstance(self.link, SerialLink)
         want = [(j.name, (j.lo, j.hi)) for j in P.JOINTS]
         if list(self.limits().items()) != want:
             raise GloveError("the controller's joint limits or joint order differ from cad/parameters.py: reflash it")
-        self._validate_status(self.query(), allow_execution=allow_execution, require_home=require_home)
+        status = self.query()
+        if refuse_enabled and status.get("en") != "0":
+            try:
+                self.stop()
+            except Exception:
+                pass
+            raise GloveError("the glove's joints are already enabled: release the glove (X) before starting")
+        self._validate_status(status, allow_execution=allow_execution, require_home=require_home)
+        return status
 
     def enable(self) -> State:
         return self._state("E", timeout_s=ENABLE_TIMEOUT_S)
@@ -576,15 +591,26 @@ class GloveClient:
         angles = state.angles
         return [z + round(j.sign * a * P.SERVO_COUNTS_PER_REV / 360.0) for z, j, a in zip(zero, P.JOINTS, angles)]
 
+    def _set_home_ok(self, cmd: str) -> str:
+        try:
+            return self._ok(cmd)
+        except GloveError as exc:
+            if "release the joints first" in str(exc):
+                try:
+                    self.stop()
+                except Exception:
+                    pass
+            raise
+
     def set_home(self, counts=_CAPTURE) -> list[int]:
         """Take the present pose as home (no argument), or restore saved integer counts (docs/calibration.md)."""
         if counts is _CAPTURE:
-            return self._parse_counts(self._ok("Z"))
+            return self._parse_counts(self._set_home_ok("Z"))
         ints = finite_int_vector(counts, N, "home counts", message=f"home counts must be {N} integers", err_type=GloveError)
         lo, hi = HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS, HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
         if not all(lo <= c <= hi for c in ints):
             raise GloveError(f"home counts outside trim limit [{lo}, {hi}]: {_preview(ints)}")
-        got = self._parse_counts(self._ok("Z " + " ".join(str(c) for c in ints)))
+        got = self._parse_counts(self._set_home_ok("Z " + " ".join(str(c) for c in ints)))
         if got != ints:
             raise self._protocol_error(f"Z: controller stored {got}, sent {ints}")
         return got
