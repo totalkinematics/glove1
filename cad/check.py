@@ -10,6 +10,7 @@ tests/test_clash.py sweeps both over every joint range for both hand sizes.
 
 from __future__ import annotations
 
+import functools
 import math
 import sys
 from collections.abc import Mapping
@@ -20,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import numpy as np  # noqa: E402
+from scipy.optimize import minimize_scalar  # noqa: E402
 import trimesh  # noqa: E402
 
 from cad import assembly as A  # noqa: E402
@@ -80,21 +82,53 @@ def rod_capsule(p0: np.ndarray, p1: np.ndarray) -> tuple[np.ndarray, np.ndarray,
     return p0 + d * P.BALL_LINK_D / 2, p1 - d * P.BALL_LINK_D / 2, P.ROD_D / 2
 
 
-def _rod_barrel_mesh(diameter: float = P.BALL_LINK_BARREL_D) -> trimesh.Trimesh:
-    """Canonical Ødiameter ball-link stem barrel along +Z on [BALL_LINK_D/2, BALL_LINK_STEM_LEN]."""
-    t0, t1 = P.BALL_LINK_D / 2.0, P.BALL_LINK_STEM_LEN
-    m = trimesh.creation.cylinder(radius=diameter / 2.0, height=t1 - t0, sections=24)
-    m.apply_translation((0.0, 0.0, (t0 + t1) / 2.0))
+_CAPSULE_COUNT = (32, 48)  # (lat, lon): circumscribed overshoot <= 0.335% (<= 0.040 mm at L thumb r=12 mm)
+_CYLINDER_SECTIONS = 64  # regular 64-gon: circumscribed overshoot <= 0.121% (<= 0.003 mm at Ø5 mm barrel)
+
+
+def _circumscribed_cylinder(radius: float, height: float, sections: int = _CYLINDER_SECTIONS) -> trimesh.Trimesh:
+    """Regular n-gon prism scaled radially by 1/cos(pi/n) so every side face sits at distance >= radius from Z
+    (strictly contains the smooth cylinder so clearance queries never overestimate, OPUS-R6-1)."""
+    return trimesh.creation.cylinder(radius=radius / math.cos(math.pi / sections), height=height, sections=sections)
+
+
+@functools.lru_cache(maxsize=16)
+def _capsule_inradius(count: tuple[int, int] = _CAPSULE_COUNT) -> float:
+    """Minimum face-plane support margin n.v - (L/2)|n_z| of a unit-radius trimesh capsule across both its
+    cylindrical barrel and hemispherical end caps; scaling radius by 1/inradius strictly circumscribes the smooth capsule."""
+    m = trimesh.creation.capsule(height=1.0, radius=1.0, count=list(count))
+    d = np.einsum("ij,ij->i", m.triangles_center, m.face_normals) - 0.5 * np.abs(m.face_normals[:, 2])
+    return float(np.min(d))
+
+
+def _circumscribed_capsule_local(length: float, radius: float, count: tuple[int, int] = _CAPSULE_COUNT) -> trimesh.Trimesh:
+    """Circumscribed capsule along +Z on [0, length] strictly containing the smooth capsule of radius `radius`
+    over both its barrel and both hemispherical end caps (OPUS-R6-1)."""
+    m = trimesh.creation.capsule(height=length, radius=radius / _capsule_inradius(count), count=list(count))
+    m.apply_translation((0.0, 0.0, length / 2.0))
     return m
 
 
-def _rod_barrel_xform(p0: np.ndarray, p1: np.ndarray) -> np.ndarray:
+def _capsule_xform(p0: np.ndarray, p1: np.ndarray) -> np.ndarray:
     """Rigid transform placing +Z along (p1 - p0) with origin at p0."""
     axis = p1 - p0
     u = axis / float(np.linalg.norm(axis))
     m = trimesh.geometry.align_vectors((0, 0, 1), u)
     m[:3, 3] = p0
     return m
+
+
+def _rod_barrel_mesh(diameter: float = P.BALL_LINK_BARREL_D) -> trimesh.Trimesh:
+    """Canonical circumscribed Ødiameter ball-link stem barrel along +Z on [BALL_LINK_D/2, BALL_LINK_STEM_LEN]."""
+    t0, t1 = P.BALL_LINK_D / 2.0, P.BALL_LINK_STEM_LEN
+    m = _circumscribed_cylinder(radius=diameter / 2.0, height=t1 - t0)
+    m.apply_translation((0.0, 0.0, (t0 + t1) / 2.0))
+    return m
+
+
+def _rod_barrel_xform(p0: np.ndarray, p1: np.ndarray) -> np.ndarray:
+    """Rigid transform placing +Z along (p1 - p0) with origin at p0."""
+    return _capsule_xform(p0, p1)
 
 
 def rod_barrel(p0: np.ndarray, p1: np.ndarray, diameter: float = P.BALL_LINK_BARREL_D) -> trimesh.Trimesh:
@@ -133,7 +167,7 @@ def _box(extents) -> trimesh.Trimesh:
 
 
 def _servo() -> trimesh.Trimesh:
-    horn = trimesh.creation.cylinder(P.XL330.horn_d / 2, P.XL330.horn_t, sections=24)
+    horn = _circumscribed_cylinder(P.XL330.horn_d / 2, P.XL330.horn_t)
     horn.apply_translation((0, 0, -P.XL330.horn_t / 2))
     return trimesh.util.concatenate([_box(A.SERVO_BOX), horn])
 
@@ -154,11 +188,11 @@ def _horn_screws_x(
     for k in range(4):
         sy, sz = K.polar(P.XL330.horn_pcd / 2.0, phase_deg + 90.0 * k)
         if wt > 0.0:
-            w = trimesh.creation.cylinder(washer_d / 2.0, wt, sections=24)
+            w = _circumscribed_cylinder(washer_d / 2.0, wt)
             w.apply_transform(K.rot("y", 90.0))
             w.apply_translation((plate_face + sign * wt / 2.0, sy, sz))
             ms.append(w)
-        h = trimesh.creation.cylinder(head_d / 2.0, head_h, sections=24)
+        h = _circumscribed_cylinder(head_d / 2.0, head_h)
         h.apply_transform(K.rot("y", 90.0))
         h.apply_translation((plate_face + sign * (wt + head_h / 2.0), sy, sz))
         ms.append(h)
@@ -184,11 +218,11 @@ def _horn_screws_y(
         if skip_rib and abs(sx) <= P.PLATE_LINK_T / 2.0 + 1.5:
             continue
         if wt > 0.0:
-            w = trimesh.creation.cylinder(washer_d / 2.0, wt, sections=24)
+            w = _circumscribed_cylinder(washer_d / 2.0, wt)
             w.apply_transform(K.rot("x", 90.0))
             w.apply_translation((sx, plate_face + sign * wt / 2.0, sz))
             ms.append(w)
-        h = trimesh.creation.cylinder(head_d / 2.0, head_h, sections=24)
+        h = _circumscribed_cylinder(head_d / 2.0, head_h)
         h.apply_transform(K.rot("x", 90.0))
         h.apply_translation((sx, plate_face + sign * (wt + head_h / 2.0), sz))
         ms.append(h)
@@ -227,12 +261,9 @@ def _min_xy_distance_to_origin(mesh: trimesh.Trimesh) -> float:
 
 
 def _capsule(p0: np.ndarray, p1: np.ndarray, r: float) -> trimesh.Trimesh:
-    axis = p1 - p0
-    length = float(np.linalg.norm(axis))
-    m = trimesh.creation.capsule(height=length, radius=r, count=[12, 12])
-    m.apply_translation((0, 0, length / 2))
-    m.apply_transform(trimesh.geometry.align_vectors((0, 0, 1), axis / length))
-    m.apply_translation(p0)
+    length = float(np.linalg.norm(p1 - p0))
+    m = _circumscribed_capsule_local(length, r)
+    m.apply_transform(_capsule_xform(p0, p1))
     return m
 
 
@@ -274,7 +305,21 @@ class Scene:
             self.manager.add_object(i.name, self.meshes[i.name])
         self.palm = _box(A.palm_box(size))
         self.ball = _circumscribed_ball(P.BALL_LINK_D / 2)
+        self._ball_mgr = trimesh.collision.CollisionManager()
+        self._ball_mgr.add_object("ball", self.ball)
         self._rod_barrel_unit = _rod_barrel_mesh(P.BALL_LINK_BARREL_D)
+        self._rod_barrel_mgr = trimesh.collision.CollisionManager()
+        self._rod_barrel_mgr.add_object("barrel", self._rod_barrel_unit)
+        self._rod_cap_meshes: dict[str, trimesh.Trimesh] = {}
+        self._rod_cap_mgrs: dict[str, trimesh.collision.CollisionManager] = {}
+        for f in P.FINGERS:
+            for row in "BC":
+                rname = f"{f}_rod_{row}"
+                rm = _circumscribed_capsule_local(K.RODS[f, row].length - P.BALL_LINK_D, P.ROD_D / 2)
+                self._rod_cap_meshes[rname] = rm
+                rmgr = trimesh.collision.CollisionManager()
+                rmgr.add_object(rname, rm)
+                self._rod_cap_mgrs[rname] = rmgr
         self.rider_of = {}  # glove part -> the digit it rides on
         for i in self.instances:
             if i.name in THUMB_RIDERS and strapped(i.name):
@@ -334,25 +379,36 @@ class Scene:
         self._thumb_barrel = self._make_thumb_barrel(P.BALL_LINK_BARREL_D)
         self._thumb_bar_mgr = trimesh.collision.CollisionManager()
         self._thumb_bar_mgr.add_object("thumb_ball_barrel", self._thumb_barrel)
+        self._thumb_sw_mgr = trimesh.collision.CollisionManager()
+        self._thumb_sw_mgr.add_object("thumb_swivel", self.meshes["thumb_swivel"])
         self._thumb_tl2_mgr = trimesh.collision.CollisionManager()
         self._thumb_tl2_mgr.add_object("thumb_link2", self.meshes["thumb_link2"])
         self._thumb_other_mgr = trimesh.collision.CollisionManager()
         for i in self.instances:
             if i.name not in ("thumb_swivel", "thumb_link2"):
                 self._thumb_other_mgr.add_object(i.name, self.meshes[i.name])
-        # Cached hand-segment capsules (fixed per hand size) so repeated φ-band sweeps avoid mesh rebuilds
+        # Cached circumscribed hand-segment capsules (fixed per hand size) shared across pinch(), feasible(),
+        # self_digit_clashes(), stud_shank_clashes(), and thumb_swivel_band() so BVHs are built once (OPUS-R6-1).
+        self._hand_caps: dict[str, trimesh.Trimesh] = {}
+        self._hand_part_mgrs: dict[str, trimesh.collision.CollisionManager] = {}
+        palm_mgr = trimesh.collision.CollisionManager()
+        palm_mgr.add_object("palm", self.palm)
+        self._hand_part_mgrs["palm"] = palm_mgr
         self._hand_mgr = trimesh.collision.CollisionManager()
         self._hand_mgr.add_object("palm", self.palm)
         for hname, (p0, p1, r) in A.hand_capsules(size).items():
             length = float(np.linalg.norm(p1 - p0))
-            cm = trimesh.creation.capsule(height=length, radius=r, count=[12, 12])
-            cm.apply_translation((0, 0, length / 2))
+            cm = _circumscribed_capsule_local(length, r)
+            self._hand_caps[hname] = cm
             self._hand_mgr.add_object(hname, cm)
+            pmgr = trimesh.collision.CollisionManager()
+            pmgr.add_object(hname, cm)
+            self._hand_part_mgrs[hname] = pmgr
 
     def _make_thumb_barrel(self, diameter: float) -> trimesh.Trimesh:
-        """Modeled cylindrical ball-link stem barrel along thumb_link2 +Z from front washer to ØBALL_LINK_D eye."""
+        """Modeled circumscribed cylindrical ball-link stem barrel along thumb_link2 +Z from front washer to ØBALL_LINK_D eye."""
         z0, z1 = self._thumb_barrel_z
-        cyl = trimesh.creation.cylinder(radius=diameter / 2.0, height=z1 - z0, sections=24)
+        cyl = _circumscribed_cylinder(radius=diameter / 2.0, height=z1 - z0)
         cyl.apply_translation((0.0, 0.0, (z0 + z1) / 2.0))
         return cyl
 
@@ -388,7 +444,8 @@ class Scene:
             # the rod between its two ball links, each ball link's ØBALL_LINK_D eye sphere, and each end's
             # nominal ØBALL_LINK_BARREL_D stem barrel along [BALL_LINK_D/2, BALL_LINK_STEM_LEN] (NEON-R6-2)
             rod_caps[name] = rod_capsule(p0, p1)
-            rods.add_object(name, _capsule(*rod_caps[name]))
+            ra, rb, _ = rod_caps[name]
+            rods.add_object(name, self._rod_cap_meshes[name], _capsule_xform(ra, rb))
             xf_cr = _rod_barrel_xform(p0, p1)
             xf_ar = _rod_barrel_xform(p1, p0)
             rods.add_object(f"{name}_crank_barrel", self._rod_barrel_unit, xf_cr)
@@ -470,13 +527,17 @@ class Scene:
             crank.set_transform(cname, m)
             scr = self.crank_screw_mgrs[finger, row]
             scr.set_transform(f"{cname}_screws", m)
-            other_rod_m = _capsule(*caps[other])
+            other_rname = f"{finger}_rod_{other}"
+            other_rod_mgr = self._rod_cap_mgrs[other_rname]
+            other_rod_mgr.set_transform(other_rname, _capsule_xform(caps[other][0], caps[other][1]))
             for mgr in (crank, scr):
-                near = [
-                    mgr.min_distance_single(other_rod_m),
-                    *(mgr.min_distance_single(self._rod_barrel_unit, xf) for xf in bar_xfs[other]),
-                    *(mgr.min_distance_single(self.ball, K.trans(*p)) for p in ends[other]),
-                ]
+                near = [float(mgr.min_distance_other(other_rod_mgr))]
+                for xf in bar_xfs[other]:
+                    self._rod_barrel_mgr.set_transform("barrel", xf)
+                    near.append(float(mgr.min_distance_other(self._rod_barrel_mgr)))
+                for p in ends[other]:
+                    self._ball_mgr.set_transform("ball", K.trans(*p))
+                    near.append(float(mgr.min_distance_other(self._ball_mgr)))
                 crank_gap = min(crank_gap, *near)
         out["crank-rod or link"] = crank_gap
         return out
@@ -499,8 +560,13 @@ class Scene:
                 cname = f"{f}_crank_{row.lower()}"
                 smgr = self.crank_screw_mgrs[f, row]
                 smgr.set_transform(f"{cname}_screws", m)
-                bar_gap = float(smgr.min_distance_single(self._rod_barrel_unit, _rod_barrel_xform(p0, p1)))
-                rod_gap = float(smgr.min_distance_single(_capsule(*rod_capsule(p0, p1))))
+                self._rod_barrel_mgr.set_transform("barrel", _rod_barrel_xform(p0, p1))
+                bar_gap = float(smgr.min_distance_other(self._rod_barrel_mgr))
+                rname = f"{f}_rod_{row}"
+                ra, rb, _ = rod_capsule(p0, p1)
+                rmgr = self._rod_cap_mgrs[rname]
+                rmgr.set_transform(rname, _capsule_xform(ra, rb))
+                rod_gap = float(smgr.min_distance_other(rmgr))
                 out[cname] = (bar_gap, rod_gap)
         return out
 
@@ -578,10 +644,13 @@ class Scene:
             return False
         poses = self.pose(q)
         caps = A.hand_capsules(self.size, q)
+        xforms = {name: _capsule_xform(p0, p1) for name, (p0, p1, _) in caps.items()}
+        for name, xf in xforms.items():
+            self._hand_part_mgrs[name].set_transform(name, xf)
         for rider, on in self.rider_of.items():
             self.riders[rider].set_transform(rider, poses[rider])
-            for name, c in caps.items():
-                if digit(name) != on and self.riders[rider].in_collision_single(_capsule(*c)):
+            for name in caps:
+                if digit(name) != on and self.riders[rider].in_collision_other(self._hand_part_mgrs[name]):
                     return False
         return True
 
@@ -593,20 +662,24 @@ class Scene:
         for manager in (self.fixed, self.fixed_no_deck):
             for name in manager._objs:
                 manager.set_transform(name, poses[name])
-        body = {"palm": self.palm, **{n: _capsule(*c) for n, c in A.hand_capsules(self.size, q).items()}}
+        caps = A.hand_capsules(self.size, q)
+        for hname, (p0, p1, _) in caps.items():
+            self._hand_part_mgrs[hname].set_transform(hname, _capsule_xform(p0, p1))
         sballs = trimesh.collision.CollisionManager()
         for arm, pos in self.saddle_balls(q).items():
             sballs.add_object(f"{arm}_saddle_ball", self.ball, K.trans(*pos))
         out = []
-        for hand_part, mesh in body.items():
+        for hand_part in ("palm", *caps):
+            hmgr = self._hand_part_mgrs[hand_part]
             manager = self.fixed_no_deck if hand_part == "palm" else self.fixed
-            gap, name = manager.min_distance_single(mesh, return_name=True)
-            bgap, bname = sballs.min_distance_single(mesh, return_name=True)
+            gap, pair = manager.min_distance_other(hmgr, return_names=True)
+            name = pair[0]
+            bgap, bpair = sballs.min_distance_other(hmgr, return_names=True)
             if bgap < gap:
-                gap, name = bgap, bname
-            sgap, sname = self._screw_mgr.min_distance_single(mesh, return_name=True)
+                gap, name = bgap, bpair[0]
+            sgap, spair = self._screw_mgr.min_distance_other(hmgr, return_names=True)
             if sgap < gap:
-                gap, name = sgap, sname
+                gap, name = sgap, spair[0]
             if gap < P.PINCH_CLEARANCE:
                 out.append((name, hand_part, round(float(gap), 2)))
         return out
@@ -631,13 +704,15 @@ class Scene:
         """(rider, own-digit phalanx, gap in mm) wherever a strapped part hits an adjacent phalanx of its own digit."""
         poses = self.pose(q)
         caps = A.hand_capsules(self.size, q)
+        for seg, (p0, p1, _) in caps.items():
+            self._hand_part_mgrs[seg].set_transform(seg, _capsule_xform(p0, p1))
         out = []
         for rider, on in self.rider_of.items():
             self.riders[rider].set_transform(rider, poses[rider])
             own = self.link[rider]
-            for seg, cap_data in caps.items():
+            for seg in caps:
                 if digit(seg) == on and seg != own:
-                    gap = float(self.riders[rider].min_distance_single(_capsule(*cap_data)))
+                    gap = float(self.riders[rider].min_distance_other(self._hand_part_mgrs[seg]))
                     if gap <= 0.0:
                         out.append((rider, seg, round(gap, 2)))
         return out
@@ -691,12 +766,16 @@ class Scene:
         sin_cone = math.sin(math.radians(cone_deg))
         phi_max = 180.0 if sin_a <= sin_cone else math.degrees(math.asin(sin_cone / sin_a))
 
-        sw_mesh = self.meshes["thumb_swivel"] if swivel_mesh is None else swivel_mesh
+        if swivel_mesh is None:
+            sw_mgr = self._thumb_sw_mgr
+        else:
+            sw_mgr = trimesh.collision.CollisionManager()
+            sw_mgr.add_object("thumb_swivel", swivel_mesh)
         t_sw0 = frames["thumb_swivel"]
         t_tl2 = frames["thumb_link2"]
 
         self._thumb_tl2_mgr.set_transform("thumb_link2", t_tl2)
-        if barrel_d == 5.0:
+        if barrel_d == P.BALL_LINK_BARREL_D:
             bar_mgr = self._thumb_bar_mgr
             bar_mgr.set_transform("thumb_ball_barrel", t_tl2)
         else:
@@ -710,10 +789,7 @@ class Scene:
         if check_hand:
             hand_mgr = self._hand_mgr
             for hname, (p0, p1, _) in A.hand_capsules(self.size, q).items():
-                axis = p1 - p0
-                m = trimesh.geometry.align_vectors((0, 0, 1), axis / float(np.linalg.norm(axis)))
-                m[:3, 3] = p0
-                hand_mgr.set_transform(hname, m)
+                hand_mgr.set_transform(hname, _capsule_xform(p0, p1))
 
         clashes: list[tuple[str, str, float]] = []
         pinches: list[tuple[str, str, float, float]] = []
@@ -723,40 +799,117 @@ class Scene:
         min_hand = (math.inf, "", 0.0)
         max_tilt = 0.0
 
-        for phi in np.linspace(-phi_max, phi_max, n_phi):
-            phi_f = float(phi)
+        phis = [float(p) for p in np.linspace(-phi_max, phi_max, n_phi)]
+        l2_vals: list[float] = []
+        bar_vals: list[float] = []
+        oth_vals: list[float] = []
+        hand_vals: list[float] = []
+
+        for phi_f in phis:
             t_sw = t_sw0 @ K.rot("z", phi_f)
+            sw_mgr.set_transform("thumb_swivel", t_sw)
             tilt = math.degrees(math.asin(min(1.0, abs(float(z_l2 @ t_sw[:3, 0])))))
             max_tilt = max(max_tilt, tilt)
 
-            d_tl2 = float(self._thumb_tl2_mgr.min_distance_single(sw_mesh, t_sw))
+            d_tl2 = float(self._thumb_tl2_mgr.min_distance_other(sw_mgr))
+            l2_vals.append(d_tl2)
             if d_tl2 < min_link2[0]:
                 min_link2 = (d_tl2, phi_f)
             if d_tl2 <= 1e-6:
                 clashes.append(("thumb_swivel", "thumb_link2", round(phi_f, 2)))
 
-            d_bar = float(bar_mgr.min_distance_single(sw_mesh, t_sw))
+            d_bar = float(bar_mgr.min_distance_other(sw_mgr))
+            bar_vals.append(d_bar)
             if d_bar < min_barrel[0]:
                 min_barrel = (d_bar, phi_f)
             if d_bar <= 1e-6:
                 clashes.append(("thumb_swivel", "thumb_ball_barrel", round(phi_f, 2)))
 
-            d_oth, oname = self._thumb_other_mgr.min_distance_single(sw_mesh, t_sw, return_name=True)
+            d_oth, opair = self._thumb_other_mgr.min_distance_other(sw_mgr, return_names=True)
             d_oth = float(d_oth)
+            oname = str(opair[0])
+            oth_vals.append(d_oth)
             if d_oth < min_other[0]:
-                min_other = (d_oth, str(oname), phi_f)
+                min_other = (d_oth, oname, phi_f)
             if d_oth <= 1e-6:
-                _, hit_names = self._thumb_other_mgr.in_collision_single(sw_mesh, t_sw, return_names=True)
-                for hn in sorted(hit_names) or [str(oname)]:
+                _, hit_pairs = self._thumb_other_mgr.in_collision_other(sw_mgr, return_names=True)
+                for hn in sorted({str(p[0]) for p in hit_pairs}) or [oname]:
                     clashes.append(("thumb_swivel", hn, round(phi_f, 2)))
 
             if hand_mgr is not None:
-                d_h, hname = hand_mgr.min_distance_single(sw_mesh, t_sw, return_name=True)
+                d_h, hpair = hand_mgr.min_distance_other(sw_mgr, return_names=True)
                 d_h = float(d_h)
+                hname = str(hpair[0])
+                hand_vals.append(d_h)
                 if d_h < min_hand[0]:
-                    min_hand = (d_h, str(hname), phi_f)
+                    min_hand = (d_h, hname, phi_f)
                 if d_h < P.PINCH_CLEARANCE:
-                    pinches.append(("thumb_swivel", str(hname), round(d_h, 2), round(phi_f, 2)))
+                    pinches.append(("thumb_swivel", hname, round(d_h, 2), round(phi_f, 2)))
+
+        # Continuous bounded scalar refinement around every near-minimum grid basin (OPUS-R6-2)
+        if len(phis) >= 2 and phi_max > 0.0:
+            step = 2.0 * phi_max / (len(phis) - 1)
+
+            def _candidate_indices(vals: list[float]) -> list[int]:
+                best_v = min(vals)
+                idx = [i for i, v in enumerate(vals) if v <= best_v + 0.15 and (
+                    (i == 0 and v < vals[1] - 1e-7)
+                    or (i == len(vals) - 1 and v < vals[-2] - 1e-7)
+                    or (0 < i < len(vals) - 1 and v <= vals[i - 1] + 1e-9 and v < vals[i + 1] - 1e-7)
+                )]
+                best_i = int(np.argmin(vals))
+                if best_i not in idx:
+                    idx.append(best_i)
+                idx.sort(key=lambda k: vals[k])
+                return idx[:3]
+
+            def _refine(mgr: trimesh.collision.CollisionManager, vals: list[float], with_name: bool = False):
+                best = (math.inf, "", 0.0)
+                for i in _candidate_indices(vals):
+                    lo = max(-phi_max, phis[i] - step)
+                    hi = min(phi_max, phis[i] + step)
+
+                    def _f(p: float, _mgr=mgr) -> float:
+                        sw_mgr.set_transform("thumb_swivel", t_sw0 @ K.rot("z", float(p)))
+                        return float(_mgr.min_distance_other(sw_mgr))
+
+                    res = minimize_scalar(_f, bounds=(lo, hi), method="bounded", options={"xatol": 1e-2})
+                    p_opt = float(res.x)
+                    sw_mgr.set_transform("thumb_swivel", t_sw0 @ K.rot("z", p_opt))
+                    if with_name:
+                        d_opt, pair = mgr.min_distance_other(sw_mgr, return_names=True)
+                        cand = (float(d_opt), str(pair[0]), p_opt)
+                    else:
+                        d_opt = float(mgr.min_distance_other(sw_mgr))
+                        cand = (d_opt, "", p_opt)
+                    if cand[0] < best[0]:
+                        best = cand
+                return best
+
+            r_l2, _, r_l2_phi = _refine(self._thumb_tl2_mgr, l2_vals)
+            if r_l2 < min_link2[0]:
+                min_link2 = (r_l2, r_l2_phi)
+                if r_l2 <= 1e-6:
+                    clashes.append(("thumb_swivel", "thumb_link2", round(r_l2_phi, 2)))
+
+            r_bar, _, r_bar_phi = _refine(bar_mgr, bar_vals)
+            if r_bar < min_barrel[0]:
+                min_barrel = (r_bar, r_bar_phi)
+                if r_bar <= 1e-6:
+                    clashes.append(("thumb_swivel", "thumb_ball_barrel", round(r_bar_phi, 2)))
+
+            r_oth, r_oth_name, r_oth_phi = _refine(self._thumb_other_mgr, oth_vals, with_name=True)
+            if r_oth < min_other[0]:
+                min_other = (r_oth, r_oth_name, r_oth_phi)
+                if r_oth <= 1e-6:
+                    clashes.append(("thumb_swivel", r_oth_name, round(r_oth_phi, 2)))
+
+            if hand_mgr is not None:
+                r_h, r_h_name, r_h_phi = _refine(hand_mgr, hand_vals, with_name=True)
+                if r_h < min_hand[0]:
+                    min_hand = (r_h, r_h_name, r_h_phi)
+                    if r_h < P.PINCH_CLEARANCE:
+                        pinches.append(("thumb_swivel", r_h_name, round(r_h, 2), round(r_h_phi, 2)))
 
         return {
             "gimbal_margin_deg": gimbal_margin,
@@ -782,10 +935,12 @@ class Scene:
         L = P.BALL_STUD_SHANK_MAX if shank_len is None else float(shank_len)
         poses = self.pose(q)
         frames = A.link_frames(self.size, q)
-        caps = {n: _capsule(*c) for n, c in A.hand_capsules(self.size, q).items()}
+        caps = A.hand_capsules(self.size, q)
+        for hname, (p0, p1, _) in caps.items():
+            self._hand_part_mgrs[hname].set_transform(hname, _capsule_xform(p0, p1))
 
         def cyl_x_mesh(x0: float, x1: float, y: float, z: float) -> trimesh.Trimesh:
-            m = trimesh.creation.cylinder(1.0, abs(x1 - x0), sections=12)
+            m = _circumscribed_cylinder(1.0, abs(x1 - x0))
             m.apply_transform(K.rot("y", 90.0))
             m.apply_translation(((x0 + x1) / 2.0, y, z))
             return m
@@ -811,10 +966,8 @@ class Scene:
             for other in collided:
                 if other != parent:
                     hits.add((sname, other))
-            for hname, hmesh in caps.items():
-                mgr = trimesh.collision.CollisionManager()
-                mgr.add_object(hname, hmesh)
-                if mgr.in_collision_single(mesh, xform):
+            for hname in caps:
+                if self._hand_part_mgrs[hname].in_collision_single(mesh, xform):
                     hits.add((sname, hname))
         return sorted(hits)
 

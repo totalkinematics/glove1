@@ -3,7 +3,7 @@ deck,deck.stl,1,PETG,both,138.50,8.00,94.25,47310,60.1
 a_clamp,a_clamp.stl,1,PETG,both,101.50,29.00,9.50,6433,8.2
 rack_cover,rack_cover.stl,1,PETG,both,135.00,68.50,50.00,43605,55.4
 carriage,carriage.stl,3,PETG,both,19.00,15.00,37.30,1216,1.5
-link1,link1.stl,3,PETG,both,5.00,15.34,81.56,1594,2.0
+link1,link1.stl,3,PETG,both,5.00,15.39,81.30,1594,2.0
 idler,idler.stl,3,PETG,both,5.00,22.39,21.89,704,0.9
 coupler,coupler.stl,3,PETG,both,2.50,7.00,79.00,891,1.1
 link2,link2.stl,3,PETG,both,5.50,11.51,70.55,1359,1.7
