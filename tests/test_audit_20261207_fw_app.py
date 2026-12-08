@@ -2390,7 +2390,6 @@ def test_opus_r8_1_recorder_tolerates_transient_read_glitches(tmp_path, monkeypa
     import numpy as np
 
     from app.recorder import Recorder
-    from app.sim import SimController
 
     for fail_count in (1, 2):
         clock, sim, link, glove = _rig(cli.demo_operator)
@@ -2414,30 +2413,39 @@ def test_opus_r8_1_recorder_tolerates_transient_read_glitches(tmp_path, monkeypa
         assert np.count_nonzero(np.isclose(gaps_ms, expected_gap_ms, atol=0.5)) == 1
         assert np.all(gaps_ms <= expected_gap_ms + 0.5)
 
-    # CLI `record --sim --seconds 1` with 1 transient failed read mid-recording still writes the .npz file.
-    orig_sim_init = SimController.__init__
-    holder: list[SimController] = []
+    # CLI `record --sim --seconds 1` with 1 transient failed read mid-recording still writes the .npz file
+    # deterministically under ManualClock (OPUS-R29-1: zero real-clock flake under CPU load).
+    import functools
 
-    def _capture_sim(self, *args, **kwargs):
-        orig_sim_init(self, *args, **kwargs)
-        holder.append(self)
+    cli_clock, cli_sim, cli_link, _ = _rig(cli.demo_operator)
+
+    def _cli_sleep(s: float) -> None:
+        cli_clock.advance_ms(max(s, 0.001) * 1000)
+        cli_link.poll()
 
     orig_sample = Recorder.sample_joints
     count = [0]
 
     def _inject_once(self):
         count[0] += 1
-        if count[0] == 30 and holder:
-            holder[0].bus.fail_reads = 1
+        if count[0] == 30:
+            cli_sim.bus.fail_reads = 1
         return orig_sample(self)
 
-    monkeypatch.setattr(SimController, "__init__", _capture_sim)
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, _l=cli_link, **_kw: _l)
+    monkeypatch.setattr(cli, "GloveClient", functools.partial(cli.GloveClient, clock=cli_clock))
+    monkeypatch.setattr(cli, "Recorder", functools.partial(Recorder, clock=cli_clock, sleep=_cli_sleep))
     monkeypatch.setattr(Recorder, "sample_joints", _inject_once)
     out = tmp_path / "transient.npz"
     assert cli.main(["record", str(out), "--sim", "--seconds", "1.0"]) == 0
     assert out.exists()
+    assert count[0] >= 100
     with np.load(out) as d:
-        assert len(d["t_joint"]) >= 90
+        assert len(d["t_joint"]) == 99, len(d["t_joint"])
+        cli_gaps_ms = np.diff(d["t_joint"]) / 1e6
+        assert np.all(cli_gaps_ms > 0)
+        assert np.count_nonzero(np.isclose(cli_gaps_ms, 2 * P.CONTROL_PERIOD_MS, atol=0.5)) == 1
+        assert np.all(cli_gaps_ms <= 2 * P.CONTROL_PERIOD_MS + 0.5)
 
 
 # --- Council R7 fixes: OPUS-R7-3 (record --sim honors --camera and --tracker flags like run) -----------
@@ -3493,14 +3501,20 @@ def test_r13_carbon1_home_json_validation_and_client_vector_guards(tmp_path, mon
         cli.main(["teleop", "--sim", "--home", str(valid_home), "--seconds", "0.05"])
     assert sim_ok.controller.zero == [HOME_COUNTS] * N and sum(1 for s in sim_ok.bus.servo if s.torque) == 0
 
-    # 2. home and home --arm create missing parent directories before writing.
+    # 2. home and home --arm create missing parent directories before writing
+    #    (frozen ManualClock rigs so moving demo_operator cannot flake under CPU load; OPUS-R29-1).
     monkeypatch.undo()
+    _, _, link_n1, _ = _rig(cli.demo_operator)
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, _l=link_n1, **_kw: _l)
     nested1 = tmp_path / "cal" / "sub1" / "home.json"
     assert cli.main(["home", "--sim", "--home", str(nested1)]) == 0
     assert json.loads(nested1.read_text()) == [HOME_COUNTS] * N
+    _, _, link_n2, _ = _rig(cli.demo_operator)
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, _l=link_n2, **_kw: _l)
     nested2 = tmp_path / "cal" / "sub2" / "home.json"
     assert cli.main(["home", "--sim", "--arm", "thumb", "--home", str(nested2)]) == 0
-    assert len(json.loads(nested2.read_text())) == N
+    assert json.loads(nested2.read_text()) == [HOME_COUNTS] * N
+    monkeypatch.undo()
 
     # 3. GloveClient.set_home() rejects explicit None, wrong types, bools, floats, bad lengths, out-of-range
     #    without touching controller.zero; zero-arg set_home() still captures present pose.
@@ -12624,4 +12638,45 @@ def test_r29_neon2_set_home_fail_closed_disarm_and_err_home_readonly(monkeypatch
         else:
             assert cmds4 == ["Z", "Q"], (en0_case, cmds4)
         assert not sg4.controller.enabled and sg4.controller.reason == "boot"
+
+
+def test_r30_opus_r29_2_bridge_start_refuses_fresh0_starting_pose_after_q_bus_ok():
+    """OPUS-R29-2: Bridge.start() must refuse a fresh=0 starting pose even when Q just reported
+    bus=ok and only a single servo read failed before H (below BUS_ERROR_LIMIT=3), both with zero
+    hand1 latency and with realistic 1-period hand1 serial latency."""
+    from app.teleop import Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+
+    for latency in (False, True):
+        clock, sim, link, glove = _rig(lambda _t: K.HAND_HOME)
+        clock.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+        h1 = SimHand1(lambda _c=clock: _c() // 1_000_000)
+        hand1 = Hand1(h1)
+        orig_hb, calls = glove.heartbeat, [0]
+
+        def glitchy_hb(_orig=orig_hb, _calls=calls, _sim=sim, _clock=clock, _link=link):
+            if _calls[0] == 0:  # one dropped status frame right after Q reported bus=ok
+                _sim.bus.fail_reads = 1
+                _clock.advance_ms(P.CONTROL_PERIOD_MS)
+                _link.poll()
+            _calls[0] += 1
+            return _orig()
+
+        glove.heartbeat = glitchy_hb  # type: ignore[method-assign]
+        if latency:  # realistic serial latency lets the later pre-enable Q see bus=ok again if H guard is deleted
+            for name in ("check_disabled", "command"):
+                orig_fn = getattr(hand1, name)
+
+                def _delayed(*a, _f=orig_fn, _clock=clock, _link=link, **k):
+                    _clock.advance_ms(P.CONTROL_PERIOD_MS)
+                    _link.poll()
+                    return _f(*a, **k)
+
+                setattr(hand1, name, _delayed)
+
+        with pytest.raises(GloveError, match="cannot read starting pose"):
+            Bridge(glove, hand1).start()
+        assert sum(1 for s in sim.bus.servo if s.torque) == 0, latency
+        assert not sim.controller.enabled and not h1.enabled, latency
 
