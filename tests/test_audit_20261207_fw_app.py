@@ -3154,8 +3154,47 @@ def test_r11_tail_recovery_pending_off_bus_err_and_required_bus_err():
             break
     assert aborted and g5.query()["bus_err"] == "3"
 
-    # CARBON-R11-3: GloveClient.check() refuses pre-R11 Q reply missing bus_err.
+    # CARBON-R11-3 / OPUS-R11-2: GloveClient.check() refuses pre-R11 Q reply missing bus_err.
     good_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS)
     old_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0"
     with pytest.raises(GloveError, match="bus_err"):
         GloveClient(_CannedLink({"L": good_l, "Q": old_q})).check()
+
+    # OPUS-R11-1: Tail check with 0.5 ms per-request USB latency and F,F,ok,F pattern (bus_err never > 2)
+    # must NOT abort, whereas a sustained tail outage MUST abort.
+    class _LatencyLink:
+        def __init__(self, inner, clk):
+            self._inner, self._clk = inner, clk
+
+        def request(self, line: str, timeout_s=None) -> str:
+            self._clk.advance_ms(0.25)
+            reply = self._inner.request(line)
+            self._clk.advance_ms(0.25)
+            return reply
+
+    def _run_latency_pattern(fail_ticks: set[int]) -> tuple[bool, int]:
+        clk = ManualClock(5_000_000_000)
+        sg = SimGlove(cli.demo_operator)
+        base = SimLink(sg, clk)
+        orig_tick = sg.tick
+
+        def hooked_tick(now_ms: int) -> None:
+            if now_ms in fail_ticks:
+                sg.bus.fail_reads = 1
+            orig_tick(now_ms)
+
+        sg.tick = hooked_tick
+        gl = GloveClient(_LatencyLink(base, clk), clk)
+        clk.advance_ms(7.0)
+        base.poll()
+        rec = Recorder(gl, clock=clk, sleep=lambda s: (clk.advance_ms(max(0.1, s * 1000.0)), base.poll()))
+        try:
+            rec.record(0.05)
+            return True, len(rec.joint)
+        except GloveError:
+            return False, len(rec.joint)
+
+    ok_ffokf, n_ffokf = _run_latency_pattern({5050, 5060, 5080})
+    assert ok_ffokf and n_ffokf > 0, (ok_ffokf, n_ffokf)
+    ok_outage, _ = _run_latency_pattern({5050, 5060, 5070, 5080, 5090, 5100})
+    assert not ok_outage
