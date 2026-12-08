@@ -63,9 +63,9 @@ def test_all_saddle_and_tip_strap_slots_are_100pct_open_across_z_slices(size):
     sad = parts.saddle(size)
     sad_solid = sad.val()
     for side, lbl in ((1, "-X"), (-1, "+X")):
-        ang = math.radians(side * (half_f - 14.0))
+        ang = math.radians(side * (half_f - 14.5))
         strap = parts.box(-0.95, 0.95, r_in_f - 0.5, r_out_f + 2.0, z0_f + 2.02, z1_f - 2.02).rotate(
-            (0, 0, 0), (0, 0, 1), side * (half_f - 14.0)
+            (0, 0, 0), (0, 0, 1), side * (half_f - 14.5)
         )
         vol = sad.intersect(strap).val().Volume()
         assert vol < 1e-6, f"saddle_{size} {lbl} strap slot blocked ({vol:.3f} mm^3)"
@@ -97,9 +97,9 @@ def test_all_saddle_and_tip_strap_slots_are_100pct_open_across_z_slices(size):
     ts = parts.thumb_saddle(size)
     ts_solid = ts.val()
     for side, lbl in ((1, "-X"), (-1, "+X")):
-        ang = math.radians(side * (half_t - 14.0))
+        ang = math.radians(side * (half_t - 14.5))
         strap = parts.box(-0.95, 0.95, r_in_t - 0.5, r_out_t + 1.5, z0_t + 2.02, z1_t - 2.02).rotate(
-            (0, 0, 0), (0, 0, 1), side * (half_t - 14.0)
+            (0, 0, 0), (0, 0, 1), side * (half_t - 14.5)
         )
         vol = ts.intersect(strap).val().Volume()
         assert vol < 1e-6, f"thumb_saddle_{size} {lbl} strap slot blocked ({vol:.3f} mm^3)"
@@ -318,10 +318,10 @@ def test_bom_cable_ties_cover_thumb_servo_wrap_perimeters():
         g = parts.thumb_ip(size)
         bed_y = g["y"] - S.w / 2
         bed_bot = bed_y - P.THUMB_BED_GAP
-        bx0, bx1 = r - S.d, r
-        body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)
+        bx0, bx1 = r + P.THUMB_IP_SERVO_X_SHIFT - S.d, r + P.THUMB_IP_SERVO_X_SHIFT
+        body = (g["z"] - (S.h - S.shaft_from_end), g["z"] + S.shaft_from_end)
         ts = parts.thumb_saddle(size)
-        for x_lo, x_hi in ((bx0 + 4.0, bx0 + 8.5), (bx1 - 5.2, bx1 - 1.2)):
+        for x_lo, x_hi in ((bx0 + 7.0, bx0 + 11.0), (bx1 - 5.2, bx1 - 1.2)):
             xc = (x_lo + x_hi) / 2
             p_part = _slice_pts_2d(ts, parts.box(xc - 0.05, xc + 0.05, bed_bot, bed_y + 1.0, body[0] - 0.3, body[1] + 0.3), (1, 2))
             p_servo = _box_corners_2d(bed_y, bed_y + S.w, body[0], body[1])
@@ -495,8 +495,8 @@ def test_thumb_carriage_bottom_runs_and_locking_heads_clear_posed_scene(size):
     r_t = P.HANDS[size].radii["thumb"][1]
     g_ip = parts.thumb_ip(size)
     bed_y_ip = g_ip["y"] - S.w / 2
-    bx0_ip, bx1_ip = r_t - S.d, r_t
-    body_ip = (g_ip["z"] - S.shaft_from_end, g_ip["z"] + S.h - S.shaft_from_end)
+    bx0_ip, bx1_ip = r_t + P.THUMB_IP_SERVO_X_SHIFT - S.d, r_t + P.THUMB_IP_SERVO_X_SHIFT
+    body_ip = (g_ip["z"] - (S.h - S.shaft_from_end), g_ip["z"] + S.shaft_from_end)
     z_mid_ip = (body_ip[0] + body_ip[1]) / 2
     others_el = trimesh.collision.CollisionManager()
     others_ip = trimesh.collision.CollisionManager()
@@ -524,7 +524,7 @@ def test_thumb_carriage_bottom_runs_and_locking_heads_clear_posed_scene(size):
             for zc in (44.5, 53.5):
                 head_el = check._box(((bx0_el + S.d, bx0_el + S.d + 4.5), (-2.5, 2.5), (zc - 3.0, zc + 3.0)))
                 min_el_head = min(min_el_head, float(others_el.min_distance_single(head_el, poses["thumb_link1"])))
-            for x_lo, x_hi in ((bx0_ip + 4.0, bx0_ip + 8.5), (bx1_ip - 5.2, bx1_ip - 1.2)):
+            for x_lo, x_hi in ((bx0_ip + 7.0, bx0_ip + 11.0), (bx1_ip - 5.2, bx1_ip - 1.2)):
                 xc_ip = (x_lo + x_hi) / 2
                 head_ip = check._box(((xc_ip - 2.5, xc_ip + 2.5), (bed_y_ip + S.w, bed_y_ip + S.w + 4.5), (z_mid_ip - 3.0, z_mid_ip + 3.0)))
                 min_ip_head = min(min_ip_head, float(others_ip.min_distance_single(head_ip, poses["thumb_saddle"])))
@@ -560,8 +560,8 @@ def test_thumb_saddle_and_ip_link_slots_walls_and_3d_ties_clear_all_parts(size):
     g = parts.thumb_ip(size)
     bed_y = g["y"] - S.w / 2
     bed_bot = bed_y - P.THUMB_BED_GAP
-    bx0, bx1 = r - S.d, r
-    body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)
+    bx0, bx1 = r + P.THUMB_IP_SERVO_X_SHIFT - S.d, r + P.THUMB_IP_SERVO_X_SHIFT
+    body = (g["z"] - (S.h - S.shaft_from_end), g["z"] + S.shaft_from_end)
     z0_t, z1_t = P.THUMB_SADDLE_START, P.THUMB_SADDLE_START + P.THUMB_SADDLE_LEN
     ts = parts.thumb_saddle(size)
     tip = parts.thumb_ip_link(size)
@@ -616,10 +616,10 @@ def test_thumb_saddle_and_ip_link_slots_walls_and_3d_ties_clear_all_parts(size):
     # NEON-R2-2: underside step between cap/fin posts and both recessed tie channels >= MIN_WALL (no 0.80 mm thin step)
     step_pos = parts.box(bx1 - 5.2 - P.MIN_WALL, bx1 - 5.2, bed_bot - 1.0, bed_bot - 0.1, z0_t + 0.1, z1_t - 0.1)
     assert ts.intersect(step_pos).val().Volume() < 1e-6, (size, "+X underside step < MIN_WALL")
-    step_neg = parts.box(bx0 + 4.0 - P.MIN_WALL, bx0 + 4.0, bed_bot - 1.0, bed_bot - 0.1, z0_t + 0.1, z1_t - 0.1)
+    step_neg = parts.box(bx0 + 7.0 - P.MIN_WALL, bx0 + 7.0, bed_bot - 1.0, bed_bot - 0.1, z0_t + 0.1, z1_t - 0.1)
     assert ts.intersect(step_neg).val().Volume() < 1e-6, (size, "-X underside step < MIN_WALL")
 
-    for x_lo, x_hi in ((bx0 + 4.0, bx0 + 8.5), (bx1 - 5.2, bx1 - 1.2)):
+    for x_lo, x_hi in ((bx0 + 7.0, bx0 + 11.0), (bx1 - 5.2, bx1 - 1.2)):
         xc = (x_lo + x_hi) / 2
         # Outer -Z and +Z walls >= MIN_WALL beyond slots (outside servo footprint Z=[body[0], body[1]])
         w_neg = parts.box(x_lo + 0.2, x_hi - 0.2, bed_bot + 0.1, bed_y - 0.1, body[0] - 2.9 - P.MIN_WALL, body[0] - 2.9)
@@ -711,6 +711,15 @@ def test_cuff_fits_openrb_and_power_hub_with_clearance_and_m3_bosses():
             x0, x1 = sorted((sx * (lx / 2 - 5.0) - slot_w / 2 + 0.1, sx * (lx / 2 - 5.0) + slot_w / 2 - 0.1))
             slot_probe = parts.box(x0, x1, -0.5, t + 0.5, s0 + 0.1, s1 - 0.1)
             assert c.intersect(slot_probe).val().Volume() < 1e-6, (sx, sz_c)
+        # Deep CAD Math MAJ-2: cross-plate 20 mm strap corridor (y in [t, t+4], x between inner slot edges) must
+        # clear ALL four PHB M3 bosses and ALL four OpenRB M2 bosses with 0.000 mm^3 overlap and >= 1.0 mm strap margin
+        strap_corridor = parts.box(-slot_inner_x, slot_inner_x, t + 0.1, t + 3.9, sz_c - 10.0, sz_c + 10.0)
+        assert c.intersect(strap_corridor).val().Volume() < 1e-6, f"cuff strap at z={sz_c} collides with board bosses"
+        for sz_b in (1, -1):
+            phb_bz = P.CUFF_PHB_Z + sz_b * P.PHB_HOLES[1] / 2
+            orb_bz = P.CUFF_OPENRB_Z + sz_b * P.OPENRB_HOLES[1] / 2
+            assert abs(sz_c - phb_bz) >= 10.0 + 3.8 + 1.0, (sz_c, phb_bz)
+            assert abs(sz_c - orb_bz) >= 10.0 + 3.0 + 1.0, (sz_c, orb_bz)
 
     # Verify M3 insert bores exist at PHB bosses, have closed forearm floor, and solid >= MIN_WALL 360-deg wall around M3_INSERT_OD
     for sx in (1, -1):
@@ -945,18 +954,20 @@ def test_ring_b_clearance_docs_match_live_reachable_scene_measurement():
         min_g = math.inf
         for mcp in (-10.0, -5.0, 0.0, 5.0, 10.0, 20.0):
             lo, hi = K.abd_range("ring", mcp)
-            for abd in sorted({float(a) for a in np.linspace(lo, hi, 9)} | ({12.0, 13.0} if hi >= 13.0 else set())):
+            for abd in sorted({float(a) for a in np.linspace(lo, hi, 9)} | ({12.0, 13.0, 14.0} if hi >= 14.0 else set())):
                 for pip in (20.0, 40.0, 50.0, 55.0, 60.0, 70.0, 80.0, 100.0):
                     cands = [{"ring_abd": abd, "ring_mcp": mcp, "ring_pip": pip}]
                     if abd > 0:
                         cands.append({"index_abd": 15.0, "middle_abd": min(10.0, abd), "ring_abd": abd, "ring_mcp": mcp, "ring_pip": pip})
+                    elif abd < 0:
+                        cands.append({"index_abd": max(-15.0, abd), "middle_abd": max(-10.0, abd), "ring_abd": abd, "ring_mcp": mcp, "ring_pip": pip})
                     for q in cands:
                         if not in_firmware_limits(size, q) or not scene.feasible(q):
                             continue
                         p0, p1 = A.rods(size, q)["ring_rod_B"]
-                        scene._rod_barrel_mgr.set_transform("barrel", check._rod_barrel_xform(p0, p1))
-                        min_g = min(min_g, float(srv_mid.min_distance_other(scene._rod_barrel_mgr)))
-                        break
+                        for xf in (check._rod_barrel_xform(p0, p1), check._rod_barrel_xform(p1, p0)):
+                            scene._rod_barrel_mgr.set_transform("barrel", xf)
+                            min_g = min(min_g, float(srv_mid.min_distance_other(scene._rod_barrel_mgr)))
         assert min_g >= P.ROD_CLEARANCE, (size, min_g)
         worst_bar[size] = min_g
 
@@ -1397,7 +1408,9 @@ def test_all_25_stl_print_orientations_and_zero_unbridged_overhangs_match_assemb
             return [np.array([-1.0, 0.0, 0.0])]
         if "(-x" in low or "-x face" in low:
             return [np.array([1.0, 0.0, 0.0])]
-        if "upside down" in low or "(+y" in low or "+y " in low:
+        if "(+y up" in low:
+            return [np.array([0.0, 1.0, 0.0])]
+        if "(-y up" in low or "upside down" in low or "(+y" in low or "+y " in low:
             return [np.array([0.0, -1.0, 0.0])]
         if "(-y" in low or "-y " in low:
             return [np.array([0.0, 1.0, 0.0])]
@@ -1505,7 +1518,9 @@ def test_all_25_stl_print_orientations_and_zero_unbridged_overhangs_match_assemb
     assert table_rows["thumb_swivel"][1].lower() == "none", "thumb_swivel prints flat on -Y needing zero supports"
     assert "mast" in table_rows["carriage"][1].lower(), "carriage must document mast overhang supports"
     assert table_rows["thumb_saddle_M"][1].lower() != "none" and "minimal" not in table_rows["thumb_saddle_M"][1].lower()
+    assert table_rows["thumb_saddle_L"][1].lower() != "none" and "minimal" not in table_rows["thumb_saddle_L"][1].lower()
     assert table_rows["saddle_M"][1].lower() != "none"
+    assert table_rows["saddle_L"][1].lower() != "none"
     # Verify thumb_saddle documented flat bed adhesion matches real STL areas
     m_mesh = trimesh.load(ROOT / "stl" / "thumb_saddle_M.stl", force="mesh")
     l_mesh = trimesh.load(ROOT / "stl" / "thumb_saddle_L.stl", force="mesh")
@@ -1516,7 +1531,8 @@ def test_all_25_stl_print_orientations_and_zero_unbridged_overhangs_match_assemb
         th = vh[m.faces] - float(vh.min())
         dd = -(m.face_normals @ up)
         ts_bed[key] = round(float(m.area_faces[(th.max(axis=1) < 0.08) & (dd > 0.95)].sum()))
-    assert f"{ts_bed['M']}-{ts_bed['L']} mm²" in assembly, (ts_bed, "thumb_saddle bed contact area out of sync in assembly.md")
+    bed_tok = f"{ts_bed['M']} mm²" if ts_bed["M"] == ts_bed["L"] else f"{ts_bed['M']}-{ts_bed['L']} mm²"
+    assert bed_tok in assembly, (ts_bed, "thumb_saddle bed contact area out of sync in assembly.md")
 
 
 # --- Council R4 / Round 5 fixes: NEON-R4-1..5, CARBON-R4-1..3 ---
@@ -2362,7 +2378,7 @@ def test_m6_rack_clearances_pinned_in_parameters_and_decisions():
         srv_mid.add_object("servo_middle_mcp", sc.meshes["servo_middle_mcp"], sc.pose(None)["servo_middle_mcp"])
         for mcp in np.arange(P.FINGER_MCP[0], P.FINGER_MCP[1] + 0.01, 5.0):
             lo, hi = K.abd_range("ring", float(mcp))
-            abds = sorted({float(a) for a in np.linspace(lo, hi, 9)} | ({12.0, 13.0} if hi >= 13.0 else set()))
+            abds = sorted({float(a) for a in np.linspace(lo, hi, 9)} | ({12.0, 13.0, 14.0} if hi >= 14.0 else set()))
             for abd in abds:
                 for pip in (0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 55.0, 60.0, 70.0, 80.0, 90.0, 100.0):
                     cands = [{"ring_abd": abd, "ring_mcp": float(mcp), "ring_pip": float(pip)}]
@@ -2374,9 +2390,9 @@ def test_m6_rack_clearances_pinned_in_parameters_and_decisions():
                         if not in_firmware_limits(size, q) or not sc.feasible(q):
                             continue
                         p0, p1 = A.rods(size, q)["ring_rod_B"]
-                        sc._rod_barrel_mgr.set_transform("barrel", check._rod_barrel_xform(p0, p1))
-                        min_ring_bar = min(min_ring_bar, float(srv_mid.min_distance_other(sc._rod_barrel_mgr)))
-                        break
+                        for xf in (check._rod_barrel_xform(p0, p1), check._rod_barrel_xform(p1, p0)):
+                            sc._rod_barrel_mgr.set_transform("barrel", xf)
+                            min_ring_bar = min(min_ring_bar, float(srv_mid.min_distance_other(sc._rod_barrel_mgr)))
 
     assert min_intra >= P.ROD_CLEARANCE, min_intra
     assert min_adj >= P.ROD_CLEARANCE, min_adj
@@ -2397,11 +2413,11 @@ def test_m6_rack_clearances_pinned_in_parameters_and_decisions():
 
     # Pin cad/parameters.py ARM_PHASE_B_DEG & ARM_PHASE_C_DEG comments (zero stale pre-fix figures!)
     assert "1.38 mm" not in params_text and "1.74 mm" not in params_text and "+0.09 mm" not in params_text
-    m_p_rb = re.search(r"ring_rod_B's Ø5(?:\.0)? mm barrel clear of servo_middle_mcp \(>= (\d+\.\d+) mm\)", params_text)
-    m_p_adj = re.search(r"adjacent fanned driven balls >= (\d+\.\d+) mm", params_text)
-    m_p_intra = re.search(r"intra-finger rod/crank clearance >= (\d+\.\d+) mm", params_text)
     m_p_c_intra = re.search(r"all solo &[\s\n#]+fanned M/L poses >= (\d+\.\d+) mm", params_text)
     m_p_c_adj = re.search(r"adjacent-finger shoulder-axle driven balls \(>= (\d+\.\d+) mm\)", params_text)
+    m_p_rb = re.search(r"ring_rod_B's Ø5(?:\.0)? mm barrel clear of servo_middle_mcp \(>= (\d+\.\d+) mm\)", params_text)
+    m_p_adj = re.search(r"adjacent fanned driven balls >= (\d+\.\d+) mm", params_text)
+    m_p_intra = re.search(r"intra-finger rod(?:/barrel)?/crank clearance >= (\d+\.\d+) mm", params_text)
     assert all((m_p_rb, m_p_adj, m_p_intra, m_p_c_intra, m_p_c_adj)), "cad/parameters.py M6 comments missing pinned figures"
     assert min_ring_bar - 0.02 <= float(m_p_rb.group(1)) <= min_ring_bar + 1e-6, (m_p_rb.group(1), min_ring_bar)
     assert min_adj - 0.02 <= float(m_p_adj.group(1)) <= min_adj + 1e-6, (m_p_adj.group(1), min_adj)

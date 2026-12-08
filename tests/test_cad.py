@@ -114,9 +114,44 @@ def test_hand_angles_inside_the_firmware_limits_answer_or_raise_unreachable(size
     # glove1-code-7 F1: each guard is reached, so reverting one to a silent clamp fails here
     assert {"thumb", "saddle"} <= why, why
     home = {j.name: 0.0 for j in P.JOINTS}
-    for name in home:  # F3: a NaN anywhere is unreachable, never a NaN angle
-        with pytest.raises(K.Unreachable):
-            K.hand_angles(P.HANDS[size], {**home, name: float("nan")})
+    for name in home:  # F3 / M-07: NaN, +inf, and -inf anywhere are unreachable, never non-finite angles
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(K.Unreachable):
+                K.hand_angles(P.HANDS[size], {**home, name: bad})
+
+
+@pytest.mark.parametrize("size", P.SIZES)
+def test_arm_from_servos_rejects_inverted_elbow_branch_and_roundtrips_exactly(size):
+    """Deep CAD Math CRIT-1: _arm_from_servos() must reject inverted-elbow (fold <= 0) servo vectors inside
+    P.JOINTS so hand_angles() stays on the physical elbow = +1 assembly mode and never produces inverted-sign
+    Jacobians (det < 0)."""
+    hand = P.HANDS[size]
+    home = {j.name: 0.0 for j in P.JOINTS}
+    # Witness strictly inside P.JOINTS that previously returned an inverted-elbow (fold < 0) pose
+    s_inv = {**home, "middle_abd": -13.0, "middle_mcp": -6.0, "middle_pip": -15.0}
+    with pytest.raises(K.Unreachable, match="elbow inverted"):
+        K.hand_angles(hand, s_inv)
+
+    # Every accepted servo vector in a dense grid inside P.JOINTS must round-trip cleanly on the physical branch
+    accepted, rejected_inv = 0, 0
+    for f in P.FINGERS:
+        ja = next(j for j in P.JOINTS if j.name == f"{f}_abd")
+        jm = next(j for j in P.JOINTS if j.name == f"{f}_mcp")
+        jp = next(j for j in P.JOINTS if j.name == f"{f}_pip")
+        for sa in (ja.lo, 0.0, ja.hi):
+            for sm in np.linspace(jm.lo, jm.hi, 11):
+                for sp in np.linspace(jp.lo, jp.hi, 11):
+                    s = {**home, ja.name: float(sa), jm.name: float(sm), jp.name: float(sp)}
+                    try:
+                        q = K.hand_angles(hand, s)
+                    except K.Unreachable as exc:
+                        if "elbow inverted" in str(exc):
+                            rejected_inv += 1
+                        continue
+                    accepted += 1
+                    s_rt = K.servo_angles(hand, q)
+                    assert abs(s_rt[jm.name] - s[jm.name]) < 1e-5 and abs(s_rt[jp.name] - s[jp.name]) < 1e-5, (size, f, s, s_rt)
+    assert accepted > 300 and rejected_inv > 20, (size, accepted, rejected_inv)
 
 
 def test_home_pose_is_every_servo_at_zero_on_the_medium_hand():

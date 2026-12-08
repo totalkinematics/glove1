@@ -164,16 +164,18 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
         in DOCS["safety"]
     ), (mx, c_abd, c_mp, c_th)
 
-    # 2. Per-servo box-limit coupled hyperextension extremes (OPUS-R5-2, OPUS-R6-3): compute analytic PIP fold floor
-    #    (SADDLE_ETA_DEG - 180) and dense+refined (Nelder-Mead) PIP/MCP minima inside the servo box, then assert
-    #    both safety.md and decisions.md state accurate headline bounds (-60.0 / -90.0 deg) AND accurate refined
-    #    witnessed MCP minimum (-89.99 deg) without truncating to -89.9 deg or attributing them to box corners.
+    # 2. Per-servo box-limit coupled hyperextension extremes on the physical elbow = +1 (fold > 0) branch
+    #    (OPUS-R5-2, OPUS-R6-3, Deep CAD Math CRIT-1): compute analytic PIP fold floor (SADDLE_ETA_DEG - 180) and
+    #    dense+refined (Nelder-Mead) PIP/MCP minima on M & L inside P.JOINTS, then assert safety.md and decisions.md
+    #    state accurate physical fold > 0 bounds without citing the inverted-elbow -90.0 deg artifact.
     from scipy.optimize import least_squares, minimize
 
     pip_floor = P.SADDLE_ETA_DEG - 180.0
-    min_pip = min_mcp = 0.0
+    min_pip = 0.0
+    min_mcp_by_size: dict[str, float] = {}
     home = {j.name: 0.0 for j in P.JOINTS}
-    for h in P.HANDS.values():
+    for sz, h in P.HANDS.items():
+        min_mcp_sz = 0.0
         for f in P.FINGERS:
             ja = next(j for j in P.JOINTS if j.name == f"{f}_abd")
             jm = next(j for j in P.JOINTS if j.name == f"{f}_mcp")
@@ -205,54 +207,29 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
                     if key == "pip":
                         min_pip = min(min_pip, v)
                     else:
-                        min_mcp = min(min_mcp, v)
-            # Directly solve the exact ball-behind-MCP domain edge (p[2] -> 0+, ||p|| -> l1 + rho) inside P.JOINTS
-            if mcps:
-                mcp_pt = np.array(h.mcp[f])
-                r_max = h.lengths[f][0] + P.SADDLE_RHO
-
-                def _edge(x, _f=f, _ja=ja, _jm=jm, _jp=jp, _mcp_pt=mcp_pt, _r_max=r_max):
-                    s = {**home, _ja.name: float(x[0]), _jm.name: float(x[1]), _jp.name: float(x[2])}
-                    try:
-                        ball = K.arm_frames(K.ARMS[_f], *K._arm_from_servos(_f, s))["ball"]
-                    except K.Unreachable:
-                        return [1e3, 1e3, 1e3]
-                    p = ball - _mcp_pt
-                    return [p[0], p[2] - 1e-5, p[1] - (_r_max - 1e-6)]
-
-                ls = least_squares(_edge, mcps[0][1], bounds=([ja.lo, jm.lo, jp.lo], [ja.hi, jm.hi, jp.hi]))
-                try:
-                    q_edge = K.hand_angles(h, {**home, ja.name: float(ls.x[0]), jm.name: float(ls.x[1]), jp.name: float(ls.x[2])})
-                    min_mcp = min(min_mcp, q_edge[f"{f}_mcp"])
-                except K.Unreachable:
-                    pass
+                        min_mcp_sz = min(min_mcp_sz, v)
+        min_mcp_by_size[sz] = min_mcp_sz
     assert min_pip <= pip_floor + 0.05, f"expected servo box to reach PIP fold floor {pip_floor:.1f}, got {min_pip:.3f}"
-    assert min_mcp <= -89.98, f"expected servo box to approach -90.0 deg MCP domain edge, got {min_mcp:.4f}"
+    assert all(-55.0 <= v <= -45.0 for v in min_mcp_by_size.values()), min_mcp_by_size
     true_pip = min(min_pip, pip_floor)
     assert "corners of the servo box" not in DOCS["safety"], "extremes lie inside the servo box, not at its corners"
     assert "self-clash corners" not in DOCS["decisions"], "extremes lie inside the servo box, not at its corners"
-    assert "-89.9 deg" not in DOCS["safety"], "safety.md must not truncate the -89.99 deg MCP minimum to -89.9 deg (OPUS-R6-3)"
-    assert "-89.9 deg" not in DOCS["decisions"], "decisions.md must not truncate the -89.99 deg MCP minimum to -89.9 deg (OPUS-R6-3)"
+    assert "-89.9 deg" not in DOCS["safety"] and "-89.99 deg" not in DOCS["safety"]
+    assert "-89.9 deg" not in DOCS["decisions"] and "-89.99 deg" not in DOCS["decisions"]
     m_s_pip = re.search(r"`PIP\s+(-?\d+\.\d+)\s+deg`", DOCS["safety"])
-    m_s_mcp = re.search(
-        r"`MCP\s+(-?\d+\.\d+)\s+deg`\s+—\s+approaching the `-90 deg` ball-behind-MCP domain edge \(`(-?\d+\.\d+)\s+deg` found inside the servo box\)",
-        DOCS["safety"],
-    )
-    m_d_pip = re.search(r"`PIP`\s+down to\s+`(-?\d+\.\d+)\s+deg`", DOCS["decisions"])
-    m_d_mcp = re.search(
-        r"`MCP`\s+down to\s+`(-?\d+\.\d+)\s+deg`\s+—\s+approaching the `-90 deg` ball-behind-MCP domain edge \(`(-?\d+\.\d+)\s+deg` found inside the servo box\)",
-        DOCS["decisions"],
-    )
-    assert all((m_s_pip, m_s_mcp, m_d_pip, m_d_mcp)), "safety.md / decisions.md must state coupled PIP, headline MCP (-90.0 deg), and refined MCP witness"
-    for label, doc_pip, doc_mcp, doc_mcp_witness in (
+    m_s_mcp = re.search(r"`MCP\s+(-?\d+\.\d+)\s+deg`\s+M\s*/\s*`(-?\d+\.\d+)\s+deg`\s+L", DOCS["safety"])
+    m_d_pip = re.search(r"`PIP`\s+reaches down to\s+`(-?\d+\.\d+)\s+deg`", DOCS["decisions"])
+    m_d_mcp = re.search(r"`MCP`\s+down to\s+`(-?\d+\.\d+)\s+deg`\s+M\s*/\s*`(-?\d+\.\d+)\s+deg`\s+L", DOCS["decisions"])
+    assert all((m_s_pip, m_s_mcp, m_d_pip, m_d_mcp)), "safety.md / decisions.md must state coupled PIP and physical fold > 0 MCP bounds (M/L)"
+    for label, doc_pip, doc_mcp_m, doc_mcp_l in (
         ("safety.md", float(m_s_pip.group(1)), float(m_s_mcp.group(1)), float(m_s_mcp.group(2))),
         ("decisions.md", float(m_d_pip.group(1)), float(m_d_mcp.group(1)), float(m_d_mcp.group(2))),
     ):
         assert true_pip - 0.1 <= doc_pip <= true_pip + 0.05, (label, "PIP", doc_pip, true_pip)
-        assert -90.0 - 1e-6 <= doc_mcp <= min_mcp + 0.05, (label, "MCP headline", doc_mcp, min_mcp)
-        assert min_mcp - 0.02 <= doc_mcp_witness <= min_mcp + 0.02, (label, "MCP witness", doc_mcp_witness, min_mcp)
+        assert min_mcp_by_size["M"] - 0.15 <= doc_mcp_m <= min_mcp_by_size["M"] + 0.05, (label, "MCP M", doc_mcp_m, min_mcp_by_size["M"])
+        assert min_mcp_by_size["L"] - 0.15 <= doc_mcp_l <= min_mcp_by_size["L"] + 0.05, (label, "MCP L", doc_mcp_l, min_mcp_by_size["L"])
 
-    # 2b. Coupled thumb servo-box excursions inside P.JOINTS (CARBON-R7-3): compute exact analytic floors and
+    # 2b. Coupled thumb servo-box excursions inside P.JOINTS (CARBON-R7-3, NEON-R7-4): compute exact analytic floors and
     #     continuous grid + Nelder-Mead + direct least_squares boundary witnesses on both M and L, then pin docs!
     jy = next(j for j in P.JOINTS if j.name == "thumb_yaw")
     js = next(j for j in P.JOINTS if j.name == "thumb_shoulder")
@@ -261,13 +238,14 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
     thumb_mcp_floor = P.THUMB_ETA_DEG - 180.0
     thumb_min_mcp: dict[str, float] = {}
     thumb_min_abd: dict[str, float] = {}
+    thumb_min_opp: dict[str, float] = {}
     thumb_abd_floor: dict[str, float] = {}
     for sz, h in P.HANDS.items():
         l1_t = h.lengths["thumb"][0]
         bx_t = K.thumb_ball_x(h)
         cmc_pt = np.array(h.cmc)
         thumb_abd_floor[sz] = -(math.degrees(math.asin(P.THUMB_RHO / l1_t)) + P.THUMB_SPLAY0)
-        mcps_t, abds_t = [], []
+        mcps_t, abds_t, opps_t = [], [], []
         for sy in np.linspace(jy.lo, jy.hi, 17):
             for ss in np.linspace(js.lo, js.hi, 17):
                 for se in np.linspace(je.lo, je.hi, 17):
@@ -277,9 +255,15 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
                         continue
                     mcps_t.append((q["thumb_mcp"], (float(sy), float(ss), float(se))))
                     abds_t.append((q["thumb_abd"], (float(sy), float(ss), float(se))))
+                    opps_t.append((q["thumb_opp"], (float(sy), float(ss), float(se))))
         mcps_t.sort(key=lambda t: t[0])
         abds_t.sort(key=lambda t: t[0])
-        for key, seeds, dst in (("thumb_mcp", mcps_t[:6], thumb_min_mcp), ("thumb_abd", abds_t[:6], thumb_min_abd)):
+        opps_t.sort(key=lambda t: t[0])
+        for key, seeds, dst in (
+            ("thumb_mcp", mcps_t[:6], thumb_min_mcp),
+            ("thumb_abd", abds_t[:6], thumb_min_abd),
+            ("thumb_opp", opps_t[:6], thumb_min_opp),
+        ):
             def _tobj(x, _k=key, _h=h):
                 xc = [min(max(float(x[i]), tbnds[i][0]), tbnds[i][1]) for i in range(3)]
                 try:
@@ -313,16 +297,19 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
         assert thumb_min_abd[sz] <= thumb_abd_floor[sz] + 0.05, (sz, thumb_min_abd[sz], thumb_abd_floor[sz])
 
     pat_thumb_box = re.compile(
-        r"coupled thumb excursions \(`thumb_mcp` down to `(-?\d+\.\d+) deg`[^`]*`THUMB_ETA_DEG - 180 deg`[^`]*and "
-        r"`thumb_abd` down to `(-?\d+\.\d+) deg` M / `(-?\d+\.\d+) deg` L"
+        r"coupled thumb excursions \(`thumb_mcp` down to `(-?\d+\.\d+) deg`[^`]*`THUMB_ETA_DEG - 180 deg`[^`]*"
+        r"`thumb_abd` down to `(-?\d+\.\d+) deg` M / `(-?\d+\.\d+) deg` L[^`]*"
+        r"(?:`[^`]*`[^`]*)*`thumb_opp` down to `(-?\d+\.\d+) deg` M / `(-?\d+\.\d+) deg` L"
     )
     for label, text in (("safety.md", DOCS["safety"]), ("decisions.md", DOCS["decisions"])):
         mt = pat_thumb_box.search(text)
-        assert mt, f"{label} missing refined coupled thumb servo-box excursions (CARBON-R7-3)"
-        doc_tmcp, doc_tabd_m, doc_tabd_l = float(mt.group(1)), float(mt.group(2)), float(mt.group(3))
+        assert mt, f"{label} missing refined coupled thumb servo-box excursions (CARBON-R7-3, NEON-R7-4)"
+        doc_tmcp, doc_tabd_m, doc_tabd_l, doc_topp_m, doc_topp_l = (float(mt.group(i)) for i in range(1, 6))
         assert thumb_mcp_floor - 0.1 <= doc_tmcp <= thumb_mcp_floor + 0.05, (label, "thumb_mcp", doc_tmcp, thumb_mcp_floor)
         assert thumb_abd_floor["M"] - 0.1 <= doc_tabd_m <= thumb_min_abd["M"] + 0.05, (label, "thumb_abd M", doc_tabd_m, thumb_min_abd["M"])
         assert thumb_abd_floor["L"] - 0.1 <= doc_tabd_l <= thumb_min_abd["L"] + 0.05, (label, "thumb_abd L", doc_tabd_l, thumb_min_abd["L"])
+        assert thumb_min_opp["M"] - 0.1 <= doc_topp_m <= thumb_min_opp["M"] + 0.05, (label, "thumb_opp M", doc_topp_m, thumb_min_opp["M"])
+        assert thumb_min_opp["L"] - 0.1 <= doc_topp_l <= thumb_min_opp["L"] + 0.05, (label, "thumb_opp L", doc_topp_l, thumb_min_opp["L"])
 
     # 3. Thumb IP servo +Y outer bulk and -X back linkage standoff (M & L) in decisions.md M8
     y_outer_m = parts.thumb_ip("M")["y"] + P.XL330.w / 2 - P.HANDS["M"].radii["thumb"][1]
@@ -331,10 +318,10 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
     assert f"adds {y_outer_m:.1f} mm off the skin (`+Y`" in DOCS["decisions"]
     assert f"within {x_back_m:.1f} mm of the skin on M ({x_back_l:.1f} mm on L)" in DOCS["decisions"]
 
-    # 4. Finger arm plate stack width (distal plates vs link1 shoulder drive-arm stud boss) in decisions.md M5
+    # 4. Finger arm plate stack width (distal plates vs link1 + idler shoulder drive-arm stud bosses) in decisions.md M5
     distal_w = abs(P.IDLER_X - P.PLATE_LINK_T / 2) + (P.LINK1_X + P.PLATE_LINK_T / 2)
-    boss_w = abs(P.IDLER_X - P.PLATE_LINK_T / 2) + (P.LINK1_X + P.PLATE_LINK_T / 2 + P.STUD_BOSS_T)
-    assert f"{distal_w:.1f} mm overall across the distal elbow-to-cap plates ({boss_w:.1f} mm across `link1`'s shoulder drive-arm stud boss)" in DOCS["decisions"]
+    boss_w = abs(P.IDLER_X - P.PLATE_LINK_T / 2 - P.STUD_BOSS_T) + (P.LINK1_X + P.PLATE_LINK_T / 2 + P.STUD_BOSS_T)
+    assert f"{distal_w:.1f} mm overall across the distal elbow-to-cap plates ({boss_w:.1f} mm across `link1` and `idler`'s shoulder drive-arm stud bosses)" in DOCS["decisions"]
 
     # 5. Live carriage neck VM, abduction horn roll, link1 bending, and link2 bending in README, safety, calibration
     z_n = (P.CARRIAGE_PLATE_Z[1] + P.MAST_DEEP_Z) / 2

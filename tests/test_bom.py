@@ -119,3 +119,44 @@ def test_bom_csvs_are_strict_rfc4180_and_loader_rejects_bad_column_counts(tmp_pa
     with pytest.raises(ValueError, match="columns"):
         T.load(short)
 
+
+def test_bom_loader_and_cli_reject_nan_inf_subcent_and_invalid_ceiling(tmp_path):
+    """DEEP-G1-M09: T.load() must raise ValueError (never uncaught InvalidOperation) on NaN/Inf/sub-cent
+    prices, invalid headers, empty CSVs, bad numbers, non-positive values, bad URLs, or empty fields; and
+    bom/total.py CLI must exit cleanly with code 2 (no traceback) on invalid --ceiling inputs."""
+    import pytest
+
+    header = ",".join(T.COLUMNS) + "\n"
+    bad_rows = [
+        ("nan_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,NaN,Estimate: x\n", "finite"),
+        ("snan_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,sNaN,Estimate: x\n", "finite"),
+        ("inf_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,Infinity,Estimate: x\n", "finite"),
+        ("subcent_price", header + "Widget,100,Mechanical,Acme,https://example.com/w,5.004,Estimate: x\n", "sub-cent"),
+        ("alpha_qty", header + "Widget,abc,Mechanical,Acme,https://example.com/w,5.00,Estimate: x\n", "not a number"),
+        ("alpha_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,abc,Estimate: x\n", "not a number"),
+        ("zero_qty", header + "Widget,0,Mechanical,Acme,https://example.com/w,5.00,Estimate: x\n", "positive"),
+        ("neg_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,-5.00,Estimate: x\n", "positive"),
+        ("http_link", header + "Widget,1,Mechanical,Acme,http://example.com/w,5.00,Estimate: x\n", "https"),
+        ("no_netloc", header + "Widget,1,Mechanical,Acme,https:///w,5.00,Estimate: x\n", "https"),
+        ("empty_note", header + "Widget,1,Mechanical,Acme,https://example.com/w,5.00,   \n", "empty"),
+        ("empty_csv", header, "no lines"),
+        ("bad_header", "Wrong,Header\n1,2\n", "columns"),
+    ]
+    for label, text, match in bad_rows:
+        p = tmp_path / f"{label}.csv"
+        p.write_text(text)
+        with pytest.raises(ValueError, match=match):
+            T.load(p)
+
+    # CLI --csv happy path
+    good = tmp_path / "good.csv"
+    good.write_text(header + "Widget,2,Mechanical,Acme,https://example.com/w,12.50,Estimate: test\n")
+    ok_csv = run_total("--csv", str(good), "--ceiling", "30.00")
+    assert ok_csv.returncode == 0 and "TOTAL $25.00 USD" in ok_csv.stdout
+
+    # CLI invalid --ceiling inputs must exit 2 via argparse with zero raw Python traceback
+    for bad_c in ("abc", "NaN", "Infinity", "-5", "0", "100.005"):
+        res = run_total("--ceiling", bad_c)
+        assert res.returncode == 2, (bad_c, res.returncode, res.stderr)
+        assert "Traceback" not in res.stderr, (bad_c, res.stderr)
+

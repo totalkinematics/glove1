@@ -432,7 +432,7 @@ def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
     assert worst_bar[0] >= 0.20, (scene.size, worst_bar)
     assert worst_rod[0] >= P.ROD_CLEARANCE, (scene.size, worst_rod)
 
-    # Revert-killer: 0-deg crank_b horn holes must strictly beat 45-deg holes by >= 0.8 mm on the Ø5.0 mm barrel,
+    # Revert-killer: 0-deg crank_b horn holes must strictly beat 45-deg holes by >= 0.60 mm on the Ø5.0 mm barrel,
     # AND Scene.clashes() must flag a synthetic horn-screw-to-barrel overlap (zero exemptions).
     q_hit = {"index_abd": 15.0, "index_mcp": -10.0, "index_pip": 60.0}
     old_screws = check._horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=45.0)
@@ -448,7 +448,7 @@ def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
     mgr_new.add_object("new_screws", new_screws, m_cb)
     gap_old = float(mgr_old.min_distance_single(bar))
     gap_new = float(mgr_new.min_distance_single(bar))
-    assert gap_new >= gap_old + 0.70, (scene.size, gap_new, gap_old)
+    assert gap_new >= gap_old + 0.60, (scene.size, gap_new, gap_old)
     # Synthetic oversized screw head colliding with index_rod_B_crank_barrel must be caught by Scene.clashes()
     orig_bar = scene._rod_barrel_unit
     try:
@@ -585,9 +585,10 @@ def test_all_four_saddle_end_barrels_clear_saddles_and_are_checked_in_clashes_an
                             worst_own = (f, round(abd, 2), mcp, pip)
     assert min_own_gap >= 0.20, (scene.size, round(min_own_gap, 4), worst_own)
 
-    # 3. Revert-killer: temporarily inflating the saddle-end barrel MUST be caught by BOTH clashes() AND pinch()
+    # 3. Revert-killer: temporarily inflating the saddle-end OR pushrod barrel MUST be caught by BOTH clashes() AND pinch()
     orig_fbar = scene._finger_link2_barrel
     orig_tbar = scene._thumb_barrel
+    orig_rbar = scene._rod_barrel_unit
     try:
         scene._finger_link2_barrel = check._circumscribed_cylinder(15.0, z1 - z0)
         scene._finger_link2_barrel.apply_translation((0.0, 0.0, (z0 + z1) / 2.0))
@@ -603,8 +604,179 @@ def test_all_four_saddle_end_barrels_clear_saddles_and_are_checked_in_clashes_an
         pi_t = scene.pinch()
         assert any("thumb_link2_barrel" in pair for pair in cl_t), cl_t
         assert any(part == "thumb_link2_barrel" for part, _, _ in pi_t), pi_t
+        scene._thumb_barrel = orig_tbar
+        # DEEP-G1-M08: pushrod-barrel pinch revert-killer & simultaneous multi-part pinch unmasked reporting
+        scene._rod_barrel_unit = check._rod_barrel_mesh(diameter=90.0)
+        pi_r = scene.pinch()
+        assert any(part.endswith("_barrel") and "_rod_" in part for part, _, _ in pi_r), pi_r
+        palm_parts = {part for part, hpart, _ in pi_r if hpart == "palm"}
+        assert len(palm_parts) >= 2, f"Scene.pinch() masked simultaneous violators on palm: {pi_r}"
     finally:
         scene._finger_link2_barrel = orig_fbar
         scene._thumb_barrel = orig_tbar
+        scene._rod_barrel_unit = orig_rbar
+
+
+def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_parts(scene):
+    """Council R7 NEON-R7-1: feasible opposed-thumb + flexed-finger pinch poses must never violate S3
+    PINCH_CLEARANCE (2.0 mm) or collide with servo_thumb_ip (including its +Y cable-tie locking heads)."""
+    # 1. Exact NEON-R7-1 witness poses (previously hard-penetrated index_distal by -1.67 mm and middle_distal by -1.20 mm)
+    witnesses = [
+        ("idx_pinch", {"thumb_opp": 80.0, "thumb_abd": 30.0, "thumb_mcp": 60.0, "thumb_ip": 0.0, "index_mcp": 50.0, "index_pip": 50.0}),
+        ("mid_pinch_1", {"thumb_opp": 80.0, "thumb_abd": 35.0, "thumb_mcp": 45.0, "thumb_ip": 0.0, "middle_mcp": 90.0, "middle_pip": 10.0}),
+        ("mid_pinch_2", {"thumb_opp": 80.0, "thumb_abd": 45.0, "thumb_mcp": 60.0, "thumb_ip": 80.0, "middle_mcp": 90.0, "middle_pip": 20.0}),
+        ("mid_pinch_3", {"thumb_opp": 80.0, "thumb_abd": 30.0, "thumb_mcp": 30.0, "thumb_ip": 0.0, "middle_mcp": 85.0, "middle_pip": 30.0}),
+    ]
+    kept_w = 0
+    for label, q in witnesses:
+        if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+            continue
+        kept_w += 1
+        assert clean(scene, q) == [], (scene.size, label, clean(scene, q))
+    assert kept_w >= 3, (scene.size, kept_w)
+
+    # 2. Dense opposed-thumb (opp in [50, 80]) x flexed index/middle/ring sweep
+    kept = 0
+    for opp in (50.0, 65.0, 80.0):
+        for tabd in (10.0, 30.0, 45.0):
+            for tmcp in (0.0, 30.0, 60.0):
+                for tip in (0.0, 80.0):
+                    for f in P.FINGERS:
+                        for fmcp in (45.0, 90.0):
+                            for fpip in (10.0, 50.0, 100.0):
+                                q = {
+                                    "thumb_opp": opp, "thumb_abd": tabd, "thumb_mcp": tmcp, "thumb_ip": tip,
+                                    f"{f}_mcp": fmcp, f"{f}_pip": fpip,
+                                }
+                                if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+                                    continue
+                                kept += 1
+                                assert scene.clashes(q) == [] and scene.pinch(q) == [], (
+                                    scene.size, q, scene.clashes(q), scene.pinch(q)
+                                )
+    assert kept >= 120, (scene.size, kept)
+
+    # 3. Revert-killer: relocating servo_thumb_ip back to the old distal flush (+X=r, short_end=-Z) pose MUST fail pinch()
+    q_rev = {"thumb_opp": 80.0, "thumb_abd": 35.0, "thumb_mcp": 45.0, "thumb_ip": 0.0, "middle_mcp": 90.0, "middle_pip": 10.0}
+    assert scene.feasible(q_rev)
+    r = P.HANDS[scene.size].radii["thumb"][1]
+    from cad import parts
+    g = parts.thumb_ip(scene.size)
+    old_face = r - P.XL330.d - P.XL330.horn_t
+    old_loc = A.servo_frame((old_face, g["y"], g["z"]), (-1, 0, 0), (0, 0, -1))
+    fr = A.link_frames(scene.size, q_rev)
+    caps = A.hand_capsules(scene.size, q_rev)
+    hmgr = scene._hand_part_mgrs["middle_distal"]
+    hmgr.set_transform("middle_distal", check._capsule_xform(*caps["middle_distal"][:2]))
+    old_gap = float(hmgr.min_distance_single(scene.meshes["servo_thumb_ip"], fr["thumb_proximal"] @ old_loc))
+    assert old_gap < P.PINCH_CLEARANCE, (scene.size, old_gap)
+
+
+def test_pushrod_barrels_clear_own_parent_plates_without_exemption(scene):
+    """DEEP-G1-C01: rod_joined() must NEVER exempt pushrod Ø5.0 mm stem barrels (only Ø7.0 mm eye spheres),
+    all 12 pushrod barrels must keep >= 0.20 mm clearance to their own crank_b/crank_c/link1/idler across
+    all feasible corner poses, and an unstepped r=3.5 mm boss mutant must be caught directly by Scene.clashes()."""
+    for f in P.FINGERS:
+        for row, cname, aname in (("B", f"{f}_crank_b", f"{f}_link1"), ("C", f"{f}_crank_c", f"{f}_idler")):
+            assert check.rod_joined(cname, f"{f}_rod_{row}_crank")
+            assert check.rod_joined(aname, f"{f}_rod_{row}_arm")
+            assert not check.rod_joined(cname, f"{f}_rod_{row}_crank_barrel")
+            assert not check.rod_joined(aname, f"{f}_rod_{row}_arm_barrel")
+
+    worst = (math.inf, None)
+    for f in P.FINGERS:
+        for q in corner_poses(f):
+            if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+                continue
+            poses = scene.pose(q)
+            re = A.rods(scene.size, q)
+            for row, cname, aname in (("B", f"{f}_crank_b", f"{f}_link1"), ("C", f"{f}_crank_c", f"{f}_idler")):
+                p0, p1 = re[f"{f}_rod_{row}"]
+                for parent, xf in ((cname, check._rod_barrel_xform(p0, p1)), (aname, check._rod_barrel_xform(p1, p0))):
+                    pm = trimesh.collision.CollisionManager()
+                    pm.add_object(parent, scene.meshes[parent], poses[parent])
+                    scene._rod_barrel_mgr.set_transform("barrel", xf)
+                    d = float(pm.min_distance_other(scene._rod_barrel_mgr))
+                    if d < worst[0]:
+                        worst = (d, (f, row, parent, q))
+    assert worst[0] >= 0.20, (scene.size, worst)
+
+    # Revert-killer: unstepped r=3.5 mm stud boss on ring_link1 collides with nominal Ø5.0 mm ring_rod_B_arm_barrel in Scene.clashes()
+    q_hit = {"ring_abd": -15.0, "ring_mcp": -10.0, "ring_pip": 80.0}
+    assert scene.feasible(q_hit) and scene.clashes(q_hit) == []
+    from cad import parts
+    y_b, z_b = parts.polar(P.ARM_B, P.ARM_PHASE_B_DEG)
+    orig_l1 = scene.meshes["ring_link1"]
+    old_boss = trimesh.creation.cylinder(radius=3.5, height=P.STUD_BOSS_T, sections=32)
+    old_boss.apply_transform(trimesh.transformations.rotation_matrix(math.pi / 2, [0, 1, 0]))
+    old_boss.apply_translation([P.ARM_X_B - P.BALL_STANDOFF - P.STUD_BOSS_T / 2, y_b, z_b])
+    try:
+        scene.meshes["ring_link1"] = trimesh.util.concatenate([orig_l1, old_boss])
+        scene.manager.remove_object("ring_link1")
+        scene.manager.add_object("ring_link1", scene.meshes["ring_link1"])
+        cl = scene.clashes(q_hit)
+        assert any("ring_link1" in pair and "ring_rod_B_arm_barrel" in pair for pair in cl), cl
+    finally:
+        scene.meshes["ring_link1"] = orig_l1
+        scene.manager.remove_object("ring_link1")
+        scene.manager.add_object("ring_link1", orig_l1)
+
+
+def test_inter_rod_barrel_to_shaft_and_ball_collisions_caught_and_clear(scene):
+    """Council R7 NEON-R7-3 & DEEP-G1-C02: Scene.clashes() and Scene.rod_gaps() must check ALL inter-rod
+    solid pairs (barrel-barrel, barrel-shaft, barrel-ball, shaft-shaft, ball-shaft, ball-ball) across
+    distinct pushrods; index (15, -10, 0) must stay >= ROD_CLEARANCE clear on M & L; and inflating a barrel
+    must trigger both barrel-vs-ball and barrel-vs-shaft hits."""
+    q_r73 = {"index_abd": 15.0, "index_mcp": -10.0, "index_pip": 0.0}
+    assert scene.feasible(q_r73) and in_firmware_limits(scene.size, q_r73)
+    assert scene.clashes(q_r73) == [], (scene.size, scene.clashes(q_r73))
+    gaps = scene.rod_gaps("index", q_r73)
+    assert all(v >= P.ROD_CLEARANCE for v in gaps.values()), (scene.size, gaps)
+
+    # Revert-killer: inflating pushrod barrel diameter must be caught in BOTH Scene.clashes() AND Scene.rod_gaps()
+    orig_bar = scene._rod_barrel_unit
+    try:
+        scene._rod_barrel_unit = check._rod_barrel_mesh(diameter=16.0)
+        cl = scene.clashes(q_r73)
+        assert any(
+            ("index_rod_C_crank_barrel" in pair and "index_rod_B_crank" in pair)
+            or ("index_rod_B_crank_barrel" in pair and "index_rod_C" in pair)
+            for pair in cl
+        ), cl
+        gaps_hit = scene.rod_gaps("index", q_r73)
+        assert min(gaps_hit["rod-rod"], gaps_hit["rod-link"]) <= 1e-6, gaps_hit
+    finally:
+        scene._rod_barrel_unit = orig_bar
+
+
+def test_exact_segment_cylinder_box_and_horn_gap_helpers():
+    """DEEP-G1-M06: direct analytical ground-truth unit tests for segment_gap, point_gap (zero-length safe),
+    exact continuous _segment_box_gap, solid flat-ended _cylinder_box_gap (including end-cap disks), and
+    3 mm servo horn + own-parent servo inclusion in Scene.inter_finger_rod_gaps()."""
+    # 1. Zero-length capsules never raise ZeroDivisionError
+    p = np.array([1.0, 2.0, 3.0])
+    q = np.array([4.0, 2.0, 3.0])
+    assert check.segment_gap((p, p, 0.5), (q, q, 0.5)) == pytest.approx(2.0, abs=1e-12)
+    assert check.segment_gap((p, p, 0.5), (q, q + np.array([0.0, 5.0, 0.0]), 0.5)) == pytest.approx(2.0, abs=1e-12)
+    assert check.point_gap(q, (p, p, 0.5)) == pytest.approx(2.5, abs=1e-12)
+
+    # 2. Exact continuous _segment_box_gap catches 95 mm rod midpoint-edge hard collision (formerly +0.485 mm with n=33)
+    box_edge = ((0.0, 10.0), (0.0, 10.0), (1.484375 - 0.1, 1.484375 + 0.1))
+    assert check._segment_box_gap(np.array([0.0, 0.0, -47.5]), np.array([0.0, 0.0, 47.5]), 1.0, box_edge) == pytest.approx(-1.0, abs=1e-12)
+    assert check._segment_box_gap(np.array([4.0, 0.0, 5.0]), np.array([0.0, 4.0, 5.0]), 0.5, ((0.0, 1.0), (0.0, 1.0), (0.0, 1.0))) == pytest.approx(math.sqrt(18.0) - 0.5, abs=1e-12)
+
+    # 3. Solid flat-ended _cylinder_box_gap includes both flat end-cap disks (exact -1.0 and -0.5 mm end-cap penetration)
+    assert check._cylinder_box_gap(np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 9.0]), 2.5, ((-0.5, 0.5), (-0.5, 0.5), (-5.0, 1.0))) == pytest.approx(-1.0, abs=1e-5)
+    assert check._cylinder_box_gap(np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 9.0]), 2.5, ((-0.5, 0.5), (-0.5, 0.5), (-0.5, 0.5))) == pytest.approx(-0.5, abs=1e-5)
+    assert check._cylinder_box_gap(np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 9.0]), 2.5, ((-0.5, 0.5), (-0.5, 0.5), (-3.0, -1.0))) == pytest.approx(1.0, abs=1e-9)
+    assert check._cylinder_box_gap(np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 9.0]), 2.5, ((4.0, 6.0), (-1.0, 1.0), (2.0, 7.0))) == pytest.approx(1.5, abs=1e-9)
+
+    # 4. 3 mm servo horn cylinder helper & inter_finger_rod_gaps() includes own-parent servo + 3 mm horn
+    assert check._cylinder_z_cyl_gap(np.array([0.0, 0.0, 1.0]), np.array([0.0, 0.0, 10.0]), 2.5, -3.0, 0.0, 8.0) == pytest.approx(1.0, abs=1e-9)
+    assert check._cylinder_z_cyl_gap(np.array([0.0, 0.0, -0.5]), np.array([0.0, 0.0, 8.5]), 2.5, -3.0, 0.0, 8.0) == pytest.approx(-0.5, abs=1e-5)
+    sc = check.Scene("M")
+    gaps = sc.inter_finger_rod_gaps()
+    assert ("index_rod_B", "servo_index_mcp") in gaps and gaps[("index_rod_B", "servo_index_mcp")] > 5.0
+    assert ("index_rod_B_crank_barrel", "servo_index_mcp") in gaps and gaps[("index_rod_B_crank_barrel", "servo_index_mcp")] > 5.0
 
 

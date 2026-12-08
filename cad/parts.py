@@ -76,7 +76,7 @@ def cap(radius: float, z0: float, z1: float) -> cq.Workplane:
     wedge = cq.Workplane("XY").polyline([(0, 0), (-far * math.tan(math.radians(half)), far), (far * math.tan(math.radians(half)), far)])
     ring = cyl_z(r_out, z0, z1).cut(cyl_z(r_in, z0 - 1, z1 + 1)).intersect(wedge.close().extrude(z1 - z0).translate((0, 0, z0)))
     for side in (1, -1):
-        slot = box(-1.0, 1.0, r_in - 1, r_out + 1, z0 + 2, z1 - 2).rotate((0, 0, 0), (0, 0, 1), side * (half - 14))
+        slot = box(-1.0, 1.0, r_in - 1, r_out + 1, z0 + 2, z1 - 2).rotate((0, 0, 0), (0, 0, 1), side * (half - 14.5))
         ring = ring.cut(slot)
     return ring
 
@@ -211,8 +211,9 @@ def link1() -> cq.Workplane:
     out = bar((0, 0), (0, P.LINK1), P.LINK_W, x0, r0=P.HUB_R, r1=P.HUB_R)
     tip = polar(P.ARM_B, P.ARM_PHASE_B_DEG)
     out = out.union(bar((0, 0), tip, P.LINK_W, x0, r0=P.HUB_R, r1=3.5))
-    # +X stud boss raises total tapped depth to 5.0 mm so a standard 4-5 mm M2 ball-stud shank never protrudes past -X into coupler
-    out = out.union(cyl_x(3.5, x0 + T, x0 + T + P.STUD_BOSS_T, *tip))
+    # +X stepped r=2.15 mm stud boss (>= MIN_WALL around M2_TAP, 5.0 mm tapped depth) keeps rod_B's Ø5.0 mm stem
+    # barrel clear across full pushrod tilt without protruding into coupler (NEON-R4-2, DEEP-G1-C01)
+    out = out.union(cyl_x(2.15, x0 + T, x0 + T + P.STUD_BOSS_T, *tip))
     out = pin(pin(out, 0, 0), 0, P.LINK1)
     return pin(out, *tip, d=P.M2_TAP)
 
@@ -222,8 +223,9 @@ def idler() -> cq.Workplane:
     x0 = P.IDLER_X - T / 2
     tip, mid = polar(P.ARM_C, P.ARM_PHASE_C_DEG), polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG)
     out = bar((0, 0), tip, P.LINK_W, x0, r0=P.HUB_R, r1=3.5).union(bar((0, 0), mid, P.LINK_W, x0, r0=P.HUB_R, r1=3.5))
-    # +X inboard stud boss raises total tapped depth to 5.0 mm (clearing link1 by 1.0 mm) while keeping -X face flat on bed
-    out = out.union(cyl_x(3.5, x0 + T, x0 + T + P.STUD_BOSS_T, *tip))
+    # -X stepped r=2.15 mm stud boss (>= MIN_WALL around M2_TAP, 5.0 mm tapped depth) clears rod_C's Ø5.0 mm stem
+    # barrel across full pushrod tilt while keeping the +X face flat on the print bed with zero overhangs (DEEP-G1-C01)
+    out = out.union(cyl_x(2.15, x0 - P.STUD_BOSS_T, x0, *tip))
     return pin(pin(pin(out, 0, 0), *mid), *tip, d=P.M2_TAP)
 
 
@@ -248,8 +250,17 @@ def link2() -> cq.Workplane:
 
 
 def crank(radius: float, tip_d: float = P.M2_TAP, horn_phase_deg: float = 45.0) -> cq.Workplane:
-    """Rack crank on a horn. Frame: horn face centre, the plate grows along +X, the arm along +Z."""
-    out = bar((0, 0), (0, radius), P.LINK_W, 0.0, t=P.CRANK_T, r0=S.horn_d / 2, r1=3.5)
+    """Rack crank on a horn. Frame: horn face centre, the plate grows along +X, the arm along +Z.
+    Ball-stud rack cranks step their arm web to 1.5 mm behind an r=2.15 mm full-depth (3.0 mm) stud boss so the
+    pushrod's Ø5.0 mm stem barrel clears the crank plate across full tilt while printing flat on -X (DEEP-G1-C01)."""
+    if tip_d == P.M2_TAP:
+        r_boss = 2.15
+        hub = cyl_x(S.horn_d / 2, 0.0, P.CRANK_T, 0.0, 0.0)
+        web = bar((0, 0), (0, radius), P.LINK_W, 0.0, t=1.5, r0=S.horn_d / 2, r1=r_boss)
+        boss = cyl_x(r_boss, 0.0, P.CRANK_T, 0.0, radius)
+        out = hub.union(web).union(boss)
+    else:
+        out = bar((0, 0), (0, radius), P.LINK_W, 0.0, t=P.CRANK_T, r0=S.horn_d / 2, r1=3.5)
     return pin(horn_holes_x(out, phase_deg=horn_phase_deg), 0, radius, d=tip_d)
 
 
@@ -259,7 +270,7 @@ def saddle(size: str) -> cq.Workplane:
     r_in = r + P.SADDLE_PAD
     r_out = r_in + P.CAP_WALL
     half = math.degrees(math.asin(r / r_out))
-    slot_ang = math.radians(-(half - 14.0))
+    slot_ang = math.radians(-(half - 14.5))
     z0, z1 = P.SADDLE_START, P.SADDLE_START + P.SADDLE_LEN
     out = cap(r, z0, z1)
     by, bz = polar(P.SADDLE_RHO, P.SADDLE_ETA_DEG)
@@ -284,7 +295,7 @@ def saddle(size: str) -> cq.Workplane:
     out = out.union(front_post).union(rear_post).union(truss).union(boss)
     out = out.cut(cyl_z(r_in, -20.0, z1 + 5.0))
     for side in (1, -1):
-        slot = box(-1.0, 1.0, r_in - 1.0, r_out + 2.2, z0 + 2.0, z1 - 2.0).rotate((0, 0, 0), (0, 0, 1), side * (half - 14.0))
+        slot = box(-1.0, 1.0, r_in - 1.0, r_out + 2.2, z0 + 2.0, z1 - 2.0).rotate((0, 0, 0), (0, 0, 1), side * (half - 14.5))
         out = out.cut(slot)
     return out.cut(cyl_x(P.M2_TAP / 2, fx - 1, fx_out + 1, by, bz))
 
@@ -411,14 +422,15 @@ def thumb_swivel() -> cq.Workplane:
 
 def thumb_ip(size: str) -> dict[str, float]:
     """The IP parallelogram in the thumb's proximal frame: servo axis (y, z), horn face x, plate planes,
-    the crank angle at ip = 0 and the coupler's length and heading. The servo body is flush with the
-    thumb's +X side (the side that faces the fingers in opposition); the linkage is on the back."""
+    the crank angle at ip = 0 and the coupler's length and heading. The servo body is recessed -X by
+    THUMB_IP_SERVO_X_SHIFT off the finger-facing +X side with its short end distal (+Z) so the long end runs
+    proximally over the thumb metacarpal and clears opposing fingertips in all feasible pinch poses (NEON-R7-1)."""
     hand = P.HANDS[size]
     r, lp = hand.radii["thumb"][1], hand.lengths["thumb"][1]
     y = r + P.SADDLE_PAD + P.CAP_WALL + P.THUMB_CROWN_GAP + P.THUMB_BED_GAP + S.w / 2
     z = P.THUMB_IP_SERVO_Z
     line = math.degrees(math.atan2(0.0 - y, lp - z))  # heading of servo axis -> IP axis
-    face = r - S.d - S.horn_t
+    face = r + P.THUMB_IP_SERVO_X_SHIFT - S.d - S.horn_t
     return {"y": y, "z": z, "face": face, "crank_x": face - P.CRANK_T,
             "coupler_x": face - P.CRANK_T - T - (0.5 + P.THUMB_IP_COUPLER_BOSS_H),
             "crank0": line + P.THUMB_IP_LEAD_DEG, "line": line, "length": math.hypot(y, lp - z)}  # fmt: skip
@@ -435,17 +447,17 @@ def thumb_saddle(size: str) -> cq.Workplane:
     ball_x = K.thumb_ball_x(P.HANDS[size])  # the ball link stands off the back of the thumb; the fin is beside it
     fin_x = ball_x + P.BALL_STANDOFF  # inner fin face sits BALL_STANDOFF from the ball centre (same stud SKU)
     edge = top * math.cos(math.asin(r / top))  # y of the cap's side edges
-    body = (g["z"] - S.shaft_from_end, g["z"] + S.h - S.shaft_from_end)  # long end towards the thumb tip
+    body = (g["z"] - (S.h - S.shaft_from_end), g["z"] + S.shaft_from_end)  # short end distal (+Z), long end proximal (-Z; NEON-R7-1)
     bed_y = g["y"] - S.w / 2
-    bed_bot = bed_y - P.THUMB_BED_GAP  # top + THUMB_CROWN_GAP: 4.0 mm dorsal crown tunnel; >= 1.90 mm to tip link & >= 0.58 mm to 3.0 mm tip-strap overlap at ip=-3 deg
-    bx0, bx1 = r - S.d, r
+    bed_bot = bed_y - P.THUMB_BED_GAP  # top + THUMB_CROWN_GAP: 4.0 mm dorsal crown tunnel; clears tip link & 3.0 mm tip-strap overlap to ip=-3 deg
+    bx0, bx1 = r + P.THUMB_IP_SERVO_X_SHIFT - S.d, r + P.THUMB_IP_SERVO_X_SHIFT
     # Anchor both the ball-fin web/posts and the IP-bed bridge posts strictly on the cap's solid 2 mm end rings
     # (z=[z0, z0+2] and [z1-2, z1]), keeping the full 10 mm dorsal crown strap corridor [z0+2, z1-2] 100% open and
-    # keeping >= MIN_WALL horizontal steps to both underside tie channels (X=[-3.5, +3.5] central posts).
+    # keeping >= MIN_WALL horizontal steps to both underside tie channels (X=[-3.5, +0.5] central posts).
     for za, zb in ((z0, z0 + 2.0), (z1 - 2.0, z1)):
         out = out.union(box(fin_x, -r + 1.0, edge - 3.0, edge, za, zb))
         out = out.union(box(fin_x, fin_x + T, edge - 3.0, bed_bot + 0.1, za, zb))
-        out = out.union(box(-3.5, 3.5, top - 2.0, bed_bot + 0.1, za, zb))
+        out = out.union(box(-3.5, 0.5, top - 2.0, bed_bot + 0.1, za, zb))
     # Z-axis swivel pivot boss centred on (ball_x, by) (Axis 1 of NEON-R4-1 spherical joint, z=[bz+15.2, bz+19.2]):
     # press-fits (PIN_PRESS=2.95 mm) the smooth Ø3.0xØ2.2x8.7 mm stainless bearing sleeve, leaving 0.20 mm axial
     # running clearance to thumb_swivel's 4.5 mm hub (z=bz+15.0) across all 360 deg (CARBON-R5-5).
@@ -457,12 +469,15 @@ def thumb_saddle(size: str) -> cq.Workplane:
     boss = box(ball_x, fin_x + T, by - 3.8, by + 3.8, zb0, zb1).union(cyl_z(3.8, zb0, zb1, ball_x, by))
     out = out.union(struts).union(boss)
     out = out.cut(cyl_z(P.PIN_PRESS / 2, zb0 - 1.0, zb1 + 1.0, ball_x, by))
-    out = out.cut(cyl_z(3.8, zb1 + 0.01, zb1 + 7.5, ball_x, by))  # room above boss for Washer 2, 2 jammed M2 nuts & M2x16 tip
-    bed = box(min(bx0 - 1.0, fin_x), bx1, bed_bot, bed_y, z0, body[1] + 4.5)
+    out = out.cut(cyl_z(2.7, zb1 + 0.01, zb1 + 7.5, ball_x, by))  # room above boss for Ø5 mm Washer 2, 2 jammed M2 nuts & M2x16 tip (zero strut notch)
+    bed = box(min(bx0 - 1.0, fin_x), bx1, bed_bot, bed_y, body[0] - 4.5, body[1] + 4.5)
+    # Full-height XZ relief notch on the unused rear-outer (-X, -Z) bed corner clears thumb_swivel's connecting web
+    # across a full 360 deg collinear swivel spin while preserving 100% of servo_thumb_ip's footprint and >= MIN_WALL to tie slots.
+    bed = bed.cut(box(min(bx0 - 1.0, fin_x) - 1.0, ball_x + 6.1, bed_bot - 1.0, bed_y + 1.0, body[0] - 5.0, body[0] - 1.5))
     out = out.union(bed)
-    # Longitudinal YZ-plane cable-tie slots strictly outside servo_thumb_ip Z=[10.5, 44.5], inboard of the -X horn
-    # and flush inside +X=r, with 1.3 mm underside channels (leaving >= MIN_WALL to central/fin posts and roof).
-    for x_lo, x_hi in ((bx0 + 4.0, bx0 + 8.5), (bx1 - 5.2, bx1 - 1.2)):
+    # Longitudinal YZ-plane cable-tie slots strictly outside servo_thumb_ip Z=[-4.5, +29.5], inboard of the -X horn
+    # and recessed inside +X=r+THUMB_IP_SERVO_X_SHIFT, with 1.3 mm underside channels (>= MIN_WALL to posts, notch, and roof).
+    for x_lo, x_hi in ((bx0 + 7.0, bx0 + 11.0), (bx1 - 5.2, bx1 - 1.2)):
         out = out.cut(box(x_lo, x_hi, bed_bot - 1, bed_y + 1, body[0] - 2.9, body[0] - 0.3))
         out = out.cut(box(x_lo, x_hi, bed_bot - 1, bed_y + 1, body[1] + 0.3, body[1] + 2.9))
         out = out.cut(box(x_lo, x_hi, bed_bot - 0.1, bed_bot + 1.3, body[0] - 0.4, body[1] + 0.4))

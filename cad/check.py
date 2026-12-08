@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import numpy as np  # noqa: E402
-from scipy.optimize import minimize_scalar  # noqa: E402
+from scipy.optimize import minimize, minimize_scalar  # noqa: E402
 import trimesh  # noqa: E402
 
 from cad import assembly as A  # noqa: E402
@@ -32,7 +32,7 @@ STL_DIR = ROOT / "stl"
 # Parts strapped to a hand segment, or joined to another link by a pin, a horn or a ball: contact is the design.
 JOINED = {
     ("carriage", "link1"), ("carriage", "idler"), ("idler", "coupler"), ("coupler", "link2"), ("link1", "link2"),
-    ("link1", "idler"), ("link2", "saddle"), ("carriage", "servo_abd"), ("crank_b", "servo_mcp"), ("crank_c", "servo_pip"),
+    ("link1", "idler"), ("carriage", "servo_abd"), ("crank_b", "servo_mcp"), ("crank_c", "servo_pip"),
 }  # fmt: skip
 THUMB_JOINED = {
     ("thumb_carriage", "servo_thumb_yaw"), ("thumb_link1", "servo_thumb_shoulder"), ("thumb_link2", "servo_thumb_elbow"),
@@ -58,12 +58,23 @@ def segment_gap(a: tuple, b: tuple) -> float:
     """Gap between two capsules (end, end, radius); negative when they overlap."""
     (p1, q1, r1), (p2, q2, r2) = a, b
     d1, d2, r = q1 - p1, q2 - p2, p1 - p2
-    aa, ee, f = float(d1 @ d1), float(d2 @ d2), float(d2 @ r)
-    c, bb = float(d1 @ r), float(d1 @ d2)
+    aa, ee = float(d1 @ d1), float(d2 @ d2)
+    if aa <= 1e-18 and ee <= 1e-18:
+        return float(np.linalg.norm(r)) - r1 - r2
+    if aa <= 1e-18:
+        return point_gap(p1, b) - r1
+    if ee <= 1e-18:
+        return point_gap(p2, a) - r2
+    f, c, bb = float(d2 @ r), float(d1 @ r), float(d1 @ d2)
     denom = aa * ee - bb * bb
-    s = min(max((bb * f - c * ee) / denom, 0.0), 1.0) if denom > 1e-9 else 0.0
-    t = min(max((bb * s + f) / ee, 0.0), 1.0)
-    s = min(max((bb * t - c) / aa, 0.0), 1.0)
+    s = min(max((bb * f - c * ee) / denom, 0.0), 1.0) if denom > 1e-12 * aa * ee else 0.0
+    t = (bb * s + f) / ee
+    if t < 0.0:
+        t = 0.0
+        s = min(max(-c / aa, 0.0), 1.0)
+    elif t > 1.0:
+        t = 1.0
+        s = min(max((bb - c) / aa, 0.0), 1.0)
     return float(np.linalg.norm(p1 + d1 * s - (p2 + d2 * t))) - r1 - r2
 
 
@@ -71,7 +82,8 @@ def point_gap(p: np.ndarray, capsule: tuple) -> float:
     """Gap between a point and a capsule (end, end, radius); negative inside it."""
     a, b, r = capsule
     d = b - a
-    t = min(max(float((p - a) @ d) / float(d @ d), 0.0), 1.0)
+    dd = float(d @ d)
+    t = min(max(float((p - a) @ d) / dd, 0.0), 1.0) if dd > 1e-18 else 0.0
     return float(np.linalg.norm(p - (a + t * d))) - r
 
 
@@ -138,59 +150,310 @@ def rod_barrel(p0: np.ndarray, p1: np.ndarray, diameter: float = P.BALL_LINK_BAR
     return m
 
 
-def _segment_box_gap(p0: np.ndarray, p1: np.ndarray, radius: float, box_extents, n: int = 33) -> float:
-    """Signed clearance (mm; negative on overlap) between a radius-`radius` swept segment [p0, p1] and an axis-aligned box."""
+def _point_box_signed_dist(p: np.ndarray, box_extents) -> float:
+    """Exact signed Euclidean distance from point `p` to an axis-aligned box (negative inside)."""
     (bx0, bx1), (by0, by1), (bz0, bz1) = box_extents
-    ts = np.linspace(0.0, 1.0, n)
-    pts = p0[None, :] + ts[:, None] * (p1 - p0)[None, :]
-    dx = np.maximum(0.0, np.maximum(bx0 - pts[:, 0], pts[:, 0] - bx1))
-    dy = np.maximum(0.0, np.maximum(by0 - pts[:, 1], pts[:, 1] - by1))
-    dz = np.maximum(0.0, np.maximum(bz0 - pts[:, 2], pts[:, 2] - bz1))
-    dist = np.sqrt(dx * dx + dy * dy + dz * dz)
-    inside = (dx == 0.0) & (dy == 0.0) & (dz == 0.0)
-    if np.any(inside):
-        pen = np.minimum(
-            np.minimum(pts[inside, 0] - bx0, bx1 - pts[inside, 0]),
-            np.minimum(
-                np.minimum(pts[inside, 1] - by0, by1 - pts[inside, 1]),
-                np.minimum(pts[inside, 2] - bz0, bz1 - pts[inside, 2]),
-            ),
-        )
-        dist[inside] = -pen
-    return float(np.min(dist) - radius)
+    dx = max(bx0 - float(p[0]), 0.0, float(p[0]) - bx1)
+    dy = max(by0 - float(p[1]), 0.0, float(p[1]) - by1)
+    dz = max(bz0 - float(p[2]), 0.0, float(p[2]) - bz1)
+    if dx > 0.0 or dy > 0.0 or dz > 0.0:
+        return math.sqrt(dx * dx + dy * dy + dz * dz)
+    return -min(
+        float(p[0]) - bx0, bx1 - float(p[0]),
+        float(p[1]) - by0, by1 - float(p[1]),
+        float(p[2]) - bz0, bz1 - float(p[2]),
+    )
 
 
-def _cylinder_box_gap(p0: np.ndarray, p1: np.ndarray, radius: float, box_extents, n_z: int = 25, n_th: int = 32) -> float:
-    """Exact signed clearance (mm; negative on penetration) between a flat-ended circular cylinder on [p0, p1] of
-    radius `radius` and an axis-aligned box (OPUS-R7-1 / CARBON-R7-1)."""
+def _segment_box_gap(p0: np.ndarray, p1: np.ndarray, radius: float, box_extents) -> float:
+    """Exact analytical signed clearance (mm; negative on overlap) between a radius-`radius` capsule on [p0, p1]
+    and an axis-aligned box — exact continuous piecewise-quadratic minimization with zero discretization error (DEEP-G1-M06)."""
+    p0 = np.asarray(p0, dtype=float)
+    p1 = np.asarray(p1, dtype=float)
+    d = p1 - p0
+    if float(d @ d) <= 1e-18:
+        return _point_box_signed_dist(p0, box_extents) - radius
+    b_lo = np.array([box_extents[0][0], box_extents[1][0], box_extents[2][0]], dtype=float)
+    b_hi = np.array([box_extents[0][1], box_extents[1][1], box_extents[2][1]], dtype=float)
+    # 1. Exact slab test for segment intersection with AABB
+    t_enter, t_exit = 0.0, 1.0
+    for i in range(3):
+        if abs(d[i]) <= 1e-15:
+            if p0[i] < b_lo[i] or p0[i] > b_hi[i]:
+                t_enter, t_exit = 1.0, 0.0
+                break
+        else:
+            u0 = (b_lo[i] - p0[i]) / d[i]
+            u1 = (b_hi[i] - p0[i]) / d[i]
+            if u0 > u1:
+                u0, u1 = u1, u0
+            t_enter = max(t_enter, u0)
+            t_exit = min(t_exit, u1)
+    if t_enter <= t_exit:
+        # Segment enters AABB: maximize concave piecewise-linear depth(t) = min_k (a_k t + c_k) over [t_enter, t_exit]
+        lines = []
+        for i in range(3):
+            lines.append((float(d[i]), float(p0[i] - b_lo[i])))
+            lines.append((-float(d[i]), float(b_hi[i] - p0[i])))
+        cands = [t_enter, t_exit]
+        for i in range(len(lines)):
+            ai, ci = lines[i]
+            for j in range(i + 1, len(lines)):
+                aj, cj = lines[j]
+                if abs(ai - aj) > 1e-15:
+                    t_x = (cj - ci) / (ai - aj)
+                    if t_enter < t_x < t_exit:
+                        cands.append(t_x)
+        max_depth = max(min(a * t + c for a, c in lines) for t in cands)
+        return -max_depth - radius
+    # 2. Disjoint from AABB: D^2(t) is convex piecewise-quadratic across <= 8 axis-crossing breakpoints
+    breaks = [0.0, 1.0]
+    for i in range(3):
+        if abs(d[i]) > 1e-15:
+            for bound in (b_lo[i], b_hi[i]):
+                t_b = (bound - p0[i]) / d[i]
+                if 0.0 < t_b < 1.0:
+                    breaks.append(float(t_b))
+    breaks.sort()
+    best_sq = math.inf
+    for k in range(len(breaks) - 1):
+        ta, tb = breaks[k], breaks[k + 1]
+        if tb - ta <= 1e-15:
+            continue
+        tm = 0.5 * (ta + tb)
+        pm = p0 + tm * d
+        A_q = 0.0
+        B_q = 0.0
+        for i in range(3):
+            if pm[i] < b_lo[i]:
+                A_q += d[i] * d[i]
+                B_q += d[i] * (p0[i] - b_lo[i])
+            elif pm[i] > b_hi[i]:
+                A_q += d[i] * d[i]
+                B_q += d[i] * (p0[i] - b_hi[i])
+        t_star = min(max(-B_q / A_q, ta), tb) if A_q > 1e-18 else ta
+        for t_ev in (ta, t_star, tb):
+            pt = p0 + t_ev * d
+            diff = np.maximum(0.0, np.maximum(b_lo - pt, pt - b_hi))
+            sq = float(diff @ diff)
+            if sq < best_sq:
+                best_sq = sq
+    return math.sqrt(best_sq) - radius
+
+
+def _project_solid_cylinder(x: np.ndarray, p0: np.ndarray, u: np.ndarray, length: float, radius: float) -> np.ndarray:
+    """Exact Euclidean projection of `x` onto the solid flat-ended circular cylinder [p0, p0 + length*u] of radius `radius`."""
+    rel = x - p0
+    z = float(rel @ u)
+    z_cl = min(max(z, 0.0), length)
+    w = rel - z * u
+    nw = float(np.linalg.norm(w))
+    if nw > radius and nw > 1e-18:
+        w = w * (radius / nw)
+    return p0 + z_cl * u + w
+
+
+def _cylinder_box_gap(p0: np.ndarray, p1: np.ndarray, radius: float, box_extents) -> float:
+    """Exact signed clearance (mm; negative on penetration) between a SOLID flat-ended circular cylinder on [p0, p1]
+    of radius `radius` (including both flat end-cap disks and interior) and an axis-aligned box (DEEP-G1-M06)."""
+    p0 = np.asarray(p0, dtype=float)
+    p1 = np.asarray(p1, dtype=float)
     axis = p1 - p0
     length = float(np.linalg.norm(axis))
-    u = axis / length
-    ref = np.array([1.0, 0.0, 0.0]) if abs(u[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-    e1 = np.cross(u, ref)
-    e1 /= float(np.linalg.norm(e1))
-    e2 = np.cross(u, e1)
-    (bx0, bx1), (by0, by1), (bz0, bz1) = box_extents
-    ts = np.linspace(0.0, length, n_z)
-    th = np.linspace(0.0, math.tau, n_th, endpoint=False)
-    centers = p0[None, :] + ts[:, None] * u[None, :]
-    rim = radius * (np.cos(th)[:, None] * e1[None, :] + np.sin(th)[:, None] * e2[None, :])
-    pts = (centers[:, None, :] + rim[None, :, :]).reshape(-1, 3)
-    dx = np.maximum(0.0, np.maximum(bx0 - pts[:, 0], pts[:, 0] - bx1))
-    dy = np.maximum(0.0, np.maximum(by0 - pts[:, 1], pts[:, 1] - by1))
-    dz = np.maximum(0.0, np.maximum(bz0 - pts[:, 2], pts[:, 2] - bz1))
-    dist = np.sqrt(dx * dx + dy * dy + dz * dz)
-    inside = (dx == 0.0) & (dy == 0.0) & (dz == 0.0)
-    if np.any(inside):
-        pen = np.minimum(
-            np.minimum(pts[inside, 0] - bx0, bx1 - pts[inside, 0]),
-            np.minimum(
-                np.minimum(pts[inside, 1] - by0, by1 - pts[inside, 1]),
-                np.minimum(pts[inside, 2] - bz0, bz1 - pts[inside, 2]),
-            ),
-        )
-        dist[inside] = -pen
-    return float(np.min(dist))
+    if length <= 1e-12:
+        u = np.array([0.0, 0.0, 1.0])
+        length = 0.0
+    else:
+        u = axis / length
+    b_lo = np.array([box_extents[0][0], box_extents[1][0], box_extents[2][0]], dtype=float)
+    b_hi = np.array([box_extents[0][1], box_extents[1][1], box_extents[2][1]], dtype=float)
+    b_mid = 0.5 * (b_lo + b_hi)
+    b_half = 0.5 * (b_hi - b_lo)
+    c_mid = 0.5 * (p0 + p1)
+
+    # Fast exact primal-dual alternating projections for separated convex sets B (box) and C (solid cylinder):
+    # for any x in B, y = proj_C(x) with n = (x - y)/||x - y||, exact dual lower bound is
+    # lb = min_{b in B}(b.n) - (y.n) <= dist(B, C) <= ||x - y|| = ub.
+    x = np.clip(c_mid, b_lo, b_hi)
+    for _ in range(16):
+        y = _project_solid_cylinder(x, p0, u, length, radius)
+        diff = x - y
+        ub = float(np.linalg.norm(diff))
+        if ub > 1e-9:
+            nh = diff / ub
+            lb = float(b_mid @ nh - b_half @ np.abs(nh) - y @ nh)
+            if ub - lb <= 1e-9:
+                return ub
+        x = np.clip(y, b_lo, b_hi)
+
+    # Exact convex minimization fallback (grazing angles or intersection) of f(x) = ||x - proj_C(x)||^2 over x in B
+    def _obj_and_grad(xv: np.ndarray) -> tuple[float, np.ndarray]:
+        diff = xv - _project_solid_cylinder(xv, p0, u, length, radius)
+        return float(diff @ diff), 2.0 * diff
+
+    bounds = [(float(b_lo[0]), float(b_hi[0])), (float(b_lo[1]), float(b_hi[1])), (float(b_lo[2]), float(b_hi[2]))]
+    res = minimize(_obj_and_grad, x, method="L-BFGS-B", jac=True, bounds=bounds, options={"ftol": 1e-22, "gtol": 1e-14})
+    d_sq = float(res.fun)
+    if d_sq > 1e-18:
+        return math.sqrt(d_sq)
+
+    # Solid cylinder intersects box: exact minimum penetration depth via separating-axis support function
+    # g(n) = |c_mid.n - b_mid.n| - (0.5*length*|u.n| + radius*sqrt(max(0, 1 - (u.n)^2)) + b_half.|n|) <= 0
+    def _axis_gap(n: np.ndarray) -> float:
+        nn = float(np.linalg.norm(n))
+        if nn <= 1e-12:
+            return -math.inf
+        nh = n / nn
+        un = float(u @ nh)
+        e_c = 0.5 * length * abs(un) + radius * math.sqrt(max(0.0, 1.0 - un * un))
+        e_b = float(b_half @ np.abs(nh))
+        return abs(float((c_mid - b_mid) @ nh)) - (e_c + e_b)
+
+    axes = [np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]), u]
+    for e in axes[:3]:
+        axes.append(np.cross(u, e))
+    # Also include radial directions from cylinder axis to box corners & closest face centres
+    for sx in (-1.0, 1.0):
+        for sy in (-1.0, 1.0):
+            for sz in (-1.0, 1.0):
+                corner = b_mid + np.array([sx * b_half[0], sy * b_half[1], sz * b_half[2]])
+                v = corner - p0
+                axes.append(v - float(v @ u) * u)
+    best_g = max(_axis_gap(ax) for ax in axes)
+    # Refine around the best axis on S^2 so oblique penetrations return the exact minimum translation depth
+    best_ax = max(axes, key=_axis_gap)
+    bn = float(np.linalg.norm(best_ax))
+    if bn > 1e-12:
+        n0 = best_ax / bn
+        ref = np.array([1.0, 0.0, 0.0]) if abs(n0[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        t1 = np.cross(n0, ref)
+        t1 /= float(np.linalg.norm(t1))
+        t2 = np.cross(n0, t1)
+        res_s = minimize(lambda uv: -_axis_gap(n0 + uv[0] * t1 + uv[1] * t2), np.zeros(2), method="Nelder-Mead",
+                         options={"xatol": 1e-5, "fatol": 1e-7, "maxiter": 200})
+        best_g = max(best_g, -float(res_s.fun))
+    return min(best_g, 0.0)
+
+
+def _point_z_cyl_signed_dist(p: np.ndarray, z0: float, z1: float, radius: float) -> float:
+    """Exact signed distance from point `p` to a solid Z-axis cylinder on [z0, z1] of radius `radius`."""
+    dr = math.hypot(float(p[0]), float(p[1])) - radius
+    dz = max(z0 - float(p[2]), 0.0, float(p[2]) - z1)
+    if dr > 0.0 or dz > 0.0:
+        return math.hypot(max(dr, 0.0), dz)
+    return max(dr, z0 - float(p[2]), float(p[2]) - z1)
+
+
+def _segment_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float, z1: float, cyl_r: float) -> float:
+    """Exact signed clearance between a radius-`radius` capsule on [p0, p1] and a solid Z-cylinder [z0, z1], R=`cyl_r`."""
+    p0 = np.asarray(p0, dtype=float)
+    p1 = np.asarray(p1, dtype=float)
+    d = p1 - p0
+    if float(d @ d) <= 1e-18:
+        return _point_z_cyl_signed_dist(p0, z0, z1, cyl_r) - radius
+    # Distance from segment to convex Z-cylinder is convex (outside) / unimodal along sub-intervals split at z0, z1
+    breaks = [0.0, 1.0]
+    if abs(d[2]) > 1e-15:
+        for zb in (z0, z1):
+            tb = (zb - p0[2]) / d[2]
+            if 0.0 < tb < 1.0:
+                breaks.append(float(tb))
+    breaks.sort()
+    dxy_sq = float(d[0] * d[0] + d[1] * d[1])
+    best = math.inf
+    for k in range(len(breaks) - 1):
+        ta, tb = breaks[k], breaks[k + 1]
+        if tb - ta <= 1e-15:
+            continue
+        z_mid = float(p0[2] + 0.5 * (ta + tb) * d[2])
+        if z0 <= z_mid <= z1:
+            # Inside Z-slab: signed distance is strictly monotonic in r_xy(t), minimized at closed-form vertex
+            t_star = min(max(-(float(p0[0] * d[0] + p0[1] * d[1])) / dxy_sq, ta), tb) if dxy_sq > 1e-18 else ta
+            for tc in (ta, t_star, tb):
+                best = min(best, _point_z_cyl_signed_dist(p0 + tc * d, z0, z1, cyl_r))
+            continue
+        # Outside Z-slab: fast exact golden-section / convex 1D minimization on [ta, tb]
+        lo, hi = ta, tb
+        invphi = 0.6180339887498949
+        invphi2 = 0.3819660112501051
+        h = hi - lo
+        c = lo + invphi2 * h
+        e = lo + invphi * h
+        fc = _point_z_cyl_signed_dist(p0 + c * d, z0, z1, cyl_r)
+        fe = _point_z_cyl_signed_dist(p0 + e * d, z0, z1, cyl_r)
+        for _ in range(36):
+            h *= invphi
+            if fc < fe:
+                hi, e, fe = e, c, fc
+                c = lo + invphi2 * h
+                fc = _point_z_cyl_signed_dist(p0 + c * d, z0, z1, cyl_r)
+            else:
+                lo, c, fc = c, e, fe
+                e = lo + invphi * h
+                fe = _point_z_cyl_signed_dist(p0 + e * d, z0, z1, cyl_r)
+        best = min(best, fc, fe,
+                   _point_z_cyl_signed_dist(p0 + ta * d, z0, z1, cyl_r),
+                   _point_z_cyl_signed_dist(p0 + tb * d, z0, z1, cyl_r))
+    return best - radius
+
+
+def _cylinder_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float, z1: float, cyl_r: float) -> float:
+    """Exact signed clearance between a solid flat-ended cylinder on [p0, p1] (R=`radius`) and a solid Z-cylinder [z0, z1], R=`cyl_r`."""
+    p0 = np.asarray(p0, dtype=float)
+    p1 = np.asarray(p1, dtype=float)
+    axis = p1 - p0
+    length = float(np.linalg.norm(axis))
+    u = np.array([0.0, 0.0, 1.0]) if length <= 1e-12 else axis / length
+    length = 0.0 if length <= 1e-12 else length
+    ez = np.array([0.0, 0.0, 1.0])
+    zc_mid = np.array([0.0, 0.0, 0.5 * (z0 + z1)])
+    zc_half = 0.5 * (z1 - z0)
+    c_mid = 0.5 * (p0 + p1)
+
+    # Alternating / L-BFGS-B projection on solid cylinder C1 vs Z-cylinder C2 via parameterized cylindrical coords of C2
+    def _proj_z_cyl(x: np.ndarray) -> np.ndarray:
+        zc = min(max(float(x[2]), z0), z1)
+        rxy = math.hypot(float(x[0]), float(x[1]))
+        if rxy > cyl_r and rxy > 1e-18:
+            s = cyl_r / rxy
+            return np.array([x[0] * s, x[1] * s, zc])
+        return np.array([x[0], x[1], zc])
+
+    # Alternating projections with exact primal-dual separating-plane certificate
+    x = _proj_z_cyl(c_mid)
+    y = _project_solid_cylinder(x, p0, u, length, radius)
+    for _ in range(80):
+        diff = x - y
+        ub = float(np.linalg.norm(diff))
+        if ub > 1e-9:
+            nh = diff / ub
+            lb = float(zc_mid @ nh - (zc_half * abs(float(nh[2])) + cyl_r * math.hypot(float(nh[0]), float(nh[1]))) - y @ nh)
+            if ub - lb <= 1e-9:
+                return ub
+        x_new = _proj_z_cyl(y)
+        y_new = _project_solid_cylinder(x_new, p0, u, length, radius)
+        if float(np.linalg.norm(x_new - x)) + float(np.linalg.norm(y_new - y)) < 1e-11:
+            x, y = x_new, y_new
+            break
+        x, y = x_new, y_new
+    dist = float(np.linalg.norm(x - y))
+    if dist > 1e-9:
+        return dist
+
+    # Overlapping: exact minimum translation depth via separating-axis support function
+    def _axis_gap(n: np.ndarray) -> float:
+        nn = float(np.linalg.norm(n))
+        if nn <= 1e-12:
+            return -math.inf
+        nh = n / nn
+        u1 = float(u @ nh)
+        u2 = float(ez @ nh)
+        e1 = 0.5 * length * abs(u1) + radius * math.sqrt(max(0.0, 1.0 - u1 * u1))
+        e2 = zc_half * abs(u2) + cyl_r * math.sqrt(max(0.0, 1.0 - u2 * u2))
+        return abs(float((c_mid - zc_mid) @ nh)) - (e1 + e2)
+
+    axes = [ez, u, np.cross(u, ez), np.array([c_mid[0], c_mid[1], 0.0]), c_mid - zc_mid]
+    return min(max(_axis_gap(ax) for ax in axes), 0.0)
 
 
 def digit(name: str) -> str:
@@ -322,13 +585,20 @@ def _capsule(p0: np.ndarray, p1: np.ndarray, r: float) -> trimesh.Trimesh:
     return m
 
 
+def _rod_base(body: str) -> str:
+    """Base pushrod name `<finger>_rod_<row>` for any pushrod shaft, ball eye, or stem barrel."""
+    f, _, rest = body.partition("_rod_")
+    row, _, _ = rest.partition("_")
+    return f"{f}_rod_{row}"
+
+
 def rod_joined(part: str, body: str) -> bool:
-    """True if a pushrod body (ball link or its stem barrel) is meant to sit on this parent crank or arm."""
+    """True only if a pushrod's Ø7 mm ball eye sits on its parent crank or arm stud (NEVER exempts Ø5 mm stem barrels; DEEP-G1-C01)."""
     f, _, rest = body.partition("_rod_")
     row, _, end = rest.partition("_")
     return (
-        (end in ("crank", "crank_barrel") and part == f"{f}_crank_{row.lower()}")
-        or (end in ("arm", "arm_barrel") and part == f"{f}_{'link1' if row == 'B' else 'idler'}")
+        (end == "crank" and part == f"{f}_crank_{row.lower()}")
+        or (end == "arm" and part == f"{f}_{'link1' if row == 'B' else 'idler'}")
     )
 
 
@@ -501,6 +771,7 @@ class Scene:
         hits |= {tuple(sorted(p)) for p in sc_self}
         rods = trimesh.collision.CollisionManager()
         barrels = trimesh.collision.CollisionManager()
+        shafts_and_balls = trimesh.collision.CollisionManager()
         rod_ends = A.rods(self.size, q)
         rod_caps = {}
         for name, (p0, p1) in rod_ends.items():
@@ -508,7 +779,9 @@ class Scene:
             # nominal ØBALL_LINK_BARREL_D stem barrel along [BALL_LINK_D/2, BALL_LINK_STEM_LEN] (NEON-R6-2)
             rod_caps[name] = rod_capsule(p0, p1)
             ra, rb, _ = rod_caps[name]
-            rods.add_object(name, self._rod_cap_meshes[name], _capsule_xform(ra, rb))
+            xf_cap = _capsule_xform(ra, rb)
+            rods.add_object(name, self._rod_cap_meshes[name], xf_cap)
+            shafts_and_balls.add_object(name, self._rod_cap_meshes[name], xf_cap)
             xf_cr = _rod_barrel_xform(p0, p1)
             xf_ar = _rod_barrel_xform(p1, p0)
             rods.add_object(f"{name}_crank_barrel", self._rod_barrel_unit, xf_cr)
@@ -516,16 +789,22 @@ class Scene:
             barrels.add_object(f"{name}_crank_barrel", self._rod_barrel_unit, xf_cr)
             barrels.add_object(f"{name}_arm_barrel", self._rod_barrel_unit, xf_ar)
             for end, p in (("crank", p0), ("arm", p1)):
-                rods.add_object(f"{name}_{end}", self.ball, K.trans(*p))
+                xf_b = K.trans(*p)
+                rods.add_object(f"{name}_{end}", self.ball, xf_b)
+                shafts_and_balls.add_object(f"{name}_{end}", self.ball, xf_b)
         _, names = self.manager.in_collision_other(rods, return_names=True)
         hits |= {tuple(sorted(p)) for p in names if not rod_joined(*p)}
         # Every horn screw set vs every pushrod, Ø5.0 mm stem barrel, and ball link (zero exemptions, NEON-R6-2)
         _, sc_rods = self._screw_mgr.in_collision_other(rods, return_names=True)
         hits |= {tuple(sorted(p)) for p in sc_rods}
-        # Distinct-pushrod barrel-to-barrel collisions
+        # Distinct-pushrod barrel-to-barrel, barrel-to-shaft, and barrel-to-ball collisions (NEON-R7-3, DEEP-G1-C02)
         _, bar_self = barrels.in_collision_internal(return_names=True)
         for a, b in bar_self:
-            if a.rsplit("_", 2)[0] != b.rsplit("_", 2)[0]:
+            if _rod_base(a) != _rod_base(b):
+                hits.add(tuple(sorted((a, b))))
+        _, bar_other = barrels.in_collision_other(shafts_and_balls, return_names=True)
+        for a, b in bar_other:
+            if _rod_base(a) != _rod_base(b):
                 hits.add(tuple(sorted((a, b))))
         # Exact analytical rod-rod, rod-ball, and ball-ball checks between distinct pushrods (zero polygon error:
         # catches any true < 0 penetration without inscribed blind spots or circumscribed vertex overshoot on tangent balls).
@@ -599,8 +878,26 @@ class Scene:
             caps[row] = rod_capsule(*ends[row])
             bar_xfs[row] = (_rod_barrel_xform(*ends[row]), _rod_barrel_xform(ends[row][1], ends[row][0]))
         r = P.BALL_LINK_D / 2
-        out = {"rod-rod": segment_gap(caps["B"], caps["C"]),
-               "rod-link": min(point_gap(p, caps[a]) - r for a, b in (("B", "C"), ("C", "B")) for p in ends[b]),
+        rod_rod_gap = segment_gap(caps["B"], caps["C"])
+        rod_link_gap = min(point_gap(p, caps[a]) - r for a, b in (("B", "C"), ("C", "B")) for p in ends[b])
+        # Include all intra-finger Ø5.0 mm stem barrel pairs: barrel-barrel, barrel-shaft, and barrel-ball (NEON-R7-3, DEEP-G1-C02)
+        bar_b_mgr = trimesh.collision.CollisionManager()
+        for k, xf in enumerate(bar_xfs["B"]):
+            bar_b_mgr.add_object(f"b{k}", self._rod_barrel_unit, xf)
+        bar_c_mgr = trimesh.collision.CollisionManager()
+        for k, xf in enumerate(bar_xfs["C"]):
+            bar_c_mgr.add_object(f"c{k}", self._rod_barrel_unit, xf)
+        rod_rod_gap = min(rod_rod_gap, float(bar_b_mgr.min_distance_other(bar_c_mgr)))
+        for row, other, bmgr in (("B", "C", bar_b_mgr), ("C", "B", bar_c_mgr)):
+            other_rname = f"{finger}_rod_{other}"
+            other_rod_mgr = self._rod_cap_mgrs[other_rname]
+            other_rod_mgr.set_transform(other_rname, _capsule_xform(caps[other][0], caps[other][1]))
+            rod_rod_gap = min(rod_rod_gap, float(bmgr.min_distance_other(other_rod_mgr)))
+            for p in ends[other]:
+                self._ball_mgr.set_transform("ball", K.trans(*p))
+                rod_link_gap = min(rod_link_gap, float(bmgr.min_distance_other(self._ball_mgr)))
+        out = {"rod-rod": rod_rod_gap,
+               "rod-link": rod_link_gap,
                "link-link": min(float(np.linalg.norm(p - s)) for p in ends["B"] for s in ends["C"]) - 2 * r}
         crank_gap = math.inf
         for row, other in (("B", "C"), ("C", "B")):
@@ -698,42 +995,30 @@ class Scene:
                         out[(f"{a}_{ea}", f"{b}_{eb}_barrel")] = round(
                             point_gap(pa, barrel_caps[f"{b}_{eb}_barrel"]) - r, 4
                         )
-        # Pushrod balls, Ø5.0 mm stem barrels, and bare Ø2.0 mm rods against non-parent servo boxes
+        # Pushrod balls, Ø5.0 mm stem barrels, and bare Ø2.0 mm rods against ALL servo bodies + 3 mm horns (DEEP-G1-M06)
         poses = self.pose(q)
-        (bx0, bx1), (by0, by1), (bz0, bz1) = A.SERVO_BOX
+        horn_z0, horn_z1, horn_r = -P.XL330.horn_t, 0.0, P.XL330.horn_d / 2.0
         for inst in self.instances:
             if inst.shape != "servo" or not inst.name.startswith("servo_"):
                 continue
             inv_m = np.linalg.inv(poses[inst.name])
             for bname, p in balls.items():
-                f_b, _, rest = bname.partition("_rod_")
-                row_b, _, end_b = rest.partition("_")
-                parent = f"servo_{f_b}_{'mcp' if row_b == 'B' else 'pip'}"
-                if end_b == "crank" and inst.name == parent:
-                    continue
                 lp = (inv_m @ np.append(p, 1.0))[:3]
-                dx = max(bx0 - lp[0], 0.0, lp[0] - bx1)
-                dy = max(by0 - lp[1], 0.0, lp[1] - by1)
-                dz = max(bz0 - lp[2], 0.0, lp[2] - bz1)
-                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-                out[(bname, inst.name)] = round(dist - r, 4)
+                d_box = _point_box_signed_dist(lp, A.SERVO_BOX) - r
+                d_horn = _point_z_cyl_signed_dist(lp, horn_z0, horn_z1, horn_r) - r
+                out[(bname, inst.name)] = round(min(d_box, d_horn), 4)
             for bkey, (b0, b1) in barrel_segs.items():
-                f_b, _, rest = bkey.partition("_rod_")
-                row_b, _, end_rest = rest.partition("_")
-                parent = f"servo_{f_b}_{'mcp' if row_b == 'B' else 'pip'}"
-                if end_rest == "crank_barrel" and inst.name == parent:
-                    continue
                 lb0 = (inv_m @ np.append(b0, 1.0))[:3]
                 lb1 = (inv_m @ np.append(b1, 1.0))[:3]
-                out[(bkey, inst.name)] = round(_cylinder_box_gap(lb0, lb1, r_bar, A.SERVO_BOX), 4)
+                d_box = _cylinder_box_gap(lb0, lb1, r_bar, A.SERVO_BOX)
+                d_horn = _cylinder_z_cyl_gap(lb0, lb1, r_bar, horn_z0, horn_z1, horn_r)
+                out[(bkey, inst.name)] = round(min(d_box, d_horn), 4)
             for rname, (ra, rb, rr) in rod_caps.items():
-                f_r, _, row_r = rname.partition("_rod_")
-                parent = f"servo_{f_r}_{'mcp' if row_r == 'B' else 'pip'}"
-                if inst.name == parent:
-                    continue
                 lra = (inv_m @ np.append(ra, 1.0))[:3]
                 lrb = (inv_m @ np.append(rb, 1.0))[:3]
-                out[(rname, inst.name)] = round(_segment_box_gap(lra, lrb, rr, A.SERVO_BOX), 4)
+                d_box = _segment_box_gap(lra, lrb, rr, A.SERVO_BOX)
+                d_horn = _segment_z_cyl_gap(lra, lrb, rr, horn_z0, horn_z1, horn_r)
+                out[(rname, inst.name)] = round(min(d_box, d_horn), 4)
         return out
 
     def intra_link_overlaps(self, q: Mapping[str, float] | None = None, tol_mm3: float = 0.05) -> list[tuple[str, str, float]]:
@@ -778,9 +1063,10 @@ class Scene:
         return True
 
     def pinch(self, q: Mapping[str, float] | None = None) -> list[tuple[str, str, float]]:
-        """(glove part, hand part, gap in mm) wherever a part that is not strapped to the hand (including all
-        horn screws, all 4 saddle balls, all 4 saddle-end Ø5.0 mm barrels, and all 12 pushrod Ø5.0 mm barrels)
-        comes within PINCH_CLEARANCE of it (the deck rests on the back of the hand, on its pad)."""
+        """(glove part, hand part, gap in mm) wherever ANY part that is not strapped to the hand (including all
+        horn screws, all 4 saddle balls, all 4 saddle-end Ø5.0 mm barrels, and all 6 pushrods with their 12 Ø7.0 mm
+        balls and 12 Ø5.0 mm stem barrels) comes within PINCH_CLEARANCE of it (the deck rests on the back of the
+        hand, on its pad). Reports every violating unstrapped part on each hand part without single-part masking (DEEP-G1-M08)."""
         poses = self.pose(q)
         for manager in (self.fixed, self.fixed_no_deck):
             for name in manager._objs:
@@ -789,30 +1075,50 @@ class Scene:
         for hname, (p0, p1, _) in caps.items():
             self._hand_part_mgrs[hname].set_transform(hname, _capsule_xform(p0, p1))
         sballs = trimesh.collision.CollisionManager()
+        sball_items: list[tuple[str, trimesh.Trimesh, np.ndarray]] = []
         for arm, pos in self.saddle_balls(q).items():
-            sballs.add_object(f"{arm}_saddle_ball", self.ball, K.trans(*pos))
-        # All 4 saddle-end Ø5.0 mm barrels + all 12 pushrod Ø5.0 mm barrels (OPUS-R7-1/R7-2, CARBON-R7-1/R7-2)
+            xf = K.trans(*pos)
+            sballs.add_object(f"{arm}_saddle_ball", self.ball, xf)
+            sball_items.append((f"{arm}_saddle_ball", self.ball, xf))
+        # All 4 saddle-end Ø5.0 mm barrels + all 6 pushrods (shafts, 12 Ø7 mm balls, 12 Ø5 mm barrels)
         frames = self._last_frames
         for f in P.FINGERS:
             sballs.add_object(f"{f}_link2_barrel", self._finger_link2_barrel, frames[f"{f}_link2"])
+            sball_items.append((f"{f}_link2_barrel", self._finger_link2_barrel, frames[f"{f}_link2"]))
         sballs.add_object("thumb_link2_barrel", self._thumb_barrel, frames["thumb_link2"])
+        sball_items.append(("thumb_link2_barrel", self._thumb_barrel, frames["thumb_link2"]))
         for rname, (p0, p1) in A.rods(self.size, q).items():
-            sballs.add_object(f"{rname}_crank_barrel", self._rod_barrel_unit, _rod_barrel_xform(p0, p1))
-            sballs.add_object(f"{rname}_arm_barrel", self._rod_barrel_unit, _rod_barrel_xform(p1, p0))
-        out = []
+            ra, rb, _ = rod_capsule(p0, p1)
+            xf_cap = _capsule_xform(ra, rb)
+            xf_cr, xf_ar = _rod_barrel_xform(p0, p1), _rod_barrel_xform(p1, p0)
+            for oname, omesh, oxf in (
+                (rname, self._rod_cap_meshes[rname], xf_cap),
+                (f"{rname}_crank", self.ball, K.trans(*p0)),
+                (f"{rname}_arm", self.ball, K.trans(*p1)),
+                (f"{rname}_crank_barrel", self._rod_barrel_unit, xf_cr),
+                (f"{rname}_arm_barrel", self._rod_barrel_unit, xf_ar),
+            ):
+                sballs.add_object(oname, omesh, oxf)
+                sball_items.append((oname, omesh, oxf))
+        out: list[tuple[str, str, float]] = []
         for hand_part in ("palm", *caps):
             hmgr = self._hand_part_mgrs[hand_part]
             manager = self.fixed_no_deck if hand_part == "palm" else self.fixed
-            gap, pair = manager.min_distance_other(hmgr, return_names=True)
-            name = pair[0]
-            bgap, bpair = sballs.min_distance_other(hmgr, return_names=True)
-            if bgap < gap:
-                gap, name = bgap, bpair[0]
-            sgap, spair = self._screw_mgr.min_distance_other(hmgr, return_names=True)
-            if sgap < gap:
-                gap, name = sgap, spair[0]
-            if gap < P.PINCH_CLEARANCE:
-                out.append((name, hand_part, round(float(gap), 2)))
+            if float(manager.min_distance_other(hmgr)) < P.PINCH_CLEARANCE:
+                for name in sorted(manager._objs):
+                    d = float(hmgr.min_distance_single(self.meshes[name], poses[name]))
+                    if d < P.PINCH_CLEARANCE:
+                        out.append((name, hand_part, round(d, 2)))
+            if float(sballs.min_distance_other(hmgr)) < P.PINCH_CLEARANCE:
+                for oname, omesh, oxf in sball_items:
+                    d = float(hmgr.min_distance_single(omesh, oxf))
+                    if d < P.PINCH_CLEARANCE:
+                        out.append((oname, hand_part, round(d, 2)))
+            if float(self._screw_mgr.min_distance_other(hmgr)) < P.PINCH_CLEARANCE:
+                for sname, (smesh, lnk, loc, _) in sorted(self.horn_screws.items()):
+                    d = float(hmgr.min_distance_single(smesh, frames[lnk] @ loc))
+                    if d < P.PINCH_CLEARANCE:
+                        out.append((sname, hand_part, round(d, 2)))
         return out
 
     def bore_intrusions(self, tol: float = 0.05) -> list[tuple[str, float]]:

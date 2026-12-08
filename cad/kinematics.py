@@ -310,7 +310,12 @@ def _arm_from_servos(f: str, s: Mapping[str, float]) -> tuple[float, float, floa
         e1, e2 = frame[:3, :3] @ _unit(0), frame[:3, :3] @ _unit(90)
         driven = _on_circle(centre, e1, e2, rod.arm, crank_ball(rod, near), rod.length, near)
         out.append(driven - (P.ARM_PHASE_B_DEG if row == "B" else P.ARM_PHASE_C_DEG))
-    return yaw, out[0], out[1]
+    alpha, beta = out[0], out[1]
+    if not (0.0 < (alpha - beta) % 360.0 < 180.0):
+        raise Unreachable(f"{f}: elbow inverted (fold <= 0)")
+    if not (arm.shoulder[1] + arm.a * math.cos(math.radians(alpha)) + arm.b * math.cos(math.radians(beta)) > 0.0):
+        raise Unreachable(f"{f}: ball behind yaw axis")
+    return yaw, alpha, beta
 
 
 def _inverse_two_link(y: float, z: float, l1: float, rho: float, eta_deg: float) -> tuple[float, float]:

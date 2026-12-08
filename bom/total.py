@@ -53,9 +53,14 @@ def load(path: Path = BOM_CSV) -> list[Line]:
             if None in row or any(v is None for v in row.values()):
                 raise ValueError(f"{where}: expected {len(COLUMNS)} columns")
             try:
-                qty, price = int(row["Qty"]), Decimal(row["Unit Price"].strip()).quantize(CENT)
+                qty, raw_price = int(row["Qty"]), Decimal(row["Unit Price"].strip())
             except (ValueError, InvalidOperation) as exc:
                 raise ValueError(f"{where}: quantity or unit price is not a number") from exc
+            if not raw_price.is_finite():
+                raise ValueError(f"{where}: unit price must be a finite number")
+            price = raw_price.quantize(CENT)
+            if raw_price != price:
+                raise ValueError(f"{where}: unit price has sub-cent precision: {raw_price}")
             url = urlparse(row["Link"].strip())
             if qty <= 0 or price <= 0 or url.scheme != "https" or not url.netloc:
                 raise ValueError(f"{where}: needs a positive quantity, a positive price and an https link")
@@ -72,10 +77,24 @@ def total(lines: list[Line]) -> Decimal:
     return sum((line.total for line in lines), Decimal("0.00"))
 
 
+def _parse_usd(raw: str) -> Decimal:
+    """Parse a positive finite USD amount with at most cent precision for CLI flags (DEEP-G1-M09)."""
+    try:
+        val = Decimal(raw.strip())
+    except InvalidOperation as exc:
+        raise argparse.ArgumentTypeError(f"invalid USD amount: {raw!r}") from exc
+    if not val.is_finite() or val <= 0:
+        raise argparse.ArgumentTypeError(f"USD amount must be finite and positive: {raw!r}")
+    q = val.quantize(CENT)
+    if val != q:
+        raise argparse.ArgumentTypeError(f"USD amount has sub-cent precision: {raw!r}")
+    return q
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--csv", type=Path, default=BOM_CSV, help="BOM file (default: bom/bom.csv)")
-    ap.add_argument("--ceiling", type=Decimal, default=CEILING, help="ceiling in USD (default: 800.00)")
+    ap.add_argument("--ceiling", type=_parse_usd, default=CEILING, help="ceiling in USD (default: 800.00)")
     args = ap.parse_args(argv)
     lines = load(args.csv)
     width = max(len(line.part) for line in lines)

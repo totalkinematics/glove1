@@ -51,7 +51,12 @@ def thumb_swivel_frame(z_p: np.ndarray, z_l2: np.ndarray, fallback_x: np.ndarray
     if n_u2 < 1e-9:
         u2 = np.asarray(fallback_x, float)
         u2 = u2 - float(u2 @ zp) * zp
-        u2 = u2 / float(np.linalg.norm(u2))
+        n_fb = float(np.linalg.norm(u2))
+        if n_fb < 1e-9:
+            alt = np.array([1.0, 0.0, 0.0]) if abs(zp[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+            u2 = alt - float(alt @ zp) * zp
+            n_fb = float(np.linalg.norm(u2))
+        u2 = u2 / n_fb
     else:
         u2 = u2 / n_u2
     v2 = np.cross(zp, u2)
@@ -92,7 +97,7 @@ def instances(size: str) -> list[Instance]:
         Instance("thumb_link2", "thumb_link2", "thumb_link2", eye),
         Instance("thumb_swivel", "thumb_swivel", "thumb_swivel", eye),
         Instance("thumb_saddle", "thumb_proximal", f"thumb_saddle_{size}", eye),
-        Instance("servo_thumb_ip", "thumb_proximal", "servo", servo_frame((g["face"], g["y"], g["z"]), (-1, 0, 0), (0, 0, -1))),
+        Instance("servo_thumb_ip", "thumb_proximal", "servo", servo_frame((g["face"], g["y"], g["z"]), (-1, 0, 0), (0, 0, 1))),
         Instance("thumb_ip_crank", "thumb_ip_crank", "crank_ip", _crank_local(-1)),
         Instance("thumb_ip_coupler", "thumb_ip_coupler", f"thumb_ip_coupler_{size}", eye),
         Instance("thumb_ip_link", "thumb_distal", f"thumb_ip_link_{size}", eye),
