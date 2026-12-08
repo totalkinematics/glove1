@@ -9270,3 +9270,328 @@ def test_r22_carbon_r21_1_recorder_live_bus_reset_and_direct_require_home():
         rec_ser.sample_joints()
 
 
+# --- Round 24 (NEON-R23-1, CARBON-R23-1, OPUS-R23-3, CARBON-R22-1 residual): Recorder atomicity & diagnostics ---
+def test_r24_recorder_atomic_multistream_rollback_session_home_stale_diag_and_24d_wrap(monkeypatch):
+    """NEON-R23-1 / CARBON-R23-1 / OPUS-R23-3 / CARBON-R22-1:
+    1. Recorder.record() rolls back ALL three streams (joint, frames, poses) and never appends async cam_frames
+       on ANY exception (home loss, en!=0, LinkError, sync/async camera errors, hung camera).
+    2. Homed record() latches session-homed state (cleared in reset()) so subsequent direct sample_joints() and
+       record() on default require_home=None reject post-reset unhomed rows.
+    3. Stale first direct sample_joints() on a never-homed controller raises 'no home set' (matching the fresh path),
+       not 'controller reset during recording (home lost)'.
+    4. Tail-settle elapsed_ms is guarded by monotonic host_ns so a >=24.85 d uptime reboot wraparound cannot
+       falsely satisfy recovery_span_ms."""
+    import threading
+    import time
+
+    import numpy as np
+
+    import app.recorder as rec_mod
+    from app.link import LinkError, ManualClock, SimLink
+    from app.recorder import Recorder, SimCamera, SimTracker
+    from app.sim import SimGlove
+
+    trimmed = [2148] + [2048] * (N - 1)
+
+    def make_rig(start_ns: int = 10_000_000, real_clock: bool = False, homed: bool = True):
+        h_clk = time.monotonic_ns if real_clock else ManualClock(start_ns)
+        c_clk = ManualClock(start_ns)
+        sim = SimGlove(None)
+        link = SimLink(sim, c_clk)
+
+        def _place():
+            for s, j, d, c in zip(sim.bus.servo, P.JOINTS, sim.deg, trimmed):
+                s.position = c + round(j.sign * d / (360.0 / 4096))
+
+        sim._place = _place
+        sim._place()
+        sim.controller.tick(c_clk() // 1_000_000)
+        glove = GloveClient(link, h_clk)
+        if homed:
+            glove.set_home(trimmed)
+        return h_clk, c_clk, sim, link, glove
+
+    # 1A. Sync SimCamera + SimTracker rollback on backward AND forward reset (empty & pre-existing + re-homed retry).
+    for jump_kind in ("backward", "forward"):
+        start_ns = 1_000_000_000 if jump_kind == "backward" else 10_000_000
+        h1, c1, s1, l1, g1 = make_rig(start_ns=start_ns)
+        rec1 = Recorder(g1, camera=SimCamera(lambda: (0.0,) * N), tracker=SimTracker(h1), clock=h1, require_home=True)
+        # Seed pre-existing good sample on all 3 streams; rollback must preserve exactly these 1/1/1 rows.
+        rec1.sample_joints()
+        rec1.frames.append((h1(), rec1.camera.read()))
+        rec1.poses.append((h1(), rec1.tracker.read()))
+        assert (len(rec1.joint), len(rec1.frames), len(rec1.poses)) == (1, 1, 1)
+
+        st1 = [0]
+
+        def sleep1(sec: float, _st=st1, _h=h1, _c=c1, _l=l1, _s=s1, _jk=jump_kind) -> None:
+            _st[0] += 1
+            dt = max(sec * 1000.0, 10.0)
+            _h.advance_ms(dt)
+            if _st[0] == 1:
+                reset_ms = 50 if _jk == "backward" else 30
+                _c.now_ns = reset_ms * 1_000_000
+                _l._last_ms = reset_ms
+                _s.controller.begin(reset_ms)
+            else:
+                _c.advance_ms(dt)
+                _l.poll()
+
+        rec1.sleep = sleep1
+        with pytest.raises(GloveError, match="controller reset during recording"):
+            rec1.record(0.06)
+        assert (len(rec1.joint), len(rec1.frames), len(rec1.poses)) == (1, 1, 1), (
+            jump_kind,
+            len(rec1.joint),
+            len(rec1.frames),
+            len(rec1.poses),
+        )
+
+        # Re-home and retry on the SAME Recorder: no stale pre-reset frames/poses leak in.
+        h1.advance_ms(1000)
+        c1.advance_ms(1000)
+        l1.poll()
+        g1.set_home(trimmed)
+        retry_t0 = h1()
+        rec1.sleep = lambda sec, _h=h1, _c=c1, _l=l1: (
+            _h.advance_ms(max(sec * 1000.0, 10.0)),
+            _c.advance_ms(max(sec * 1000.0, 10.0)),
+            _l.poll(),
+        )
+        rec1.record(0.05)
+        assert len(rec1.joint) > 1 and len(rec1.frames) > 1 and len(rec1.poses) > 1
+        assert all(f[0] >= retry_t0 for f in rec1.frames[1:])
+        assert all(p[0] >= retry_t0 for p in rec1.poses[1:])
+        assert all(abs(r[2][0]) < 1e-6 for r in rec1.joint)
+
+    # 1B. Async blocking camera (RealSenseCamera pattern) + SimTracker: cam_frames must NOT be extended on abort.
+    cam_got_frame = threading.Event()
+
+    class BlockingCam:
+        blocking = True
+
+        def read(self):
+            time.sleep(0.004)
+            cam_got_frame.set()
+            return np.zeros((4, 4, 3), np.uint8)
+
+    h2, c2, s2, l2, g2 = make_rig(real_clock=True)
+    rec2 = Recorder(g2, camera=BlockingCam(), tracker=SimTracker(h2), require_home=True)
+    rec2.sample_joints()
+    rec2.frames.append((h2(), np.ones((4, 4, 3), np.uint8)))
+    rec2.poses.append((h2(), rec2.tracker.read()))
+    st2 = [0]
+
+    def sleep2(sec: float) -> None:
+        st2[0] += 1
+        time.sleep(min(sec, 0.01))
+        if st2[0] == 1:
+            cam_got_frame.wait(timeout=0.5)
+            c2.now_ns = 30_000_000
+            l2._last_ms = 30
+            s2.controller.begin(30)
+        else:
+            c2.advance_ms(10)
+            l2.poll()
+
+    rec2.sleep = sleep2
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec2.record(0.05)
+    assert cam_got_frame.is_set()
+    assert (len(rec2.joint), len(rec2.frames), len(rec2.poses)) == (1, 1, 1)
+    assert int(rec2.frames[0][1][0, 0, 0]) == 1
+
+    # 1C. Compound post-reset aborts (en!=0 at q_tail, LinkError, sync cam error, async cam error, hung cam)
+    #     must ALL roll back joint, frames, and poses atomically with zero unhomed rows surviving.
+    for mode in ("enable_qtail", "link_err", "sync_cam_err"):
+        h3, c3, s3, l3, g3 = make_rig()
+        st3 = [0]
+
+        class FaultSyncCam:
+            blocking = False
+
+            def read(self, _m=mode, _st=st3):
+                if _m == "sync_cam_err" and _st[0] >= 2:
+                    raise RuntimeError("camera timeout")
+                return np.zeros((4, 4, 3), np.uint8)
+
+        rec3 = Recorder(g3, camera=FaultSyncCam(), tracker=SimTracker(h3), clock=h3, require_home=True)
+        rec3.sample_joints()
+        rec3.frames.append((h3(), np.zeros((4, 4, 3), np.uint8)))
+        rec3.poses.append((h3(), rec3.tracker.read()))
+
+        def sleep3(sec: float, _m=mode, _st=st3, _h=h3, _c=c3, _l=l3, _s=s3) -> None:
+            _st[0] += 1
+            dt = max(sec * 1000.0, 10.0)
+            _h.advance_ms(dt)
+            if _st[0] == 1:
+                _c.now_ns = 30_000_000
+                _l._last_ms = 30
+                _s.controller.begin(30)
+            elif _st[0] == 2 and _m == "link_err":
+                _l.connected = False
+            else:
+                _c.advance_ms(dt)
+                _l.poll()
+                if _m == "enable_qtail" and _h() >= 60_000_000:
+                    _s.controller.handle("E", _c() // 1_000_000)
+
+        rec3.sleep = sleep3
+        expected_exc = {"enable_qtail": GloveError, "link_err": LinkError, "sync_cam_err": RuntimeError}[mode]
+        with pytest.raises(expected_exc):
+            rec3.record(0.05)
+        assert (len(rec3.joint), len(rec3.frames), len(rec3.poses)) == (1, 1, 1), mode
+        assert abs(rec3.joint[0][2][0]) < 1e-6, mode
+
+    # Async blocking camera raising an error after producing a frame (and on hung thread) rolls back all 3 streams.
+    class AsyncFailCam:
+        blocking = True
+
+        def __init__(self) -> None:
+            self.n = 0
+
+        def read(self):
+            self.n += 1
+            if self.n == 1:
+                return np.zeros((4, 4, 3), np.uint8)
+            raise RuntimeError("async camera fault")
+
+    h3a, c3a, s3a, l3a, g3a = make_rig(real_clock=True)
+    rec3a = Recorder(g3a, camera=AsyncFailCam(), tracker=SimTracker(h3a), require_home=True)
+    rec3a.sleep = lambda sec: (time.sleep(min(sec, 0.01)), c3a.advance_ms(10), l3a.poll())
+    with pytest.raises(RuntimeError, match="async camera fault"):
+        rec3a.record(0.10)
+    assert (len(rec3a.joint), len(rec3a.frames), len(rec3a.poses)) == (0, 0, 0)
+
+    # Hung async camera thread rolls back all 3 streams cleanly too.
+    release_hung = threading.Event()
+
+    class HungAsyncCam:
+        blocking = True
+
+        def read(self):
+            release_hung.wait(timeout=2.0)
+            return np.zeros((4, 4, 3), np.uint8)
+
+    monkeypatch.setattr(rec_mod, "CAMERA_JOIN_TIMEOUT_S", 0.03)
+    h3h, c3h, s3h, l3h, g3h = make_rig(real_clock=True)
+    rec3h = Recorder(g3h, camera=HungAsyncCam(), tracker=SimTracker(h3h), require_home=True)
+    rec3h.sleep = lambda sec: (time.sleep(min(sec, 0.01)), c3h.advance_ms(10), l3h.poll())
+    try:
+        with pytest.raises(RuntimeError, match="did not stop cleanly"):
+            rec3h.record(0.03)
+        assert (len(rec3h.joint), len(rec3h.frames), len(rec3h.poses)) == (0, 0, 0)
+    finally:
+        release_hung.set()
+        if rec3h._cam_thread is not None:
+            rec3h._cam_thread.join(timeout=1.0)
+
+    # 1D. Homed record() on default require_home=None latches _saw_homed so subsequent sample_joints() and record()
+    #     reject post-reset unhomed rows until re-homed or reset() is called (CARBON-R23-1).
+    h4, c4, s4, l4, g4 = make_rig(start_ns=1_000_000_000)
+    rec4 = Recorder(
+        g4,
+        clock=h4,
+        sleep=lambda _s: (h4.advance_ms(10), c4.advance_ms(10), l4.poll()),
+        require_home=None,
+    )
+    rec4.record(0.02)
+    n_homed = len(rec4.joint)
+    assert n_homed >= 2 and all(abs(r[2][0]) < 1e-6 for r in rec4.joint)
+    # Controller resets (drops home); direct sample_joints() and subsequent record() MUST refuse.
+    h4.advance_ms(10)
+    c4.now_ns = 50_000_000
+    l4._last_ms = 50
+    s4.controller.begin(50)
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec4.sample_joints()
+    assert len(rec4.joint) == n_homed
+    with pytest.raises(GloveError, match="no home set"):
+        rec4.record(0.02)
+    assert len(rec4.joint) == n_homed
+    # Re-homing restores both sample_joints() and record().
+    g4.set_home(trimmed)
+    h4.advance_ms(10)
+    c4.advance_ms(10)
+    l4.poll()
+    rec4.sample_joints()
+    assert len(rec4.joint) == n_homed + 1 and abs(rec4.joint[-1][2][0]) < 1e-6
+    # reset() clears _saw_homed so an explicit fresh unhomed session works on SimLink.
+    rec4.reset()
+    c4.now_ns = 80_000_000
+    l4._last_ms = 80
+    s4.controller.begin(80)
+    rec4.sample_joints()
+    assert len(rec4.joint) == 1
+
+    # 2. OPUS-R23-3: Stale first direct sample_joints() on a never-homed controller must raise 'no home set'
+    #    (identical to fresh first sample), NOT 'controller reset during recording (home lost)'.
+    h5, c5, s5, l5, g5 = make_rig(start_ns=100_000_000, homed=False)
+    s5.bus.fail_reads = 1
+    h5.advance_ms(10)
+    c5.advance_ms(10)
+    l5.poll()
+    rec5 = Recorder(g5, clock=h5, require_home=True)
+    with pytest.raises(GloveError) as stale_exc:
+        rec5.sample_joints()
+    assert "no home set" in str(stale_exc.value)
+    assert "home lost" not in str(stale_exc.value)
+    assert len(rec5.joint) == 0
+
+    # Positive contrast: once a stale first sample DID observe homed=1, a subsequent reset DOES raise 'home lost'.
+    g5.set_home(trimmed)
+    s5.bus.fail_reads = 1
+    h5.advance_ms(10)
+    c5.advance_ms(10)
+    l5.poll()
+    rec5.sample_joints()  # observes homed=1 on stale tick (tolerated)
+    h5.advance_ms(10)
+    c5.now_ns = 200_000_000
+    l5._last_ms = 200
+    s5.controller.begin(200)  # resets -> homed=0
+    s5.bus.fail_reads = 1
+    h5.advance_ms(10)
+    c5.advance_ms(10)
+    l5.poll()
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec5.sample_joints()
+
+    # 3. CARBON-R22-1 residual: >=24.85 d (>=0x80000000 ms) uptime reboot during tail settle cannot satisfy
+    #    recovery_span_ms via 32-bit unsigned wraparound (elapsed_ms < 0x80000000 while host_elapsed_ms == 10 ms).
+    for start_ms in (0x80000050, 0x90000000):
+        h6 = ManualClock(start_ms * 1_000_000)
+        c6 = ManualClock(start_ms * 1_000_000)
+        s6 = SimGlove(None)
+        l6 = SimLink(s6, c6)
+        g6 = GloveClient(l6, h6)
+        st6 = [0]
+
+        def sleep6(sec: float, _st=st6, _h=h6, _c=c6, _l=l6, _s=s6) -> None:
+            _st[0] += 1
+            dt = max(sec * 1000.0, 10.0)
+            _h.advance_ms(dt)
+            if _st[0] == 2:
+                # End of loop: 1 transient stale tick at >=24.85 d uptime -> enters tail settle.
+                _s.bus.fail_reads = 1
+                _c.advance_ms(dt)
+                _l.poll()
+            elif _st[0] == 3:
+                # Reboot to 50 ms on a briefly live bus, then immediate bus outage (reason='boot', bus_err=1):
+                # unsigned delta (50 - 0x80000050) & 0xFFFFFFFF = 0x7FFFFFE2 (< 0x80000000!), host delta = 10 ms!
+                _c.now_ns = 50_000_000
+                _l._last_ms = 50
+                _s.controller.begin(50)
+                _s.bus.power = False
+                _c.advance_ms(10)
+                _l.poll()
+            else:
+                _c.advance_ms(dt)
+                _l.poll()
+
+        rec6 = Recorder(g6, clock=h6, sleep=sleep6, require_home=False)
+        with pytest.raises(GloveError, match="servo bus went down"):
+            rec6.record(0.02)
+        assert len(rec6.joint) == 0, start_ms
+
+
+

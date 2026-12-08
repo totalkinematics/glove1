@@ -750,6 +750,169 @@ static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
     uart.push_rx(raw_pkt, rn3);
     CHECK(proto.rx_status(3, dummy, 3, 5000, &err));
     CHECK(dummy[0] == 0xFF && dummy[1] == 0xFF && dummy[2] == 0xFD);
+
+    // Length-neutral illegal stuffing check (OPUS-R23-2, kills stuff_byte_any):
+    // 4 raw bytes {FF FF FD 07} against expected_len = 3 would yield out_len == 3 if 07 were consumed as stuffing,
+    // so ONLY the `b != 0xFD` check can reject it.
+    const size_t rn1_again = make_raw_status(3, 0x00, illegal_mid, sizeof illegal_mid, raw_pkt);
+    uart.clear_rx();
+    uart.push_rx(raw_pkt, rn1_again);
+    CHECK(!proto.rx_status(3, dummy, 3, 5000, &err));
+    CHECK(proto.idle_wait_pending());
+  }
+
+  // 8b. Short-payload status packets must be rejected by out_len != expected_len (OPUS-R23-2, kills len_check_off).
+  {
+    uint8_t short0[32];
+    const size_t s0 = make_status_packet(7, 0x00, nullptr, 0, short0, sizeof short0);
+    uart.clear_rx();
+    uart.arm_reply(short0, s0);
+    read_val = 99;
+    CHECK(!proto.read_reg(7, glove1::ADDR_OPERATING_MODE, 1, read_val, 5));
+    CHECK(proto.idle_wait_pending());
+
+    // 0-param status packet with 0x80 HW alert answering a 1-byte read: rejected, idle wait set, alert preserved.
+    uint8_t short0_alert[32];
+    const size_t s0a = make_status_packet(7, 0x80, nullptr, 0, short0_alert, sizeof short0_alert);
+    uart.clear_rx();
+    uart.push_rx(short0_alert, s0a);
+    err = 0;
+    CHECK(!proto.rx_status(7, dummy, 1, 5000, &err));
+    CHECK(err == 0x80 && proto.idle_wait_pending());
+
+    // 2-param status packet answering a 4-byte read must also be rejected.
+    const uint8_t two_bytes[2] = {0x34, 0x12};
+    uint8_t short2[32];
+    const size_t s2 = make_status_packet(3, 0x00, two_bytes, sizeof two_bytes, short2, sizeof short2);
+    uart.clear_rx();
+    uart.arm_reply(short2, s2);
+    read_val = 99;
+    CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 5));
+    CHECK(proto.idle_wait_pending());
+  }
+
+  // 8c. Header resync sequences (FF FF FF FD 00 and FF FF FD FF FF FD 00) and pkt_len bounds (<3, >256)
+  //     (OPUS-R23-2, kills h2_no_resync, h3_no_resync, pktlen_no_min, pktlen_no_max).
+  {
+    const uint8_t pos2048[4] = {0x00, 0x08, 0x00, 0x00};
+    uint8_t valid_pos[32];
+    const size_t vp_n = make_status_packet(3, 0x00, pos2048, sizeof pos2048, valid_pos, sizeof valid_pos);
+
+    // H2 resync: extra leading 0xFF immediately before FF FF FD 00.
+    uint8_t h2_stream[64];
+    h2_stream[0] = 0xFF;
+    memcpy(h2_stream + 1, valid_pos, vp_n);
+    uart.clear_rx();
+    uart.arm_reply(h2_stream, 1 + vp_n);
+    read_val = 0;
+    CHECK(proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 5));
+    CHECK(read_val == 2048u);
+
+    // H3 resync: FF FF FD immediately followed by valid FF FF FD 00.
+    uint8_t h3_stream[64];
+    h3_stream[0] = 0xFF;
+    h3_stream[1] = 0xFF;
+    h3_stream[2] = 0xFD;
+    memcpy(h3_stream + 3, valid_pos, vp_n);
+    uart.clear_rx();
+    uart.arm_reply(h3_stream, 3 + vp_n);
+    read_val = 0;
+    CHECK(proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, read_val, 5));
+    CHECK(read_val == 2048u);
+
+    // pkt_len == 2 (< 3) non-status frame followed by valid status: must reject immediately at LEN_H.
+    uint8_t min_stream[64];
+    const uint8_t bad_len2[] = {0xFF, 0xFF, 0xFD, 0x00, 0x01, 0x02, 0x00, 0x01, 0x00};
+    memcpy(min_stream, bad_len2, sizeof bad_len2);
+    memcpy(min_stream + sizeof bad_len2, valid_pos, vp_n);
+    uart.clear_rx();
+    uart.push_rx(min_stream, sizeof bad_len2 + vp_n);
+    CHECK(!proto.rx_status(3, dummy, 4, 5000, &err));
+    CHECK(proto.idle_wait_pending());
+
+    // pkt_len == 257 (> 256) non-status frame followed by valid status: must reject immediately at LEN_H.
+    uint8_t max_stream[320] = {};
+    const uint8_t bad_len257_hdr[] = {0xFF, 0xFF, 0xFD, 0x00, 0x01, 0x01, 0x01, 0x03};
+    memcpy(max_stream, bad_len257_hdr, sizeof bad_len257_hdr);
+    memcpy(max_stream + sizeof bad_len257_hdr + 256, valid_pos, vp_n);
+    uart.clear_rx();
+    uart.push_rx(max_stream, sizeof bad_len257_hdr + 256 + vp_n);
+    CHECK(!proto.rx_status(3, dummy, 4, 5000, &err));
+    CHECK(proto.idle_wait_pending());
+  }
+
+  // 8d. Golden TX wire-byte assertions matching ROBOTIS Protocol 2.0 e-manual + TX stuffing + LE value + sync_write cap
+  //     (OPUS-R23-2, kills tx_len_off, tx_no_stuff, write_value_be, sync_write_cap_off).
+  {
+    auto check_tx = [&](const uint8_t *want, size_t want_n) {
+      CHECK(uart.tx_len == want_n && memcmp(uart.tx, want, want_n) == 0);
+    };
+
+    // (1) e-manual Ping ID 1.
+    uint8_t built[32];
+    const uint8_t golden_ping[] = {0xFF, 0xFF, 0xFD, 0x00, 0x01, 0x03, 0x00, 0x01, 0x19, 0x4E};
+    const size_t built_n = dxl2::build_packet(1, 0x01, nullptr, 0, built, sizeof built);
+    CHECK(built_n == sizeof golden_ping && memcmp(built, golden_ping, sizeof golden_ping) == 0);
+
+    // (2) e-manual Read ID 1, Present Position (132), 4 bytes.
+    const uint8_t golden_read[] = {0xFF, 0xFF, 0xFD, 0x00, 0x01, 0x07, 0x00, 0x02, 0x84, 0x00, 0x04, 0x00, 0x1D, 0x15};
+    uart.clear_rx();
+    (void)proto.read_reg(1, 132, 4, read_val, 1);
+    check_tx(golden_read, sizeof golden_read);
+
+    // (3) e-manual Write ID 1, Goal Position (116) = 512 (4 bytes LE: 00 02 00 00).
+    const uint8_t golden_write[] = {0xFF, 0xFF, 0xFD, 0x00, 0x01, 0x09, 0x00, 0x03,
+                                    0x74, 0x00, 0x00, 0x02, 0x00, 0x00, 0xCA, 0x89};
+    uart.clear_rx();
+    (void)proto.write_reg(1, 116, 512, 4, 1);
+    check_tx(golden_write, sizeof golden_write);
+
+    // (4) e-manual Sync Read IDs {1, 2}, addr 132, len 4.
+    const uint8_t golden_sync_read[] = {0xFF, 0xFF, 0xFD, 0x00, 0xFE, 0x09, 0x00, 0x82,
+                                        0x84, 0x00, 0x04, 0x00, 0x01, 0x02, 0xCE, 0xFA};
+    uint8_t sr_buf[8] = {};
+    uart.clear_rx();
+    (void)proto.sync_read(132, 4, ids, 2, sr_buf, 1, &alert);
+    check_tx(golden_sync_read, sizeof golden_sync_read);
+
+    // (5) e-manual Sync Write IDs {1, 2}, addr 116, len 4, data {150, 170}.
+    const uint8_t sw_data[8] = {0x96, 0x00, 0x00, 0x00, 0xAA, 0x00, 0x00, 0x00};
+    const uint8_t golden_sync_write[] = {0xFF, 0xFF, 0xFD, 0x00, 0xFE, 0x11, 0x00, 0x83, 0x74, 0x00, 0x04, 0x00,
+                                         0x01, 0x96, 0x00, 0x00, 0x00, 0x02, 0xAA, 0x00, 0x00, 0x00, 0x82, 0x87};
+    uart.clear_rx();
+    CHECK(proto.sync_write(116, 4, ids, sw_data, 2));
+    check_tx(golden_sync_write, sizeof golden_sync_write);
+
+    // (6) 2-byte Current Limit write of 155 mA (WORN_CURRENT_CAP_MA -> LE bytes 9B 00, not BE 00 9B).
+    uart.clear_rx();
+    (void)proto.write_reg(11, glove1::ADDR_CURRENT_LIMIT, 155, 2, 1);
+    uint8_t want_cap[14] = {0xFF, 0xFF, 0xFD, 0x00, 11, 0x07, 0x00, dxl2::INST_WRITE,
+                            0x26, 0x00, 0x9B, 0x00, 0x00, 0x00};
+    uint16_t cap_crc = 0;
+    for (size_t i = 0; i < 12; i++) cap_crc = dxl2::crc16_update(cap_crc, want_cap[i]);
+    want_cap[12] = (uint8_t)(cap_crc & 0xFFu);
+    want_cap[13] = (uint8_t)(cap_crc >> 8);
+    check_tx(want_cap, sizeof want_cap);
+
+    // (7) TX byte stuffing: writing 0x01FDFFFF (bytes FF FF FD 01) must emit stuffed FF FF FD FD 01 with LENGTH=10.
+    uart.clear_rx();
+    (void)proto.write_reg(6, glove1::ADDR_PRESENT_POSITION, 0x01FDFFFFu, 4, 1);
+    uint8_t want_stuff[17] = {0xFF, 0xFF, 0xFD, 0x00, 6, 0x0A, 0x00, dxl2::INST_WRITE,
+                              0x84, 0x00, 0xFF, 0xFF, 0xFD, 0xFD, 0x01, 0x00, 0x00};
+    uint16_t stuff_crc = 0;
+    for (size_t i = 0; i < 15; i++) stuff_crc = dxl2::crc16_update(stuff_crc, want_stuff[i]);
+    want_stuff[15] = (uint8_t)(stuff_crc & 0xFFu);
+    want_stuff[16] = (uint8_t)(stuff_crc >> 8);
+    check_tx(want_stuff, sizeof want_stuff);
+
+    // (8) Oversize sync_write (>128 payload bytes) must return false without transmitting; 126-byte boundary succeeds.
+    uint8_t many_ids[43] = {};
+    uint8_t many_data2[43 * 2] = {};
+    uint8_t many_data4[26 * 4] = {};
+    for (uint8_t i = 0; i < 43; i++) many_ids[i] = (uint8_t)(i + 1);
+    CHECK(!proto.sync_write(glove1::ADDR_GOAL_CURRENT, 2, many_ids, many_data2, 43));   // 43 * 3 = 129 > 128
+    CHECK(!proto.sync_write(glove1::ADDR_PRESENT_POSITION, 4, many_ids, many_data4, 26));  // 26 * 5 = 130 > 128
+    CHECK(proto.sync_write(glove1::ADDR_GOAL_CURRENT, 2, many_ids, many_data2, 42));    // 42 * 3 = 126 <= 128
   }
 
   // 9. Partial sync_read preserves upstream servo's 0x80 HW alert when downstream servo times out (NEON-5, CARBON-3).
@@ -1299,6 +1462,39 @@ static void test_enable_pose_read_upstream_hw_alert_reports_fault() {  // Audit 
   CHECK(!strcmp(c.reason(), "fault"));
   CHECK(!strcmp(reply, "ERR fault: a servo reports a hardware error"));
   for (int j = 0; j < NUM_JOINTS; j++) CHECK(bus.servo[j].torque == 0);
+
+  // Subcase 2 (NEON-R23-2 M24 / OPUS-R23-1): successful read_angles(0.0) in E carrying 0x80 HW alert
+  // must ALSO latch fault, release, and reply "ERR fault: ..." (even if servos would still accept torque).
+  {
+    struct SuccessAlertSpyBus : FakeBus {
+      bool armed = false;
+      bool set_hw_err = false;
+      bool read_state(int32_t *position, int16_t *current_ma) override {
+        const bool ok = FakeBus::read_state(position, current_ma);
+        if (armed) {
+          armed = false;
+          if (set_hw_err) servo[4].hw_error = 0x01;
+          hw_alert_ = true;
+        }
+        return ok;
+      }
+    };
+    for (int mode = 0; mode < 2; mode++) {
+      SuccessAlertSpyBus sbus;
+      sbus.set_hw_err = (mode == 1);
+      glove1::Controller sc(sbus, false);
+      uint32_t t = 1000;
+      CHECK(sc.begin(t) && !sc.fault() && !sc.enabled());
+      sbus.armed = true;
+      CHECK(!sc.handle("E", t, reply, sizeof reply));
+      CHECK(!sbus.armed);
+      CHECK(!sc.enabled());
+      CHECK(sc.fault());
+      CHECK(!strcmp(sc.reason(), "fault"));
+      CHECK(!strcmp(reply, "ERR fault: a servo reports a hardware error"));
+      for (int j = 0; j < NUM_JOINTS; j++) CHECK(sbus.servo[j].torque == 0);
+    }
+  }
 }
 
 static void test_failed_read_and_unconfirmed_release_clear_fresh_immediately() {  // Council R5, CARBON-R5-2
@@ -2581,6 +2777,154 @@ static void test_configure_safety_order_hw_error_and_wdt_pets() {  // Audit 2026
     r.bus.watchdog_pets = 0;
     CHECK(r.cmd("E") && r.c.enabled());
     CHECK(r.bus.watchdog_pets >= 2 * NUM_JOINTS);
+  }
+
+  // R24 (NEON-R23-2, CARBON-R23-2, OPUS-R23-1): Pin remaining configure()/begin()/E safety mutants:
+  //   - Single-register EEPROM drift: ONLY mode=3 (kills right_drop_mode/M07) or ONLY return_delay=250 (kills right_drop_delay/M05).
+  //   - Sticky/non-committing register ACK: write() returns true without changing value on each verified register
+  //     (RETURN_DELAY_TIME, DRIVE_MODE, OPERATING_MODE, CURRENT_LIMIT, GOAL_CURRENT -> kills return_drop_right/M15,
+  //      return_drop_goal/M13b, M17).
+  //   - TORQUE_ENABLE=1 ACK without torque actually latching on (kills E_no_torque_readback_value/M18).
+  //   - begin() dead servo 0 must NOT short-circuit TORQUE_ENABLE=0 on servos 1..12 (kills CARBON-R23-2 loop short-circuit).
+  auto preconfigure_all = [](FakeBus &b) {
+    for (auto &s : b.servo) {
+      s.drive = 0;
+      s.mode = glove1::MODE_CURRENT;
+      s.current_limit = WORN_CURRENT_CAP_MA;
+      s.return_delay = glove1::RETURN_DELAY_2US;
+      s.torque = 0;
+      s.goal = 0;
+      s.hw_error = 0;
+    }
+    b.eeprom_writes = 0;
+  };
+
+  // (A) Single-register drift on already-configured servos: ONLY mode=3 (Position Mode).
+  {
+    FakeBus bus;
+    preconfigure_all(bus);
+    bus.servo[5].mode = 3;
+    glove1::Controller c(bus, false);
+    CHECK(c.begin(1000) && !c.fault());
+    CHECK(bus.eeprom_writes == 1 && bus.servo[5].mode == glove1::MODE_CURRENT && bus.servo[5].goal == 0);
+    // Also verify drift between begin() and E is repaired on E.
+    bus.servo[5].mode = 3;
+    bus.eeprom_writes = 0;
+    CHECK(c.handle("E", 1000, reply, sizeof reply) && c.enabled());
+    CHECK(bus.eeprom_writes == 1 && bus.servo[5].mode == glove1::MODE_CURRENT);
+  }
+
+  // (B) Single-register drift on already-configured servos: ONLY return_delay=250 (500 us).
+  {
+    FakeBus bus;
+    preconfigure_all(bus);
+    bus.servo[2].return_delay = 250;
+    glove1::Controller c(bus, false);
+    CHECK(c.begin(1000) && !c.fault());
+    CHECK(bus.eeprom_writes == 1 && bus.servo[2].return_delay == glove1::RETURN_DELAY_2US);
+    bus.servo[2].return_delay = 250;
+    bus.eeprom_writes = 0;
+    CHECK(c.handle("E", 1000, reply, sizeof reply) && c.enabled());
+    CHECK(bus.eeprom_writes == 1 && bus.servo[2].return_delay == glove1::RETURN_DELAY_2US);
+  }
+
+  // (C) Sticky/non-committing register write ACK: write() returns true without updating the register;
+  //     configure()'s readback (`right() && goal == 0`) must reject in both begin() and E.
+  struct StickyRegBus : FakeBus {
+    int sticky_idx = -1;
+    uint16_t sticky_addr = 0;
+    bool sticky_enable_only = false;  // when true, ignore only TORQUE_ENABLE=1 (allow TORQUE_ENABLE=0)
+
+    bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t width) override {
+      const int j = find(id);
+      if (j >= 0 && j == sticky_idx && addr == sticky_addr) {
+        if (!sticky_enable_only || value == 1) {
+          servo[j].quiet_ms = 0;
+          return true;  // ACK on wire without committing register change
+        }
+      }
+      return FakeBus::write(id, addr, value, width);
+    }
+    bool write_currents(const int16_t *current_ma) override {
+      const int16_t saved = (sticky_idx >= 0 && sticky_addr == glove1::ADDR_GOAL_CURRENT) ? servo[sticky_idx].goal : 0;
+      const bool ok = FakeBus::write_currents(current_ma);
+      if (sticky_idx >= 0 && sticky_addr == glove1::ADDR_GOAL_CURRENT) servo[sticky_idx].goal = saved;
+      return ok;
+    }
+  };
+
+  const uint16_t sticky_regs[5] = {
+      glove1::ADDR_RETURN_DELAY_TIME,
+      glove1::ADDR_DRIVE_MODE,
+      glove1::ADDR_OPERATING_MODE,
+      glove1::ADDR_CURRENT_LIMIT,
+      glove1::ADDR_GOAL_CURRENT,
+  };
+  for (uint16_t reg : sticky_regs) {
+    StickyRegBus bus;
+    preconfigure_all(bus);
+    const int k = 6;
+    if (reg == glove1::ADDR_RETURN_DELAY_TIME) bus.servo[k].return_delay = 250;
+    else if (reg == glove1::ADDR_DRIVE_MODE) bus.servo[k].drive = 1;
+    else if (reg == glove1::ADDR_OPERATING_MODE) bus.servo[k].mode = 3;
+    else if (reg == glove1::ADDR_CURRENT_LIMIT) bus.servo[k].current_limit = 1750;
+    else if (reg == glove1::ADDR_GOAL_CURRENT) bus.servo[k].goal = 40;
+    bus.sticky_idx = k;
+    bus.sticky_addr = reg;
+    glove1::Controller c(bus, false);
+    CHECK(!c.begin(1000) && c.fault() && !strcmp(c.reason(), "fault"));
+    CHECK(!c.handle("E", 1000, reply, sizeof reply) && !c.enabled() && c.fault() && !strcmp(c.reason(), "fault"));
+    for (int j = 0; j < NUM_JOINTS; j++) CHECK(bus.servo[j].torque == 0);
+  }
+
+  // (D) E TORQUE_ENABLE=1 ACK-without-enable (hw_error==0, torque stays 0):
+  //     readback `torque == 1` must fail E with ERR bus and release earlier servos 0..k-1.
+  {
+    StickyRegBus bus;
+    preconfigure_all(bus);
+    glove1::Controller c(bus, false);
+    CHECK(c.begin(1000) && !c.fault());
+    bus.sticky_idx = 5;
+    bus.sticky_addr = glove1::ADDR_TORQUE_ENABLE;
+    bus.sticky_enable_only = true;
+    CHECK(!c.handle("E", 1000, reply, sizeof reply));
+    CHECK(!c.enabled() && !strcmp(c.reason(), "bus"));
+    CHECK(!strcmp(reply, "ERR bus: a servo did not take the enable"));
+    for (int j = 0; j < NUM_JOINTS; j++) CHECK(bus.servo[j].torque == 0);
+  }
+
+  // (E) begin() with servo 0 dead while servos 1..12 are live, factory-unconfigured, and holding torque=1:
+  //     must NOT short-circuit after servo 0 fails; every live servo 1..12 must be disarmed and configured
+  //     inside begin()'s configure() loop (before begin()'s trailing tick() runs).
+  {
+    struct BeginLoopSpyBus : FakeBus {
+      mutable int live_torque_on_at_now_ms = -1;
+      uint32_t now_ms(uint32_t fallback_ms) const override {
+        if (live_torque_on_at_now_ms < 0) {
+          int on = 0;
+          for (int j = 1; j < NUM_JOINTS; j++)
+            if (servo[j].torque) on++;
+          live_torque_on_at_now_ms = on;
+        }
+        return FakeBus::now_ms(fallback_ms);
+      }
+    };
+    BeginLoopSpyBus bus;
+    for (int j = 0; j < NUM_JOINTS; j++) {
+      bus.servo[j].torque = 1;
+      bus.servo[j].goal = 100;
+      bus.servo[j].watchdog = SERVO_BUS_WATCHDOG_MS / 20;
+    }
+    bus.dead = 0;
+    glove1::Controller c(bus, false);
+    CHECK(!c.begin(1000) && c.fault() && !strcmp(c.reason(), "fault"));
+    CHECK(bus.live_torque_on_at_now_ms == 0);
+    CHECK(bus.watchdog_pets >= NUM_JOINTS);
+    for (int j = 1; j < NUM_JOINTS; j++) {
+      CHECK(bus.servo[j].torque == 0 && bus.servo[j].goal == 0 && bus.servo[j].watchdog == 0);
+      CHECK(bus.servo[j].mode == glove1::MODE_CURRENT && bus.servo[j].current_limit == WORN_CURRENT_CAP_MA);
+      CHECK(bus.servo[j].return_delay == glove1::RETURN_DELAY_2US);
+    }
   }
 }
 
