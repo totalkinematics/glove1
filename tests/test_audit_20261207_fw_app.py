@@ -4265,10 +4265,13 @@ def test_r15_link_validation_parity_and_sim_hand1_vs_tkhand_cpp(tmp_path, monkey
     assert h.request("\u00e9") == "ERR unknown command"
     assert h.request("\u017f J01 5") == "ERR unknown command"
 
-    # 3. Cross-repo differential replay against real compiled tkhand C++ LineReader + Controller::handle.
+    # 3. Cross-repo differential replay against real compiled hand1 C++ LineReader + Controller::handle
+    # (targets hand1 >= 51eef2a / hand1-firmware-app-r17 with V <seq> echo and |d| < 1e-30 float32 flush).
     tk_src = HAND1_REPO / "firmware" / "src"
-    if not (tk_src / "controller.cpp").exists() or not CXX:
-        return
+    if not (tk_src / "controller.cpp").exists():
+        pytest.skip(f"no hand1 checkout at {HAND1_REPO}")
+    if not CXX:
+        pytest.skip("no host C++ compiler")
     driver_cpp = tmp_path / "tkhand_replay.cpp"
     driver_cpp.write_text(
         r'''#include <cstdio>
@@ -4344,9 +4347,6 @@ int main() {
     )
     assert comp.returncode == 0, comp.stderr
 
-    tk_ctrl_src = (tk_src / "controller.cpp").read_text()
-    has_flush_1e30 = "1.0e-30" in tk_ctrl_src or "1e-30" in tk_ctrl_src
-    has_v_seq = "is_alnum_token" in tk_ctrl_src
     replay_lines = [
         "",
         "   ,\t ",
@@ -4364,6 +4364,9 @@ int main() {
         "\u00e9",
         "\u017f J01 5",
         "V",
+        "V 42",
+        "V abc9Z",
+        "V bad-1",
         "V a b",
         "P " + " ".join(["0"] * (n + 5)),
         "P " + " ".join(["0.0000000000000"] * n),
@@ -4372,6 +4375,7 @@ int main() {
         "P " + " ".join(["999999.96", "-999999.96"] + ["0"] * (n - 2)),
         "P " + " ".join(["15.0000001"] + ["0"] * (n - 1)),
         "P " + " ".join(["0", "-1e-29"] + ["0"] * (n - 2)),
+        "P " + " ".join(["0", "-1e-35"] + ["0"] * (n - 2)),
         "P " + " ".join(["0", "-1e-46"] + ["0"] * (n - 2)),
         "P " + " ".join(["1_0"] + ["0"] * (n - 1)),
         "P " + " ".join(["\uff11\uff10"] + ["0"] * (n - 1)),
@@ -4386,10 +4390,6 @@ int main() {
         "  x  ",
         "Q",
     ]
-    if has_flush_1e30:
-        replay_lines.append("P " + " ".join(["0", "-1e-35"] + ["0"] * (n - 2)))
-    if has_v_seq:
-        replay_lines.extend(["V 42", "V abc9Z", "V bad-1"])
     hex_input = "\n".join(line.encode("utf-8").hex() for line in replay_lines) + "\n"
     run = subprocess.run([str(exe)], input=hex_input, capture_output=True, text=True, timeout=60)
     assert run.returncode == 0 and run.stderr == "", run.stdout + run.stderr
@@ -4403,7 +4403,10 @@ int main() {
             sim_replies.append(sim_h.request(line))
         except LinkError:
             sim_replies.append("<NONE>")
-    assert sim_replies == cpp_replies
+    assert sim_replies == cpp_replies, (
+        f"SimHand1 diverged from compiled hand1 C++ at {HAND1_REPO} "
+        "(SimHand1 targets hand1 >= 51eef2a with V <seq> echo and |d| < 1e-30 float32 flush, not legacy ef18ba1)"
+    )
 
 
 # --- Round 15 (NEON-R14-3): Bound glove_ms to uint32 in GloveClient._state() ----------------------------
@@ -4837,7 +4840,7 @@ def test_r15_carbon2_single_clock_and_read_dt_clamp_parity(tmp_path):
 
     # 6. C++ vs Python bit-for-bit parity across -O0..-O3 (-ffp-contract=off) and fatal ASan+UBSan.
     if not CXX:
-        return
+        pytest.skip("no host C++ compiler")
     driver = tmp_path / "read_dt_parity.cpp"
     driver.write_text(
         r'''#include <cstdio>
@@ -5208,11 +5211,11 @@ def test_r16_carbon2_cli_mutual_exclusion_stray_args_and_record_path_validation(
     assert saved == tmp_path / "no_ext.npz" and saved.exists()
 
 
-# --- Round 16 (CARBON-R15-4): SimHand1 32-bit rollover, backward jitter, self.limits on P, H & V parity -
+# --- Round 16 (CARBON-R15-4, OPUS-R16-1): SimHand1 32-bit rollover, backward jitter, self.limits, H & V parity -
 def test_r16_carbon4_sim_hand1_rollover_jitter_limits_and_h_v_parity(tmp_path):
     """SimHand1 must implement uint32 clock wraparound and backward-jitter clamping (so Q since_ms is never
     negative), validate non-str requests with ValueError before _run, clamp P goals to self.limits, and
-    support H (OK H, refreshes _last_cmd) and V / V <seq> matching compiled tkhand C++."""
+    support H (OK H, refreshes _last_cmd) and V / V <seq> matching compiled hand1 C++ (>= 51eef2a)."""
     import subprocess
 
     from app.mapping import HAND1, HAND1_NAMES
@@ -5287,11 +5290,12 @@ def test_r16_carbon4_sim_hand1_rollover_jitter_limits_and_h_v_parity(tmp_path):
     now_hv[0] = 510  # 310 ms since H (V did NOT refresh _last_cmd): timed out!
     assert sh_hv.request("Q").split()[:4] == ["Q", "0", "timeout", "310"]
 
-    # 6. Cross-repo differential parity against compiled tkhand C++ across 0xFFFFFFF0 -> 0x20 -> 0x120 rollover + H/V.
+    # 6. Cross-repo differential parity against compiled hand1 C++ (>= 51eef2a) across 0xFFFFFFF0 -> 0x20 -> 0x120 rollover + H/V/V <seq>.
     tk_src = HAND1_REPO / "firmware" / "src"
-    if not (tk_src / "controller.cpp").exists() or not CXX:
-        return
-    has_v_seq = "is_alnum_token" in (tk_src / "controller.cpp").read_text()
+    if not (tk_src / "controller.cpp").exists():
+        pytest.skip(f"no hand1 checkout at {HAND1_REPO}")
+    if not CXX:
+        pytest.skip("no host C++ compiler")
     driver_cpp = tmp_path / "tkhand_rollover_replay.cpp"
     driver_cpp.write_text(
         r'''#include <cstdint>
@@ -5358,6 +5362,9 @@ int main() {
     p_flex = "P 0 30 " + " ".join(["0"] * (n - 2))
     script: list[tuple[int, str]] = [
         (0xFFFFFFF0, "V"),
+        (0xFFFFFFF0, "V 42"),
+        (0xFFFFFFF0, "V abc9Z"),
+        (0xFFFFFFF0, "V bad-1"),
         (0xFFFFFFF0, "V a b"),
         (0xFFFFFFF0, p_flex),
         (0xFFFFFFF0, "E"),
@@ -5366,15 +5373,13 @@ int main() {
         (0x20, "H"),
         (0x20, "Q"),
         (0x100, "V"),
+        (0x100, "V 99"),
         (0x100, "Q"),
-        (0x14D, "Q"),  # 301 ms after H at 0x20 -> timeout across wrap
+        (0x14D, "Q"),  # 301 ms after H at 0x20 (V / V <seq> did not refresh last_cmd) -> timeout across wrap
         (0x14E, p_zero),
         (0x14E, "E"),
         (0x14D, "Q"),  # 1 ms backward jitter -> unsigned uint32 since_ms
     ]
-    if has_v_seq:
-        script.insert(1, (0xFFFFFFF0, "V 42"))
-        script.insert(2, (0xFFFFFFF0, "V bad-1"))
 
     stdin_text = "\n".join(f"{t} {cmd}" for t, cmd in script) + "\n"
     run = subprocess.run([str(exe)], input=stdin_text, capture_output=True, text=True, timeout=60)
@@ -5387,7 +5392,10 @@ int main() {
     for t, cmd in script:
         t_sim[0] = t
         sim_out.append(sim_h.request(cmd))
-    assert sim_out == cpp_out
+    assert sim_out == cpp_out, (
+        f"SimHand1 diverged from compiled hand1 C++ at {HAND1_REPO} "
+        "(SimHand1 targets hand1 >= 51eef2a with V <seq> echo, not legacy ef18ba1)"
+    )
 
 
 # --- Round 17 (NEON-R16-1, NEON-R16-2): ReplayPolicy timedelta64 rejection & corrupt LZMA/npy overflow --
@@ -5419,6 +5427,7 @@ def test_r17_neon1_neon2_replay_policy_timedelta64_and_corrupt_lzma_overflow(tmp
         "td_t_ns.npz": {"t_joint": np.array([0, 10_000_000], dtype="timedelta64[ns]"), "servo_deg": np.zeros((2, N)), "joint_names": names},
         "td_t_nat_single.npz": {"t_joint": np.array([np.timedelta64("NaT", "ns")], dtype="timedelta64[ns]"), "servo_deg": np.zeros((1, N)), "joint_names": names},
         "td_t_sec.npz": {"t_joint": np.array([0, 10], dtype="timedelta64[s]"), "servo_deg": np.zeros((2, N)), "joint_names": names},
+        "td_t_ps.npz": {"t_joint": np.array([0, 10**12], dtype="timedelta64[ps]"), "servo_deg": np.zeros((2, N)), "joint_names": names},
         "dt_t_ns.npz": {"t_joint": np.array([0, 10], dtype="datetime64[ns]"), "servo_deg": np.zeros((2, N)), "joint_names": names},
     }
     with warnings.catch_warnings(record=True) as caught:
@@ -5706,13 +5715,225 @@ def test_r17_deep_audit_serial_dirty_tx_state_angle_bounds_and_sim_limit(monkeyp
     assert sc.limit(0, 50.0, 0.0) == 50.0
 
 
+# --- Round 17 Fold (OPUS-R16-3): Pre-link output writability & runtime save/home fallbacks ---------------
+def test_r17_opus3_pre_link_writability_and_save_fallbacks(tmp_path, monkeypatch, capsys):
+    """validate_episode_output_path() and _validate_home_output_path() must reject unwritable directories
+    (chmod 0o500 / 0o400) and existing read-only files (chmod 0o400) pre-link with exit 2 and zero link opens,
+    while runtime save/write OSErrors must salvage recorded episodes to a fallback temp .npz and print
+    captured home counts to stderr."""
+    import os
+    import re
+    from pathlib import Path
+
+    from app.link import HOME_COUNTS
+    from app.policy import ReplayPolicy
+    from app.recorder import Recorder, validate_episode_output_path
+
+    if os.geteuid() == 0:
+        pytest.skip("permission-bit writability checks require non-root euid")
+
+    ro_dir = tmp_path / "ro_dir"
+    ro_dir.mkdir()
+    no_exec_dir = tmp_path / "no_exec_dir"
+    no_exec_dir.mkdir()
+    rw_dir = tmp_path / "rw_dir"
+    rw_dir.mkdir()
+
+    ro_ep = rw_dir / "ro_ep.npz"
+    ro_ep.write_bytes(b"locked")
+    ro_home = rw_dir / "ro_home.json"
+    ro_home.write_text(json.dumps([HOME_COUNTS] * N))
+    fifo_ep = rw_dir / "pipe.npz"
+    fifo_home = rw_dir / "pipe.json"
+    os.mkfifo(fifo_ep)
+    os.mkfifo(fifo_home)
+
+    ro_dir.chmod(0o500)
+    no_exec_dir.chmod(0o400)
+    ro_ep.chmod(0o400)
+    ro_home.chmod(0o400)
+
+    fallback_created: Path | None = None
+    try:
+        # 1. Direct validator checks: unwritable dirs & existing 0o400 files raise PermissionError; FIFOs raise ValueError.
+        for bad_ep in (
+            ro_dir / "ep.npz",
+            ro_dir / "sub" / "ep.npz",
+            ro_dir / "ep",
+            ro_ep,
+            rw_dir / "ro_ep",  # normalizes to existing 0o400 ro_ep.npz
+            no_exec_dir / "ep.npz",
+        ):
+            with pytest.raises(PermissionError):
+                validate_episode_output_path(bad_ep)
+        with pytest.raises(ValueError, match="regular file"):
+            validate_episode_output_path(fifo_ep)
+
+        for bad_home in (
+            ro_dir / "home.json",
+            ro_dir / "sub" / "home.json",
+            ro_home,
+            no_exec_dir / "home.json",
+        ):
+            with pytest.raises(PermissionError):
+                cli._validate_home_output_path(bad_home)
+        with pytest.raises(ValueError, match="regular file"):
+            cli._validate_home_output_path(fifo_home)
+
+        # 2. Pre-link CLI checks: exit 2, zero Traceback, zero link opens for both record and home.
+        opens: list[str] = []
+        monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+        monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+
+        bad_argvs = [
+            ["record", str(ro_dir / "ep.npz"), "--sim", "--seconds", "0.05"],
+            ["record", str(ro_dir / "sub" / "ep.npz"), "--sim", "--seconds", "0.05"],
+            ["record", str(ro_dir / "ep"), "--sim", "--seconds", "0.05"],
+            ["record", str(ro_ep), "--sim", "--seconds", "0.05"],
+            ["record", str(rw_dir / "ro_ep"), "--sim", "--seconds", "0.05"],
+            ["record", str(no_exec_dir / "ep.npz"), "--sim", "--seconds", "0.05"],
+            ["record", str(fifo_ep), "--sim", "--seconds", "0.05"],
+            ["home", "--sim", "--home", str(ro_dir / "home.json")],
+            ["home", "--sim", "--home", str(ro_dir / "sub" / "home.json")],
+            ["home", "--sim", "--home", str(ro_home)],
+            ["home", "--sim", "--home", str(ro_home), "--arm", "thumb"],
+            ["home", "--sim", "--home", str(no_exec_dir / "home.json")],
+            ["home", "--sim", "--home", str(fifo_home)],
+        ]
+        for argv in bad_argvs:
+            with pytest.raises(SystemExit) as exc_info:
+                cli.main(argv)
+            assert exc_info.value.code == 2, (argv, exc_info.value.code)
+            err = capsys.readouterr().err
+            assert "Traceback" not in err, (argv, err)
+        assert opens == []
+        monkeypatch.undo()
+
+        # 3. A read-only 0o400 home file still works on read-only subcommands like `info --home`.
+        assert cli.main(["info", "--sim", "--home", str(ro_home)]) == 0
+        capsys.readouterr()
+
+        # 4. Runtime save fallback for `record`: if destination becomes unwritable mid-session, episode is salvaged to temp .npz.
+        flaky_dir = tmp_path / "flaky_dir"
+        flaky_dir.mkdir()
+        target_ep = flaky_dir / "demo.npz"
+        real_record = Recorder.record
+
+        def _record_then_lock(self, secs: float) -> None:
+            real_record(self, secs)
+            flaky_dir.chmod(0o500)
+
+        monkeypatch.setattr(Recorder, "record", _record_then_lock)
+        try:
+            with pytest.raises(PermissionError):
+                cli.main(["record", str(target_ep), "--sim", "--seconds", "0.05"])
+        finally:
+            flaky_dir.chmod(0o700)
+            monkeypatch.undo()
+        err_rec = capsys.readouterr().err
+        m = re.search(r"saved fallback copy to (\S+\.npz)", err_rec)
+        assert m, err_rec
+        fallback_created = Path(m.group(1))
+        assert fallback_created.exists()
+        pol = ReplayPolicy(fallback_created)
+        assert len(pol.t) >= 1
+
+        # 5. Runtime write-failure guard for `home`: prints the 13 captured counts as JSON to stderr.
+        out_home = rw_dir / "runtime_fail_home.json"
+        real_write_text = Path.write_text
+
+        def _fail_home_write(self: Path, data: str, *args, **kwargs):
+            if self == out_home:
+                raise PermissionError("simulated read-only mount")
+            return real_write_text(self, data, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", _fail_home_write)
+        with pytest.raises(PermissionError, match="simulated read-only mount"):
+            cli.main(["home", "--sim", "--home", str(out_home)])
+        err_home = capsys.readouterr().err
+        m_counts = re.search(r"captured home counts: (\[[^\]]+\])", err_home)
+        assert m_counts, err_home
+        captured = json.loads(m_counts.group(1))
+        assert len(captured) == N and all(isinstance(c, int) for c in captured)
+    finally:
+        ro_dir.chmod(0o700)
+        no_exec_dir.chmod(0o700)
+        ro_ep.chmod(0o600)
+        ro_home.chmod(0o600)
+        if fallback_created is not None:
+            fallback_created.unlink(missing_ok=True)
 
 
+# --- Round 17 Fold (OPUS-R16-4): CLI `run` catches ANY Exception from load_policy() cleanly with exit 2 --
+def test_r17_opus4_cli_run_catches_any_policy_load_exception(tmp_path, monkeypatch, capsys):
+    """CLI `run` must turn ANY Exception raised by load_policy() (RuntimeError, NameError, ZeroDivisionError,
+    RecursionError, failing @property act, import-time errors) into exit 2 with zero raw traceback and zero
+    link opens, while leaving BaseException (KeyboardInterrupt) uncaught."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
 
+    (tmp_path / "r17_pol_err.py").write_text(
+        "def rt_boom():\n"
+        "    raise RuntimeError('CUDA error: no kernel image')\n"
+        "def zde_boom():\n"
+        "    return 1 / 0\n"
+        "def rec_boom():\n"
+        "    return rec_boom()\n"
+        "class _PropPolicy:\n"
+        "    @property\n"
+        "    def act(self):\n"
+        "        raise RuntimeError('act property boom')\n"
+        "def prop_boom():\n"
+        "    return _PropPolicy()\n"
+        "def kbd_boom():\n"
+        "    raise KeyboardInterrupt('operator abort')\n"
+    )
+    (tmp_path / "r17_imp_rt.py").write_text("raise RuntimeError('import-time boom')\n")
+    (tmp_path / "r17_imp_name.py").write_text("x = undefined_r17_symbol\n")
 
+    specs = (
+        ("r17_pol_err:rt_boom", "RuntimeError"),
+        ("r17_pol_err:zde_boom", "ZeroDivisionError"),
+        ("r17_pol_err:rec_boom", "RecursionError"),
+        ("r17_pol_err:prop_boom", "RuntimeError"),
+        ("r17_imp_rt:f", "RuntimeError"),
+        ("r17_imp_name:f", "NameError"),
+    )
 
+    # 1. Pre-link in-process CLI check: exit 2, exception class named, zero Traceback, zero link opens.
+    opens: list[str] = []
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+    try:
+        for spec, exc_name in specs:
+            sys.modules.pop(spec.partition(":")[0], None)
+            with pytest.raises(SystemExit) as exc_info:
+                cli.main(["run", spec, "--sim", "--seconds", "0.05"])
+            assert exc_info.value.code == 2, (spec, exc_info.value.code)
+            err = capsys.readouterr().err
+            assert "cannot load policy" in err and exc_name in err and "Traceback" not in err, (spec, err)
 
+        # BaseException (KeyboardInterrupt) is NOT swallowed by `except Exception`.
+        with pytest.raises(KeyboardInterrupt, match="operator abort"):
+            cli.main(["run", "r17_pol_err:kbd_boom", "--sim", "--seconds", "0.05"])
+        assert opens == []
+    finally:
+        for mod in ("r17_pol_err", "r17_imp_rt", "r17_imp_name"):
+            sys.modules.pop(mod, None)
 
-
-
+    # 2. End-to-end subprocess check: exit 2, zero Traceback, empty stdout (no link opened).
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ, PYTHONPATH=f"{repo_root}{os.pathsep}{tmp_path}", PYTHONDONTWRITEBYTECODE="1")
+    for spec, exc_name in specs:
+        proc = subprocess.run(
+            [sys.executable, "-m", "app.main", "run", spec, "--sim", "--seconds", "0.05"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 2, (spec, proc.returncode, proc.stderr)
+        assert proc.stdout == "", (spec, proc.stdout)
+        assert "cannot load policy" in proc.stderr and exc_name in proc.stderr, (spec, proc.stderr)
+        assert "Traceback" not in proc.stderr, (spec, proc.stderr)
 

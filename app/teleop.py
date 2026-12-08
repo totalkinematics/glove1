@@ -166,12 +166,13 @@ class Hand1:
 
 
 class SimHand1:
-    """A stand-in for hand1 that answers the bridge's commands (E, X, H, V, P <18 deg>, Q, L) as hand1's firmware does
-    (hand1 firmware/src/controller.cpp): goals slew at hand1's rate and the estimate follows them at
-    servo speed; E from off goes straight to the latest pose, unslewed, and after a stop only once a new P has come;
-    P refuses a value that is not a number and changes nothing; only E, H and P keep the hand on, not Q or V, and Q's
-    third field is the uint32 ms since the last of them; fail("board") stops within one period and fail("rail") debounces across
-    HAND1_RAIL_LOW_PERIODS (3) periods. An obstacle can hold a joint, which real hand1 cannot sense.
+    """A stand-in for hand1 that answers the bridge's commands (E, X, H, V / V <seq>, P <18 deg>, Q, L) as hand1's
+    firmware does (hand1 firmware/src/controller.cpp >= 51eef2a / audit20261207/hand1-firmware-app-r17, including
+    alphanumeric `V <seq>` echo and `|d| < 1e-30` float32 flush): goals slew at hand1's rate and the estimate follows
+    them at servo speed; E from off goes straight to the latest pose, unslewed, and after a stop only once a new P has
+    come; P refuses a value that is not a number and changes nothing; only E, H and P keep the hand on, not Q or V,
+    and Q's third field is the uint32 ms since the last of them; fail("board") stops within one period and fail("rail")
+    debounces across HAND1_RAIL_LOW_PERIODS (3) periods. An obstacle can hold a joint, which real hand1 cannot sense.
 
     blocked: hand1 joint -> the angle it cannot pass (an object in the grasp). Use it as a link:
     Hand1(SimHand1(...)). Time comes from the given millisecond clock.

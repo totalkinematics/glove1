@@ -19,12 +19,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import lzma
 import math
-import struct
+import os
+import sys
+import tempfile
 import time
-import zipfile
-import zlib
 from pathlib import Path
 
 from app.link import HOME_COUNTS, ZERO_TRIM_LIMIT_COUNTS, GloveClient, GloveError, SerialLink, SimLink
@@ -52,22 +51,34 @@ def _load_home_counts(path: Path) -> list[int]:
 
 
 def _validate_home_output_path(path: str | Path) -> Path:
-    """Validate a `home --home` output path before opening hardware links."""
+    """Validate a `home --home` output path (structure and writability) before opening hardware links."""
     raw = str(path)
     if not raw or raw.endswith(("/", "\\")) or raw in (".", "..") or raw.endswith(("/.", "\\.", "/..", "\\..")):
         raise ValueError(f"home path {raw!r} must be a file path, not a directory")
     p = Path(path)
-    if p.name in ("", ".", "..") or (p.exists() and p.is_dir()):
+    if p.name in ("", ".", ".."):
         raise ValueError(f"home path {p} is a directory")
-    if p.is_symlink() and not p.exists():
+    if p.exists():
+        if p.is_dir():
+            raise ValueError(f"home path {p} is a directory")
+        if not p.is_file():
+            raise ValueError(f"home path {p} is not a regular file")
+        if not os.access(p, os.W_OK):
+            raise PermissionError(f"home path {p} is not writable")
+        return p
+    if p.is_symlink():
         raise ValueError(f"home path {p} is a broken symlink")
+    ancestor: Path | None = None
     for parent in p.parents:
         if parent.exists():
             if not parent.is_dir():
                 raise ValueError(f"home path {p} has non-directory ancestor {parent}")
+            ancestor = parent
             break
         if parent.is_symlink():
             raise ValueError(f"home path {p} has broken symlink ancestor {parent}")
+    if ancestor is None or not os.access(ancestor, os.W_OK | os.X_OK):
+        raise PermissionError(f"home path {p}: directory {ancestor} is not writable")
     return p
 
 
@@ -168,22 +179,8 @@ def main(argv: list[str] | None = None) -> int:
         assert args.target is not None
         try:
             policy = load_policy(args.target)
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            ImportError,
-            AttributeError,
-            TypeError,
-            SyntaxError,
-            zipfile.BadZipFile,
-            zipfile.LargeZipFile,
-            lzma.LZMAError,
-            struct.error,
-            OverflowError,
-            zlib.error,
-        ) as exc:
-            ap.error(f"run: cannot load policy {args.target!r}: {exc}")
+        except Exception as exc:
+            ap.error(f"run: cannot load policy {args.target!r}: {type(exc).__name__}: {exc}")
     allow_execution = args.execution or args.command in ("info", "home")
     operator = None if args.command == "run" else demo_operator  # a policy runs with nothing in the glove
     link = SimLink(SimGlove(operator, args.size, execution_mode=args.execution)) if args.sim else SerialLink(args.port)
@@ -202,7 +199,14 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 home_path.parent.mkdir(parents=True, exist_ok=True)
                 counts = glove.set_home()
-            home_path.write_text(json.dumps(counts))
+            try:
+                home_path.write_text(json.dumps(counts))
+            except OSError as exc:
+                print(
+                    f"warning: failed to write home file {home_path} ({exc}); captured home counts: {json.dumps(counts)}",
+                    file=sys.stderr,
+                )
+                raise
             print(f"home counts -> {home_path}")
         elif saved_home is not None:
             glove.set_home(saved_home)
@@ -235,8 +239,36 @@ def main(argv: list[str] | None = None) -> int:
                     tracker = SimTracker(time.monotonic_ns) if args.sim else ViveTracker()
                 recorder = Recorder(glove, camera, tracker, args.size)
                 recorder.record(seconds)
+                try:
+                    saved = recorder.save(record_out)
+                except OSError as save_exc:
+                    fallback: Path | None = None
+                    try:
+                        fd, fallback_raw = tempfile.mkstemp(prefix="glove1_episode_", suffix=".npz")
+                        os.close(fd)
+                        fallback = Path(fallback_raw)
+                        saved = recorder.save(fallback)
+                    except Exception:
+                        if fallback is not None:
+                            try:
+                                fallback.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        raise save_exc
+                    except BaseException:
+                        if fallback is not None:
+                            try:
+                                fallback.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        raise
+                    print(
+                        f"warning: failed to save episode to {record_out} ({save_exc}); saved fallback copy to {saved}",
+                        file=sys.stderr,
+                    )
+                    raise
                 print(f"{len(recorder.joint)} joint samples, {len(recorder.frames)} frames, {len(recorder.poses)} poses"
-                      f" -> {recorder.save(record_out)}")  # fmt: skip
+                      f" -> {saved}")  # fmt: skip
             except BaseException as exc:
                 rec_err = exc
                 raise

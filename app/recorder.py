@@ -13,6 +13,7 @@ neither has been run against hardware yet (README: what is left).
 from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -187,7 +188,8 @@ separated single-tick misses (OPUS-R9-1, OPUS-R10-2)."""
 
 
 def validate_episode_output_path(path: str | Path) -> Path:
-    """Validate and normalize an episode output path to `.npz`, rejecting directories and invalid ancestors."""
+    """Validate and normalize an episode output path to `.npz`, rejecting directories, non-regular files,
+    invalid ancestors, and unwritable targets or ancestor directories."""
     raw = str(path)
     if not raw or raw.endswith(("/", "\\")) or raw in (".", "..") or raw.endswith(("/.", "\\.", "/..", "\\..")):
         raise ValueError(f"episode output path {raw!r} must be a file path, not a directory")
@@ -195,17 +197,27 @@ def validate_episode_output_path(path: str | Path) -> Path:
     if p.name in ("", ".", "..") or (p.exists() and p.is_dir()):
         raise ValueError(f"episode output path {p} is a directory")
     out = p if p.name.endswith(".npz") else p.with_name(p.name + ".npz")
-    if out.exists() and out.is_dir():
-        raise ValueError(f"episode output path {out} is a directory")
-    if out.is_symlink() and not out.exists():
+    if out.exists():
+        if out.is_dir():
+            raise ValueError(f"episode output path {out} is a directory")
+        if not out.is_file():
+            raise ValueError(f"episode output path {out} is not a regular file")
+        if not os.access(out, os.W_OK):
+            raise PermissionError(f"episode output path {out} is not writable")
+        return out
+    if out.is_symlink():
         raise ValueError(f"episode output path {out} is a broken symlink")
+    ancestor: Path | None = None
     for parent in out.parents:
         if parent.exists():
             if not parent.is_dir():
                 raise ValueError(f"episode output path {out} has non-directory ancestor {parent}")
+            ancestor = parent
             break
         if parent.is_symlink():
             raise ValueError(f"episode output path {out} has broken symlink ancestor {parent}")
+    if ancestor is None or not os.access(ancestor, os.W_OK | os.X_OK):
+        raise PermissionError(f"episode output path {out}: directory {ancestor} is not writable")
     return out
 
 
