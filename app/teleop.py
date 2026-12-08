@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import math
 import re
+import struct
 from collections.abc import Mapping
 
-from app.link import _ASCII_FLOAT_RE, _ASCII_UINT_RE, GloveClient, GloveError, State
+from app.link import _ASCII_FLOAT_RE, _ASCII_UINT_RE, GloveClient, GloveError, LinkError, State
 from app.mapping import HAND1, HAND1_NAMES, feedback_torques, servo_currents, to_hand1
 from app.sim import fixed2
 from cad import kinematics as K
@@ -28,6 +29,7 @@ from cad import parameters as P
 
 HAND1_SLEW_DEG_PER_S, HAND1_TIMEOUT_MS, HAND1_PERIOD_MS = 360.0, 300, 10  # hand1 rules E3 and E5
 HAND1_SERIAL_BAUD = 115200
+HAND1_LINE_MAX_LEN = 256  # tkhand firmware/config.h LINE_MAX_LEN
 HAND1_RAIL_MIN_V, HAND1_RAIL_NOMINAL_V, HAND1_RAIL_LOW_PERIODS = 4.5, 5.5, 3  # hand1 rule E11
 HAND1_SERIAL_TIMEOUT_S = 0.05  # matches hand1 app/client.py SerialLink (well inside glove1's 100 ms link timeout)
 START_HOME_TOL_DEG = 15.0  # max operator-joint distance from K.HAND_HOME to start teleop without --allow-curled
@@ -36,18 +38,20 @@ START_HOME_TOL_DEG = 15.0  # max operator-joint distance from K.HAND_HOME to sta
 HAND1_EST_DEG_PER_S = {"index_mcp_abd": 763.9, "index_mcp_flex": 1010.6, "index_pip_flex": 1103.5, "middle_mcp_abd": 734.7, "middle_mcp_flex": 963.2, "middle_pip_flex": 1053.8, "ring_mcp_abd": 763.9, "ring_mcp_flex": 1008.5, "ring_pip_flex": 1102.3, "pinky_mcp_abd": 908.1, "pinky_mcp_flex": 1173.4, "pinky_pip_flex": 1284.6, "thumb_cmc_rot": 458.3, "thumb_cmc_abd": 824.3, "thumb_mcp_flex": 908.3, "wrist_pitch": 205.6, "wrist_yaw": 114.1, "forearm_roll": 364.9}
 ARM_JOINTS = [[i for i, n in enumerate(P.JOINT_NAMES) if n.startswith(arm)] for arm in (*P.FINGERS, "thumb")]
 _HAND1_SEP_RE = re.compile(r"[ \t,]+")
-_HAND1_FLOAT_CHARS = frozenset("0123456789+-.eE")
 _HAND1_REASONS = frozenset({"boot", "none", "host", "timeout", "rail", "board"})
 
 
 def _parse_hand1_float(token: str) -> float | None:
-    """Mirror tkhand firmware/src/controller.cpp parse_float(): plain ASCII float with |v| < 1e6."""
-    if not token or not all(ch in _HAND1_FLOAT_CHARS for ch in token):
+    """Mirror tkhand firmware/src/controller.cpp parse_float(): plain ASCII float narrowed to IEEE-754 float32 with |v| < 1e6."""
+    if not _ASCII_FLOAT_RE.fullmatch(token):
         return None
     try:
-        v = float(token)
+        d = float(token)
     except ValueError:
         return None
+    if not (-1.0e6 < d < 1.0e6):
+        return None
+    v = struct.unpack("<f", struct.pack("<f", d))[0]
     return v if -1.0e6 < v < 1.0e6 else None
 
 
@@ -205,11 +209,15 @@ class SimHand1:
         if "\r" in line or "\n" in line:
             raise ValueError("request line must not contain CR or LF")
         self._run()
+        if len(line.replace("\x00", "").encode()) > HAND1_LINE_MAX_LEN:
+            return "ERR line too long"
+        if "\x00" in line:
+            return "ERR bad byte in line"
+        if not line:
+            raise LinkError("no reply to ''")
         now = self.clock_ms()
         if self.enabled and now - self._last_cmd > HAND1_TIMEOUT_MS:
             self._stop("timeout")
-        if "\x00" in line:
-            return "ERR bad byte in line"
         tokens = [t for t in _HAND1_SEP_RE.split(line) if t]
         if not tokens:
             return "ERR empty command"

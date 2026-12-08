@@ -128,6 +128,7 @@ def test_hand1_table_matches_the_hand1_checkout():
     assert hand1.THUMB_IP_RATIO == M.HAND1_THUMB_IP_PER_MCP
     from app.teleop import (
         HAND1_EST_DEG_PER_S,
+        HAND1_LINE_MAX_LEN,
         HAND1_PERIOD_MS,
         HAND1_RAIL_LOW_PERIODS,
         HAND1_RAIL_MIN_V,
@@ -143,3 +144,4 @@ def test_hand1_table_matches_the_hand1_checkout():
     assert hand1.SERIAL_BAUD == HAND1_SERIAL_BAUD
     assert hand1.RAIL_MIN_V == HAND1_RAIL_MIN_V
     assert hand1.RAIL_LOW_PERIODS == HAND1_RAIL_LOW_PERIODS
+    assert hand1.LINE_MAX_LEN == HAND1_LINE_MAX_LEN

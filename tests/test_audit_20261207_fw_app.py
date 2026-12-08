@@ -1645,20 +1645,25 @@ def test_r6_serial_link_never_swallows_genuine_err_line_too_long_as_owed_poison(
     assert link.request("B" * 600) == "ERR line too long"
     assert link._owed_poison_errs == 0
 
-    # Case 3: With _owed_poison_errs == 1 after attempt 1's late ERR was flushed, a request whose own payload
-    # contains NUL ("\x00") must return its genuine "ERR bad byte in line" instead of swallowing it into LinkError.
+    # Case 3: With _owed_poison_errs == 1 after attempt 1's late ERR was flushed, a request containing NUL ("\x00")
+    # is rejected with ValueError BEFORE touching the wire or altering dirty-TX state; the next valid request flushes cleanly.
     port.fail_next_write = True
     with pytest.raises(LinkError, match="partial write"):
         link.request("T 0")
     port.on_write_replies = [[]]
     with pytest.raises(LinkError, match="dirty-TX flush"):
         link.request("X")
+    writes_before = len(port.writes)
+    with pytest.raises(ValueError):
+        link.request("H\x00bad")
+    assert len(port.writes) == writes_before and link._dirty_tx and link._owed_poison_errs == 1
     port.rx_queue.append(b"ERR bad byte in line\r\n")
     port.on_write_replies = [
         [b"ERR bad byte in line\r\n"],
-        [b"ERR bad byte in line\r\n"],
+        [b"OK\r\n"],
     ]
-    assert link.request("H\x00bad") == "ERR bad byte in line"
+    assert link.request("X") == "OK"
+    assert link._owed_poison_errs == 0
 
 
 # --- Council R5 fixes: CARBON-R5-2 (fresh_ cleared on failed E pose read, dead-bus release/Z, unconfirmed X) ---
@@ -3933,6 +3938,7 @@ def test_r14_carbon1_recorder_refuses_enabled_torque_and_cli_record_refuses_exec
 def test_r14_carbon3_sim_hand1_and_sim_link_request_parity():
     """SimHand1.request() must reject trailing arguments, non-ASCII/underscored/|v|>=1e6 P floats, CR/LF,
     and format Q/L/E with fixed2 (half-away-from-zero); SimLink.request() must reject CR/LF/NUL/non-ASCII."""
+    from app.link import LinkError
     from app.mapping import HAND1_NAMES
     from app.teleop import SimHand1
 
@@ -3946,7 +3952,8 @@ def test_r14_carbon3_sim_hand1_and_sim_link_request_parity():
     assert h.request("Q 1") == "ERR unknown command or wrong arguments"
     assert h.request("L foo") == "ERR unknown command or wrong arguments"
     assert h.request("EE") == "ERR unknown command"
-    assert h.request("") == "ERR empty command"
+    with pytest.raises(LinkError, match="no reply"):
+        h.request("")
     assert h.request("   ,\t ") == "ERR empty command"
     assert h.request("P " + " ".join(["0"] * (n + 5))) == "ERR too many fields"
     assert h.request("E\x00") == "ERR bad byte in line" and not h.enabled
@@ -4142,6 +4149,240 @@ def test_r15_hand1_strict_ascii_wire_reply_validation(monkeypatch):
     ):
         with pytest.raises(RuntimeError, match="hand1 Q"):
             Hand1(_ReplyLink(bad_q)).loads()
+
+
+# --- Round 15 (NEON-R14-2, OPUS-R14-2): SerialLink/SimLink parity & SimHand1 vs compiled tkhand C++ parity ---
+def test_r15_link_validation_parity_and_sim_hand1_vs_tkhand_cpp(tmp_path, monkeypatch):
+    """SerialLink.request() and SimLink.request() must share one single-line printable ASCII validator
+    (rejecting '', CR, LF, NUL, control bytes, and non-ASCII with ValueError before touching wire/poll);
+    SimHand1.request() must match compiled tkhand C++ LineReader + Controller::handle on LINE_MAX_LEN=256,
+    empty-line no-reply, overlong>NUL precedence, and IEEE-754 float32 narrowing."""
+    import subprocess
+    import warnings
+
+    import serial
+
+    from app.link import LinkError, SerialLink
+    from app.mapping import HAND1_NAMES
+    from app.teleop import HAND1_LINE_MAX_LEN, SimHand1
+    from tests.test_firmware import CXX, HOST_CXX_FLAGS, _sanitizer_flags
+    from tests.test_mapping import HAND1_REPO
+
+    assert HAND1_LINE_MAX_LEN == 256
+
+    # 1. Identical request-line validation across SerialLink.request() and SimLink.request().
+    class _SpyPort:
+        def __init__(self, *_a, **_kw) -> None:
+            self.timeout = 0.2
+            self.write_timeout = 0.2
+            self.writes: list[bytes] = []
+
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def reset_output_buffer(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(bytes(data))
+            return len(data)
+
+        def readline(self) -> bytes:
+            return b"OK glove1 0.1.0 XL330-M077-T worn cap_ma=155\r\n"
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(serial, "Serial", _SpyPort)
+    ser_link = SerialLink("/dev/fake", timeout_s=0.2)
+    clk = ManualClock(1_000_000_000)
+    sim_link = SimLink(SimGlove(None), clk)
+    clk.advance_ms(50)
+    last_ms_before = sim_link._last_ms
+
+    bad_requests = (
+        "",
+        "\r",
+        "\n",
+        "V\r",
+        "V\n",
+        "H\r\n",
+        "V\x00",
+        "H\x00bad",
+        "V\x01",
+        "V\x07",
+        "V\t",
+        "V\x0b",
+        "V\x1b",
+        "V\x1f",
+        "V\x7f",
+        "V\u00e9",
+        "T " + " ".join(["\u0661"] * N),
+    )
+    for bad in bad_requests:
+        with pytest.raises(ValueError):
+            ser_link.request(bad)
+        with pytest.raises(ValueError):
+            sim_link.request(bad)
+    assert ser_link._port.writes == [] and not ser_link._dirty_tx
+    assert sim_link._last_ms == last_ms_before  # rejected before poll()
+    assert ser_link.request("V").startswith("OK glove1 ")
+    assert ser_link._port.writes == [b"V\n"]
+    assert sim_link.request("V").startswith("OK glove1 ")
+
+    # 2. SimHand1 LINE_MAX_LEN = 256, overlong > NUL precedence, empty line -> LinkError, and float32 narrowing.
+    n = len(HAND1_NAMES)
+    now = [0]
+    h = SimHand1(lambda: now[0])
+    with pytest.raises(LinkError, match="no reply"):
+        h.request("")
+    assert h.request("   ,\t ") == "ERR empty command"
+    assert h.request("A" * 256 + "\x00") == "ERR bad byte in line"
+    assert h.request("A" * 257) == "ERR line too long"
+    assert h.request("A" * 257 + "\x00") == "ERR line too long"
+    assert h.request(" " * 255 + "Q").startswith("Q 0 boot 0 ")
+    assert h.request(" " * 256 + "Q") == "ERR line too long"
+    assert h.request("P " + " ".join(["0.0000000000000"] * n)) == "ERR line too long"
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for bad_f32 in ("999999.97", "-999999.97", "999999.96875", "1e40", "1e500"):
+            assert h.request("P " + " ".join([bad_f32] + ["0"] * (n - 1))) == "ERR bad angle for J01", bad_f32
+    assert caught == [], [str(w.message) for w in caught]
+    assert h.request("P " + " ".join(["999999.96", "-999999.96"] + ["0"] * (n - 2))) == "OK P clamped=2"
+    assert h.request("P " + " ".join(["15.0000001"] + ["0"] * (n - 1))) == "OK P clamped=0"  # float32 rounds to 15.0f
+    assert h.request("P " + " ".join(["0", "-1e-35"] + ["0"] * (n - 2))) == "OK P clamped=1"  # float32 non-zero < 0.0f
+    assert h.request("P " + " ".join(["0", "-1e-46"] + ["0"] * (n - 2))) == "OK P clamped=0"  # float32 underflows to -0.0f
+
+    # 3. Cross-repo differential replay against real compiled tkhand C++ LineReader + Controller::handle.
+    tk_src = HAND1_REPO / "firmware" / "src"
+    if not (tk_src / "controller.cpp").exists() or not CXX:
+        return
+    driver_cpp = tmp_path / "tkhand_replay.cpp"
+    driver_cpp.write_text(
+        r'''#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+
+#include "src/controller.h"
+
+class FakeOutput : public hand1::Output {
+ public:
+  bool set_pulse(uint8_t, uint8_t, uint16_t) override { return true; }
+  void all_off() override {}
+  void enable_outputs() override {}
+  bool save_calibration(const hand1::Calibration &) override { return true; }
+  bool board_setup(uint8_t) override { return true; }
+  bool board_check(uint8_t) override { return true; }
+  float rail_volts() override { return 5.5f; }
+};
+
+static int hex_val(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+int main() {
+  FakeOutput out;
+  hand1::Controller ctrl(out);
+  hand1::LineReader reader;
+  ctrl.begin(nullptr, 0);
+  char reply[REPLY_MAX_LEN];
+  std::string hex;
+  while (std::getline(std::cin, hex)) {
+    std::string raw;
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+      raw.push_back(static_cast<char>((hex_val(hex[i]) << 4) | hex_val(hex[i + 1])));
+    }
+    raw.push_back('\n');
+    hand1::LineReader::Result res = hand1::LineReader::NONE;
+    for (char c : raw) {
+      res = reader.feed(c);
+      if (res != hand1::LineReader::NONE) break;
+    }
+    if (res == hand1::LineReader::NONE) {
+      std::cout << "<NONE>\n";
+    } else if (res == hand1::LineReader::TOO_LONG) {
+      std::cout << "ERR line too long\n";
+    } else if (res == hand1::LineReader::BAD_BYTE) {
+      std::cout << "ERR bad byte in line\n";
+    } else {
+      ctrl.handle(reader.line(), 0, reply, sizeof reply);
+      std::cout << reply << "\n";
+    }
+  }
+  return 0;
+}
+'''
+    )
+    exe = tmp_path / "tkhand_replay"
+    comp = subprocess.run(
+        [
+            CXX, *HOST_CXX_FLAGS, *_sanitizer_flags(),
+            "-I", str(HAND1_REPO / "firmware"),
+            str(tk_src / "controller.cpp"),
+            str(tk_src / "kinematics.cpp"),
+            str(driver_cpp),
+            "-o", str(exe),
+        ],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert comp.returncode == 0, comp.stderr
+
+    replay_lines = [
+        "",
+        "   ,\t ",
+        "V\x00",
+        "E\x00",
+        "A" * 256 + "\x00",
+        "A" * 257,
+        "A" * 257 + "\x00",
+        " " * 255 + "Q",
+        " " * 256 + "Q",
+        "E junk",
+        "Q 1",
+        "L foo",
+        "EE",
+        "P " + " ".join(["0"] * (n + 5)),
+        "P " + " ".join(["0.0000000000000"] * n),
+        "P " + " ".join(["999999.97"] + ["0"] * (n - 1)),
+        "P " + " ".join(["-999999.97"] + ["0"] * (n - 1)),
+        "P " + " ".join(["999999.96", "-999999.96"] + ["0"] * (n - 2)),
+        "P " + " ".join(["15.0000001"] + ["0"] * (n - 1)),
+        "P " + " ".join(["0", "-1e-35"] + ["0"] * (n - 2)),
+        "P " + " ".join(["0", "-1e-46"] + ["0"] * (n - 2)),
+        "P " + " ".join(["1_0"] + ["0"] * (n - 1)),
+        "P " + " ".join(["\uff11\uff10"] + ["0"] * (n - 1)),
+        "P " + " ".join(["0x10"] + ["0"] * (n - 1)),
+        "P " + " ".join(["nan"] + ["0"] * (n - 1)),
+        "P " + " ".join(["1e40"] + ["0"] * (n - 1)),
+        "  p\t" + ",".join(["10"] * n),
+        "  e  ",
+        "X extra",
+        "Q",
+        "L",
+        "  x  ",
+        "Q",
+    ]
+    hex_input = "\n".join(line.encode("utf-8").hex() for line in replay_lines) + "\n"
+    run = subprocess.run([str(exe)], input=hex_input, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0 and run.stderr == "", run.stdout + run.stderr
+    cpp_replies = run.stdout.splitlines()
+    assert len(cpp_replies) == len(replay_lines)
+
+    sim_h = SimHand1(lambda: 0)
+    sim_replies: list[str] = []
+    for line in replay_lines:
+        try:
+            sim_replies.append(sim_h.request(line))
+        except LinkError:
+            sim_replies.append("<NONE>")
+    assert sim_replies == cpp_replies
+
 
 
 

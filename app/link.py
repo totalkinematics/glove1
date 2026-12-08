@@ -32,6 +32,13 @@ _ASCII_UINT_RE = re.compile(r"\A[0-9]{1,20}\Z", re.ASCII)  # firmware put_uint()
 _ASCII_FLOAT_RE = re.compile(r"\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z", re.ASCII)
 
 
+def _validate_request_line(line: str) -> bytes:
+    """Validate a non-empty single-line printable ASCII command and encode it with a LF terminator."""
+    if not isinstance(line, str) or not line or not line.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+        raise ValueError("request line must be non-empty single-line printable ASCII without CR, LF, NUL, or control characters")
+    return (line + "\n").encode("ascii")
+
+
 def _is_flush_poison_err(raw: bytes) -> bool:
     """Any clean ERR reply the first dirty-TX poison b'\\x00\\n' can elicit (overlong takes precedence over NUL)."""
     return b"\x00" not in raw and raw.startswith(_FLUSH_POISON_ERR_PREFIXES)
@@ -80,8 +87,7 @@ class SimLink:
             self.sim.tick(self._last_ms)
 
     def request(self, line: str, timeout_s: float | None = None) -> str:
-        if "\r" in line or "\n" in line or "\x00" in line or not line.isascii():
-            raise ValueError("request line must be single-line ASCII without CR, LF, or NUL")
+        _validate_request_line(line)
         self.poll()
         if not self.connected:
             raise LinkError("link down")
@@ -191,16 +197,15 @@ class SerialLink:
         raise LinkError("no reply to dirty-TX flush")
 
     def request(self, line: str, timeout_s: float | None = None) -> str:
-        if "\r" in line or "\n" in line:
-            raise ValueError("request line must not contain CR or LF")
+        wire = _validate_request_line(line)
         try:
             if self._dirty_tx:
                 self._flush_dirty_tx()
             self._port.reset_input_buffer()
             self._dirty_tx = True
-            self._write_all((line + "\n").encode())
+            self._write_all(wire)
             self._dirty_tx = False
-            raw = self._readline_nonempty(timeout_s, skip_late_poison=self._owed_poison_errs > 0 and "\x00" not in line)
+            raw = self._readline_nonempty(timeout_s, skip_late_poison=self._owed_poison_errs > 0)
         except self._serial_error as e:  # unplugged, short write, or a write that timed out
             self._dirty_tx = True
             self._reset_output_buffer()
@@ -219,8 +224,7 @@ class SerialLink:
         reply = line_bytes.decode("ascii", errors="replace")
         if not reply.strip():
             raise LinkError(f"no reply to {line[:1]!r}")
-        if "\x00" not in line or not _is_late_poison_err(raw):
-            self._owed_poison_errs = 0  # FIFO wire: a genuine reply to `line` means all earlier poison ERRs are gone
+        self._owed_poison_errs = 0  # FIFO wire: a genuine reply to `line` means all earlier poison ERRs are gone
         return reply
 
     def close(self) -> None:
