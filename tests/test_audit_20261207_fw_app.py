@@ -3898,8 +3898,9 @@ def test_r14_carbon1_recorder_refuses_enabled_torque_and_cli_record_refuses_exec
             return self.seq.pop(0)
 
     # 3a. Tail Q reports en=1 after clean loop sample.
+    good_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS)
     tclk = ManualClock(1_000_000_000)
-    seq_q = _SeqLink([ok_q, fresh_s, enabled_q])
+    seq_q = _SeqLink([ok_q, good_l, ok_q, fresh_s, enabled_q])
     rec_q = Recorder(GloveClient(seq_q, tclk), clock=tclk, sleep=lambda s: tclk.advance_ms(max(10.0, s * 1000)))
     with pytest.raises(GloveError, match="enabled"):
         rec_q.record(0.005)
@@ -3907,7 +3908,7 @@ def test_r14_carbon1_recorder_refuses_enabled_torque_and_cli_record_refuses_exec
 
     # 3b. Tail Q reports bus=down (bus_err=1) and tail H poll reports enabled=1.
     tclk2 = ManualClock(1_000_000_000)
-    seq_h = _SeqLink([ok_q, fresh_s, stale_q, enabled_s])
+    seq_h = _SeqLink([ok_q, good_l, ok_q, fresh_s, stale_q, enabled_s])
     rec_h = Recorder(GloveClient(seq_h, tclk2), clock=tclk2, sleep=lambda s: tclk2.advance_ms(max(10.0, s * 1000)))
     with pytest.raises(GloveError, match="enabled"):
         rec_h.record(0.005)
@@ -4907,6 +4908,473 @@ int main() {
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
         assert run.returncode == 0 and run.stderr == "", f"{label}: {run.stdout + run.stderr}"
         assert run.stdout.splitlines() == expected_cpp, f"{label}: {run.stdout.splitlines()} != {expected_cpp}"
+
+
+# --- Round 16 (NEON-R15-1): Recorder.record() enforces GloveClient.check(allow_execution=False) ----------
+def test_r16_neon1_recorder_record_enforces_glove_check_and_aborts_enabled_first():
+    """Direct Recorder.record() must enforce GloveClient.check(allow_execution=False) so an execution-mode
+    controller (318 mA cap), wrong cap_ma, or mismatched flashed joint table is refused even outside CLI,
+    while still sending X first if joints are currently enabled."""
+    from app.recorder import Recorder
+
+    # 1. Disabled execution-mode controller (318 mA cap) is refused directly by Recorder.record().
+    clk, sim, link, glove = _rig(cli.demo_operator, execution_mode=True)
+    rec = Recorder(glove, clock=clk, sleep=lambda s: (clk.advance_ms(max(s, 0.001) * 1000), link.poll()))
+    with pytest.raises(GloveError, match="execution"):
+        rec.record(0.05)
+    assert len(rec.joint) == 0 and not sim.controller.enabled
+
+    # 2. Enabled execution-mode controller driving 318 mA STILL releases via X first and raises enabled error.
+    glove.enable()
+    glove.torque([float(P.EXEC_CURRENT_CAP_MA)] * N)
+    clk.advance_ms(20)
+    link.poll()
+    assert sim.controller.enabled and all(s.goal != 0 for s in sim.bus.servo)
+    with pytest.raises(GloveError, match="enabled"):
+        rec.record(0.05)
+    assert not sim.controller.enabled and all(s.torque == 0 and s.goal == 0 for s in sim.bus.servo)
+    assert len(rec.joint) == 0
+
+    # 3. Mismatched L joint table (wrong bounds and wrong order) is refused directly by Recorder.record().
+    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0"
+    bad_bounds_l = "OK index_abd=-99.00:99.00 " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS[1:])
+    reversed_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in reversed(P.JOINTS))
+    for bad_l in (bad_bounds_l, reversed_l):
+        tclk = ManualClock(1_000_000_000)
+        rec_l = Recorder(GloveClient(_CannedLink({"Q": good_q, "L": bad_l}), tclk), clock=tclk)
+        with pytest.raises(GloveError, match="limits|order"):
+            rec_l.record(0.05)
+        assert len(rec_l.joint) == 0
+
+    # 4. Wrong cap_ma in worn mode is refused directly by Recorder.record().
+    good_l = "OK " + " ".join(f"{j.name}={j.lo:.2f}:{j.hi:.2f}" for j in P.JOINTS)
+    bad_cap_q = f"OK en=0 reason=boot mode=worn cap_ma={P.EXEC_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0"
+    tclk2 = ManualClock(1_000_000_000)
+    rec_cap = Recorder(GloveClient(_CannedLink({"Q": bad_cap_q, "L": good_l}), tclk2), clock=tclk2)
+    with pytest.raises(GloveError, match="cap"):
+        rec_cap.record(0.05)
+    assert len(rec_cap.joint) == 0
+
+
+# --- Round 16 (NEON-R15-3, CARBON-R15-1): ReplayPolicy corrupt deflate, dtypes & overflow ----------------
+def test_r16_neon3_carbon1_replay_policy_corrupt_deflate_dtypes_and_overflow(tmp_path):
+    """ReplayPolicy must convert zlib.error/OSError on corrupt compressed .npz or directory/missing paths
+    into clean ValueError (so CLI `run` exits 2 with zero traceback), reject bool/complex/string/object
+    dtypes for t_joint and servo_deg, check overflow-free monotonicity without np.diff wraparound, and
+    reject non-finite t - t[0]."""
+    import os
+    import subprocess
+    import sys
+    import warnings
+    from pathlib import Path
+
+    import numpy as np
+
+    from app.policy import ReplayPolicy
+
+    names = np.array(P.JOINT_NAMES)
+
+    # 1. Bit-flipped np.savez_compressed deflate stream -> clean ValueError and CLI exit 2 (no traceback).
+    comp = tmp_path / "comp100.npz"
+    np.savez_compressed(
+        comp,
+        t_joint=np.arange(100, dtype=np.int64) * 10_000_000,
+        servo_deg=np.linspace(0.0, 10.0, 100 * N).reshape(100, N),
+        joint_names=names,
+    )
+    raw = bytearray(comp.read_bytes())
+    raw[80] ^= 0xFF
+    raw[81] ^= 0xFF
+    raw[82] ^= 0xFF
+    bad_deflate = tmp_path / "bad_deflate.npz"
+    bad_deflate.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="episode"):
+        ReplayPolicy(bad_deflate)
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ, PYTHONPATH=repo_root, PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run(
+        [sys.executable, "-m", "app.main", "run", str(bad_deflate), "--sim", "--seconds", "0.1"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 2, (proc.returncode, proc.stderr)
+    assert "cannot load policy" in proc.stderr and "Traceback" not in proc.stderr
+
+    # 2. Directory path and missing path -> clean ValueError (never raw IsADirectoryError/FileNotFoundError).
+    dir_ep = tmp_path / "dir_ep.npz"
+    dir_ep.mkdir()
+    for bad_path in (dir_ep, tmp_path / "missing_ep.npz"):
+        with pytest.raises(ValueError, match="episode"):
+            ReplayPolicy(bad_path)
+
+    # 3. Overflowing / decreasing timestamps & non-real dtypes rejected with zero RuntimeWarning/ComplexWarning.
+    bad_cases = {
+        "dec_u64.npz": {"t_joint": np.array([1000, 500], np.uint64), "servo_deg": np.zeros((2, N)), "joint_names": names},
+        "dec_i64_wrap.npz": {"t_joint": np.array([2**62 + 1, -(2**62)], np.int64), "servo_deg": np.zeros((2, N)), "joint_names": names},
+        "dec_i64_hi_uptime.npz": {"t_joint": np.array([2**53 + 1, 2**53], np.int64), "servo_deg": np.zeros((2, N)), "joint_names": names},
+        "inf_f64_span.npz": {"t_joint": np.array([-1e308, 1e308], np.float64), "servo_deg": np.zeros((2, N)), "joint_names": names},
+        "complex_servo.npz": {"t_joint": np.array([0, 10_000_000], np.int64), "servo_deg": np.ones((2, N), np.complex128) * (1 + 2j), "joint_names": names},
+        "bool_servo.npz": {"t_joint": np.array([0, 10_000_000], np.int64), "servo_deg": np.ones((2, N), bool), "joint_names": names},
+        "str_servo.npz": {"t_joint": np.array([0, 10_000_000], np.int64), "servo_deg": np.full((2, N), "1.0"), "joint_names": names},
+        "bool_t.npz": {"t_joint": np.array([False, True], bool), "servo_deg": np.zeros((2, N)), "joint_names": names},
+        "complex_t.npz": {"t_joint": np.array([0j, 1j], np.complex128), "servo_deg": np.zeros((2, N)), "joint_names": names},
+        "names_2d.npz": {"t_joint": np.array([0, 10_000_000], np.int64), "servo_deg": np.zeros((2, N)), "joint_names": names.reshape(1, N)},
+    }
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for fname, payload in bad_cases.items():
+            p = tmp_path / fname
+            np.savez(p, **payload)
+            with pytest.raises(ValueError, match="episode"):
+                ReplayPolicy(p)
+        # Positive control: strictly increasing wide-span int64 [-(2**62)-1, 2**62] (where np.diff overflowed!) succeeds cleanly.
+        wide_i64 = tmp_path / "wide_i64.npz"
+        np.savez(
+            wide_i64,
+            t_joint=np.array([-(2**62) - 1, 2**62], np.int64),
+            servo_deg=np.vstack([np.zeros(N), np.full(N, 12.5)]),
+            joint_names=names,
+        )
+        rp = ReplayPolicy(wide_i64)
+        assert rp.t.shape == (2,) and rp.t[0] == 0.0 and np.all(np.isfinite(rp.t)) and rp.t[1] > 0.0
+        assert float(rp.act({"t": rp.t[1]})[0]) == pytest.approx(12.5)
+    assert caught == [], [str(w.message) for w in caught]
+
+
+# --- Round 16 (NEON-R15-2, CARBON-R15-3): Hand1.command() clips large finite floats for wire safety -----
+def test_r16_neon2_carbon3_hand1_command_clips_large_finite_goals_for_wire():
+    """Hand1.command() must clip validated finite floats to [-9999.0, 9999.0] before wire formatting so large
+    finite goals (999999.97, 1e6, 1e20, 1e300, -1e300) stay <= HAND1_LINE_MAX_LEN (256) and < 1e6f."""
+    from decimal import Decimal
+
+    from app.mapping import HAND1, HAND1_NAMES
+    from app.teleop import HAND1_LINE_MAX_LEN, Hand1, SimHand1
+
+    sent: list[str] = []
+    sim = SimHand1(lambda: 0)
+
+    class _SpyLink:
+        def request(self, line: str) -> str:
+            sent.append(line)
+            return sim.request(line)
+
+    h = Hand1(_SpyLink())
+    base = dict.fromkeys(HAND1_NAMES, 0.0)
+
+    for val in (999999.97, -999999.97, 1e6, -1e6, 1e20, 1e300, -1e300):
+        sent.clear()
+        g = dict(base)
+        g["index_mcp_flex"] = val
+        h.command(g)
+        assert len(sent) == 1 and len(sent[0]) <= HAND1_LINE_MAX_LEN, (val, len(sent[0]))
+        expected_goal = HAND1["index_mcp_flex"][2] if val > 0 else HAND1["index_mcp_flex"][1]
+        assert sim.goal["index_mcp_flex"] == expected_goal
+
+    # All 18 joints simultaneously at extreme finite values still stay well within 256 bytes and clamp all 18.
+    for val in (1e300, -1e300):
+        sent.clear()
+        h.command(dict.fromkeys(HAND1_NAMES, val))
+        assert len(sent) == 1 and len(sent[0]) <= 163 <= HAND1_LINE_MAX_LEN
+        for name, (_, lo, hi) in HAND1.items():
+            assert sim.goal[name] == (hi if val > 0 else lo)
+
+    # Non-finite and overflow-on-float inputs still raise ValueError with zero wire TX.
+    sent.clear()
+    for bad in (float("inf"), float("-inf"), float("nan"), 10**400, Decimal("1e400"), True):
+        g = dict(base)
+        g["index_mcp_flex"] = bad  # type: ignore[assignment]
+        with pytest.raises(ValueError):
+            h.command(g)
+    assert sent == []
+
+
+# --- Round 16 (NEON-R15-4): load_policy() & Runner.__init__() require callable .act pre-link ------------
+def test_r16_neon4_load_policy_and_runner_validate_callable_act_pre_link(monkeypatch, capsys):
+    """load_policy() and Runner.__init__() must reject policies lacking a callable .act method with ValueError
+    BEFORE CLI `run` opens any serial link or energizes servos."""
+    import types
+
+    from app.policy import Runner, load_policy
+
+    # 1. load_policy() refuses a factory returning an object without a callable .act method.
+    with pytest.raises(ValueError, match="act"):
+        load_policy("builtins:dict")
+
+    # 2. Runner.__init__() refuses policies missing .act or with non-callable .act.
+    _, sim, _, glove = _rig(None, execution_mode=True)
+    for bad_policy in (object(), {}, None, types.SimpleNamespace(act=42)):
+        with pytest.raises(ValueError, match="act"):
+            Runner(glove, bad_policy, allow_execution=True)
+    assert not sim.controller.enabled
+
+    # 3. CLI `run builtins:dict` exits 2 via ap.error BEFORE opening SerialLink/SimLink or calling enable().
+    opens: list[str] = []
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["run", "builtins:dict", "--port", "/dev/nonexistent", "--seconds", "0.1"])
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "cannot load policy" in err and "Traceback" not in err
+    assert opens == []
+
+
+# --- Round 16 (CARBON-R15-2): CLI mutual exclusion, stray args, and pre-link record/home path validation -
+def test_r16_carbon2_cli_mutual_exclusion_stray_args_and_record_path_validation(tmp_path, monkeypatch, capsys):
+    """app/main.py must enforce --sim vs --port/--hand1-port mutual exclusion, reject stray positional args
+    and unused subcommand flags, and validate record/home output paths pre-link (exit 2, zero link opens);
+    Recorder.save() must reject directories and normalize returned path to .npz."""
+    from app.recorder import Recorder
+
+    opens: list[str] = []
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+
+    demos_dir = tmp_path / "demos"
+    demos_dir.mkdir()
+    dir_npz = tmp_path / "out_dir.npz"
+    dir_npz.mkdir()
+    sibling_dir_npz = tmp_path / "foo.npz"
+    sibling_dir_npz.mkdir()
+    reg_file = tmp_path / "not_a_dir"
+    reg_file.write_text("x")
+    broken_link = tmp_path / "broken_dir"
+    broken_link.symlink_to(tmp_path / "nonexistent_target")
+
+    bad_argvs = [
+        # Mutual exclusion: --sim with --port or --hand1-port
+        ["info", "--sim", "--port", "/dev/fake"],
+        ["info", "--sim", "--port", ""],
+        ["hold", "index_pip=50", "--sim", "--port", "/dev/fake", "--seconds", "0.1"],
+        ["teleop", "--sim", "--port", "/dev/fake", "--seconds", "0.1"],
+        ["teleop", "--sim", "--hand1-port", "/dev/h1", "--seconds", "0.1"],
+        ["record", str(tmp_path / "ok.npz"), "--sim", "--port", "/dev/fake", "--seconds", "0.1"],
+        ["home", "--sim", "--port", "/dev/fake", "--home", str(tmp_path / "h.json")],
+        # Stray positional target on commands that take none
+        ["info", "stray", "--sim"],
+        ["home", "stray", "--sim", "--home", str(tmp_path / "h.json")],
+        ["teleop", "/dev/ttyACM1", "--sim", "--seconds", "0.1"],
+        # Unused flags on wrong subcommands
+        ["info", "--sim", "--hand1-port", "/dev/h1"],
+        ["record", str(tmp_path / "ok.npz"), "--port", "/dev/fake", "--hand1-port", "/dev/h1"],
+        ["info", "--sim", "--allow-curled"],
+        ["hold", "index_pip=50", "--sim", "--allow-curled", "--seconds", "0.1"],
+        ["info", "--sim", "--gain", "1.0"],
+        ["record", str(tmp_path / "ok.npz"), "--sim", "--gain", "0.5", "--seconds", "0.1"],
+        ["info", "--sim", "--seconds", "5"],
+        ["home", "--sim", "--home", str(tmp_path / "h.json"), "--seconds", "5"],
+        # Pre-link record output path validation
+        ["record", str(demos_dir), "--sim", "--seconds", "0.1"],
+        ["record", str(dir_npz), "--sim", "--seconds", "0.1"],
+        ["record", str(tmp_path / "foo"), "--sim", "--seconds", "0.1"],  # foo.npz is an existing dir
+        ["record", str(tmp_path / "trailing") + "/", "--sim", "--seconds", "0.1"],
+        ["record", str(reg_file / "ep.npz"), "--sim", "--seconds", "0.1"],
+        ["record", str(reg_file / "sub" / "ep.npz"), "--sim", "--seconds", "0.1"],
+        ["record", str(broken_link / "ep.npz"), "--sim", "--seconds", "0.1"],
+        # Pre-link home --home ancestor validation
+        ["home", "--sim", "--home", str(reg_file / "home.json")],
+        ["home", "--sim", "--home", str(broken_link / "home.json")],
+    ]
+    for argv in bad_argvs:
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(argv)
+        assert exc_info.value.code == 2, (argv, exc_info.value.code)
+        err = capsys.readouterr().err
+        assert "Traceback" not in err, (argv, err)
+    assert opens == []
+    assert not (tmp_path / "demos.npz").exists()
+
+    # Recorder.save() direct checks: rejects directories / invalid parents, normalizes returned Path to .npz.
+    clk, _, _, glove = _rig(cli.demo_operator)
+    rec = Recorder(glove, clock=clk)
+    for bad_out in (demos_dir, dir_npz, tmp_path / "foo", reg_file / "ep.npz", broken_link / "ep.npz"):
+        with pytest.raises(ValueError):
+            rec.save(bad_out)
+    saved = rec.save(tmp_path / "no_ext")
+    assert saved == tmp_path / "no_ext.npz" and saved.exists()
+
+
+# --- Round 16 (CARBON-R15-4): SimHand1 32-bit rollover, backward jitter, self.limits on P, H & V parity -
+def test_r16_carbon4_sim_hand1_rollover_jitter_limits_and_h_v_parity(tmp_path):
+    """SimHand1 must implement uint32 clock wraparound and backward-jitter clamping (so Q since_ms is never
+    negative), validate non-str requests with ValueError before _run, clamp P goals to self.limits, and
+    support H (OK H, refreshes _last_cmd) and V / V <seq> matching compiled tkhand C++."""
+    import subprocess
+
+    from app.mapping import HAND1, HAND1_NAMES
+    from app.teleop import Hand1, SimHand1
+    from tests.test_firmware import CXX, HOST_CXX_FLAGS, _sanitizer_flags
+    from tests.test_mapping import HAND1_REPO
+
+    n = len(HAND1_NAMES)
+    p_zero = "P " + " ".join(["0"] * n)
+
+    # 1. 32-bit rollover 0xFFFFFFF0 -> 4 -> 0x20 -> 0x120 (timeout across rollover).
+    now = [0xFFFFFFF0]
+    sh = SimHand1(lambda: now[0])
+    assert sh.request(p_zero) == "OK P clamped=0"
+    assert sh.request("E") == "OK E"
+    now[0] = 4
+    q_roll = sh.request("Q")
+    assert q_roll.split()[:4] == ["Q", "1", "none", "20"], q_roll
+    assert Hand1(sh).loads() == dict.fromkeys(HAND1_NAMES, 0.0)
+    now[0] = 0x00000120  # 304 ms after 0xFFFFFFF0 -> timeout
+    q_to = sh.request("Q")
+    assert q_to.split()[:4] == ["Q", "0", "timeout", "304"], q_to
+
+    # 2. Backward clock jitter (11 -> 10, and 2 -> 0xFFFFFFFE): never negative since_ms, never hangs.
+    now2 = [11]
+    sh2 = SimHand1(lambda: now2[0])
+    sh2.request(p_zero)
+    sh2.request("E")
+    now2[0] = 10
+    q_back = sh2.request("Q")
+    since_back = int(q_back.split()[3])
+    assert 0 <= since_back <= 0xFFFFFFFF, q_back
+
+    # Large disabled forward jump completes instantaneously (O(1)).
+    now3 = [0]
+    sh3 = SimHand1(lambda: now3[0])
+    now3[0] = 0x70000000
+    assert sh3.request("Q").split()[:4] == ["Q", "0", "boot", str(0x70000000)]
+
+    # 3. Non-str request raises ValueError before reading clock.
+    calls = [0]
+    sh4 = SimHand1(lambda: (calls.__setitem__(0, calls[0] + 1), 0)[1])
+    before = calls[0]
+    for bad in (None, 123, b"Q"):
+        with pytest.raises(ValueError):
+            sh4.request(bad)  # type: ignore[arg-type]
+    assert calls[0] == before
+
+    # 4. P uses self.limits for joint order, error code, and clamping bounds.
+    sh5 = SimHand1(lambda: 0)
+    sh5.limits = dict(HAND1, index_mcp_flex=("X02", 0.0, 45.0))
+    assert sh5.request("P 0 60 " + " ".join(["0"] * (n - 2))) == "OK P clamped=1"
+    assert sh5.goal["index_mcp_flex"] == 45.0
+    assert sh5.request("P 0 nan " + " ".join(["0"] * (n - 2))) == "ERR bad angle for X02"
+
+    # 5. H (OK H, refreshes _last_cmd) and V / V <seq> (does NOT refresh _last_cmd).
+    now_hv = [0]
+    sh_hv = SimHand1(lambda: now_hv[0])
+    assert sh_hv.request(p_zero) == "OK P clamped=0"
+    assert sh_hv.request("E") == "OK E"
+    now_hv[0] = 200
+    assert sh_hv.request("H") == "OK H"
+    assert sh_hv.request("h") == "OK H"
+    now_hv[0] = 400  # 200 ms since H (400 ms since E): still enabled!
+    assert sh_hv.request("Q").split()[:4] == ["Q", "1", "none", "200"]
+    assert sh_hv.request("V") == "V hand1 0.1.0"
+    assert sh_hv.request("v") == "V hand1 0.1.0"
+    assert sh_hv.request("V 42") == "V hand1 0.1.0 42"
+    assert sh_hv.request("V abc9Z") == "V hand1 0.1.0 abc9Z"
+    for bad_hv in ("H extra", "V bad-1", "V a b", "V \u0661"):
+        assert sh_hv.request(bad_hv) == "ERR unknown command or wrong arguments", bad_hv
+    now_hv[0] = 510  # 310 ms since H (V did NOT refresh _last_cmd): timed out!
+    assert sh_hv.request("Q").split()[:4] == ["Q", "0", "timeout", "310"]
+
+    # 6. Cross-repo differential parity against compiled tkhand C++ across 0xFFFFFFF0 -> 0x20 -> 0x120 rollover + H/V.
+    tk_src = HAND1_REPO / "firmware" / "src"
+    if not (tk_src / "controller.cpp").exists() or not CXX:
+        return
+    has_v_seq = "is_alnum_token" in (tk_src / "controller.cpp").read_text()
+    driver_cpp = tmp_path / "tkhand_rollover_replay.cpp"
+    driver_cpp.write_text(
+        r'''#include <cstdint>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+#include "src/controller.h"
+
+class FakeOutput : public hand1::Output {
+ public:
+  bool set_pulse(uint8_t, uint8_t, uint16_t) override { return true; }
+  void all_off() override {}
+  void enable_outputs() override {}
+  bool save_calibration(const hand1::Calibration &) override { return true; }
+  bool board_setup(uint8_t) override { return true; }
+  bool board_check(uint8_t) override { return true; }
+  float rail_volts() override { return 5.5f; }
+};
+
+int main() {
+  FakeOutput out;
+  hand1::Controller ctrl(out);
+  uint32_t last_tick = 0xFFFFFFF0u;
+  ctrl.begin(nullptr, last_tick);
+  char reply[REPLY_MAX_LEN];
+  std::string row;
+  while (std::getline(std::cin, row)) {
+    std::istringstream iss(row);
+    uint32_t now_ms = 0;
+    iss >> now_ms;
+    std::string cmd;
+    std::getline(iss, cmd);
+    if (!cmd.empty() && cmd[0] == ' ') cmd.erase(0, 1);
+    uint32_t dt = now_ms - last_tick;
+    if (dt < 0x80000000u) {
+      while (dt >= CONTROL_PERIOD_MS) {
+        last_tick += CONTROL_PERIOD_MS;
+        dt -= CONTROL_PERIOD_MS;
+        ctrl.tick(last_tick);
+      }
+    }
+    ctrl.handle(cmd.c_str(), now_ms, reply, sizeof reply);
+    std::cout << reply << "\n";
+  }
+  return 0;
+}
+'''
+    )
+    exe = tmp_path / "tkhand_rollover_replay"
+    comp = subprocess.run(
+        [
+            CXX, *HOST_CXX_FLAGS, *_sanitizer_flags(),
+            "-I", str(HAND1_REPO / "firmware"),
+            str(tk_src / "controller.cpp"),
+            str(tk_src / "kinematics.cpp"),
+            str(driver_cpp),
+            "-o", str(exe),
+        ],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert comp.returncode == 0, comp.stderr
+
+    p_flex = "P 0 30 " + " ".join(["0"] * (n - 2))
+    script: list[tuple[int, str]] = [
+        (0xFFFFFFF0, "V"),
+        (0xFFFFFFF0, "V a b"),
+        (0xFFFFFFF0, p_flex),
+        (0xFFFFFFF0, "E"),
+        (0xFFFFFFFA, "Q"),
+        (4, "Q"),
+        (0x20, "H"),
+        (0x20, "Q"),
+        (0x100, "V"),
+        (0x100, "Q"),
+        (0x14D, "Q"),  # 301 ms after H at 0x20 -> timeout across wrap
+        (0x14E, p_zero),
+        (0x14E, "E"),
+        (0x14D, "Q"),  # 1 ms backward jitter -> unsigned uint32 since_ms
+    ]
+    if has_v_seq:
+        script.insert(1, (0xFFFFFFF0, "V 42"))
+        script.insert(2, (0xFFFFFFF0, "V bad-1"))
+
+    stdin_text = "\n".join(f"{t} {cmd}" for t, cmd in script) + "\n"
+    run = subprocess.run([str(exe)], input=stdin_text, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0 and run.stderr == "", run.stdout + run.stderr
+    cpp_out = run.stdout.splitlines()
+
+    t_sim = [0xFFFFFFF0]
+    sim_h = SimHand1(lambda: t_sim[0])
+    sim_out = []
+    for t, cmd in script:
+        t_sim[0] = t
+        sim_out.append(sim_h.request(cmd))
+    assert sim_out == cpp_out
+
 
 
 

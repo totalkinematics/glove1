@@ -13,6 +13,7 @@ import math
 import threading
 import time
 import zipfile
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -34,33 +35,63 @@ class ReplayPolicy:
             loaded = np.load(episode, allow_pickle=False)
         except zipfile.BadZipFile as exc:
             raise ValueError(f"episode {episode} is not a valid .npz archive: {exc}") from exc
-        except (ValueError, EOFError) as exc:
+        except (OSError, zlib.error, NotImplementedError, ValueError, EOFError, RuntimeError) as exc:
             raise ValueError(f"episode {episode} is corrupt or unreadable: {exc}") from exc
         if not isinstance(loaded, np.lib.npyio.NpzFile):
+            if hasattr(loaded, "close"):
+                loaded.close()
             raise ValueError(f"episode {episode} is not a valid .npz archive")
         try:
             with loaded as data:  # closes the file; the arrays are copied out below
                 missing = sorted({"t_joint", "servo_deg", "joint_names"} - set(data.files))
                 if missing:
                     raise ValueError(f"episode {episode} is missing required arrays: {', '.join(missing)}")
-                names = [str(n) for n in data["joint_names"]]
-                t_joint = np.array(data["t_joint"])
-                servo_deg = np.array(data["servo_deg"], float)
-        except (zipfile.BadZipFile, ValueError, EOFError, TypeError, KeyError) as exc:
+                raw_names = np.array(data["joint_names"])
+                if raw_names.ndim != 1:
+                    raise ValueError(f"episode {episode} joint_names must be 1-D, got shape {raw_names.shape}")
+                names = [str(n) for n in raw_names]
+                raw_t = np.array(data["t_joint"])
+                raw_servo = np.array(data["servo_deg"])
+        except (zipfile.BadZipFile, zlib.error, NotImplementedError, OSError, ValueError, EOFError, TypeError, KeyError, RuntimeError) as exc:
             if isinstance(exc, ValueError) and str(exc).startswith(f"episode {episode}"):
                 raise
             raise ValueError(f"episode {episode} is corrupt or unreadable: {exc}") from exc
         if names != list(P.JOINT_NAMES):
             raise ValueError(f"episode {episode} was recorded with another joint table: {names}")
-        if t_joint.ndim != 1 or len(t_joint) == 0 or servo_deg.shape != (len(t_joint), len(P.JOINTS)):
+        if not (np.issubdtype(raw_t.dtype, np.integer) or np.issubdtype(raw_t.dtype, np.floating)):
+            raise ValueError(f"episode {episode} timestamps t_joint must be real numeric values, got dtype {raw_t.dtype}")
+        if not (np.issubdtype(raw_servo.dtype, np.integer) or np.issubdtype(raw_servo.dtype, np.floating)):
+            raise ValueError(f"episode {episode} servo_deg must be real numeric values, got dtype {raw_servo.dtype}")
+        servo_deg = raw_servo.astype(np.float64)
+        if raw_t.ndim != 1 or len(raw_t) == 0 or servo_deg.shape != (len(raw_t), len(P.JOINTS)):
             raise ValueError(f"episode {episode} has no joint samples, or servo_deg is {servo_deg.shape}, not (n, {len(P.JOINTS)})")
-        if not np.issubdtype(t_joint.dtype, np.number) or np.issubdtype(t_joint.dtype, np.complexfloating):
-            raise ValueError(f"episode {episode} timestamps t_joint must be real numeric values")
-        if not np.all(np.isfinite(t_joint)) or (len(t_joint) > 1 and not np.all(np.diff(t_joint) >= 0)):
-            raise ValueError(f"episode {episode} timestamps t_joint must be finite and non-decreasing")
         if not np.all(np.isfinite(servo_deg)):
             raise ValueError(f"episode {episode} servo_deg contains non-finite values")
-        self.t = (t_joint - t_joint[0]) / 1e9
+        if np.issubdtype(raw_t.dtype, np.integer):
+            if len(raw_t) > 1 and not np.all(raw_t[1:] >= raw_t[:-1]):
+                raise ValueError(f"episode {episode} timestamps t_joint must be finite and non-decreasing")
+            span = int(raw_t[-1]) - int(raw_t[0])
+            if np.issubdtype(raw_t.dtype, np.unsignedinteger):
+                t_s = (raw_t - raw_t[0]).astype(np.float64) / 1e9
+            elif span <= 0x7FFFFFFFFFFFFFFF:
+                t_s = (raw_t.astype(np.int64) - np.int64(raw_t[0])).astype(np.float64) / 1e9
+            else:
+                t0 = int(raw_t[0])
+                t_s = np.fromiter(((int(x) - t0) / 1e9 for x in raw_t), dtype=np.float64, count=len(raw_t))
+        else:
+            if not np.all(np.isfinite(raw_t)):
+                raise ValueError(f"episode {episode} timestamps t_joint must be finite and non-decreasing")
+            t_f64 = raw_t.astype(np.float64)
+            if not np.all(np.isfinite(t_f64)) or (len(t_f64) > 1 and not np.all(t_f64[1:] >= t_f64[:-1])):
+                raise ValueError(f"episode {episode} timestamps t_joint must be finite and non-decreasing")
+            with np.errstate(over="ignore", invalid="ignore"):
+                delta = t_f64 - t_f64[0]
+                t_s = delta / 1e9
+            if not np.all(np.isfinite(delta)):
+                raise ValueError(f"episode {episode} timestamps t_joint span overflows float64")
+        if not np.all(np.isfinite(t_s)) or (len(t_s) > 1 and not np.all(t_s[1:] >= t_s[:-1])):
+            raise ValueError(f"episode {episode} timestamps t_joint must produce finite non-decreasing relative times")
+        self.t = t_s
         self.servo_deg = servo_deg
 
     def act(self, observation: dict) -> np.ndarray:
@@ -77,7 +108,10 @@ def load_policy(spec: str):
     fn = getattr(importlib.import_module(module), factory)
     if not callable(fn):
         raise ValueError(f"policy factory {spec!r} is not callable")
-    return fn()
+    policy = fn()
+    if not callable(getattr(policy, "act", None)):
+        raise ValueError(f"policy from {spec!r} ({policy!r}) must define a callable act(observation) method")
+    return policy
 
 
 class Runner:
@@ -86,7 +120,9 @@ class Runner:
                  allow_execution: bool = False) -> None:  # fmt: skip
         """allow_execution: accept a controller in execution mode, for a bench run with nothing in the glove.
         hz must be above 1000 / LINK_TIMEOUT_MS: a slower runner would have the controller release between steps."""
-        if not (math.isfinite(hz) and hz > 1000.0 / P.LINK_TIMEOUT_MS):  # also refuses 0, nan and inf (no period at all)
+        if not callable(getattr(policy, "act", None)):
+            raise ValueError(f"policy {policy!r} must define a callable act(observation) method")
+        if isinstance(hz, bool) or not (math.isfinite(hz) and hz > 1000.0 / P.LINK_TIMEOUT_MS):  # also refuses 0, nan and inf (no period at all)
             raise ValueError(f"hz {hz} must be above {1000.0 / P.LINK_TIMEOUT_MS:g}: the controller releases after {P.LINK_TIMEOUT_MS} ms")
         self.glove, self.policy, self.camera, self.tracker = glove, policy, camera, tracker
         self.allow_execution = allow_execution

@@ -40,6 +40,7 @@ START_HOME_TOL_DEG = 15.0  # max operator-joint distance from K.HAND_HOME to sta
 HAND1_EST_DEG_PER_S = {"index_mcp_abd": 763.9, "index_mcp_flex": 1010.6, "index_pip_flex": 1103.5, "middle_mcp_abd": 734.7, "middle_mcp_flex": 963.2, "middle_pip_flex": 1053.8, "ring_mcp_abd": 763.9, "ring_mcp_flex": 1008.5, "ring_pip_flex": 1102.3, "pinky_mcp_abd": 908.1, "pinky_mcp_flex": 1173.4, "pinky_pip_flex": 1284.6, "thumb_cmc_rot": 458.3, "thumb_cmc_abd": 824.3, "thumb_mcp_flex": 908.3, "wrist_pitch": 205.6, "wrist_yaw": 114.1, "forearm_roll": 364.9}
 ARM_JOINTS = [[i for i, n in enumerate(P.JOINT_NAMES) if n.startswith(arm)] for arm in (*P.FINGERS, "thumb")]
 _HAND1_SEP_RE = re.compile(r"[ \t,]+")
+_HAND1_ALNUM_RE = re.compile(r"\A[0-9A-Za-z]+\Z", re.ASCII)
 _HAND1_REASONS = frozenset({"boot", "none", "host", "timeout", "rail", "board"})
 
 
@@ -100,7 +101,7 @@ class Hand1:
                 raise ValueError(f"hand1 P: goal for {n!r} must be a finite real number, got {v!r}") from None
             if not math.isfinite(fv):
                 raise ValueError(f"hand1 P: goal for {n!r} must be finite, got {v!r}")
-            vals.append(fv)
+            vals.append(min(max(fv, -9999.0), 9999.0))
         reply = self._ok("P " + " ".join(f"{v:.2f}" for v in vals), ("OK P clamped=",))
         clamped_raw = reply[len("OK P clamped=") :]
         if not _ASCII_UINT_RE.fullmatch(clamped_raw) or int(clamped_raw) > len(HAND1_NAMES):
@@ -162,11 +163,11 @@ class Hand1:
 
 
 class SimHand1:
-    """A stand-in for hand1 that answers the bridge's commands (E, X, P <18 deg>, Q, L) as hand1's firmware does
+    """A stand-in for hand1 that answers the bridge's commands (E, X, H, V, P <18 deg>, Q, L) as hand1's firmware does
     (tkhand firmware/src/controller.cpp at ef18ba1): goals slew at hand1's rate and the estimate follows them at
     servo speed; E from off goes straight to the latest pose, unslewed, and after a stop only once a new P has come;
-    P refuses a value that is not a number and changes nothing; only E and P keep the hand on, not Q, whose third
-    field is the ms since the last of them; fail("board") stops within one period and fail("rail") debounces across
+    P refuses a value that is not a number and changes nothing; only E, H and P keep the hand on, not Q or V, and Q's
+    third field is the uint32 ms since the last of them; fail("board") stops within one period and fail("rail") debounces across
     HAND1_RAIL_LOW_PERIODS (3) periods. An obstacle can hold a joint, which real hand1 cannot sense.
 
     blocked: hand1 joint -> the angle it cannot pass (an object in the grasp). Use it as a link:
@@ -182,7 +183,7 @@ class SimHand1:
         self.homes = dict.fromkeys(HAND1_NAMES, 0.0)  # L home column (tkhand cad/parameters.py: all 0.0)
         self.rail_v = HAND1_RAIL_NOMINAL_V
         self._low_rail = 0
-        self._last = self._last_cmd = clock_ms()
+        self._last = self._last_cmd = int(clock_ms()) & 0xFFFFFFFF
 
     def fail(self, reason: str | None) -> None:
         """A servo board that stops answering ("board") or a servo rail that drops ("rail"); None clears it."""
@@ -200,12 +201,18 @@ class SimHand1:
         self.enabled, self.reason, self.need_pose = False, reason, True  # the goals stay; the next E waits for a new P
 
     def _run(self, now_ms: int | None = None) -> None:
-        now = self.clock_ms() if now_ms is None else now_ms
-        while self._last + HAND1_PERIOD_MS <= now:
-            self._last += HAND1_PERIOD_MS
+        now = int(self.clock_ms() if now_ms is None else now_ms) & 0xFFFFFFFF
+        dt = (now - self._last) & 0xFFFFFFFF
+        if dt >= 0x80000000:
+            return  # signed backward clock jitter: never advance ticks backwards
+        while dt >= HAND1_PERIOD_MS:
             if not self.enabled:
-                continue
-            if self._last - self._last_cmd > HAND1_TIMEOUT_MS:
+                steps = dt // HAND1_PERIOD_MS
+                self._last = (self._last + steps * HAND1_PERIOD_MS) & 0xFFFFFFFF
+                break
+            self._last = (self._last + HAND1_PERIOD_MS) & 0xFFFFFFFF
+            dt -= HAND1_PERIOD_MS
+            if ((self._last - self._last_cmd) & 0xFFFFFFFF) > HAND1_TIMEOUT_MS:
                 self._stop("timeout")
                 continue
             if self.fault == "rail" or not (self.rail_v >= HAND1_RAIL_MIN_V):
@@ -224,9 +231,9 @@ class SimHand1:
                 self._stop("board")
 
     def request(self, line: str) -> str:
-        if "\r" in line or "\n" in line:
-            raise ValueError("request line must not contain CR or LF")
-        now = self.clock_ms()
+        if not isinstance(line, str) or "\r" in line or "\n" in line:
+            raise ValueError("request line must be a str without CR or LF")
+        now = int(self.clock_ms()) & 0xFFFFFFFF
         self._run(now)
         if len(line.replace("\x00", "").encode()) > HAND1_LINE_MAX_LEN:
             return "ERR line too long"
@@ -234,17 +241,23 @@ class SimHand1:
             return "ERR bad byte in line"
         if not line:
             raise LinkError("no reply to ''")
-        if self.enabled and now - self._last_cmd > HAND1_TIMEOUT_MS:
+        if self.enabled and ((now - self._last_cmd) & 0xFFFFFFFF) > HAND1_TIMEOUT_MS:
             self._stop("timeout")
+        since = (now - self._last_cmd) & 0xFFFFFFFF
         tokens = [t for t in _HAND1_SEP_RE.split(line) if t]
         if not tokens:
             return "ERR empty command"
-        if len(tokens) > len(HAND1_NAMES) + 2:
+        if len(tokens) > max(len(HAND1_NAMES), len(self.limits)) + 2:
             return "ERR too many fields"
         if len(tokens[0]) != 1:
             return "ERR unknown command"
         cmd = tokens[0].upper()
         nt = len(tokens)
+        if cmd == "H" and nt == 1:
+            self._last_cmd = now
+            return "OK H"
+        if cmd == "V" and (nt == 1 or (nt == 2 and _HAND1_ALNUM_RE.fullmatch(tokens[1]))):
+            return f"V hand1 0.1.0 {tokens[1]}" if nt == 2 else "V hand1 0.1.0"
         if cmd == "E" and nt == 1:
             if self.fault == "board":
                 if self.enabled:
@@ -263,16 +276,17 @@ class SimHand1:
         if cmd == "X" and nt == 1:
             self._stop("host")
             return "OK X"
-        if cmd == "P" and nt == len(HAND1_NAMES) + 1:
+        if cmd == "P" and nt == len(self.limits) + 1:
+            limit_items = list(self.limits.items())
             values = []
-            for n, t in zip(HAND1_NAMES, tokens[1:]):
+            for (n, (code, lo, hi)), t in zip(limit_items, tokens[1:]):
                 v = _parse_hand1_float(t)
                 if v is None:  # all-or-nothing, as hand1 does
-                    return f"ERR bad angle for {HAND1[n][0]}"
-                values.append(v)
-            self.goal = {n: min(max(v, HAND1[n][1]), HAND1[n][2]) for n, v in zip(HAND1_NAMES, values)}  # as hand1 does
+                    return f"ERR bad angle for {code}"
+                values.append((n, v, min(max(v, lo), hi)))
+            self.goal = {n: c for n, _, c in values}  # as hand1 does
             self.need_pose, self._last_cmd = False, now
-            return f"OK P clamped={sum(self.goal[n] != v for n, v in zip(HAND1_NAMES, values))}"
+            return f"OK P clamped={sum(c != v for _, v, c in values)}"
         if cmd == "L" and nt == 1:  # hand1's form: L <code> <name> <lo> <hi> <home>; ...
             return "L" + ";".join(
                 f" {code} {n} {fixed2(lo)} {fixed2(hi)} {fixed2(self.homes.get(n, 0.0))}" for n, (code, lo, hi) in self.limits.items()
@@ -280,7 +294,7 @@ class SimHand1:
         if cmd == "Q" and nt == 1:  # a query neither drives the hand nor keeps it on (hand1 M16)
             t = " ".join(fixed2(self.target[n]) for n in HAND1_NAMES)
             e = " ".join(fixed2(self.estimate[n]) for n in HAND1_NAMES)
-            return f"Q {int(self.enabled)} {self.reason} {now - self._last_cmd} {t} | {e}"
+            return f"Q {int(self.enabled)} {self.reason} {since} {t} | {e}"
         return "ERR unknown command or wrong arguments"
 
 

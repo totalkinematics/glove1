@@ -554,6 +554,10 @@ def test_worn_workflows_refuse_an_execution_mode_glove():  # Neon review 2026-12
     with pytest.raises(GloveError, match="execution"):
         rig.glove.check()
     rig.glove.check(allow_execution=True)  # a bench run with nothing in the glove asks for it by name
+    rec = Recorder(rig.glove, clock=rig.clock, sleep=lambda s: rig.sleep(max(s, 0.001)))
+    with pytest.raises(GloveError, match="execution"):
+        rec.record(0.05)
+    assert len(rec.joint) == 0 and rig.torque_on() == 0
     bridge = Bridge(rig.glove, Hand1(SimHand1(rig.ms)))
     with pytest.raises(GloveError, match="execution"):
         bridge.start()

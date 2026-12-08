@@ -22,11 +22,12 @@ import json
 import math
 import time
 import zipfile
+import zlib
 from pathlib import Path
 
 from app.link import HOME_COUNTS, ZERO_TRIM_LIMIT_COUNTS, GloveClient, GloveError, SerialLink, SimLink
 from app.policy import Runner, load_policy
-from app.recorder import RealSenseCamera, Recorder, SimCamera, SimTracker, ViveTracker
+from app.recorder import RealSenseCamera, Recorder, SimCamera, SimTracker, ViveTracker, validate_episode_output_path
 from app.sim import SimGlove
 from app.teleop import HAND1_SERIAL_TIMEOUT_S, Bridge, Hand1, SimHand1
 from cad import kinematics as K
@@ -48,6 +49,21 @@ def _load_home_counts(path: Path) -> list[int]:
     return raw
 
 
+def _validate_home_output_path(path: Path) -> None:
+    """Validate a `home --home` output path before opening hardware links."""
+    if path.name in ("", ".", "..") or (path.exists() and path.is_dir()):
+        raise ValueError(f"home path {path} is a directory")
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"home path {path} is a broken symlink")
+    for parent in path.parents:
+        if parent.exists():
+            if not parent.is_dir():
+                raise ValueError(f"home path {path} has non-directory ancestor {parent}")
+            break
+        if parent.is_symlink():
+            raise ValueError(f"home path {path} has broken symlink ancestor {parent}")
+
+
 def demo_operator(t: float) -> dict[str, float]:
     """A hand that opens and closes once every four seconds, for --sim."""
     k = 0.5 - 0.5 * math.cos(math.tau * t / 4.0)
@@ -65,8 +81,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--size", choices=P.SIZES, default="M")
     ap.add_argument("--home", type=Path, help="home counts file")
     ap.add_argument("--arm", choices=(*P.FINGERS, "thumb"), help="home: take this arm's home only, keep the rest of FILE")
-    ap.add_argument("--seconds", type=float, default=10.0)
-    ap.add_argument("--gain", type=float, default=1.0, help="teleop: operator N.m per hand1 N.m")
+    ap.add_argument("--seconds", type=float, default=None, help="duration in seconds for record, teleop, run, hold (default: 10.0)")
+    ap.add_argument("--gain", type=float, default=None, help="teleop: operator N.m per hand1 N.m (default: 1.0)")
     ap.add_argument("--allow-curled", action="store_true",
                     help="teleop: allow starting with the hand curled away from open home (hand1 snaps unslewed on E)")  # fmt: skip
     ap.add_argument("--camera", action="store_true", help="record, run: attach the RealSense wrist camera (SimCamera with --sim)")
@@ -74,15 +90,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--execution", action="store_true",
                     help="run, hold: accept a controller in execution mode (D2 jumper; bench only, nothing in the glove)")  # fmt: skip
     args = ap.parse_args(argv)
+    if args.sim and (args.port is not None or args.hand1_port is not None):
+        ap.error("--sim cannot be combined with --port or --hand1-port")
     if not args.sim and not args.port:
         ap.error("give --port for the controller, or --sim")
+    if args.target is not None and args.command in ("info", "home", "teleop"):
+        ap.error(f"{args.command} does not take a positional argument ({args.target!r})")
+    if args.hand1_port is not None and args.command != "teleop":
+        ap.error("--hand1-port is only used by teleop")
+    if args.allow_curled and args.command != "teleop":
+        ap.error("--allow-curled is only used by teleop")
+    if args.gain is not None and args.command != "teleop":
+        ap.error("--gain is only used by teleop")
+    if args.seconds is not None and args.command in ("info", "home"):
+        ap.error("--seconds is only used by record, teleop, run, and hold")
     if args.execution and args.command not in ("run", "hold"):
         ap.error("--execution is for run and hold on the bench: the glove is never worn in execution mode (safety S1)")
     if (args.camera or args.tracker) and args.command not in ("record", "run"):
         ap.error("--camera and --tracker are only used by record and run")
-    if args.command in ("record", "teleop", "run", "hold") and not (math.isfinite(args.seconds) and args.seconds > 0):
+    seconds = 10.0 if args.seconds is None else args.seconds
+    gain = 1.0 if args.gain is None else args.gain
+    if args.command in ("record", "teleop", "run", "hold") and not (math.isfinite(seconds) and seconds > 0):
         ap.error("--seconds must be a positive finite number")
-    if not (math.isfinite(args.gain) and args.gain >= 0):
+    if not (math.isfinite(gain) and gain >= 0):
         ap.error("--gain must be a non-negative finite number")
     hold_joint: str | None = None
     hold_ma: float = 0.0
@@ -108,15 +138,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run" and not args.target:
         ap.error("run needs a policy")
     saved_home: list[int] | None = None
+    record_out: Path | None = None
     try:
         if args.command == "home":
             assert args.home is not None
-            if args.home.exists() and args.home.is_dir():
-                ap.error(f"home path {args.home} is a directory")
+            _validate_home_output_path(args.home)
             if args.arm and args.home.exists():
                 saved_home = _load_home_counts(args.home)
         elif args.home:
             saved_home = _load_home_counts(args.home)
+        if args.command == "record":
+            assert args.target is not None
+            record_out = validate_episode_output_path(args.target)
     except (OSError, ValueError, GloveError) as exc:
         ap.error(str(exc))
     policy = None
@@ -124,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         assert args.target is not None
         try:
             policy = load_policy(args.target)
-        except (OSError, ValueError, KeyError, ImportError, AttributeError, TypeError, SyntaxError, zipfile.BadZipFile) as exc:
+        except (OSError, ValueError, KeyError, ImportError, AttributeError, TypeError, SyntaxError, zipfile.BadZipFile, zlib.error) as exc:
             ap.error(f"run: cannot load policy {args.target!r}: {exc}")
     allow_execution = args.execution or args.command in ("info", "home")
     operator = None if args.command == "run" else demo_operator  # a policy runs with nothing in the glove
@@ -167,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         print("operator joints, deg:", {name: round(v) for name, v in hand.items()})
         elif args.command == "record":
-            assert args.target is not None
+            assert record_out is not None
             camera = tracker = recorder = None
             rec_err: BaseException | None = None
             try:
@@ -176,9 +209,9 @@ def main(argv: list[str] | None = None) -> int:
                 if args.tracker:
                     tracker = SimTracker(time.monotonic_ns) if args.sim else ViveTracker()
                 recorder = Recorder(glove, camera, tracker, args.size)
-                recorder.record(args.seconds)
+                recorder.record(seconds)
                 print(f"{len(recorder.joint)} joint samples, {len(recorder.frames)} frames, {len(recorder.poses)} poses"
-                      f" -> {recorder.save(Path(args.target))}")  # fmt: skip
+                      f" -> {recorder.save(record_out)}")  # fmt: skip
             except BaseException as exc:
                 rec_err = exc
                 raise
@@ -203,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
                           else SerialLink(args.hand1_port, 115200, timeout_s=HAND1_SERIAL_TIMEOUT_S))  # fmt: skip
             goals: dict[str, float] | None = None
             try:  # hand1's port is freed whatever happens, as the glove's is below
-                bridge = Bridge(glove, Hand1(hand1_link), args.size, args.gain, allow_curled=args.allow_curled)
+                bridge = Bridge(glove, Hand1(hand1_link), args.size, gain, allow_curled=args.allow_curled)
                 print("hand1 measures no load: the glove gives no force feedback from it (decisions A3)")
                 started = False
                 try:  # whatever ends the loop, both hands get their stop without masking startup/loop errors
@@ -211,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
                     started = True
                     period = P.CONTROL_PERIOD_MS / 1000.0
                     next_t = time.monotonic()
-                    end = next_t + args.seconds
+                    end = next_t + seconds
                     while time.monotonic() < end:
                         _, goals, _ = bridge.step()
                         next_t += period
@@ -239,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
             state = None
             period = P.CONTROL_PERIOD_MS / 1000.0
             next_t = time.monotonic()
-            end = next_t + args.seconds
+            end = next_t + seconds
             while time.monotonic() < end:  # Ctrl-C leaves without X, so the controller's link timer lets go
                 state = glove.torque(currents)
                 next_t += period
@@ -260,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.tracker:
                     tracker = SimTracker(time.monotonic_ns) if args.sim else ViveTracker()
                 runner = Runner(glove, policy, camera=camera, tracker=tracker, size=args.size, allow_execution=args.execution)
-                states = runner.run(args.seconds)
+                states = runner.run(seconds)
             except BaseException as exc:
                 run_err = exc
                 raise

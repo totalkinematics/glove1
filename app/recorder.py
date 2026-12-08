@@ -186,6 +186,29 @@ aborts on a sustained bus outage: never aborts on 1-2 missed ticks regardless of
 separated single-tick misses (OPUS-R9-1, OPUS-R10-2)."""
 
 
+def validate_episode_output_path(path: str | Path) -> Path:
+    """Validate and normalize an episode output path to `.npz`, rejecting directories and invalid ancestors."""
+    raw = str(path)
+    if not raw or raw.endswith(("/", "\\")):
+        raise ValueError(f"episode output path {raw!r} must be a file path, not a directory")
+    p = Path(path)
+    if p.name in ("", ".", "..") or (p.exists() and p.is_dir()):
+        raise ValueError(f"episode output path {p} is a directory")
+    out = p if p.name.endswith(".npz") else p.with_name(p.name + ".npz")
+    if out.exists() and out.is_dir():
+        raise ValueError(f"episode output path {out} is a directory")
+    if out.is_symlink() and not out.exists():
+        raise ValueError(f"episode output path {out} is a broken symlink")
+    for parent in out.parents:
+        if parent.exists():
+            if not parent.is_dir():
+                raise ValueError(f"episode output path {out} has non-directory ancestor {parent}")
+            break
+        if parent.is_symlink():
+            raise ValueError(f"episode output path {out} has broken symlink ancestor {parent}")
+    return out
+
+
 class Recorder:
     """Samples the three streams at their own rates from one loop, all stamped by `clock` (nanoseconds)."""
 
@@ -249,6 +272,7 @@ class Recorder:
         q_init = self.glove.query()
         if q_init.get("en") != "0":
             self._abort_enabled()
+        self.glove.check(allow_execution=False)  # recording is worn: refuse execution mode or mismatched limits (safety S1)
         if q_init.get("bus") != "ok":
             raise GloveError("servo bus is down (hub switched off?): refusing to record empty joint samples")
         joint_start = len(self.joint)
@@ -380,14 +404,15 @@ class Recorder:
             raise RuntimeError("camera reader thread did not stop cleanly")
 
     def save(self, path: Path) -> Path:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        out = validate_episode_output_path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
         servo_deg = np.array([r[2] for r in self.joint], float) if self.joint else np.empty((0, len(P.JOINTS)), float)
         hand_deg = np.array([r[3] for r in self.joint], float) if self.joint else np.empty((0, len(K.HAND_NAMES)), float)
         current_ma = np.array([r[4] for r in self.joint], float) if self.joint else np.empty((0, len(P.JOINTS)), float)
         frames = np.array([f[1] for f in self.frames], np.uint8) if self.frames else np.empty((0, 0, 0, 3), np.uint8)
         pose = np.array([p[1] for p in self.poses], float) if self.poses else np.empty((0, 7), float)
         np.savez_compressed(
-            path,
+            out,
             t_joint=np.array([r[0] for r in self.joint], np.int64), glove_ms=np.array([r[1] for r in self.joint], np.int64),
             servo_deg=servo_deg, hand_deg=hand_deg, current_ma=current_ma,
             t_camera=np.array([f[0] for f in self.frames], np.int64), frames=frames,
@@ -395,4 +420,4 @@ class Recorder:
             joint_names=np.array(P.JOINT_NAMES), hand_names=np.array(K.HAND_NAMES), size=np.array(self.size),
             rates=np.array([JOINT_HZ, CAMERA_HZ, TRACKER_HZ]),
         )  # fmt: skip
-        return path
+        return out
