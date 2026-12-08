@@ -206,9 +206,17 @@ def carriage() -> cq.Workplane:
 
 
 def link1() -> cq.Workplane:
-    """Shoulder to elbow, with the drive arm for the MCP pushrod. Frame: shoulder pin, +Z to the elbow."""
+    """Shoulder to elbow, with the drive arm for the MCP pushrod. Frame: shoulder pin, +Z to the elbow.
+    The distal half (z >= LINK1_STEP_Z = 46 mm) steps ELBOW_X_STEP (-1.5 mm) inboard from x=[1.75, 4.25] to
+    [0.25, 2.75] across a 5 mm overlap bridge so ring_link1 clears an adducted middle finger on Size M by
+    >= 2.5 mm (> PINCH_CLEARANCE) while preserving full 2.5 mm plate thickness, shoulder boss, and z=36 mm
+    mid-span cross-section (OPUS-R10-1)."""
     x0 = P.LINK1_X - T / 2
-    out = bar((0, 0), (0, P.LINK1), P.LINK_W, x0, r0=P.HUB_R, r1=P.HUB_R)
+    x0_d = x0 - P.ELBOW_X_STEP
+    z_s = P.LINK1_STEP_Z
+    out = bar((0, 0), (0, z_s), P.LINK_W, x0, r0=P.HUB_R, r1=P.LINK_W / 2)
+    out = out.union(box(x0_d, x0 + T, -P.LINK_W / 2, P.LINK_W / 2, z_s - 2.0, z_s + 3.0))
+    out = out.union(bar((0, z_s), (0, P.LINK1), P.LINK_W, x0_d, r0=P.LINK_W / 2, r1=P.HUB_R))
     tip = polar(P.ARM_B, P.ARM_PHASE_B_DEG)
     out = out.union(bar((0, 0), tip, P.LINK_W, x0, r0=P.HUB_R, r1=3.5))
     # +X stepped r=2.15 mm stud boss (>= MIN_WALL around M2_TAP, 5.0 mm tapped depth) keeps rod_B's Ø5.0 mm stem
@@ -237,14 +245,25 @@ def coupler() -> cq.Workplane:
 
 def link2() -> cq.Workplane:
     """Elbow to the saddle's ball link. Frame: elbow pin, +Z to the ball. Its coupler arm is in the idler's plane.
-    Tip terminates square at z = LINK2 - BALL_LINK_STEM_LEN (53.5 mm) so the single RC M2 ball-link SKU seats flush
-    with 6.0 mm M2 thread engagement on both ends of its 12 mm stud (NEON-R5-2, CARBON-R5-2)."""
-    x0, arm_x = P.LINK2_X - T / 2, P.IDLER_X - T / 2
+    The proximal elbow blade (z <= LINK2_STEP_Z = 34 mm) steps ELBOW_X_STEP (-1.5 mm) to x=[-2.75, -0.25]
+    (0.50 mm running gap to stepped link1 at [+0.25, +2.75], zero X-overlap between step bridges at any fold)
+    before stepping back to x=[-1.25, +1.25] centered on the saddle ball; its -X coupler arm uses LINK2_ARM_T
+    (2.0 mm, x=[-3.75, -1.75], exact 5.00 mm flush stack with coupler) and r1 = LINK2_ARM_TIP_R (3.0 mm) so
+    index_link2 and middle_link2 clear adducted neighboring fingers on Size M by >= 2.2 mm (> PINCH_CLEARANCE;
+    OPUS-R10-1). Tip terminates square at z = LINK2 - BALL_LINK_STEM_LEN (53.5 mm) so the single RC M2 ball-link
+    SKU seats flush with 6.0 mm M2 thread engagement on both ends of its 12 mm stud (NEON-R5-2, CARBON-R5-2)."""
+    x0 = P.LINK2_X - T / 2
+    x0_p = x0 - P.ELBOW_X_STEP
+    arm_x1 = P.IDLER_X + T / 2
+    arm_x0 = arm_x1 - P.LINK2_ARM_T
+    z_s = P.LINK2_STEP_Z
     z_tip = P.LINK2 - P.BALL_LINK_STEM_LEN
-    out = box(x0, x0 + T, -P.LINK_W / 2, P.LINK_W / 2, 0.0, z_tip).union(cyl_x(P.HUB_R, x0, x0 + T, 0.0, 0.0))
+    out = box(x0_p, x0_p + T, -P.LINK_W / 2, P.LINK_W / 2, 0.0, z_s).union(cyl_x(P.HUB_R, x0_p, x0_p + T, 0.0, 0.0))
+    out = out.union(box(x0_p, x0 + T, -P.LINK_W / 2, P.LINK_W / 2, z_s - 2.5, z_s + 2.5))
+    out = out.union(box(x0, x0 + T, -P.LINK_W / 2, P.LINK_W / 2, z_s, z_tip))
     arm_tip = polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG)
-    out = out.union(bar((0, 0), arm_tip, P.LINK_W, arm_x, r0=P.HUB_R, r1=3.5))
-    out = out.union(cyl_x(P.HUB_R, arm_x, x0 + T))
+    out = out.union(bar((0, 0), arm_tip, 2.0 * P.LINK2_ARM_TIP_R, arm_x0, t=P.LINK2_ARM_T, r0=P.HUB_R, r1=P.LINK2_ARM_TIP_R))
+    out = out.union(cyl_x(P.HUB_R, arm_x0, x0_p + T))
     out = pin(pin(out, 0, 0), *arm_tip)
     return out.cut(cyl_z(P.M2_TAP / 2, z_tip - 8.0, z_tip + 1.0, P.LINK2_X, 0))  # the ball link's 12 mm M2 stud
 

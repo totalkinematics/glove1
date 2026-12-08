@@ -188,7 +188,7 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
             jp = next(j for j in P.JOINTS if j.name == f"{f}_pip")
             bnds = ((ja.lo, ja.hi), (jm.lo, jm.hi), (jp.lo, jp.hi))
             abds, pips, mcps = [], [], []
-            for sa in np.linspace(ja.lo, ja.hi, 5):
+            for sa in np.linspace(ja.lo, ja.hi, 11):
                 for sm in np.linspace(jm.lo, jm.hi, 49):
                     for sp in np.linspace(jp.lo, jp.hi, 49):
                         try:
@@ -199,6 +199,29 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
                         abds.append((q[f"{f}_abd"], pt))
                         pips.append((q[f"{f}_pip"], pt))
                         mcps.append((q[f"{f}_mcp"], pt))
+            # NEON-R10-2: direct 1D scan & 36-step boundary bisection along the (sm=jm.hi, sp=jp.hi) fold -> 0+ ridge
+            # where Nelder-Mead stalls on the discontinuous 1e6 cliff (captures -49.105 deg M / -48.445 deg L on index)
+            sas_ridge = np.linspace(ja.lo, ja.hi, 351)
+            reach_ridge = []
+            for sa in sas_ridge:
+                try:
+                    q_r = K.hand_angles(h, {**home, ja.name: float(sa), jm.name: jm.hi, jp.name: jp.hi})
+                    reach_ridge.append((True, float(sa), q_r[f"{f}_mcp"]))
+                    mcps.append((q_r[f"{f}_mcp"], (float(sa), jm.hi, jp.hi)))
+                except K.Unreachable:
+                    reach_ridge.append((False, float(sa), 999.0))
+            for i in range(len(reach_ridge) - 1):
+                if reach_ridge[i][0] != reach_ridge[i + 1][0]:
+                    r_ok = reach_ridge[i][1] if reach_ridge[i][0] else reach_ridge[i + 1][1]
+                    r_bad = reach_ridge[i + 1][1] if reach_ridge[i][0] else reach_ridge[i][1]
+                    for _ in range(36):
+                        mid = 0.5 * (r_ok + r_bad)
+                        try:
+                            q_r = K.hand_angles(h, {**home, ja.name: mid, jm.name: jm.hi, jp.name: jp.hi})
+                            r_ok = mid
+                            mcps.append((q_r[f"{f}_mcp"], (r_ok, jm.hi, jp.hi)))
+                        except K.Unreachable:
+                            r_bad = mid
             abds.sort(key=lambda t: t[0])
             pips.sort(key=lambda t: t[0])
             mcps.sort(key=lambda t: t[0])
@@ -252,9 +275,9 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
         assert 89.95 <= doc_abd <= 90.05, (label, "abd", doc_abd)
         assert true_pip_lo - 0.1 <= doc_pip_lo <= true_pip_lo + 0.05, (label, "PIP lo", doc_pip_lo, true_pip_lo)
         assert true_pip_hi - 0.05 <= doc_pip_hi <= true_pip_hi + 0.1, (label, "PIP hi", doc_pip_hi, true_pip_hi)
-        assert min_mcp_by_size["M"] - 0.15 <= doc_mcp_m_lo <= min_mcp_by_size["M"] + 0.05, (label, "MCP M lo", doc_mcp_m_lo, min_mcp_by_size["M"])
+        assert min_mcp_by_size["M"] - 0.15 <= doc_mcp_m_lo <= min_mcp_by_size["M"], (label, "MCP M lo", doc_mcp_m_lo, min_mcp_by_size["M"])
         assert mcp_ceil_by_size["M"] - 0.05 <= doc_mcp_m_hi <= mcp_ceil_by_size["M"] + 0.15, (label, "MCP M hi", doc_mcp_m_hi, mcp_ceil_by_size["M"])
-        assert min_mcp_by_size["L"] - 0.15 <= doc_mcp_l_lo <= min_mcp_by_size["L"] + 0.05, (label, "MCP L lo", doc_mcp_l_lo, min_mcp_by_size["L"])
+        assert min_mcp_by_size["L"] - 0.15 <= doc_mcp_l_lo <= min_mcp_by_size["L"], (label, "MCP L lo", doc_mcp_l_lo, min_mcp_by_size["L"])
         assert mcp_ceil_by_size["L"] - 0.05 <= doc_mcp_l_hi <= mcp_ceil_by_size["L"] + 0.15, (label, "MCP L hi", doc_mcp_l_hi, mcp_ceil_by_size["L"])
 
     # 2b. Coupled thumb servo-box excursions inside P.JOINTS (CARBON-R7-3, NEON-R7-4, OPUS-R9-1): compute exact
@@ -387,10 +410,14 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
     assert f"adds {y_outer_m:.1f} mm off the skin (`+Y`" in DOCS["decisions"]
     assert f"within {x_back_m:.1f} mm of the skin on M ({x_back_l:.1f} mm on L)" in DOCS["decisions"]
 
-    # 4. Finger arm plate stack width (distal plates vs link1 + idler shoulder drive-arm stud bosses) in decisions.md M5
-    distal_w = abs(P.IDLER_X - P.PLATE_LINK_T / 2) + (P.LINK1_X + P.PLATE_LINK_T / 2)
+    # 4. Finger arm plate stack width (proximal shoulder plates, stepped elbow plates, and shoulder stud bosses) in decisions.md M5
+    prox_w = abs(P.IDLER_X - P.PLATE_LINK_T / 2) + (P.LINK1_X + P.PLATE_LINK_T / 2)
+    l1_el_bb = parts.link1().intersect(parts.box(-20, 20, -20, 20, P.LINK1 - 1.0, P.LINK1 + 1.0)).val().BoundingBox()
+    l2_el_bb = parts.link2().intersect(parts.box(-20, 20, -20, 20, -1.0, 1.0)).val().BoundingBox()
+    elbow_w = l1_el_bb.xmax - l2_el_bb.xmin
     boss_w = abs(P.IDLER_X - P.PLATE_LINK_T / 2 - P.STUD_BOSS_T) + (P.LINK1_X + P.PLATE_LINK_T / 2 + P.STUD_BOSS_T)
-    assert f"{distal_w:.1f} mm overall across the distal elbow-to-cap plates ({boss_w:.1f} mm across `link1` and `idler`'s shoulder drive-arm stud bosses)" in DOCS["decisions"]
+    assert f"{prox_w:.1f} mm overall across the proximal shoulder plates, stepped to {elbow_w:.1f} mm at the elbow" in DOCS["decisions"]
+    assert f"and {boss_w:.1f} mm across `link1` and `idler`'s shoulder drive-arm stud bosses" in DOCS["decisions"]
 
     # 5. Live carriage neck VM, abduction horn roll, link1 bending, and link2 bending in README, safety, calibration
     z_n = (P.CARRIAGE_PLATE_Z[1] + P.MAST_DEEP_Z) / 2
@@ -501,9 +528,9 @@ def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
         assert f"opposing fingertips stay `>= {pm:.2f} mm` M / `>= {pl:.2f} mm` L" in DOCS[name], name
         assert f"r - {inset:.1f} mm" in DOCS[name], name
         assert f"{gx:.1f} mm `+X`" in DOCS[name] and f"{gz:.1f} mm `+Z`" in DOCS[name], name
-        for stale in ("2.59 mm", "3.3 mm", "2.47 mm", "2.44 mm", "2.64 mm", "r - 3.0 mm", "1150-1159"):
+        for stale in ("2.59 mm", "3.3 mm", "2.47 mm", "2.44 mm", "2.64 mm", "2.46 mm", "2.66 mm", "r - 3.0 mm", "1150-1159"):
             assert stale not in DOCS[name], (name, stale)
-    for stale in ("2.59 mm", "3.3 mm", "2.47 mm", "2.44 mm", "2.64 mm", "r - 3.0 mm"):
+    for stale in ("2.59 mm", "3.3 mm", "2.47 mm", "2.44 mm", "2.64 mm", "2.46 mm", "2.66 mm", "r - 3.0 mm"):
         assert stale not in params_text, stale
     assert "r - 3.0 mm" not in parts_text and "+1.5 mm" not in parts_text
 

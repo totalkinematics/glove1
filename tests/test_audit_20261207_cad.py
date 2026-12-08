@@ -888,7 +888,7 @@ def test_scene_checks_saddle_balls_exact_crank_mesh_and_intra_link_overlaps():
     strict=True,
     raises=AssertionError,
     reason="owner's decision (Audit 2026-12-07, GLOVE1-CAD-1): carriage 2.5 x 3.5 mm neck hits 188 MPa (abd only) "
-    "to 471 MPa (all 3 servos) von Mises at worn cap, link1 hits 40-100 MPa, and abduction horn takes 1.33 N.m roll",
+    "to 479 MPa (all 3 servos) von Mises at worn cap, link1 hits 40-102 MPa, and abduction horn takes 1.36 N.m roll",
 )
 def test_carriage_neck_and_link1_stay_below_petg_strength_at_worn_cap():
     """GLOVE1-CAD-1 / NEON-4: measure real CAD solids parts.carriage() and parts.link1() cross-sections and
@@ -1770,6 +1770,24 @@ def test_finger_coupler_dowels_clear_link1_regardless_of_seating_side():
     # Even seated flush inboard at coupler_x1 (+1.25), dowel stays inside stack and clears link1 by >= 0.50 mm
     assert dowel_len <= stack_w and link1_x0 - coupler_x1 >= 0.50 - 1e-6
     assert f"with {dowel_len:g} mm dowels" in assembly or f"{dowel_len:.1f} mm dowels" in assembly
+
+    # OPUS-R10-1: link2 coupler arm (x=[-3.75, -1.75], t=LINK2_ARM_T=2.0 mm) + 0.5 mm gap + coupler ([-1.25, +1.25])
+    # forms an exact 5.00 mm flush stack for the 5 mm coupler dowel (0.00 mm protrusion), and the 6 mm elbow dowel
+    # fits inside the live B-Rep stepped 6.50 mm elbow stack ([-3.75, +2.75]) with >= 2.0 mm in link1, >= 3.0 mm in link2, and 0.00 mm protrusion.
+    l2_arm_x0 = (P.IDLER_X + T / 2) - P.LINK2_ARM_T
+    assert coupler_x1 - l2_arm_x0 == pytest.approx(dowel_len, abs=1e-6)
+    m_el = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*\(3x elbow", assembly)
+    assert m_el, "docs/assembly.md must state exact elbow dowel length in Fastener and dowel lengths table"
+    el_dowel = float(m_el.group(1))
+    l1_el_bb = parts.link1().intersect(parts.box(-20, 20, -20, 20, P.LINK1 - 1.0, P.LINK1 + 1.0)).val().BoundingBox()
+    l2_el_bb = parts.link2().intersect(parts.box(-20, 20, -20, 20, -1.0, 1.0)).val().BoundingBox()
+    el_gap = l1_el_bb.xmin - l2_el_bb.xmax
+    el_stack = l1_el_bb.xmax - l2_el_bb.xmin
+    assert el_gap == pytest.approx(0.5, abs=1e-3), el_gap
+    assert el_dowel <= el_stack + 1e-6, f"elbow dowel {el_dowel} mm protrudes past {el_stack:.2f} mm stepped stack"
+    assert el_dowel - ((l2_el_bb.xmax - l2_el_bb.xmin) + el_gap) >= 2.0 - 1e-3, "elbow dowel engages < 2.0 mm in link1"
+    assert el_dowel - ((l1_el_bb.xmax - l1_el_bb.xmin) + el_gap) >= 3.0 - 1e-3, "elbow dowel engages < 3.0 mm in link2"
+    assert f"with a {el_dowel:g} mm dowel" in assembly
 
 
 # --- Council R5 / Round 6 fixes: NEON-R5-1..5, CARBON-R5-1..5 ---

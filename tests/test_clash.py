@@ -369,6 +369,149 @@ def test_fingers_close_together_until_they_touch(scene, mover, toward):
     assert scene.feasible(q) and clean(scene, q) == []
 
 
+def test_neighbor_finger_abduction_toward_flexed_finger_clears_pinch_clearance(scene):
+    """Council R10 OPUS-R10-1: across all four ordered neighbor-finger abduction families (a flexed finger in
+    fist, flat_90, hook, or half_fist with its adjacent neighbor abducted toward it up to hand_gap -> 0),
+    including Opus R10's exact Size M ring_link1 <-> middle_proximal and index_link2 <-> middle_middle witnesses,
+    deep ring flat_90 ring_link1 <-> middle_middle witness, and deterministic constrained local-search (1+1)-ES
+    refinement inside Scene.admissible(q), Scene.pinch(q) and Scene.clashes(q) must stay empty (>= 2.00 mm)
+    on BOTH Size M and Size L."""
+    # 1. Exact OPUS-R10-1 & R11 Size M regression witnesses (must be admissible on M and clear on both M & L)
+    explicit = [
+        ("opus_r10_f4_simple", {"middle_abd": -4.0, "middle_mcp": 10.0, "middle_pip": 0.0, "ring_abd": 0.0, "ring_mcp": 90.0, "ring_pip": 100.0}),
+        ("opus_r10_f4_es", {
+            "index_abd": 1.4056, "index_mcp": 3.1631, "index_pip": 1.2289,
+            "middle_abd": -4.339, "middle_mcp": 10.1778, "middle_pip": 10.8334,
+            "ring_abd": 0.0, "ring_mcp": 90.0, "ring_pip": 100.0,
+        }),
+        ("r11_f4_flat90", {"ring_mcp": 90.0, "ring_pip": 0.0, "middle_mcp": -10.0, "middle_pip": 20.0, "middle_abd": -4.27}),
+        ("opus_r10_f1_simple", {"index_abd": 0.0, "index_mcp": 90.0, "index_pip": 100.0, "middle_abd": 3.6}),
+        ("opus_r10_f1_es", {
+            "index_abd": 0.0, "index_mcp": 90.0, "index_pip": 100.0,
+            "middle_abd": 3.6608, "middle_mcp": 1.4350, "middle_pip": 6.8847,
+            "ring_abd": 3.2323, "ring_mcp": 0.1600, "ring_pip": 1.4754,
+        }),
+        ("r11_f1_deep", {"index_mcp": 90.0, "index_pip": 100.0, "middle_mcp": -10.0, "middle_pip": 50.0, "middle_abd": 3.71}),
+    ]
+    for label, q in explicit:
+        if scene.size == "M":
+            assert scene.admissible(q), (scene.size, label)
+        elif not scene.admissible(q):
+            continue
+        assert clean(scene, q) == [], (scene.size, label, clean(scene, q))
+
+    def _min_arm_pinch(q: dict[str, float], f_flex: str, f_nb: str) -> float:
+        poses = scene.pose(q)
+        caps = A.hand_capsules(scene.size, q)
+        frames = scene._last_frames
+        sballs = scene.saddle_balls(q)
+        pitems = [
+            (scene.meshes[f"{f_flex}_link1"], poses[f"{f_flex}_link1"]),
+            (scene.meshes[f"{f_flex}_link2"], poses[f"{f_flex}_link2"]),
+            (scene.meshes[f"{f_flex}_coupler"], poses[f"{f_flex}_coupler"]),
+            (scene._finger_link2_barrel, frames[f"{f_flex}_link2"]),
+            (scene.ball, K.trans(*sballs[f_flex])),
+        ]
+        dmin = math.inf
+        for seg in ("proximal", "middle", "distal"):
+            hname = f"{f_nb}_{seg}"
+            hmgr = scene._hand_part_mgrs[hname]
+            hmgr.set_transform(hname, check._capsule_xform(*caps[hname][:2]))
+            for pmesh, pxf in pitems:
+                dmin = min(dmin, float(hmgr.min_distance_single(pmesh, pxf)))
+        return dmin
+
+    # 2. All 4 ordered finger-pair abduction families (bisect neighbor abduction toward flexed finger up to hand_gap -> 0)
+    families = (
+        ("F1_index_mid", "index", "middle", +1.0),
+        ("F2_mid_index", "middle", "index", -1.0),
+        ("F3_mid_ring", "middle", "ring", +1.0),
+        ("F4_ring_mid", "ring", "middle", -1.0),
+    )
+    rng = random.Random(20261208)
+    f_keys = [f"{ff}_{j}" for ff in P.FINGERS for j in ("abd", "mcp", "pip")]
+    total_kept = 0
+    for fname, f_flex, f_nb, sign in families:
+        fam_best = (math.inf, None)
+        fam_kept = 0
+        for f_mcp, f_pip in ((90.0, 100.0), (90.0, 0.0), (0.0, 100.0), (45.0, 50.0)):
+            for n_mcp in (-10.0, 0.0, 10.0, 20.0):
+                lo_a, hi_a = K.abd_range(f_nb, n_mcp)
+                max_a = abs(lo_a if sign < 0 else hi_a)
+                for n_pip in (0.0, 20.0, 50.0, 100.0):
+                    base = {
+                        f"{f_flex}_mcp": f_mcp, f"{f_flex}_pip": f_pip,
+                        f"{f_nb}_mcp": n_mcp, f"{f_nb}_pip": n_pip,
+                    }
+                    if check.hand_gap(scene.size, base) < 0:
+                        continue
+                    lo, hi = 0.0, max_a
+                    for _ in range(9):
+                        mid = 0.5 * (lo + hi)
+                        qt = {**base, f"{f_nb}_abd": sign * mid}
+                        if check.hand_gap(scene.size, qt) >= 0 and scene.feasible(qt):
+                            lo = mid
+                        else:
+                            hi = mid
+                    qt = {**base, f"{f_nb}_abd": sign * lo}
+                    if not scene.admissible(qt):
+                        continue
+                    fam_kept += 1
+                    total_kept += 1
+                    d = _min_arm_pinch(qt, f_flex, f_nb)
+                    assert d >= P.PINCH_CLEARANCE, (scene.size, fname, round(d, 4), qt)
+                    if d < fam_best[0]:
+                        fam_best = (d, qt)
+        assert fam_kept >= 30 and fam_best[1] is not None, (scene.size, fname, fam_kept)
+        assert clean(scene, fam_best[1]) == [], (scene.size, fname, clean(scene, fam_best[1]))
+
+        # 3. Deterministic constrained (1+1)-ES refinement from each family's tightest grid seed inside Scene.admissible(q)
+        cur_q = K.full(fam_best[1])
+        cur_d = fam_best[0]
+        sig = 2.5
+        for _ in range(120):
+            prop = dict(cur_q)
+            for k in f_keys:
+                lo_k, hi_k = K.HAND_RANGE[k]
+                prop[k] = min(max(prop[k] + rng.gauss(0.0, sig), lo_k), hi_k)
+            for ff in P.FINGERS:
+                la, ha = K.abd_range(ff, prop[f"{ff}_mcp"])
+                prop[f"{ff}_abd"] = min(max(prop[f"{ff}_abd"], la), ha)
+            if not scene.admissible(prop):
+                sig = max(0.05, sig * 0.97)
+                continue
+            d = _min_arm_pinch(prop, f_flex, f_nb)
+            if d < cur_d:
+                cur_d, cur_q = d, prop
+                sig = min(4.0, sig * 1.15)
+            else:
+                sig = max(0.05, sig * 0.985)
+        assert cur_d >= P.PINCH_CLEARANCE, (scene.size, fname, "ES-min", round(cur_d, 4), cur_q)
+        assert clean(scene, cur_q) == [], (scene.size, fname, "ES-min", clean(scene, cur_q))
+    assert total_kept >= 200, (scene.size, total_kept)
+
+    # 4. Revert-killer on Size M: unstepped link1 (+X = +4.25) and un-trimmed link2 coupler arm (-X = -4.25, r1 = 3.5)
+    #    must both trigger Scene.pinch(q) < 2.0 mm at the OPUS-R10-1 witnesses!
+    if scene.size == "M":
+        q_f4 = explicit[1][1]
+        q_f1 = explicit[4][1]
+        poses_f4 = scene.pose(q_f4)
+        caps_f4 = A.hand_capsules("M", q_f4)
+        hm_p = scene._hand_part_mgrs["middle_proximal"]
+        hm_p.set_transform("middle_proximal", check._capsule_xform(*caps_f4["middle_proximal"][:2]))
+        old_l1_box = check._box(((P.LINK1_X - P.PLATE_LINK_T / 2, P.LINK1_X + P.PLATE_LINK_T / 2), (-P.LINK_W / 2, P.LINK_W / 2), (0.0, P.LINK1)))
+        assert float(hm_p.min_distance_single(old_l1_box, poses_f4["ring_link1"])) < P.PINCH_CLEARANCE
+        poses_f1 = scene.pose(q_f1)
+        caps_f1 = A.hand_capsules("M", q_f1)
+        hm_m = scene._hand_part_mgrs["middle_middle"]
+        hm_m.set_transform("middle_middle", check._capsule_xform(*caps_f1["middle_middle"][:2]))
+        arm_tip = K.polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG)
+        old_l2_tip = check._circumscribed_cylinder(7.0, P.PLATE_LINK_T)
+        old_l2_tip.apply_transform(trimesh.transformations.rotation_matrix(math.pi / 2, [0, 1, 0]))
+        old_l2_tip.apply_translation((P.IDLER_X, arm_tip[0], arm_tip[1]))
+        assert float(hm_m.min_distance_single(old_l2_tip, poses_f1["index_link2"])) < P.PINCH_CLEARANCE
+
+
 @pytest.mark.parametrize("size", P.SIZES)
 def test_the_thumb_ip_coupler_rides_beside_its_crank(size):
     """The coupler's +X pin bosses lie 0.5 mm outboard of the IP crank and tip link, while its main bar stands
@@ -743,7 +886,7 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
             "index_mcp": 41.85, "index_pip": 85.9049,
         },
     }
-    # Global continuous curled-thumb (thumb_ip=80 deg) index-over-thumb minima within HAND_RANGE (M: 2.9148 mm, L: 3.1472 mm)
+    # Global continuous curled-thumb (thumb_ip=80 deg) index-over-thumb minima within HAND_RANGE (M: 2.9148 mm, L: 3.0877 mm)
     global_cont_by_size = {
         "M": {
             "thumb_opp": 63.8604, "thumb_abd": 36.2254, "thumb_mcp": 60.0, "thumb_ip": 80.0,
@@ -751,13 +894,14 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
             "index_mcp": 68.1665, "index_pip": 55.5742,
         },
         "L": {
-            "thumb_opp": 63.5192, "thumb_abd": 36.584, "thumb_mcp": 59.8421, "thumb_ip": 79.9873,
-            "index_abd": -0.1491, "middle_abd": -0.1491, "ring_abd": -0.1491,
-            "index_mcp": 69.1472, "index_pip": 57.4623,
+            "thumb_opp": 63.2005, "thumb_abd": 35.3031, "thumb_mcp": 60.0, "thumb_ip": 80.0,
+            "index_abd": -0.8553, "middle_abd": -0.8553, "ring_abd": -0.8553,
+            "index_mcp": 67.1489, "index_pip": 59.5159,
         },
     }
-    # NEON-R9-1 / NEON-R9-2: global continuous curled-thumb witnesses at uncoupled G13 thumb_ip firmware limit (83.0 deg)
-    # (M: 2.4746 mm at +X guard corner; L: 2.6830 mm at +Z distal guard lip — both strictly > PINCH_CLEARANCE)
+    # NEON-R9-1 / NEON-R9-2 / CARBON-R10-1 / NEON-R10-1: global continuous curled-thumb witnesses at uncoupled G13
+    # thumb_ip firmware limit (83.0 deg), including the interior ulnar abd_range taper ridge (M: 2.4200 mm, L: 2.6228 mm)
+    # and the Size L +Z distal guard lip basin (2.6405 mm) — all strictly > PINCH_CLEARANCE and >= PINCH_MIN_CLEARANCE_MM
     fw_tip83_by_size = {
         "M": {
             "thumb_opp": 63.7381, "thumb_abd": 35.0053, "thumb_mcp": 60.0, "thumb_ip": 83.0,
@@ -769,6 +913,23 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
             "index_abd": -1.784, "middle_abd": -1.784, "ring_abd": -1.784,
             "index_mcp": 64.0144, "index_pip": 50.1276,
         },
+    }
+    fw_tip83_ridge_by_size = {
+        "M": {
+            "thumb_opp": 63.3964, "thumb_abd": 33.1384, "thumb_mcp": 60.0, "thumb_ip": 83.0,
+            "index_abd": -1.5414, "middle_abd": -1.5414, "ring_abd": -1.5414,
+            "index_mcp": 64.8620, "index_pip": 59.2125,
+        },
+        "L": {
+            "thumb_opp": 62.9151, "thumb_abd": 33.231, "thumb_mcp": 60.0, "thumb_ip": 83.0,
+            "index_abd": -1.4525, "middle_abd": -1.4525, "ring_abd": -1.4525,
+            "index_mcp": 65.1565, "index_pip": 61.9343,
+        },
+    }
+    fw_tip83_zlip_l = {
+        "thumb_opp": 72.628, "thumb_abd": 33.364, "thumb_mcp": 60.0, "thumb_ip": 83.0,
+        "index_abd": -1.3807, "middle_abd": -1.3807, "ring_abd": -1.3807,
+        "index_mcp": 63.2001, "index_pip": 51.1477,
     }
     head_witness_by_size = {
         "M": {"thumb_opp": 80.0, "thumb_abd": 31.2061, "thumb_mcp": 60.0, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 25.2036},
@@ -784,6 +945,8 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         ("ulnar_ridge", ulnar_ridge_by_size[scene.size]),
         ("global_cont_min", global_cont_by_size[scene.size]),
         ("fw_tip83_min", fw_tip83_by_size[scene.size]),
+        ("fw_tip83_ridge", fw_tip83_ridge_by_size[scene.size]),
+        *( [("fw_tip83_zlip_l", fw_tip83_zlip_l)] if scene.size == "L" else [] ),
         ("cont_min_head", head_witness_by_size[scene.size]),
     ]
     assert P.THUMB_IP_BED_GUARD_X == pytest.approx(2.0, abs=1e-9)
@@ -793,10 +956,11 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
     kept_w = 0
     min_srv_gap, min_head_gap = math.inf, math.inf
     for label, q in witnesses:
-        allow_fw_ip = label == "fw_tip83_min"
+        allow_fw_ip = label.startswith("fw_tip83")
         if not scene.admissible(q, include_thumb_ip_fw=allow_fw_ip):
             assert label not in (
-                "cont_min_srv", "opus_r8_pinch", "ulnar_ridge", "global_cont_min", "fw_tip83_min", "cont_min_head"
+                "cont_min_srv", "opus_r8_pinch", "ulnar_ridge", "global_cont_min",
+                "fw_tip83_min", "fw_tip83_ridge", "fw_tip83_zlip_l", "cont_min_head",
             ), (scene.size, label)
             continue
         kept_w += 1
@@ -805,7 +969,7 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         min_srv_gap = min(min_srv_gap, ds)
         min_head_gap = min(min_head_gap, dh)
         assert ds >= pinch_floor and dh >= P.PINCH_CLEARANCE, (scene.size, label, ds, dh, pinch_floor)
-    assert kept_w >= 9, (scene.size, kept_w)
+    assert kept_w >= 10, (scene.size, kept_w)
 
     # Exact NEON-R9-1 and distal-edge thumb_ip=83.0 counterexamples must NEVER produce a feasible pinch violation
     for q_r9 in (
@@ -857,6 +1021,7 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         assert "stay >= 3.3 mm" not in text and "stay `>= 3.3 mm`" not in text, f"stale 3.3 mm claim in {rel}"
         assert "stay >= 2.59 mm" not in text and "stay `>= 2.59 mm`" not in text, f"stale 2.59 mm claim in {rel}"
         assert "2.44 mm" not in text and "2.64 mm" not in text, f"stale R9 2.44/2.64 mm claim in {rel}"
+        assert "2.46 mm" not in text and "2.66 mm" not in text, f"stale R10 2.46/2.66 mm claim in {rel}"
         m = re.search(pat, text)
         assert m, f"{rel} missing conservative M/L servo_thumb_ip pinch clearance"
         doc_val = float(m.group(idx))
@@ -965,7 +1130,7 @@ def test_scene_admissible_enforces_hand_range_and_pins_out_of_range_boundary_sen
     assert not scene.admissible(q_fw83, include_thumb_ip_fw=False)
     assert scene.admissible(q_fw83, include_thumb_ip_fw=True)
 
-    # 2. Bisect exact out-of-HAND_RANGE boundary crossings from the curled-thumb and ring-barrel witnesses
+    # 2. Bisect exact FEASIBLE & IN-FIRMWARE-LIMITS out-of-HAND_RANGE boundary crossings (OPUS-R10-2, CARBON-R10-2, NEON-R10-3)
     def _d_srv_idx(q: dict[str, float]) -> float:
         poses = scene.pose(q)
         caps = A.hand_capsules(scene.size, q)
@@ -973,30 +1138,55 @@ def test_scene_admissible_enforces_hand_range_and_pins_out_of_range_boundary_sen
         hmgr.set_transform("index_distal", check._capsule_xform(*caps["index_distal"][:2]))
         return float(hmgr.min_distance_single(scene.meshes["servo_thumb_ip"], poses["servo_thumb_ip"]))
 
+    def _first_feasible_crossing(q0: dict[str, float], joint: str, start: float, end: float, pred, n_scan: int = 401) -> float | None:
+        vals = np.linspace(start, end, n_scan)
+        step = abs(end - start) / (n_scan - 1)
+        direction = 1.0 if end >= start else -1.0
+        for v in vals:
+            qt = {**q0, joint: float(v)}
+            if scene.feasible(qt) and check.in_firmware_limits(scene.size, qt) and pred(qt):
+                lo = float(v) - direction * step
+                if (direction > 0 and lo < start) or (direction < 0 and lo > start):
+                    lo = start
+                hi = float(v)
+                for _ in range(20):
+                    mid = 0.5 * (lo + hi)
+                    qm = {**q0, joint: mid}
+                    if scene.feasible(qm) and check.in_firmware_limits(scene.size, qm) and pred(qm):
+                        hi = mid
+                    else:
+                        lo = mid
+                return hi
+        return None
+
     q_hr80 = (
         {"thumb_opp": 63.8604, "thumb_abd": 36.2254, "thumb_mcp": 60.0, "thumb_ip": 80.0,
          "index_abd": -0.5431, "middle_abd": -0.5431, "ring_abd": -0.5431, "index_mcp": 68.1665, "index_pip": 55.5742}
         if scene.size == "M" else
-        {"thumb_opp": 63.5292, "thumb_abd": 36.584, "thumb_mcp": 60.0, "thumb_ip": 80.0,
+        {"thumb_opp": 63.5192, "thumb_abd": 36.584, "thumb_mcp": 59.8421, "thumb_ip": 79.9873,
          "index_abd": -0.1491, "middle_abd": -0.1491, "ring_abd": -0.1491, "index_mcp": 69.1472, "index_pip": 57.4623}
     )
-    lo, hi = 60.0, 80.0
-    for _ in range(24):
-        mid = 0.5 * (lo + hi)
-        if _d_srv_idx({**q_hr80, "thumb_mcp": mid}) >= P.PINCH_CLEARANCE:
-            lo = mid
-        else:
-            hi = mid
-    tmcp_hr_cross = hi
+    assert scene.admissible(q_hr80), (scene.size, "q_hr80 starting witness must be admissible")
+    tmcp_hr_cross = _first_feasible_crossing(q_hr80, "thumb_mcp", 60.0, 80.0, lambda qt: _d_srv_idx(qt) < P.PINCH_CLEARANCE)
+    assert tmcp_hr_cross is not None
+    q_hr80_80 = {**q_hr80, "thumb_mcp": 80.0}
+    assert scene.feasible(q_hr80_80) and check.in_firmware_limits(scene.size, q_hr80_80)
+    d_hr80_at_80 = _d_srv_idx(q_hr80_80)
 
-    lo, hi = 60.0, 80.0
-    for _ in range(24):
-        mid = 0.5 * (lo + hi)
-        if _d_srv_idx({**q_fw83, "thumb_mcp": mid}) >= P.PINCH_CLEARANCE:
-            lo = mid
-        else:
-            hi = mid
-    tmcp_fw_cross = hi
+    tmcp_fw_cross = _first_feasible_crossing(q_fw83, "thumb_mcp", 60.0, 80.0, lambda qt: _d_srv_idx(qt) < P.PINCH_CLEARANCE)
+    assert tmcp_fw_cross is not None
+    tmcp_fw_contact = _first_feasible_crossing(q_fw83, "thumb_mcp", 60.0, 80.0, lambda qt: _d_srv_idx(qt) <= 0.0)
+    if scene.size == "L":
+        assert tmcp_fw_contact is not None
+        qc = {**q_fw83, "thumb_mcp": tmcp_fw_contact + 0.05}
+        assert scene.feasible(qc) and check.in_firmware_limits("L", qc)
+        poses_c = scene.pose(qc)
+        caps_c = A.hand_capsules("L", qc)
+        hmgr_c = scene._hand_part_mgrs["index_distal"]
+        hmgr_c.set_transform("index_distal", check._capsule_xform(*caps_c["index_distal"][:2]))
+        assert hmgr_c.in_collision_single(scene.meshes["servo_thumb_ip"], poses_c["servo_thumb_ip"])
+    else:
+        assert tmcp_fw_contact is None
 
     srv_mid = trimesh.collision.CollisionManager()
     srv_mid.add_object("servo_middle_mcp", scene.meshes["servo_middle_mcp"], scene.pose(None)["servo_middle_mcp"])
@@ -1007,29 +1197,55 @@ def test_scene_admissible_enforces_hand_range_and_pins_out_of_range_boundary_sen
         "ring_mcp": -10.0,
         "ring_pip": 58.75 if scene.size == "M" else 60.0,
     }
-    lo, hi = -20.0, -10.0
-    for _ in range(24):
-        mid = 0.5 * (lo + hi)
-        p0, p1 = A.rods(scene.size, {**q_ring, "ring_mcp": mid})["ring_rod_B"]
-        scene._rod_barrel_mgr.set_transform("barrel", check._rod_barrel_xform(p0, p1))
-        if float(srv_mid.min_distance_other(scene._rod_barrel_mgr)) < P.ROD_CLEARANCE:
-            lo = mid
-        else:
-            hi = mid
-    rmcp_cross = lo
+    assert scene.admissible(q_ring), (scene.size, "q_ring starting witness must be admissible")
 
-    # 3. Regex-pin documented out-of-HAND_RANGE boundary crossings in docs/safety.md and bench checks in docs/calibration.md
+    def _d_ring_bar(qt: dict[str, float]) -> float:
+        p0, p1 = A.rods(scene.size, qt)["ring_rod_B"]
+        scene._rod_barrel_mgr.set_transform("barrel", check._rod_barrel_xform(p0, p1))
+        return float(srv_mid.min_distance_other(scene._rod_barrel_mgr))
+
+    rmcp_cross = _first_feasible_crossing(q_ring, "ring_mcp", -10.0, -20.0, lambda qt: _d_ring_bar(qt) < P.ROD_CLEARANCE, n_scan=501)
+    assert rmcp_cross is not None
+    last_ok_rm = None
+    for rm in np.linspace(-10.0, -20.0, 501):
+        qt = {**q_ring, "ring_mcp": float(rm)}
+        if scene.feasible(qt) and check.in_firmware_limits(scene.size, qt):
+            last_ok_rm = float(rm)
+    assert last_ok_rm is not None
+    ok_rm, bad_rm = last_ok_rm, last_ok_rm - 0.04
+    for _ in range(20):
+        mid = 0.5 * (ok_rm + bad_rm)
+        qm = {**q_ring, "ring_mcp": mid}
+        if scene.feasible(qm) and check.in_firmware_limits(scene.size, qm):
+            ok_rm = mid
+        else:
+            bad_rm = mid
+    d_ring_edge = _d_ring_bar({**q_ring, "ring_mcp": ok_rm})
+    assert d_ring_edge > 0.0, (scene.size, ok_rm, d_ring_edge)
+
+    # 3. Regex-pin ALL documented out-of-HAND_RANGE boundary crossings, 80 deg gap, Size L contact onset, and feasible firmware-edge clearances
     safety = (ROOT / "docs" / "safety.md").read_text()
     calib = (ROOT / "docs" / "calibration.md").read_text()
     idx = 1 if scene.size == "M" else 2
     assert "Scene.admissible" in safety
+    assert "thumb_mcp >= 68 deg" not in safety, "stale 68 deg Size L contact onset in docs/safety.md"
+    assert "0.93 mm L" not in safety, "stale upward-rounded 0.93 mm L q_ring firmware-edge clearance in docs/safety.md"
     m_hr = re.search(r"curled-thumb `thumb_ip = 80 deg` witness[^\n]*?`(\d+\.\d+) deg` \(M\) / `(\d+\.\d+) deg` \(L\)", safety)
+    m_hr80_d = re.search(r"keeping `(\d+\.\d+)–(\d+\.\d+) mm` at 80 deg", safety)
     m_fw = re.search(r"`thumb_ip = 83 deg` firmware-limit witness[^\n]*?`(\d+\.\d+) deg` \(M\) / `(\d+\.\d+) deg` \(L\)", safety)
+    m_fw_c = re.search(r"Size L reaches contact at `thumb_mcp` = `(\d+\.\d+) deg`", safety)
     m_rg = re.search(r"`ring_rod_B`[^\n]*?`ring_mcp` = `(-?\d+\.\d+) deg` \(M\) / `(-?\d+\.\d+) deg` \(L\)", safety)
-    assert all((m_hr, m_fw, m_rg)), "docs/safety.md S3 missing regex-pinned out-of-HAND_RANGE boundary crossings"
+    m_rg_e = re.search(r"keeping positive clearance down to `(\d+\.\d+) mm` M / `(\d+\.\d+) mm` L at the feasible firmware edge", safety)
+    assert all((m_hr, m_hr80_d, m_fw, m_fw_c, m_rg, m_rg_e)), "docs/safety.md S3 missing regex-pinned out-of-HAND_RANGE disclosures"
     assert abs(float(m_hr.group(idx)) - tmcp_hr_cross) <= 0.15, (scene.size, "HR_80 tmcp", m_hr.group(idx), tmcp_hr_cross)
+    hr80_lo, hr80_hi = float(m_hr80_d.group(1)), float(m_hr80_d.group(2))
+    assert hr80_lo - 0.01 <= d_hr80_at_80 <= hr80_hi + 0.01, (scene.size, "HR_80 at 80deg", d_hr80_at_80, hr80_lo, hr80_hi)
     assert abs(float(m_fw.group(idx)) - tmcp_fw_cross) <= 0.15, (scene.size, "FW_83 tmcp", m_fw.group(idx), tmcp_fw_cross)
+    if scene.size == "L":
+        assert abs(float(m_fw_c.group(1)) - tmcp_fw_contact) <= 0.15, ("L FW_83 contact", m_fw_c.group(1), tmcp_fw_contact)
     assert abs(float(m_rg.group(idx)) - rmcp_cross) <= 0.15, (scene.size, "ring_mcp", m_rg.group(idx), rmcp_cross)
+    doc_edge = float(m_rg_e.group(idx))
+    assert d_ring_edge - 0.015 <= doc_edge <= d_ring_edge + 0.005, (scene.size, "ring edge", doc_edge, d_ring_edge)
     assert "index-tip pinch" in calib.lower() and "servo_thumb_ip" in calib
     assert "mcp hyperextension" in calib.lower() and "rack" in calib.lower()
 

@@ -181,6 +181,11 @@ LINK_W = 7.0  # link width in its plane
 HUB_R = 4.5
 PLATE_LINK_T = 2.5  # every arm part is a flat plate this thick
 LINK1_X, IDLER_X, COUPLER_X, LINK2_X = 3.0, -3.0, 0.0, 0.0  # lateral plane of each plate; the mast is at 0
+ELBOW_X_STEP = 1.5  # inboard (-X) shift of link1 distal half & link2 elbow hub: narrows elbow stack to 6.5 mm (6 mm flush dowel) so Size M neighbor abduction clears >= PINCH_CLEARANCE (OPUS-R10-1)
+LINK1_STEP_Z = 46.0  # link1 steps from x=[1.75, 4.25] to [0.25, 2.75] above mid-span (preserving z=36 mm section & shoulder drive arm)
+LINK2_STEP_Z = 34.0  # link2 elbow blade steps from [-2.75, -0.25] back to [-1.25, +1.25] well behind M2 tip bore (z=45.5..53.5) and clear of link1 at any fold angle
+LINK2_ARM_T = 2.0  # thickness of link2's -X coupler arm (x=[-3.75, -1.75], exact 5.00 mm flush stack with coupler for 5 mm dowel; OPUS-R10-1)
+LINK2_ARM_TIP_R = 3.0  # link2 coupler-arm tip boss radius around PIN_BORE=3.15 mm (1.425 mm > MIN_WALL)
 CRANK_B, CRANK_C = 14.5, 22.0  # rack crank radius (MCP row, PIP row)
 CRANK_B_HORN_PHASE_DEG = 0.0  # 0/90/180/270 deg horn holes on crank_b keep M2x6 heads+washers >= 3.00 mm clear of rod_B Ø5 mm barrel across all admissible M & L poses within HAND_RANGE (NEON-R6-2, OPUS-R6-1, OPUS-R7-1, OPUS-R9-2, W3-MAJ1)
 HORN_HEAD_D, HORN_HEAD_H, HORN_WASHER_OD, HORN_WASHER_T = 4.0, 1.6, 5.0, 0.3  # ISO 7045 M2 pan head + DIN 125 M2 flat washer (docs/assembly.md)
@@ -242,11 +247,11 @@ THUMB_SADDLE_START, THUMB_SADDLE_LEN = 6.0, 14.0
 THUMB_BED_GAP = 2.5  # bed plate between the cradle and the IP servo
 THUMB_CROWN_GAP = 4.0  # dorsal strap tunnel above the thumb cap crown (clears thumb_ip_link >= 1.90 mm & 3.0 mm tip-strap overlap >= 0.58 mm to ip=-3 deg)
 THUMB_IP_SERVO_Z = 20.0  # IP servo axis along the proximal phalanx, from the MCP (short end distal +Z, long end proximal -Z; NEON-R7-1)
-THUMB_IP_SERVO_X_SHIFT = -4.5  # recess IP servo -4.5 mm off the finger-facing +X thumb edge (with THUMB_IP_BED_GUARD_X = 2.0 mm keeping thumb_saddle's +X bed edge at r - 2.5 mm and THUMB_IP_BED_GUARD_Z = 10.0 mm guarding the distal +Z lip) so opposing fingertips stay >= 2.46 mm M / >= 2.66 mm L (> PINCH_CLEARANCE) clear across all admissible poses within HAND_RANGE (and uncoupled G13 thumb_ip firmware limits [-3, +83] deg) including the curled-thumb thumb_ip=80/83 basins and the -7.95 deg ulnar-index ridge (NEON-R7-1, NEON-R8-3, CARBON-R8-3, OPUS-R8-2, NEON-R9-1, NEON-R9-2, OPUS-R9-2)
+THUMB_IP_SERVO_X_SHIFT = -4.5  # recess IP servo -4.5 mm off the finger-facing +X thumb edge (with THUMB_IP_BED_GUARD_X = 2.0 mm keeping thumb_saddle's +X bed edge at r - 2.5 mm and THUMB_IP_BED_GUARD_Z = 10.0 mm guarding the distal +Z lip) so opposing fingertips stay >= 2.40 mm M / >= 2.60 mm L (> PINCH_CLEARANCE) clear across all admissible poses within HAND_RANGE (and uncoupled G13 thumb_ip firmware limits [-3, +83] deg) including the curled-thumb thumb_ip=80/83 basins and the ulnar-index abd_range taper ridge (NEON-R7-1, NEON-R8-3, CARBON-R8-3, OPUS-R8-2, NEON-R9-1, NEON-R9-2, OPUS-R9-2, CARBON-R10-1, NEON-R10-1)
 THUMB_IP_BED_GUARD_X = 2.0  # integral flush +X bed guard lip past servo_thumb_ip (keeps thumb_saddle bed +X edge at r - 2.5 mm, zero overhang on +Y print bed, guards curled-thumb index-over-thumb pinch through firmware thumb_ip = 83 deg; NEON-R9-1)
 THUMB_IP_BED_GUARD_Z = 10.0  # integral flush +Z distal bed guard extension past servo_thumb_ip's +Z face (body[1] + 10.0 mm, zero overhang on +Y print bed, clears thumb_ip_link >= 4.21 mm & 3.0 mm tip strap >= 3.78 mm across [-3, +83] deg, eliminates the thumb_opp~73 deg distal-edge thumb_ip=83 pinch basin; NEON-R9-1)
 THUMB_IP_TIE_NEG_OFFSET = 8.0  # -X cable-tie slot inner offset from bx0 on thumb_saddle (keeps >= 1.40 mm M / >= 3.40 mm L wall to swivel relief notch and >= 2.00 mm to fin post)
-PINCH_MIN_CLEARANCE_MM = {"M": 2.46, "L": 2.66}  # conservative single-constant doc/test pin strictly below verified continuous M/L minima (2.4746 mm M / 2.6830 mm L) across all admissible poses within HAND_RANGE and uncoupled thumb_ip firmware limits [-3, +83] deg (OPUS-R8-2, NEON-R9-2, OPUS-R9-2)
+PINCH_MIN_CLEARANCE_MM = {"M": 2.40, "L": 2.60}  # conservative single-constant doc/test pin strictly below verified continuous M/L ulnar-taper ridge minima (2.4189 mm M / 2.6222 mm L) across all admissible poses within HAND_RANGE and uncoupled thumb_ip firmware limits [-3, +83] deg (OPUS-R8-2, NEON-R9-2, OPUS-R9-2, CARBON-R10-1, NEON-R10-1)
 THUMB_IP_CRANK = 10.0  # crank = tip-link arm
 THUMB_IP_COUPLER_BOSS_H = 2.0  # +X dowel bosses on thumb_ip_coupler_{M,L}: shifts main bar 2.5 mm off crank_ip (>= 0.60 mm clear of M2x6 pan head + washer, NEON-R6-1) while keeping 0.50 mm hub gap
 THUMB_IP_LEAD_DEG = 130.0  # crank leads the servo-to-IP line by this at ip = 0 (50 at full flexion)
