@@ -336,10 +336,11 @@ def thumb_link1() -> cq.Workplane:
 
 def thumb_link2() -> cq.Workplane:
     """Elbow horn to the thumb swivel's ball link, with a free-spinning axial M9 bearing-sleeve swivel collar at its tip
-    (NEON-R4-1, NEON-R5-1/R5-2, CARBON-R5-1/R5-2/R5-5: Axis 3 along +Z_l2, paired with thumb_swivel on +Z_prox for 0 deg
-    ball-link misalignment). A 16.6 mm open window lets the rigid 14.0 mm M2x12 SHCS + 0.3 mm DIN 125 washer drop straight
-    in sideways with 0 deg tilt and slide coaxially through a 5.7 mm Ø3.0xØ2.2 mm stainless bearing sleeve inside the
-    5.5 mm PIN_BORE (3.15 mm) collar, locking 0.20 mm axial play with zero thread-in-PETG contact. Frame: elbow, +Z to ball."""
+    (NEON-R4-1, NEON-R5-1/R5-2, CARBON-R5-1/R5-2/R5-5, OPUS-R5-3: Axis 3 along +Z_l2, paired with thumb_swivel on +Z_prox
+    so the radial ball link stays within its ±22 deg swivel cone across the full M and L thumb workspace). A 16.6 mm open
+    window lets the rigid 14.0 mm M2x12 SHCS + 0.3 mm DIN 125 washer drop straight in sideways with 0 deg tilt and slide
+    coaxially through a 5.7 mm Ø3.0xØ2.2 mm stainless bearing sleeve inside the 5.5 mm PIN_BORE (3.15 mm) collar, locking
+    0.20 mm axial play with zero thread-in-PETG contact. Frame: elbow, +Z to ball."""
     z_col1 = P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.4  # 51.1: 0.1 mm play + 0.3 mm front washer -> stem base at 51.5, ball at 64.0
     z_col0 = z_col1 - P.THUMB_COLLAR_LEN  # 45.6: exact 5.5 mm axial thrust collar
     z_win0 = z_col0 - 16.6  # 29.0: 16.6 mm open window >> 14.3 mm rigid M2x12 + rear washer
@@ -361,15 +362,41 @@ def thumb_link2() -> cq.Workplane:
 
 
 def thumb_swivel() -> cq.Workplane:
-    """Spherical-joint swivel block on thumb_saddle (NEON-R4-1, NEON-R5-4, CARBON-R5-3/R5-5): pivots on a smooth
-    Ø3.0xØ2.2x8.7 mm stainless bearing sleeve pressed into thumb_saddle (Axis 1, PIN_BORE=3.15 mm in 4.5 mm hub) and
-    carries the standard M2 ball stud along +X (Axis 2, mounting face at x=-BALL_STANDOFF, 5.0 mm tapped boss) so
-    thumb_link2's radial ball link articulates at 0.0 deg out-of-plane tilt across the full M and L thumb workspace.
-    Inner wall steps out to x=-4.0 above z=4.5 with R=0.5 fillets (flat seats x=[-3.5, +3.3], 0.000 mm^3 washer overlap).
-    Pure 2D XZ extrusion along Y=[-3.8, +3.8] prints flat on -Y/+Y with zero supports. Frame: origin at ball centre."""
-    pts = [(-8.0, -3.5), (-3.0, -3.5), (-3.0, 4.5), (-4.0, 5.5), (-4.0, 10.5), (3.8, 10.5), (3.8, 15.0), (-8.0, 15.0)]
-    out = cq.Workplane("ZX").polyline([(z, x) for x, z in pts]).close().extrude(7.6).translate((0.0, -3.8, 0.0))
-    out = out.edges("|Y").fillet(0.5)
+    """Spherical-joint swivel block on thumb_saddle (NEON-R4-1, NEON-R5-4, CARBON-R5-3/R5-5, OPUS-R5-3): pivots on a
+    smooth Ø3.0xØ2.2x8.7 mm stainless bearing sleeve pressed into thumb_saddle (Axis 1, PIN_BORE=3.15 mm in 4.5 mm hub)
+    and carries the standard M2 ball stud along +X (Axis 2, mounting face at x=-BALL_STANDOFF, 5.0 mm tapped boss) so
+    thumb_link2's radial ball link stays within its ±22 deg radial swivel cone across the full M and L thumb workspace.
+    Because the Axis-1 swivel angle φ is an uncentred free DoF bounded by the ±22 deg ball-link cone (|φ| <= φ_max(a)),
+    the connecting web sits on the -Y half (Y=[-3.8, -0.5], 3.3 mm thick) behind an arched r=2.15 mm stud boss and
+    compact x=[-3.4, +3.4] Axis-1 hub (flat washer seats x=[-3.0, +3.0], 0.000 mm^3 washer overlap, >= MIN_WALL around
+    both PIN_BORE and M2_TAP), clearing thumb_link2, a nominal Ø5.0 mm ball-link stem barrel, thumb_saddle, and all hand
+    capsules across the entire [-φ_max(a), +φ_max(a)] band. Prints flat on -Y (Y=-3.8) with zero supports and 0.00 mm^2
+    unbridged overhang. Frame: origin at ball centre."""
+    hub_x, boss_r, web_ymax = 3.4, 2.15, -0.5
+    base_pts = [
+        (-8.0, -boss_r), (-3.0, -boss_r), (-3.0, boss_r), (-4.0, boss_r + 1.0),
+        (-4.0, 10.5), (hub_x, 10.5), (hub_x, 15.0), (-hub_x, 15.0), (-8.0, 10.5),
+    ]
+    base = (
+        cq.Workplane("ZX")
+        .polyline([(z, x) for x, z in base_pts])
+        .close()
+        .extrude(web_ymax + 3.8)
+        .translate((0.0, -3.8, 0.0))
+        .edges("|Y")
+        .fillet(0.5)
+    )
+    hub = (
+        cq.Workplane("ZX")
+        .polyline([(10.5, -hub_x), (10.5, hub_x), (15.0, hub_x), (15.0, -hub_x)])
+        .close()
+        .extrude(7.6)
+        .translate((0.0, -3.8, 0.0))
+        .edges("|Y")
+        .fillet(0.4)
+    )
+    boss = box(-8.0, -3.0, -3.8, 0.0, -boss_r, boss_r).union(cyl_x(boss_r, -8.0, -3.0, 0.0, 0.0))
+    out = base.union(hub).union(boss)
     out = out.cut(cyl_x(P.M2_TAP / 2, -9.0, -2.0, 0.0, 0.0))
     return out.cut(cyl_z(P.PIN_BORE / 2, 9.5, 16.0, 0.0, 0.0))
 

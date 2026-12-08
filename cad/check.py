@@ -218,6 +218,32 @@ class Scene:
                 mgr = trimesh.collision.CollisionManager()
                 mgr.add_object(cname, self.meshes[cname])
                 self.crank_mgrs[f, row] = mgr
+        # Pre-built collision managers for thumb_swivel free-DoF φ-band sweep (OPUS-R5-3)
+        self._thumb_barrel_z = (P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.3, P.THUMB_LINK2 - P.BALL_LINK_D / 2)
+        self._thumb_barrel = self._make_thumb_barrel(5.0)
+        self._thumb_bar_mgr = trimesh.collision.CollisionManager()
+        self._thumb_bar_mgr.add_object("thumb_ball_barrel", self._thumb_barrel)
+        self._thumb_tl2_mgr = trimesh.collision.CollisionManager()
+        self._thumb_tl2_mgr.add_object("thumb_link2", self.meshes["thumb_link2"])
+        self._thumb_other_mgr = trimesh.collision.CollisionManager()
+        for i in self.instances:
+            if i.name not in ("thumb_swivel", "thumb_link2"):
+                self._thumb_other_mgr.add_object(i.name, self.meshes[i.name])
+        # Cached hand-segment capsules (fixed per hand size) so repeated φ-band sweeps avoid mesh rebuilds
+        self._hand_mgr = trimesh.collision.CollisionManager()
+        self._hand_mgr.add_object("palm", self.palm)
+        for hname, (p0, p1, r) in A.hand_capsules(size).items():
+            length = float(np.linalg.norm(p1 - p0))
+            cm = trimesh.creation.capsule(height=length, radius=r, count=[12, 12])
+            cm.apply_translation((0, 0, length / 2))
+            self._hand_mgr.add_object(hname, cm)
+
+    def _make_thumb_barrel(self, diameter: float) -> trimesh.Trimesh:
+        """Modeled cylindrical ball-link stem barrel along thumb_link2 +Z from front washer to ØBALL_LINK_D eye."""
+        z0, z1 = self._thumb_barrel_z
+        cyl = trimesh.creation.cylinder(radius=diameter / 2.0, height=z1 - z0, sections=24)
+        cyl.apply_translation((0.0, 0.0, (z0 + z1) / 2.0))
+        return cyl
 
     def saddle_balls(self, q: Mapping[str, float] | None = None) -> dict[str, np.ndarray]:
         """Centres of the four ØBALL_LINK_D saddle ball links (link2 / thumb_link2 tips)."""
@@ -446,9 +472,10 @@ class Scene:
         return out
 
     def ball_link_tilts(self, q: Mapping[str, float] | None = None) -> tuple[dict[str, float], float]:
-        """Swivel-plane misalignment angle (deg) for all 16 RC M2 radial ball links (0 deg = link axis lies
-        strictly in the ball stud's perpendicular swivel plane) plus thumb_swivel's gimbal-lock margin (deg)
-        between Axis 1 (+Z_prox) and Axis 3 (+Z_link2) (Audit 2026-12-07, NEON-R4-1)."""
+        """Swivel-plane misalignment angle (deg) for all 15 fixed-stud RC M2 radial ball links (12 pushrod ends +
+        3 finger saddles; 0 deg = link axis lies strictly in the ball stud's perpendicular swivel plane) plus
+        thumb_swivel's gimbal-lock margin (deg) between Axis 1 (+Z_prox) and Axis 3 (+Z_link2) (NEON-R4-1, OPUS-R5-3).
+        The 16th joint (thumb 3-DoF spherical swivel) has a free Axis-1 DoF φ checked physically by thumb_swivel_band()."""
         frames = A.link_frames(self.size, q)
         rod_ends = A.rods(self.size, q)
         tilts: dict[str, float] = {}
@@ -464,11 +491,117 @@ class Scene:
             tilts[f"{f}_saddle"] = math.degrees(math.asin(min(1.0, abs(float(link2_z @ sad_x)))))
         z_p = frames["thumb_proximal"][:3, 2]
         z_l2 = frames["thumb_link2"][:3, 2]
-        sw_x = frames["thumb_swivel"][:3, 0]
-        tilts["thumb_saddle"] = math.degrees(math.asin(min(1.0, abs(float(z_l2 @ sw_x)))))
         ang_13 = math.degrees(math.acos(min(1.0, max(-1.0, float(z_p @ z_l2)))))
         gimbal_margin = min(ang_13, 180.0 - ang_13)
         return tilts, gimbal_margin
+
+    def thumb_swivel_band(
+        self,
+        q: Mapping[str, float] | None = None,
+        *,
+        n_phi: int = 9,
+        cone_deg: float = 22.0,
+        barrel_d: float = 5.0,
+        check_hand: bool = True,
+        swivel_mesh: trimesh.Trimesh | None = None,
+    ) -> dict[str, object]:
+        """Sweep thumb_swivel's uncentred free Axis-1 DoF φ across the full ±cone_deg ball-link cone
+        [-φ_max(a), +φ_max(a)] (sin φ_max = sin(cone_deg) / sin a) and check real 3D clashes against
+        thumb_link2, a modeled Øbarrel_d ball-link stem barrel along thumb_link2, all other glove parts
+        (including thumb_saddle), and pinch clearance (>= PINCH_CLEARANCE) to all hand capsules (OPUS-R5-3)."""
+        frames = A.link_frames(self.size, q)
+        z_p = frames["thumb_proximal"][:3, 2]
+        z_l2 = frames["thumb_link2"][:3, 2]
+        a_rad = math.acos(min(1.0, max(-1.0, float(z_p @ z_l2))))
+        a_deg = math.degrees(a_rad)
+        gimbal_margin = min(a_deg, 180.0 - a_deg)
+        sin_a = max(math.sin(a_rad), 1e-9)
+        phi_max = math.degrees(math.asin(min(1.0, math.sin(math.radians(cone_deg)) / sin_a)))
+
+        sw_mesh = self.meshes["thumb_swivel"] if swivel_mesh is None else swivel_mesh
+        t_sw0 = frames["thumb_swivel"]
+        t_tl2 = frames["thumb_link2"]
+
+        self._thumb_tl2_mgr.set_transform("thumb_link2", t_tl2)
+        if barrel_d == 5.0:
+            bar_mgr = self._thumb_bar_mgr
+            bar_mgr.set_transform("thumb_ball_barrel", t_tl2)
+        else:
+            bar_mgr = trimesh.collision.CollisionManager()
+            bar_mgr.add_object("thumb_ball_barrel", self._make_thumb_barrel(barrel_d), t_tl2)
+        for inst in self.instances:
+            if inst.name not in ("thumb_swivel", "thumb_link2"):
+                self._thumb_other_mgr.set_transform(inst.name, frames[inst.link] @ inst.local)
+
+        hand_mgr = None
+        if check_hand:
+            hand_mgr = self._hand_mgr
+            for hname, (p0, p1, _) in A.hand_capsules(self.size, q).items():
+                axis = p1 - p0
+                m = trimesh.geometry.align_vectors((0, 0, 1), axis / float(np.linalg.norm(axis)))
+                m[:3, 3] = p0
+                hand_mgr.set_transform(hname, m)
+
+        clashes: list[tuple[str, str, float]] = []
+        pinches: list[tuple[str, str, float, float]] = []
+        min_link2 = (math.inf, 0.0)
+        min_barrel = (math.inf, 0.0)
+        min_other = (math.inf, "", 0.0)
+        min_hand = (math.inf, "", 0.0)
+        max_tilt = 0.0
+
+        for phi in np.linspace(-phi_max, phi_max, n_phi):
+            phi_f = float(phi)
+            t_sw = t_sw0 @ K.rot("z", phi_f)
+            tilt = math.degrees(math.asin(min(1.0, abs(float(z_l2 @ t_sw[:3, 0])))))
+            max_tilt = max(max_tilt, tilt)
+
+            d_tl2 = float(self._thumb_tl2_mgr.min_distance_single(sw_mesh, t_sw))
+            if d_tl2 < min_link2[0]:
+                min_link2 = (d_tl2, phi_f)
+            if d_tl2 <= 1e-6:
+                clashes.append(("thumb_swivel", "thumb_link2", round(phi_f, 2)))
+
+            d_bar = float(bar_mgr.min_distance_single(sw_mesh, t_sw))
+            if d_bar < min_barrel[0]:
+                min_barrel = (d_bar, phi_f)
+            if d_bar <= 1e-6:
+                clashes.append(("thumb_swivel", "thumb_ball_barrel", round(phi_f, 2)))
+
+            d_oth, oname = self._thumb_other_mgr.min_distance_single(sw_mesh, t_sw, return_name=True)
+            d_oth = float(d_oth)
+            if d_oth < min_other[0]:
+                min_other = (d_oth, str(oname), phi_f)
+            if d_oth <= 1e-6:
+                _, hit_names = self._thumb_other_mgr.in_collision_single(sw_mesh, t_sw, return_names=True)
+                for hn in sorted(hit_names) or [str(oname)]:
+                    clashes.append(("thumb_swivel", hn, round(phi_f, 2)))
+
+            if hand_mgr is not None:
+                d_h, hname = hand_mgr.min_distance_single(sw_mesh, t_sw, return_name=True)
+                d_h = float(d_h)
+                if d_h < min_hand[0]:
+                    min_hand = (d_h, str(hname), phi_f)
+                if d_h < P.PINCH_CLEARANCE:
+                    pinches.append(("thumb_swivel", str(hname), round(d_h, 2), round(phi_f, 2)))
+
+        return {
+            "gimbal_margin_deg": gimbal_margin,
+            "phi_max_deg": phi_max,
+            "max_tilt_deg": max_tilt,
+            "clashes": clashes,
+            "pinches": pinches,
+            "min_link2_gap": min_link2[0],
+            "worst_link2_phi_deg": min_link2[1],
+            "min_barrel_gap": min_barrel[0],
+            "worst_barrel_phi_deg": min_barrel[1],
+            "min_other_gap": min_other[0],
+            "worst_other_part": min_other[1],
+            "worst_other_phi_deg": min_other[2],
+            "min_hand_gap": min_hand[0],
+            "worst_hand_part": min_hand[1],
+            "worst_hand_phi_deg": min_hand[2],
+        }
 
     def stud_shank_clashes(self, q: Mapping[str, float] | None = None, shank_len: float | None = None) -> list[tuple[str, str]]:
         """Model all 16 M2 ball-stud shanks (Ø2.0 mm x BALL_STUD_SHANK_MAX) at their mounting faces and return
@@ -520,17 +653,21 @@ def main() -> int:
         hits, pinches, bores, self_hits = scene.clashes(), scene.pinch(), scene.bore_intrusions(), scene.self_digit_clashes()
         stud_hits = scene.stud_shank_clashes()
         tilts, margin = scene.ball_link_tilts()
+        band = scene.thumb_swivel_band()
         bad_tilts = [(k, round(v, 2)) for k, v in tilts.items() if v > 22.0]
         if margin < 30.0:
             bad_tilts.append(("thumb_swivel_gimbal_margin", round(margin, 2)))
+        swivel_bad = [*band["clashes"], *band["pinches"]]
         print(
             f"size {size} home: {len(hits)} clashes, {len(pinches)} pinch gaps under {P.PINCH_CLEARANCE} mm, "
             f"{len(bores)} bore intrusions, {len(self_hits)} own-digit clashes, {len(stud_hits)} stud-shank clashes, "
-            f"{len(bad_tilts)} ball-link tilt violations (max {max(tilts.values()):.1f} deg, thumb gimbal margin {margin:.1f} deg)"
+            f"{len(bad_tilts)} ball-link tilt violations (max {max(tilts.values()):.1f} deg, thumb gimbal margin {margin:.1f} deg), "
+            f"{len(swivel_bad)} thumb-swivel φ-band violations (±{band['phi_max_deg']:.1f} deg: "
+            f"link2 {band['min_link2_gap']:.2f} mm, barrel {band['min_barrel_gap']:.2f} mm, hand {band['min_hand_gap']:.2f} mm)"
         )
-        for h in (*hits, *pinches, *bores, *self_hits, *stud_hits, *bad_tilts):
+        for h in (*hits, *pinches, *bores, *self_hits, *stud_hits, *bad_tilts, *swivel_bad):
             print("  ", h)
-        bad += len(hits) + len(pinches) + len(bores) + len(self_hits) + len(stud_hits) + len(bad_tilts)
+        bad += len(hits) + len(pinches) + len(bores) + len(self_hits) + len(stud_hits) + len(bad_tilts) + len(swivel_bad)
     return 1 if bad else 0
 
 

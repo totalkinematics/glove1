@@ -13,7 +13,7 @@ crank_ip,crank_ip.stl,1,PETG,both,3.00,16.00,21.50,600,0.8
 thumb_carriage,thumb_carriage.stl,1,PETG,both,44.75,10.00,46.60,7770,9.9
 thumb_link1,thumb_link1.stl,1,PETG,both,10.00,28.60,87.00,5910,7.5
 thumb_link2,thumb_link2.stl,1,PETG,both,6.00,18.00,60.10,1750,2.2
-thumb_swivel,thumb_swivel.stl,1,PETG,both,11.80,7.60,18.50,846,1.1
+thumb_swivel,thumb_swivel.stl,1,PETG,both,11.40,7.60,17.15,450,0.6
 cuff,cuff.stl,1,PETG,worn,86.00,7.00,100.00,25818,32.8
 arm_adapter,arm_adapter.stl,1,PETG,execution,132.00,63.00,81.50,55615,70.6
 standin_hand_M,standin_hand_M.stl,1,TPU,execution,132.92,22.00,189.00,207927,251.6
