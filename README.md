@@ -6,7 +6,7 @@ The design brief is `docs/spec.md`. Status: first complete design, verified in s
 
 ## What it is
 
-Thirteen DYNAMIXEL XL330-M077-T servos, each reading and driving one joint. Nine stand on a deck on the back of the hand and work three finger arms through pushrods; four work the thumb. A finger carries only a 1.1 g cap, and the fingertips stay bare. An OpenRB-150 controller caps the torque at 0.07 N·m per actuator (155 mA; at most 10.9 N on a finger, 8 % of the ISO/TS 15066 limit; the servo's current-to-torque curve is a model until the bench check in `docs/calibration.md` measures it) and lets go of every joint within 120 ms of its host going silent. A pulled USB cable takes the controller's power with it, and then only each servo's own watchdog can stop it: that is a bench gate in `docs/calibration.md`, not yet shown. The bill of materials is USD 668.78 against a ceiling of USD 800, without the wrist tracker and camera.
+Thirteen DYNAMIXEL XL330-M077-T servos, each reading and driving one joint. Nine stand on a deck on the back of the hand and work three finger arms through pushrods; four work the thumb. A finger carries only a 1.1 g cap, and the fingertips stay bare. An OpenRB-150 controller caps the torque at 0.07 N·m per actuator (155 mA; at most 10.9 N on a finger, 8 % of the ISO/TS 15066 limit; the servo's current-to-torque curve is a model until the bench check in `docs/calibration.md` measures it) and lets go of every joint within 120 ms of its host going silent. A pulled USB cable takes the controller's power with it, and then only each servo's own watchdog can stop it: that is a bench gate in `docs/calibration.md`, not yet shown. The bill of materials is USD 676.77 against a ceiling of USD 800, without the wrist tracker and camera.
 
 | Read | For |
 |---|---|
@@ -80,7 +80,7 @@ Needs hardware:
 
 Needs a vendor:
 - XL330-M077-T, OpenRB-150 and the power hub were sold out at ROBOTIS US on 2026-11-21 (servo lead time: end of November).
-- Amazon refused automated reads that day, and the three Amazon lines added on 2026-12-02 were not read either: 19 BOM lines are estimates until read in a browser.
+- Amazon refused automated reads that day, and the Amazon lines added on 2026-12-02 and 2026-12-07 were not read either: 20 BOM lines are estimates until read in a browser.
 
 Known limits of this design:
 - There is no force feedback from hand1 as built: it measures neither position nor current, and its estimate of each joint the glove drives always equals its target, so the bridge sends zero current and the operator feels nothing when hand1 closes on an object (decisions A3). Only the simulated hand1's obstacle exercises the feedback path.
