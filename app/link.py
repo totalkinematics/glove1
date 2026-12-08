@@ -80,6 +80,8 @@ class SimLink:
             self.sim.tick(self._last_ms)
 
     def request(self, line: str, timeout_s: float | None = None) -> str:
+        if "\r" in line or "\n" in line or "\x00" in line or not line.isascii():
+            raise ValueError("request line must be single-line ASCII without CR, LF, or NUL")
         self.poll()
         if not self.connected:
             raise LinkError("link down")

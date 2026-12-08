@@ -17,10 +17,12 @@ load, and the feedback, are zero. Only SimHand1's `blocked` makes them otherwise
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 
 from app.link import GloveClient, GloveError, State
 from app.mapping import HAND1, HAND1_NAMES, feedback_torques, servo_currents, to_hand1
+from app.sim import fixed2
 from cad import kinematics as K
 from cad import parameters as P
 
@@ -33,6 +35,19 @@ START_HOME_TOL_DEG = 15.0  # max operator-joint distance from K.HAND_HOME to sta
 # firmware/src/controller.cpp tick(), cad/parameters.py); tests/test_mapping.py holds it to a hand1 checkout.
 HAND1_EST_DEG_PER_S = {"index_mcp_abd": 763.9, "index_mcp_flex": 1010.6, "index_pip_flex": 1103.5, "middle_mcp_abd": 734.7, "middle_mcp_flex": 963.2, "middle_pip_flex": 1053.8, "ring_mcp_abd": 763.9, "ring_mcp_flex": 1008.5, "ring_pip_flex": 1102.3, "pinky_mcp_abd": 908.1, "pinky_mcp_flex": 1173.4, "pinky_pip_flex": 1284.6, "thumb_cmc_rot": 458.3, "thumb_cmc_abd": 824.3, "thumb_mcp_flex": 908.3, "wrist_pitch": 205.6, "wrist_yaw": 114.1, "forearm_roll": 364.9}
 ARM_JOINTS = [[i for i, n in enumerate(P.JOINT_NAMES) if n.startswith(arm)] for arm in (*P.FINGERS, "thumb")]
+_HAND1_SEP_RE = re.compile(r"[ \t,]+")
+_HAND1_FLOAT_CHARS = frozenset("0123456789+-.eE")
+
+
+def _parse_hand1_float(token: str) -> float | None:
+    """Mirror tkhand firmware/src/controller.cpp parse_float(): plain ASCII float with |v| < 1e6."""
+    if not token or not all(ch in _HAND1_FLOAT_CHARS for ch in token):
+        return None
+    try:
+        v = float(token)
+    except ValueError:
+        return None
+    return v if -1.0e6 < v < 1.0e6 else None
 
 
 class Hand1:
@@ -161,12 +176,24 @@ class SimHand1:
                 self._stop("board")
 
     def request(self, line: str) -> str:
+        if "\r" in line or "\n" in line:
+            raise ValueError("request line must not contain CR or LF")
         self._run()
-        cmd, _, args = line.partition(" ")
         now = self.clock_ms()
         if self.enabled and now - self._last_cmd > HAND1_TIMEOUT_MS:
             self._stop("timeout")
-        if cmd == "E":
+        if "\x00" in line:
+            return "ERR bad byte in line"
+        tokens = [t for t in _HAND1_SEP_RE.split(line) if t]
+        if not tokens:
+            return "ERR empty command"
+        if len(tokens) > len(HAND1_NAMES) + 2:
+            return "ERR too many fields"
+        if len(tokens[0]) != 1:
+            return "ERR unknown command"
+        cmd = tokens[0].upper()
+        nt = len(tokens)
+        if cmd == "E" and nt == 1:
             if self.fault == "board":
                 if self.enabled:
                     self._stop("board")
@@ -174,39 +201,33 @@ class SimHand1:
             if self.fault == "rail" or not (self.rail_v >= HAND1_RAIL_MIN_V):
                 if self.enabled:
                     self._stop("rail")
-                return f"ERR no servo power: rail {self.rail_v:.2f} V, needs {HAND1_RAIL_MIN_V:.2f} V"
+                return f"ERR no servo power: rail {fixed2(self.rail_v)} V, needs {fixed2(HAND1_RAIL_MIN_V)} V"
             if not self.enabled and self.need_pose:
                 return "ERR send P first: after a stop E needs a new pose"
             if not self.enabled:
                 self.target = dict(self.goal)  # straight to the latest pose sent, unslewed, as hand1 does from off; the estimate follows
             self.enabled, self._low_rail, self.reason, self._last_cmd = True, 0, "none", now
             return "OK E"
-        if cmd == "X":
+        if cmd == "X" and nt == 1:
             self._stop("host")
             return "OK X"
-        if cmd == "P":
-            tokens = args.split()
-            if len(tokens) != len(HAND1_NAMES):
-                return "ERR unknown command or wrong arguments"
+        if cmd == "P" and nt == len(HAND1_NAMES) + 1:
             values = []
-            for n, t in zip(HAND1_NAMES, tokens):
-                try:
-                    v = float(t)
-                except ValueError:
-                    v = math.nan
-                if not math.isfinite(v):  # all-or-nothing, as hand1 does
+            for n, t in zip(HAND1_NAMES, tokens[1:]):
+                v = _parse_hand1_float(t)
+                if v is None:  # all-or-nothing, as hand1 does
                     return f"ERR bad angle for {HAND1[n][0]}"
                 values.append(v)
             self.goal = {n: min(max(v, HAND1[n][1]), HAND1[n][2]) for n, v in zip(HAND1_NAMES, values)}  # as hand1 does
             self.need_pose, self._last_cmd = False, now
             return f"OK P clamped={sum(self.goal[n] != v for n, v in zip(HAND1_NAMES, values))}"
-        if cmd == "L":  # hand1's form: L <code> <name> <lo> <hi> <home>; ...
+        if cmd == "L" and nt == 1:  # hand1's form: L <code> <name> <lo> <hi> <home>; ...
             return "L" + ";".join(
-                f" {code} {n} {lo:.2f} {hi:.2f} {self.homes.get(n, 0.0):.2f}" for n, (code, lo, hi) in self.limits.items()
+                f" {code} {n} {fixed2(lo)} {fixed2(hi)} {fixed2(self.homes.get(n, 0.0))}" for n, (code, lo, hi) in self.limits.items()
             )
-        if cmd == "Q":  # a query neither drives the hand nor keeps it on (hand1 M16)
-            t = " ".join(f"{self.target[n]:.2f}" for n in HAND1_NAMES)
-            e = " ".join(f"{self.estimate[n]:.2f}" for n in HAND1_NAMES)
+        if cmd == "Q" and nt == 1:  # a query neither drives the hand nor keeps it on (hand1 M16)
+            t = " ".join(fixed2(self.target[n]) for n in HAND1_NAMES)
+            e = " ".join(fixed2(self.estimate[n]) for n in HAND1_NAMES)
             return f"Q {int(self.enabled)} {self.reason} {now - self._last_cmd} {t} | {e}"
         return "ERR unknown command or wrong arguments"
 

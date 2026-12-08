@@ -3929,4 +3929,80 @@ def test_r14_carbon1_recorder_refuses_enabled_torque_and_cli_record_refuses_exec
     assert closed == ["/dev/fake", "/dev/fake"]
 
 
+# --- Round 14 (CARBON-R13-3): SimHand1.request() and SimLink.request() input & rounding parity ----------
+def test_r14_carbon3_sim_hand1_and_sim_link_request_parity():
+    """SimHand1.request() must reject trailing arguments, non-ASCII/underscored/|v|>=1e6 P floats, CR/LF,
+    and format Q/L/E with fixed2 (half-away-from-zero); SimLink.request() must reject CR/LF/NUL/non-ASCII."""
+    from app.mapping import HAND1_NAMES
+    from app.teleop import SimHand1
+
+    n = len(HAND1_NAMES)
+    now = [0]
+    h = SimHand1(lambda: now[0])
+
+    # 1. SimHand1 rejects trailing arguments on E/X/Q/L and invalid command shapes.
+    assert h.request("E junk") == "ERR unknown command or wrong arguments"
+    assert not h.enabled
+    assert h.request("Q 1") == "ERR unknown command or wrong arguments"
+    assert h.request("L foo") == "ERR unknown command or wrong arguments"
+    assert h.request("EE") == "ERR unknown command"
+    assert h.request("") == "ERR empty command"
+    assert h.request("   ,\t ") == "ERR empty command"
+    assert h.request("P " + " ".join(["0"] * (n + 5))) == "ERR too many fields"
+    assert h.request("E\x00") == "ERR bad byte in line" and not h.enabled
+
+    # Valid lowercase / whitespace / comma-separated P and E work as in tkhand controller.cpp.
+    assert h.request("  p\t" + ",".join(["10"] * n)) == "OK P clamped=0"
+    assert h.request("  e  ") == "OK E" and h.enabled
+    assert h.request("X extra") == "ERR unknown command or wrong arguments"
+    assert h.enabled  # trailing argument did NOT stop hand1
+    assert h.request("  x  ") == "OK X" and not h.enabled
+
+    # 2. SimHand1 P rejects underscored, non-ASCII, hex, nan/inf, and |v| >= 1e6 floats all-or-nothing.
+    prev_goal = dict(h.goal)
+    for bad_tok in ("1_0", "\uff11\uff10", "\u0661", "0x10", "nan", "inf", "-inf", "1e6", "-1e6", "1000000", "-1000000", "1e500", "."):
+        reply = h.request("P " + " ".join([bad_tok] + ["0"] * (n - 1)))
+        assert reply == "ERR bad angle for J01", (bad_tok, reply)
+        assert h.goal == prev_goal
+    # Valid finite ASCII floats with |v| < 1e6 succeed and clamp cleanly.
+    assert h.request("P " + " ".join(["999999.0", "-999999.0", "1.5e1", ".5"] + ["0"] * (n - 4))) == "OK P clamped=2"
+
+    # 3. SimHand1 Q, L, and E rail error format numbers with fixed2 (half-away-from-zero, not banker's :.2f).
+    h.target["index_mcp_abd"] = 0.005
+    h.estimate["index_mcp_abd"] = -0.005
+    h.target["index_mcp_flex"] = 0.025
+    h.estimate["index_mcp_flex"] = 0.125
+    h.target["index_pip_flex"] = -0.0
+    q_reply = h.request("Q")
+    t_part, e_part = q_reply.split("|")
+    t_vals = t_part.split()[4:]
+    e_vals = e_part.split()
+    assert t_vals[0] == "0.01" and t_vals[1] == "0.03" and t_vals[2] == "0.00"
+    assert e_vals[0] == "-0.01" and e_vals[1] == "0.13"
+
+    h.homes["index_mcp_abd"] = 0.005
+    l_first = h.request("L")[1:].split(";")[0].split()
+    assert l_first[-1] == "0.01", l_first
+
+    h.rail_v = 4.445
+    assert "rail 4.45 V, needs 4.50 V" in h.request("E")
+
+    # 4. SimHand1 rejects embedded CR/LF with ValueError (matching SerialLink.request).
+    for bad_line in ("E\n", "Q\r", "X\r\n", "\n"):
+        with pytest.raises(ValueError, match="CR|LF"):
+            h.request(bad_line)
+
+    # 5. SimLink.request() rejects CR, LF, NUL, and non-ASCII with ValueError before polling or running command.
+    clk = ManualClock(1_000_000_000)
+    link = SimLink(SimGlove(None), clk)
+    clk.advance_ms(50)
+    last_ms_before = link._last_ms
+    for bad_req in ("V\r", "V\n", "H\r\n", "\r", "V\x00", "H\x00bad", "V\u00e9", "T " + " ".join(["\u0661"] * N)):
+        with pytest.raises(ValueError):
+            link.request(bad_req)
+    assert link._last_ms == last_ms_before  # rejected before poll()
+    assert link.request("V").startswith("OK glove1 ")
+
+
+
 
