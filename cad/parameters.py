@@ -239,7 +239,7 @@ THUMB_SADDLE_START, THUMB_SADDLE_LEN = 6.0, 14.0
 THUMB_BED_GAP = 2.5  # bed plate between the cradle and the IP servo
 THUMB_CROWN_GAP = 4.0  # dorsal strap tunnel above the thumb cap crown (clears thumb_ip_link >= 1.90 mm & 3.0 mm tip-strap overlap >= 0.58 mm to ip=-3 deg)
 THUMB_IP_SERVO_Z = 20.0  # IP servo axis along the proximal phalanx, from the MCP (short end distal +Z, long end proximal -Z; NEON-R7-1)
-THUMB_IP_SERVO_X_SHIFT = -3.0  # recess IP servo -3.0 mm off the finger-facing +X thumb edge so opposing fingertips stay >= 3.3 mm (> PINCH_CLEARANCE) clear in all feasible pinch poses (NEON-R7-1)
+THUMB_IP_SERVO_X_SHIFT = -3.0  # recess IP servo -3.0 mm off the finger-facing +X thumb edge so opposing fingertips stay >= 2.59 mm M / >= 2.47 mm L (> PINCH_CLEARANCE) clear in all feasible pinch poses (NEON-R7-1, NEON-R8-3, CARBON-R8-3)
 THUMB_IP_CRANK = 10.0  # crank = tip-link arm
 THUMB_IP_COUPLER_BOSS_H = 2.0  # +X dowel bosses on thumb_ip_coupler_{M,L}: shifts main bar 2.5 mm off crank_ip (>= 0.60 mm clear of M2x6 pan head + washer, NEON-R6-1) while keeping 0.50 mm hub gap
 THUMB_IP_LEAD_DEG = 130.0  # crank leads the servo-to-IP line by this at ip = 0 (50 at full flexion)

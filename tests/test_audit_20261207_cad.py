@@ -2281,14 +2281,23 @@ def test_thumb_swivel_assembly_orientation_matches_physical_web_direction():
     assert "inward" in step6.lower() and "palm" in step6.lower() and "180" in step6
 
 
-def test_thumb_swivel_collinear_guard_and_full_180_phi_max():
-    """CARBON-R6-2: cad/assembly.py must produce an exact SO(3) thumb_swivel frame (zero shear, zero ZeroDivisionError)
-    even at collinear z_p == +-z_l2 poses inside P.JOINTS, and Scene.thumb_swivel_band() must set phi_max_deg == 180.0
-    (full circle, not clamped at 90.0 deg) whenever sin(a) <= sin(cone_deg) with 0 thumb_link2/barrel/saddle clashes."""
+@pytest.mark.parametrize("size", P.SIZES)
+def test_thumb_swivel_collinear_guard_and_full_180_phi_max(size):
+    """CARBON-R6-2, NEON-R8-1, CARBON-R8-1: cad/assembly.py must produce an exact SO(3) thumb_swivel frame
+    (zero shear, zero ZeroDivisionError) even at collinear z_p == +-z_l2 poses inside P.JOINTS on BOTH M and L,
+    Scene.thumb_swivel_band() must set phi_max_deg == 180.0 (full circle, not clamped at 90.0 deg) whenever
+    sin(a) <= sin(cone_deg) with 0 thumb_link2/barrel/saddle clashes, and thumb_swivel must clear thumb_saddle_{M,L}
+    by >= 0.15 mm (0.0000 mm^3 B-Rep overlap) across the entire 360-deg Axis-1 rotation."""
+    import cadquery as cq
+    import trimesh
+
     home = {j.name: 0.0 for j in P.JOINTS}
-    s_collinear = {**home, "thumb_yaw": -27.639487974871827, "thumb_shoulder": -12.388611241399662, "thumb_elbow": -21.0}
-    q_L = K.hand_angles(P.HANDS["L"], s_collinear)
-    fr = A.link_frames("L", q_L)
+    collinear_by_size = {
+        "M": {**home, "thumb_yaw": -29.0, "thumb_shoulder": -9.168145476717111, "thumb_elbow": -21.0},
+        "L": {**home, "thumb_yaw": -27.639487974871827, "thumb_shoulder": -12.388611241399662, "thumb_elbow": -21.0},
+    }
+    q_col = K.hand_angles(P.HANDS[size], collinear_by_size[size])
+    fr = A.link_frames(size, q_col)
     R = fr["thumb_swivel"][:3, :3]
     assert np.allclose(R.T @ R, np.eye(3), atol=1e-12), f"non-orthonormal thumb_swivel frame at collinear pose: {R.T @ R}"
     assert float(np.linalg.det(R)) == pytest.approx(1.0, abs=1e-12)
@@ -2302,16 +2311,60 @@ def test_thumb_swivel_collinear_guard_and_full_180_phi_max():
         assert np.allclose(Re.T @ Re, np.eye(3), atol=1e-15)
         assert float(np.linalg.det(Re)) == pytest.approx(1.0, abs=1e-15)
 
-    scL = check.Scene("L")
-    b_L = scL.thumb_swivel_band(q_L, n_phi=19, cone_deg=22.0, barrel_d=5.0, check_hand=False)
-    assert b_L["gimbal_margin_deg"] < 1e-4
-    assert b_L["phi_max_deg"] == pytest.approx(180.0, abs=1e-9), (
-        f"phi_max clamped at {b_L['phi_max_deg']} deg instead of 180.0 deg when sin(a) <= sin(cone_deg)"
+    sc = check.Scene(size)
+    b = sc.thumb_swivel_band(q_col, n_phi=61, cone_deg=22.0, barrel_d=5.0, check_hand=False)
+    assert b["gimbal_margin_deg"] < (2.0 if size == "M" else 1e-4)
+    assert b["phi_max_deg"] == pytest.approx(180.0, abs=1e-9), (
+        f"{size}: phi_max clamped at {b['phi_max_deg']} deg instead of 180.0 deg when sin(a) <= sin(cone_deg)"
     )
-    assert b_L["min_link2_gap"] > 0.0 and b_L["min_barrel_gap"] > 0.0, (b_L["min_link2_gap"], b_L["min_barrel_gap"])
+    assert b["min_link2_gap"] > 0.0 and b["min_barrel_gap"] > 0.0, (size, b["min_link2_gap"], b["min_barrel_gap"])
     # No thumb_link2, thumb_ball_barrel, or thumb_saddle clashes across full +-180 deg at collinear pose
-    local_hits = [c for c in b_L["clashes"] if c[1] in ("thumb_link2", "thumb_ball_barrel", "thumb_saddle")]
-    assert local_hits == [], local_hits
+    local_hits = [c for c in b["clashes"] if c[1] in ("thumb_link2", "thumb_ball_barrel", "thumb_saddle")]
+    assert local_hits == [], (size, local_hits)
+
+    # Direct full-360-deg FCL & exact B-Rep verification of thumb_swivel vs thumb_saddle(size) (NEON-R8-1, CARBON-R8-1)
+    by, bz = parts.polar(P.THUMB_RHO, P.THUMB_ETA_DEG)
+    bx = K.thumb_ball_x(P.HANDS[size])
+    ts_mgr = trimesh.collision.CollisionManager()
+    ts_mgr.add_object("thumb_saddle", sc.meshes["thumb_saddle"])
+    min_360, worst_phi = math.inf, 0.0
+    for phi in np.linspace(-180.0, 180.0, 181):
+        xf = K.trans(bx, by, bz) @ K.rot("z", float(phi))
+        d = float(ts_mgr.min_distance_single(sc.meshes["thumb_swivel"], xf))
+        if d < min_360:
+            min_360, worst_phi = d, float(phi)
+    assert min_360 >= 0.15, f"thumb_saddle_{size} 360-deg thumb_swivel clearance {min_360:.4f} mm < 0.15 mm @ phi={worst_phi:.1f}"
+    # Exact B-Rep zero-overlap check at worst_phi and at the former Size-M clash center (-122 deg)
+    ts_cq = parts.thumb_saddle(size)
+    sw_cq = parts.thumb_swivel()
+    for phi_chk in (worst_phi, -122.0):
+        xf = K.trans(bx, by, bz) @ K.rot("z", float(phi_chk))
+        sw_p = cq.Workplane(obj=sw_cq.val().transformGeometry(cq.Matrix([list(xf[0]), list(xf[1]), list(xf[2])])))
+        ov = ts_cq.intersect(sw_p).val().Volume()
+        assert ov < 1e-6, f"thumb_saddle_{size} B-Rep overlap {ov:.4f} mm^3 with thumb_swivel at phi={phi_chk:.1f}"
+
+
+def test_rack_cranks_taper_stepped_web_smoothly_to_stud_boss_without_ears():
+    """NEON-R8-5: crank_b and crank_c must taper their 1.5 mm stepped arm web cleanly tangent to the
+    r=2.15 mm stud boss so no sharp 90-deg rectangular ears protrude past the boss at z = radius."""
+    r_boss = 2.15
+    for name, radius, phase in (("crank_b", P.CRANK_B, P.CRANK_B_HORN_PHASE_DEG), ("crank_c", P.CRANK_C, 45.0)):
+        cr = parts.crank(radius, tip_d=P.M2_TAP, horn_phase_deg=phase)
+        # Near the stud boss (z = radius - 0.1, radius, radius + 0.1), lateral half-width must stay flush with
+        # the smooth boss tangent (<= r_boss + 0.10 mm), never sticking out to P.LINK_W / 2 = 3.5 mm!
+        prev_y = P.LINK_W / 2 + 0.05
+        for z in (8.5, 10.0, radius - 0.1, radius, radius + 0.1):
+            sl = cr.intersect(parts.box(-1.0, 4.0, -10.0, 10.0, z - 0.02, z + 0.02)).val().BoundingBox()
+            half_y = max(abs(sl.ymin), abs(sl.ymax))
+            assert half_y <= prev_y + 1e-3, (name, z, half_y, prev_y)
+            prev_y = half_y
+            if z >= radius - 0.15:
+                assert half_y <= r_boss + 0.10, (
+                    f"{name} z={z:.2f}: rectangular ear protrudes to |y|={half_y:.3f} mm > {r_boss + 0.10:.2f} mm"
+                )
+        # Preserves full root strength at hub exit (z = 8.0 mm): width >= 6.5 mm
+        root_sl = cr.intersect(parts.box(-1.0, 4.0, -10.0, 10.0, 7.98, 8.02)).val().BoundingBox()
+        assert (root_sl.ymax - root_sl.ymin) >= 6.5, (name, root_sl.ymax - root_sl.ymin)
 
 
 # --- Council R7 fixes: OPUS-R7-1..3, CARBON-R7-1..4 ---

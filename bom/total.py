@@ -58,12 +58,19 @@ def load(path: Path = BOM_CSV) -> list[Line]:
                 raise ValueError(f"{where}: quantity or unit price is not a number") from exc
             if not raw_price.is_finite():
                 raise ValueError(f"{where}: unit price must be a finite number")
-            price = raw_price.quantize(CENT)
+            try:
+                price = raw_price.quantize(CENT)
+            except InvalidOperation as exc:
+                raise ValueError(f"{where}: unit price out of range for cent precision: {raw_price}") from exc
             if raw_price != price:
                 raise ValueError(f"{where}: unit price has sub-cent precision: {raw_price}")
             url = urlparse(row["Link"].strip())
             if qty <= 0 or price <= 0 or url.scheme != "https" or not url.netloc:
                 raise ValueError(f"{where}: needs a positive quantity, a positive price and an https link")
+            try:
+                (price * qty).quantize(CENT)
+            except InvalidOperation as exc:
+                raise ValueError(f"{where}: line total out of range for cent precision") from exc
             if not all(row[k].strip() for k in ("Part", "Category", "Supplier", "Note")):
                 raise ValueError(f"{where}: empty part, category, supplier or note")
             lines.append(Line(row["Part"].strip(), qty, row["Category"].strip(), row["Supplier"].strip(),
@@ -85,7 +92,10 @@ def _parse_usd(raw: str) -> Decimal:
         raise argparse.ArgumentTypeError(f"invalid USD amount: {raw!r}") from exc
     if not val.is_finite() or val <= 0:
         raise argparse.ArgumentTypeError(f"USD amount must be finite and positive: {raw!r}")
-    q = val.quantize(CENT)
+    try:
+        q = val.quantize(CENT)
+    except InvalidOperation as exc:
+        raise argparse.ArgumentTypeError(f"USD amount out of range: {raw!r}") from exc
     if val != q:
         raise argparse.ArgumentTypeError(f"USD amount has sub-cent precision: {raw!r}")
     return q

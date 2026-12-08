@@ -251,12 +251,24 @@ def link2() -> cq.Workplane:
 
 def crank(radius: float, tip_d: float = P.M2_TAP, horn_phase_deg: float = 45.0) -> cq.Workplane:
     """Rack crank on a horn. Frame: horn face centre, the plate grows along +X, the arm along +Z.
-    Ball-stud rack cranks step their arm web to 1.5 mm behind an r=2.15 mm full-depth (3.0 mm) stud boss so the
-    pushrod's Ø5.0 mm stem barrel clears the crank plate across full tilt while printing flat on -X (DEEP-G1-C01)."""
+    Ball-stud rack cranks taper and step their arm web to 1.5 mm from the full 7.0 mm hub exit tangent onto an
+    r=2.15 mm full-depth (3.0 mm) stud boss so the pushrod's Ø5.0 mm stem barrel clears the crank plate across
+    full tilt with zero sharp tip ears while printing flat on -X (DEEP-G1-C01, NEON-R8-5)."""
     if tip_d == P.M2_TAP:
         r_boss = 2.15
-        hub = cyl_x(S.horn_d / 2, 0.0, P.CRANK_T, 0.0, 0.0)
-        web = bar((0, 0), (0, radius), P.LINK_W, 0.0, t=1.5, r0=S.horn_d / 2, r1=r_boss)
+        r_hub = S.horn_d / 2
+        y_root = P.LINK_W / 2
+        z_root = math.sqrt(r_hub * r_hub - y_root * y_root)
+        dist = math.hypot(y_root, z_root - radius)
+        ang_t = math.atan2(z_root - radius, y_root) + math.acos(r_boss / dist)
+        yt, zt = r_boss * math.cos(ang_t), radius + r_boss * math.sin(ang_t)
+        if yt < 0.0:
+            ang_t = math.atan2(z_root - radius, y_root) - math.acos(r_boss / dist)
+            yt, zt = r_boss * math.cos(ang_t), radius + r_boss * math.sin(ang_t)
+        hub = cyl_x(r_hub, 0.0, P.CRANK_T, 0.0, 0.0)
+        web = cq.Workplane("YZ").polyline([
+            (-y_root, 0.0), (-y_root, z_root), (-yt, zt), (yt, zt), (y_root, z_root), (y_root, 0.0),
+        ]).close().extrude(1.5)
         boss = cyl_x(r_boss, 0.0, P.CRANK_T, 0.0, radius)
         out = hub.union(web).union(boss)
     else:
@@ -471,9 +483,12 @@ def thumb_saddle(size: str) -> cq.Workplane:
     out = out.cut(cyl_z(P.PIN_PRESS / 2, zb0 - 1.0, zb1 + 1.0, ball_x, by))
     out = out.cut(cyl_z(2.7, zb1 + 0.01, zb1 + 7.5, ball_x, by))  # room above boss for Ø5 mm Washer 2, 2 jammed M2 nuts & M2x16 tip (zero strut notch)
     bed = box(min(bx0 - 1.0, fin_x), bx1, bed_bot, bed_y, body[0] - 4.5, body[1] + 4.5)
-    # Full-height XZ relief notch on the unused rear-outer (-X, -Z) bed corner clears thumb_swivel's connecting web
-    # across a full 360 deg collinear swivel spin while preserving 100% of servo_thumb_ip's footprint and >= MIN_WALL to tie slots.
-    bed = bed.cut(box(min(bx0 - 1.0, fin_x) - 1.0, ball_x + 6.1, bed_bot - 1.0, bed_y + 1.0, body[0] - 5.0, body[0] - 1.5))
+    # Full-height XZ relief notch on the unused rear-outer (-X, -Z) bed corner up to body[0] (-4.5 mm), plus a
+    # 0.25 x 0.5 mm underside step along bed_bot (preserving 100% of servo_thumb_ip's +Y flat seat and 2.0 mm >= MIN_WALL
+    # bed thickness, zero overhang when printed +Y down), clears thumb_swivel by the full 0.20 mm axial boss floor
+    # across all 360 deg on both M and L while preserving >= MIN_WALL to the -X tie slot (NEON-R8-1, CARBON-R8-1).
+    bed = bed.cut(box(min(bx0 - 1.0, fin_x) - 1.0, ball_x + 6.1, bed_bot - 1.0, bed_y + 1.0, body[0] - 5.0, body[0]))
+    bed = bed.cut(box(min(bx0 - 1.0, fin_x) - 1.0, ball_x + 6.1, bed_bot - 1.0, bed_bot + 0.5, body[0] - 0.1, body[0] + 0.25))
     out = out.union(bed)
     # Longitudinal YZ-plane cable-tie slots strictly outside servo_thumb_ip Z=[-4.5, +29.5], inboard of the -X horn
     # and recessed inside +X=r+THUMB_IP_SERVO_X_SHIFT, with 1.3 mm underside channels (>= MIN_WALL to posts, notch, and roof).

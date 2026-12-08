@@ -131,6 +131,10 @@ def test_bom_loader_and_cli_reject_nan_inf_subcent_and_invalid_ceiling(tmp_path)
         ("nan_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,NaN,Estimate: x\n", "finite"),
         ("snan_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,sNaN,Estimate: x\n", "finite"),
         ("inf_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,Infinity,Estimate: x\n", "finite"),
+        ("huge_price_1e27", header + "Widget,1,Mechanical,Acme,https://example.com/w,1e27,Estimate: x\n", "out of range"),
+        ("huge_price_1e100", header + "Widget,1,Mechanical,Acme,https://example.com/w,1e100,Estimate: x\n", "out of range"),
+        ("neg_huge_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,-1e100,Estimate: x\n", "out of range"),
+        ("huge_line_total", header + "Widget,100,Mechanical,Acme,https://example.com/w,1e25,Estimate: x\n", "out of range"),
         ("subcent_price", header + "Widget,100,Mechanical,Acme,https://example.com/w,5.004,Estimate: x\n", "sub-cent"),
         ("alpha_qty", header + "Widget,abc,Mechanical,Acme,https://example.com/w,5.00,Estimate: x\n", "not a number"),
         ("alpha_price", header + "Widget,1,Mechanical,Acme,https://example.com/w,abc,Estimate: x\n", "not a number"),
@@ -155,7 +159,7 @@ def test_bom_loader_and_cli_reject_nan_inf_subcent_and_invalid_ceiling(tmp_path)
     assert ok_csv.returncode == 0 and "TOTAL $25.00 USD" in ok_csv.stdout
 
     # CLI invalid --ceiling inputs must exit 2 via argparse with zero raw Python traceback
-    for bad_c in ("abc", "NaN", "Infinity", "-5", "0", "100.005"):
+    for bad_c in ("abc", "NaN", "Infinity", "-5", "0", "100.005", "1e27", "1e100"):
         res = run_total("--ceiling", bad_c)
         assert res.returncode == 2, (bad_c, res.returncode, res.stderr)
         assert "Traceback" not in res.stderr, (bad_c, res.stderr)

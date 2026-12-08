@@ -7,8 +7,8 @@ link1,link1.stl,3,PETG,both,5.00,16.95,81.00,1559,2.0
 idler,idler.stl,3,PETG,both,5.00,24.98,21.99,691,0.9
 coupler,coupler.stl,3,PETG,both,2.50,7.00,79.00,891,1.1
 link2,link2.stl,3,PETG,both,5.50,11.51,70.55,1359,1.7
-crank_b,crank_b.stl,3,PETG,both,3.00,16.00,24.65,615,0.8
-crank_c,crank_c.stl,3,PETG,both,3.00,16.00,32.15,694,0.9
+crank_b,crank_b.stl,3,PETG,both,3.00,16.00,24.65,601,0.8
+crank_c,crank_c.stl,3,PETG,both,3.00,16.00,32.15,664,0.8
 crank_ip,crank_ip.stl,1,PETG,both,3.00,16.00,21.50,600,0.8
 thumb_carriage,thumb_carriage.stl,1,PETG,both,44.75,10.00,46.60,7770,9.9
 thumb_link1,thumb_link1.stl,1,PETG,both,10.00,28.60,87.00,5910,7.5
@@ -18,10 +18,10 @@ cuff,cuff.stl,1,PETG,worn,86.00,7.00,112.00,28914,36.7
 arm_adapter,arm_adapter.stl,1,PETG,execution,137.00,63.00,81.50,57042,72.4
 standin_hand_M,standin_hand_M.stl,1,TPU,execution,132.92,22.00,189.00,207927,251.6
 saddle_M,saddle_M.stl,3,PETG,both,16.00,17.61,34.00,829,1.1
-thumb_saddle_M,thumb_saddle_M.stl,1,PETG,both,33.80,14.19,43.00,3565,4.5
+thumb_saddle_M,thumb_saddle_M.stl,1,PETG,both,33.80,14.19,43.00,3542,4.5
 thumb_ip_link_M,thumb_ip_link_M.stl,1,PETG,both,34.00,9.41,22.33,1277,1.6
 thumb_ip_coupler_M,thumb_ip_coupler_M.stl,1,PETG,both,4.50,7.00,38.85,664,0.8
 saddle_L,saddle_L.stl,3,PETG,both,18.00,17.17,34.00,883,1.1
-thumb_saddle_L,thumb_saddle_L.stl,1,PETG,both,35.80,14.84,43.00,3657,4.6
+thumb_saddle_L,thumb_saddle_L.stl,1,PETG,both,35.80,14.84,43.00,3641,4.6
 thumb_ip_link_L,thumb_ip_link_L.stl,1,PETG,both,34.00,10.10,22.96,1290,1.6
 thumb_ip_coupler_L,thumb_ip_coupler_L.stl,1,PETG,both,4.50,7.00,40.99,696,0.9

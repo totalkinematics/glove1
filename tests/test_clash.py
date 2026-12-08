@@ -618,24 +618,74 @@ def test_all_four_saddle_end_barrels_clear_saddles_and_are_checked_in_clashes_an
 
 
 def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_parts(scene):
-    """Council R7 NEON-R7-1: feasible opposed-thumb + flexed-finger pinch poses must never violate S3
-    PINCH_CLEARANCE (2.0 mm) or collide with servo_thumb_ip (including its +Y cable-tie locking heads)."""
-    # 1. Exact NEON-R7-1 witness poses (previously hard-penetrated index_distal by -1.67 mm and middle_distal by -1.20 mm)
+    """Council R7 NEON-R7-1 & R8 NEON-R8-3 / CARBON-R8-3: feasible opposed-thumb + flexed-finger pinch poses
+    must never violate S3 PINCH_CLEARANCE (2.0 mm) or collide with servo_thumb_ip OR its +Y cable-tie locking
+    heads, and documented opposing-fingertip clearances in parameters.py, assembly.md, and decisions.md must
+    stay conservatively pinned to the continuous feasible minima (M and L)."""
+    import re
+    from pathlib import Path
+    from cad import parts
+
+    S = P.XL330
+    r_t = P.HANDS[scene.size].radii["thumb"][1]
+    g_ip = parts.thumb_ip(scene.size)
+    bed_y_ip = g_ip["y"] - S.w / 2
+    bx0_ip, bx1_ip = r_t + P.THUMB_IP_SERVO_X_SHIFT - S.d, r_t + P.THUMB_IP_SERVO_X_SHIFT
+    body_ip = (g_ip["z"] - (S.h - S.shaft_from_end), g_ip["z"] + S.shaft_from_end)
+    z_mid_ip = (body_ip[0] + body_ip[1]) / 2
+    tie_heads = [
+        check._box((((x_lo + x_hi) / 2 - 2.5, (x_lo + x_hi) / 2 + 2.5),
+                    (bed_y_ip + S.w, bed_y_ip + S.w + 4.5),
+                    (z_mid_ip - 3.0, z_mid_ip + 3.0)))
+        for x_lo, x_hi in ((bx0_ip + 7.0, bx0_ip + 11.0), (bx1_ip - 5.2, bx1_ip - 1.2))
+    ]
+
+    def _ip_and_head_clearances(q: dict[str, float]) -> tuple[float, float]:
+        poses = scene.pose(q)
+        caps = A.hand_capsules(scene.size, q)
+        d_srv, d_hd = math.inf, math.inf
+        for hname, (p0, p1, _) in caps.items():
+            if check.digit(hname) == "thumb":
+                continue
+            hmgr = scene._hand_part_mgrs[hname]
+            hmgr.set_transform(hname, check._capsule_xform(p0, p1))
+            d_srv = min(d_srv, float(hmgr.min_distance_single(scene.meshes["servo_thumb_ip"], poses["servo_thumb_ip"])))
+            for hd in tie_heads:
+                d_hd = min(d_hd, float(hmgr.min_distance_single(hd, poses["thumb_saddle"])))
+        return d_srv, d_hd
+
+    # 1. Exact NEON-R7-1 & NEON-R8-3 / CARBON-R8-3 continuous-minimum witness poses (both M and L)
+    cont_witness_by_size = {
+        "M": {"thumb_opp": 80.0, "thumb_abd": 35.761, "thumb_mcp": 53.246, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 21.840},
+        "L": {"thumb_opp": 80.0, "thumb_abd": 37.535, "thumb_mcp": 53.931, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 26.768},
+    }
+    head_witness_by_size = {
+        "M": {"thumb_opp": 80.0, "thumb_abd": 31.242, "thumb_mcp": 60.0, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 25.332},
+        "L": {"thumb_opp": 80.0, "thumb_abd": 32.831, "thumb_mcp": 60.0, "thumb_ip": 0.0, "middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 29.922},
+    }
     witnesses = [
         ("idx_pinch", {"thumb_opp": 80.0, "thumb_abd": 30.0, "thumb_mcp": 60.0, "thumb_ip": 0.0, "index_mcp": 50.0, "index_pip": 50.0}),
         ("mid_pinch_1", {"thumb_opp": 80.0, "thumb_abd": 35.0, "thumb_mcp": 45.0, "thumb_ip": 0.0, "middle_mcp": 90.0, "middle_pip": 10.0}),
         ("mid_pinch_2", {"thumb_opp": 80.0, "thumb_abd": 45.0, "thumb_mcp": 60.0, "thumb_ip": 80.0, "middle_mcp": 90.0, "middle_pip": 20.0}),
         ("mid_pinch_3", {"thumb_opp": 80.0, "thumb_abd": 30.0, "thumb_mcp": 30.0, "thumb_ip": 0.0, "middle_mcp": 85.0, "middle_pip": 30.0}),
+        ("cont_min_srv", cont_witness_by_size[scene.size]),
+        ("cont_min_head", head_witness_by_size[scene.size]),
     ]
     kept_w = 0
+    min_srv_gap, min_head_gap = math.inf, math.inf
     for label, q in witnesses:
         if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+            assert label not in ("cont_min_srv", "cont_min_head"), (scene.size, label)
             continue
         kept_w += 1
         assert clean(scene, q) == [], (scene.size, label, clean(scene, q))
-    assert kept_w >= 3, (scene.size, kept_w)
+        ds, dh = _ip_and_head_clearances(q)
+        min_srv_gap = min(min_srv_gap, ds)
+        min_head_gap = min(min_head_gap, dh)
+        assert ds >= P.PINCH_CLEARANCE and dh >= P.PINCH_CLEARANCE, (scene.size, label, ds, dh)
+    assert kept_w >= 5, (scene.size, kept_w)
 
-    # 2. Dense opposed-thumb (opp in [50, 80]) x flexed index/middle/ring sweep
+    # 2. Dense opposed-thumb (opp in [50, 80]) x flexed index/middle/ring sweep (including +Y locking heads)
     kept = 0
     for opp in (50.0, 65.0, 80.0):
         for tabd in (10.0, 30.0, 45.0):
@@ -654,16 +704,33 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
                                 assert scene.clashes(q) == [] and scene.pinch(q) == [], (
                                     scene.size, q, scene.clashes(q), scene.pinch(q)
                                 )
+                                ds, dh = _ip_and_head_clearances(q)
+                                min_srv_gap = min(min_srv_gap, ds)
+                                min_head_gap = min(min_head_gap, dh)
+                                assert dh >= P.PINCH_CLEARANCE, (scene.size, q, dh)
     assert kept >= 120, (scene.size, kept)
+    assert min_srv_gap >= P.PINCH_CLEARANCE and min_head_gap >= 3.3, (scene.size, min_srv_gap, min_head_gap)
+
+    # 2b. Regex-pin conservative live opposing-fingertip clearances in parameters.py, assembly.md, and decisions.md
+    root = Path(__file__).resolve().parents[1]
+    idx = 1 if scene.size == "M" else 2
+    for rel, pat in (
+        ("cad/parameters.py", r"opposing fingertips stay >= (\d+\.\d+) mm M / >= (\d+\.\d+) mm L"),
+        ("docs/assembly.md", r"opposing fingertips stay `>= (\d+\.\d+) mm` M / `>= (\d+\.\d+) mm` L"),
+        ("docs/decisions.md", r"opposing fingertips stay `>= (\d+\.\d+) mm` M / `>= (\d+\.\d+) mm` L"),
+    ):
+        text = (root / rel).read_text()
+        assert "stay >= 3.3 mm" not in text and "stay `>= 3.3 mm`" not in text, f"stale 3.3 mm claim in {rel}"
+        m = re.search(pat, text)
+        assert m, f"{rel} missing conservative M/L servo_thumb_ip pinch clearance"
+        doc_val = float(m.group(idx))
+        assert min_srv_gap - 0.02 <= doc_val <= min_srv_gap + 1e-6, (rel, scene.size, doc_val, min_srv_gap)
 
     # 3. Revert-killer: relocating servo_thumb_ip back to the old distal flush (+X=r, short_end=-Z) pose MUST fail pinch()
     q_rev = {"thumb_opp": 80.0, "thumb_abd": 35.0, "thumb_mcp": 45.0, "thumb_ip": 0.0, "middle_mcp": 90.0, "middle_pip": 10.0}
     assert scene.feasible(q_rev)
-    r = P.HANDS[scene.size].radii["thumb"][1]
-    from cad import parts
-    g = parts.thumb_ip(scene.size)
-    old_face = r - P.XL330.d - P.XL330.horn_t
-    old_loc = A.servo_frame((old_face, g["y"], g["z"]), (-1, 0, 0), (0, 0, -1))
+    old_face = r_t - P.XL330.d - P.XL330.horn_t
+    old_loc = A.servo_frame((old_face, g_ip["y"], g_ip["z"]), (-1, 0, 0), (0, 0, -1))
     fr = A.link_frames(scene.size, q_rev)
     caps = A.hand_capsules(scene.size, q_rev)
     hmgr = scene._hand_part_mgrs["middle_distal"]
@@ -774,6 +841,67 @@ def test_exact_segment_cylinder_box_and_horn_gap_helpers():
     # 4. 3 mm servo horn cylinder helper & inter_finger_rod_gaps() includes own-parent servo + 3 mm horn
     assert check._cylinder_z_cyl_gap(np.array([0.0, 0.0, 1.0]), np.array([0.0, 0.0, 10.0]), 2.5, -3.0, 0.0, 8.0) == pytest.approx(1.0, abs=1e-9)
     assert check._cylinder_z_cyl_gap(np.array([0.0, 0.0, -0.5]), np.array([0.0, 0.0, 8.5]), 2.5, -3.0, 0.0, 8.0) == pytest.approx(-0.5, abs=1e-5)
+
+    # 5. NEON-R8-2 & CARBON-R8-2: exact interior Z-slab depth in _segment_z_cyl_gap() (cap-to-cap core chords)
+    assert check._segment_z_cyl_gap(np.array([0.0, 0.0, -3.0]), np.array([9.0, 0.0, 0.0]), 0.0, -3.0, 0.0, 8.0) == pytest.approx(-1.5, abs=1e-12)
+    assert check._segment_z_cyl_gap(np.array([0.0, 0.0, -3.0]), np.array([9.0, 0.0, 0.0]), 1.0, -3.0, 0.0, 8.0) == pytest.approx(-2.5, abs=1e-12)
+    assert check._segment_z_cyl_gap(np.array([0.0, 0.0, -3.0]), np.array([0.0, 0.0, 0.0]), 0.0, -3.0, 0.0, 8.0) == pytest.approx(-1.5, abs=1e-12)
+    assert check._segment_z_cyl_gap(np.array([0.0, 0.0, -3.01]), np.array([4.0, 0.0, 0.01]), 0.1, -3.0, 0.0, 8.0) == pytest.approx(-1.6, abs=1e-12)
+
+    # 6. NEON-R8-2 & CARBON-R8-2: shallow-angle overlapping tilted cylinders & grazing randomized stress test
+    for ang_deg, ctr in ((2.0, [10.6, 0.0, 1.5]), (5.0, [10.7, 0.0, 2.0])):
+        u = np.array([math.sin(math.radians(ang_deg)), 0.0, math.cos(math.radians(ang_deg))])
+        c = np.array(ctr)
+        got = check._cylinder_z_cyl_gap(c - 4.5 * u, c + 4.5 * u, 2.5, -3.0, 0.0, 8.0)
+        assert got < -0.05, (ang_deg, ctr, got)
+
+    # Deterministic 100-trial grazing/oblique fuzz against dense S^2 dual + 128-gon FCL (0 false-safe, 0 overestimates)
+    rng = np.random.default_rng(20261208)
+    s2 = []
+    for i in range(1200):
+        z = (i + 0.5) / 1200.0
+        rr = math.sqrt(max(0.0, 1.0 - z * z))
+        phi = 2.0 * math.pi * i / ((1.0 + math.sqrt(5.0)) / 2.0)
+        s2.append([rr * math.cos(phi), rr * math.sin(phi), z])
+    s2_arr = np.array(s2)
+    c_horn = trimesh.creation.cylinder(radius=8.0, height=3.0, sections=128)
+    c_horn.apply_translation([0.0, 0.0, -1.5])
+    hmgr = trimesh.collision.CollisionManager()
+    hmgr.add_object("horn", c_horn)
+    for idx in range(100):
+        if idx < 60:
+            ang = float(rng.uniform(0.3, 10.0))
+            az = float(rng.uniform(0.0, 2.0 * math.pi))
+            u = np.array([math.sin(math.radians(ang)) * math.cos(az), math.sin(math.radians(ang)) * math.sin(az), math.cos(math.radians(ang))])
+            r = float(rng.uniform(1.0, 3.0))
+            L = float(rng.uniform(4.0, 12.0))
+            rad = 8.0 + r + float(rng.uniform(-1.5, 1.5))
+            c = np.array([rad * math.cos(az), rad * math.sin(az), float(rng.uniform(-4.0, 5.0))])
+        else:
+            u = rng.normal(size=3)
+            u /= float(np.linalg.norm(u))
+            r = float(rng.uniform(0.5, 3.5))
+            L = float(rng.uniform(2.0, 14.0))
+            c = rng.uniform(-13.0, 13.0, 3)
+        p0, p1 = c - 0.5 * L * u, c + 0.5 * L * u
+        got = check._cylinder_z_cyl_gap(p0, p1, r, -3.0, 0.0, 8.0)
+        u1 = s2_arr @ u
+        u2 = s2_arr[:, 2]
+        e1 = 0.5 * L * np.abs(u1) + r * np.sqrt(np.maximum(0.0, 1.0 - u1 * u1))
+        e2 = 1.5 * np.abs(u2) + 8.0 * np.sqrt(np.maximum(0.0, 1.0 - u2 * u2))
+        dual_lb = float(np.max(np.abs(s2_arr @ (c - np.array([0.0, 0.0, -1.5]))) - (e1 + e2)))
+        c1 = trimesh.creation.cylinder(radius=r, height=L, sections=128)
+        c1.apply_translation([0.0, 0.0, 0.5 * L])
+        c1.apply_transform(check._capsule_xform(p0, p1))
+        hit = bool(hmgr.in_collision_single(c1))
+        if hit:
+            assert got <= 1e-4, f"trial {idx}: FALSE SAFE got={got:.6f} on overlapping cylinders"
+            assert got >= dual_lb - 1e-4, f"trial {idx}: penetration over-depth got={got:.6f} < dual={dual_lb:.6f}"
+        else:
+            fd = float(hmgr.min_distance_single(c1))
+            assert got <= fd + 1e-4, f"trial {idx}: overestimated clearance got={got:.6f} > fcl={fd:.6f}"
+            assert got >= dual_lb - 1e-4, f"trial {idx}: below dual lower bound got={got:.6f} < dual={dual_lb:.6f}"
+
     sc = check.Scene("M")
     gaps = sc.inter_finger_rod_gaps()
     assert ("index_rod_B", "servo_index_mcp") in gaps and gaps[("index_rod_B", "servo_index_mcp")] > 5.0

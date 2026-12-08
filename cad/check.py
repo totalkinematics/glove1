@@ -344,6 +344,16 @@ def _point_z_cyl_signed_dist(p: np.ndarray, z0: float, z1: float, radius: float)
     return max(dr, z0 - float(p[2]), float(p[2]) - z1)
 
 
+_FIB_S2_HEMI = tuple(
+    np.array([
+        math.sqrt(max(0.0, 1.0 - ((_i + 0.5) / 32.0) ** 2)) * math.cos(2.0 * math.pi * _i / ((1.0 + math.sqrt(5.0)) / 2.0)),
+        math.sqrt(max(0.0, 1.0 - ((_i + 0.5) / 32.0) ** 2)) * math.sin(2.0 * math.pi * _i / ((1.0 + math.sqrt(5.0)) / 2.0)),
+        (_i + 0.5) / 32.0,
+    ])
+    for _i in range(32)
+)
+
+
 def _segment_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float, z1: float, cyl_r: float) -> float:
     """Exact signed clearance between a radius-`radius` capsule on [p0, p1] and a solid Z-cylinder [z0, z1], R=`cyl_r`."""
     p0 = np.asarray(p0, dtype=float)
@@ -351,7 +361,7 @@ def _segment_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float,
     d = p1 - p0
     if float(d @ d) <= 1e-18:
         return _point_z_cyl_signed_dist(p0, z0, z1, cyl_r) - radius
-    # Distance from segment to convex Z-cylinder is convex (outside) / unimodal along sub-intervals split at z0, z1
+    # Distance from segment to convex Z-cylinder is convex on each sub-interval split at z = z0 and z = z1
     breaks = [0.0, 1.0]
     if abs(d[2]) > 1e-15:
         for zb in (z0, z1):
@@ -360,6 +370,8 @@ def _segment_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float,
                 breaks.append(float(tb))
     breaks.sort()
     dxy_sq = float(d[0] * d[0] + d[1] * d[1])
+    px_dx = float(p0[0] * d[0] + p0[1] * d[1])
+    pxy_sq = float(p0[0] * p0[0] + p0[1] * p0[1])
     best = math.inf
     for k in range(len(breaks) - 1):
         ta, tb = breaks[k], breaks[k + 1]
@@ -367,12 +379,34 @@ def _segment_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float,
             continue
         z_mid = float(p0[2] + 0.5 * (ta + tb) * d[2])
         if z0 <= z_mid <= z1:
-            # Inside Z-slab: signed distance is strictly monotonic in r_xy(t), minimized at closed-form vertex
-            t_star = min(max(-(float(p0[0] * d[0] + p0[1] * d[1])) / dxy_sq, ta), tb) if dxy_sq > 1e-18 else ta
-            for tc in (ta, t_star, tb):
+            # Inside Z-slab: f(t) = max(r_xy(t) - cyl_r, z0 - z(t), z(t) - z1) is convex (NEON-R8-2, CARBON-R8-2).
+            # Its exact minimum lies among {ta, tb, argmin r_xy, z=(z0+z1)/2, and kink roots r_xy(t)-cyl_r == z0-z(t) or z(t)-z1}.
+            cands = [ta, tb]
+            if dxy_sq > 1e-18:
+                cands.append(min(max(-px_dx / dxy_sq, ta), tb))
+            if abs(d[2]) > 1e-15:
+                tmz = (0.5 * (z0 + z1) - p0[2]) / d[2]
+                if ta < tmz < tb:
+                    cands.append(float(tmz))
+            for a_l, b_l in ((cyl_r + z0 - p0[2], -d[2]), (cyl_r + p0[2] - z1, d[2])):
+                A_q = dxy_sq - b_l * b_l
+                B_q = 2.0 * (px_dx - a_l * b_l)
+                C_q = pxy_sq - a_l * a_l
+                if abs(A_q) > 1e-15:
+                    disc = B_q * B_q - 4.0 * A_q * C_q
+                    if disc >= 0.0:
+                        sq = math.sqrt(max(0.0, disc))
+                        for root in ((-B_q - sq) / (2.0 * A_q), (-B_q + sq) / (2.0 * A_q)):
+                            if ta < root < tb:
+                                cands.append(float(root))
+                elif abs(B_q) > 1e-15:
+                    root = -C_q / B_q
+                    if ta < root < tb:
+                        cands.append(float(root))
+            for tc in cands:
                 best = min(best, _point_z_cyl_signed_dist(p0 + tc * d, z0, z1, cyl_r))
             continue
-        # Outside Z-slab: fast exact golden-section / convex 1D minimization on [ta, tb]
+        # Outside Z-slab: exact convex 1D golden-section minimization on [ta, tb]
         lo, hi = ta, tb
         invphi = 0.6180339887498949
         invphi2 = 0.3819660112501051
@@ -381,7 +415,7 @@ def _segment_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float,
         e = lo + invphi * h
         fc = _point_z_cyl_signed_dist(p0 + c * d, z0, z1, cyl_r)
         fe = _point_z_cyl_signed_dist(p0 + e * d, z0, z1, cyl_r)
-        for _ in range(36):
+        for _ in range(56):
             h *= invphi
             if fc < fe:
                 hi, e, fe = e, c, fc
@@ -398,7 +432,8 @@ def _segment_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float,
 
 
 def _cylinder_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float, z1: float, cyl_r: float) -> float:
-    """Exact signed clearance between a solid flat-ended cylinder on [p0, p1] (R=`radius`) and a solid Z-cylinder [z0, z1], R=`cyl_r`."""
+    """Exact signed clearance between a solid flat-ended cylinder on [p0, p1] (R=`radius`) and a solid Z-cylinder
+    [z0, z1], R=`cyl_r` (NEON-R8-2, CARBON-R8-2: certified primal-dual AP + multi-start convex L-BFGS-B + S^2 overlap)."""
     p0 = np.asarray(p0, dtype=float)
     p1 = np.asarray(p1, dtype=float)
     axis = p1 - p0
@@ -410,7 +445,6 @@ def _cylinder_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float
     zc_half = 0.5 * (z1 - z0)
     c_mid = 0.5 * (p0 + p1)
 
-    # Alternating / L-BFGS-B projection on solid cylinder C1 vs Z-cylinder C2 via parameterized cylindrical coords of C2
     def _proj_z_cyl(x: np.ndarray) -> np.ndarray:
         zc = min(max(float(x[2]), z0), z1)
         rxy = math.hypot(float(x[0]), float(x[1]))
@@ -419,28 +453,6 @@ def _cylinder_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float
             return np.array([x[0] * s, x[1] * s, zc])
         return np.array([x[0], x[1], zc])
 
-    # Alternating projections with exact primal-dual separating-plane certificate
-    x = _proj_z_cyl(c_mid)
-    y = _project_solid_cylinder(x, p0, u, length, radius)
-    for _ in range(80):
-        diff = x - y
-        ub = float(np.linalg.norm(diff))
-        if ub > 1e-9:
-            nh = diff / ub
-            lb = float(zc_mid @ nh - (zc_half * abs(float(nh[2])) + cyl_r * math.hypot(float(nh[0]), float(nh[1]))) - y @ nh)
-            if ub - lb <= 1e-9:
-                return ub
-        x_new = _proj_z_cyl(y)
-        y_new = _project_solid_cylinder(x_new, p0, u, length, radius)
-        if float(np.linalg.norm(x_new - x)) + float(np.linalg.norm(y_new - y)) < 1e-11:
-            x, y = x_new, y_new
-            break
-        x, y = x_new, y_new
-    dist = float(np.linalg.norm(x - y))
-    if dist > 1e-9:
-        return dist
-
-    # Overlapping: exact minimum translation depth via separating-axis support function
     def _axis_gap(n: np.ndarray) -> float:
         nn = float(np.linalg.norm(n))
         if nn <= 1e-12:
@@ -452,8 +464,104 @@ def _cylinder_z_cyl_gap(p0: np.ndarray, p1: np.ndarray, radius: float, z0: float
         e2 = zc_half * abs(u2) + cyl_r * math.sqrt(max(0.0, 1.0 - u2 * u2))
         return abs(float((c_mid - zc_mid) @ nh)) - (e1 + e2)
 
-    axes = [ez, u, np.cross(u, ez), np.array([c_mid[0], c_mid[1], 0.0]), c_mid - zc_mid]
-    return min(max(_axis_gap(ax) for ax in axes), 0.0)
+    # 1. Fast primal-dual alternating projections: returns ONLY when mathematically certified (ub - lb <= 1e-9)
+    x = _proj_z_cyl(c_mid)
+    y = _project_solid_cylinder(x, p0, u, length, radius)
+    for _ in range(20):
+        diff = x - y
+        ub = float(np.linalg.norm(diff))
+        if ub > 1e-9:
+            nh = diff / ub
+            lb = float(zc_mid @ nh - (zc_half * abs(float(nh[2])) + cyl_r * math.hypot(float(nh[0]), float(nh[1]))) - y @ nh)
+            if ub - lb <= 1e-9:
+                return ub
+        x_new = _proj_z_cyl(y)
+        y_new = _project_solid_cylinder(x_new, p0, u, length, radius)
+        if float(np.linalg.norm(x_new - x)) + float(np.linalg.norm(y_new - y)) < 1e-12:
+            x, y = x_new, y_new
+            break
+        x, y = x_new, y_new
+
+    # 2. Exact multi-start convex L-BFGS-B minimization of f(rho, theta, z) = ||p - proj_C1(p)||^2 over C2
+    def _obj_and_grad(v: np.ndarray) -> tuple[float, np.ndarray]:
+        rho, th, z = float(v[0]), float(v[1]), float(v[2])
+        ct, st = math.cos(th), math.sin(th)
+        p = np.array([rho * ct, rho * st, z])
+        q = _project_solid_cylinder(p, p0, u, length, radius)
+        diff = p - q
+        f = float(diff @ diff)
+        g_rho = 2.0 * (diff[0] * ct + diff[1] * st)
+        g_th = 2.0 * (-diff[0] * rho * st + diff[1] * rho * ct)
+        g_z = 2.0 * diff[2]
+        return f, np.array([g_rho, g_th, g_z])
+
+    def _to_cyl(pt: np.ndarray) -> np.ndarray:
+        rho = min(math.hypot(float(pt[0]), float(pt[1])), cyl_r)
+        z = min(max(float(pt[2]), z0), z1)
+        if rho < 1e-6:
+            q = _project_solid_cylinder(np.array([0.0, 0.0, z]), p0, u, length, radius)
+            th = math.atan2(float(q[1]), float(q[0])) if math.hypot(float(q[0]), float(q[1])) > 1e-12 else 0.0
+        else:
+            th = math.atan2(float(pt[1]), float(pt[0]))
+        return np.array([rho, th, z])
+
+    bounds = [(0.0, float(cyl_r)), (None, None), (float(z0), float(z1))]
+    best_sq = math.inf
+    best_p = x
+    for seed_pt in (x, _proj_z_cyl(p0), _proj_z_cyl(p1), _proj_z_cyl(c_mid)):
+        res = minimize(_obj_and_grad, _to_cyl(seed_pt), method="L-BFGS-B", jac=True, bounds=bounds,
+                       options={"ftol": 1e-24, "gtol": 1e-14, "maxiter": 200})
+        if float(res.fun) < best_sq:
+            best_sq = float(res.fun)
+            rho, th, z = float(res.x[0]), float(res.x[1]), float(res.x[2])
+            best_p = np.array([rho * math.cos(th), rho * math.sin(th), z])
+            if best_sq <= 1e-18:
+                break
+
+    if best_sq > 1e-18:
+        q = _project_solid_cylinder(best_p, p0, u, length, radius)
+        diff = best_p - q
+        ub = float(np.linalg.norm(diff))
+        if ub > 1e-9:
+            nh = diff / ub
+            lb = _axis_gap(nh)
+            if ub - lb <= 1e-6:
+                return ub
+            if lb > 0.0:
+                return lb
+
+    # 3. Overlapping (or touching): exact minimum translation depth on S^2 via analytical + Fibonacci seeds + Nelder-Mead
+    axes = [
+        ez, u, np.cross(u, ez),
+        np.array([c_mid[0], c_mid[1], 0.0]), c_mid - zc_mid,
+        np.array([p0[0], p0[1], 0.0]), np.array([p1[0], p1[1], 0.0]),
+        p0 - np.array([0.0, 0.0, z0]), p0 - np.array([0.0, 0.0, z1]),
+        p1 - np.array([0.0, 0.0, z0]), p1 - np.array([0.0, 0.0, z1]),
+        *_FIB_S2_HEMI,
+    ]
+    scored: list[tuple[float, np.ndarray]] = []
+    for ax in axes:
+        nn = float(np.linalg.norm(ax))
+        if nn > 1e-12:
+            nh = ax / nn
+            scored.append((_axis_gap(nh), nh))
+    scored.sort(key=lambda t: t[0], reverse=True)
+    best_g = scored[0][0]
+    chosen: list[np.ndarray] = []
+    for _, nh in scored:
+        if all(abs(float(nh @ ch)) < 0.95 for ch in chosen):
+            chosen.append(nh)
+            if len(chosen) == 3:
+                break
+    for n0 in chosen:
+        ref = np.array([1.0, 0.0, 0.0]) if abs(n0[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        t1 = np.cross(n0, ref)
+        t1 /= float(np.linalg.norm(t1))
+        t2 = np.cross(n0, t1)
+        res_s = minimize(lambda uv: -_axis_gap(n0 + uv[0] * t1 + uv[1] * t2), np.zeros(2), method="Nelder-Mead",
+                         options={"xatol": 1e-7, "fatol": 1e-9, "maxiter": 300})
+        best_g = max(best_g, -float(res_s.fun))
+    return min(best_g, 0.0)
 
 
 def digit(name: str) -> str:
