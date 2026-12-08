@@ -34,8 +34,8 @@ JOINED = {
 }  # fmt: skip
 THUMB_JOINED = {
     ("thumb_carriage", "servo_thumb_yaw"), ("thumb_link1", "servo_thumb_shoulder"), ("thumb_link2", "servo_thumb_elbow"),
-    ("thumb_link2", "thumb_saddle"), ("thumb_ip_crank", "servo_thumb_ip"), ("thumb_ip_crank", "thumb_ip_coupler"),
-    ("thumb_ip_coupler", "thumb_ip_link"),
+    ("thumb_link2", "thumb_swivel"), ("thumb_swivel", "thumb_saddle"),
+    ("thumb_ip_crank", "servo_thumb_ip"), ("thumb_ip_crank", "thumb_ip_coupler"), ("thumb_ip_coupler", "thumb_ip_link"),
 }  # fmt: skip
 # Glove parts that ride on a digit (docs/safety.md S3). Those strapped to it (STRAPPED below) count as part of
 # that digit: a pose in which one would pass through another digit cannot be made; where they merely touch one, they touch as a ring
@@ -273,7 +273,8 @@ class Scene:
         _, names = self.manager.in_collision_other(sballs, return_names=True)
         for part, ball_name in names:
             arm = ball_name.removesuffix("_saddle_ball")
-            if part not in (f"{arm}_link2", f"{arm}_saddle"):
+            allowed = ("thumb_link2", "thumb_swivel") if arm == "thumb" else (f"{arm}_link2", f"{arm}_saddle")
+            if part not in allowed:
                 hits.add(tuple(sorted((part, ball_name))))
         _, names = rods.in_collision_other(sballs, return_names=True)
         hits |= {tuple(sorted(p)) for p in names}
@@ -445,19 +446,92 @@ class Scene:
                         out.append((rider, seg, round(gap, 2)))
         return out
 
+    def ball_link_tilts(self, q: Mapping[str, float] | None = None) -> tuple[dict[str, float], float]:
+        """Swivel-plane misalignment angle (deg) for all 16 RC M2 radial ball links (0 deg = link axis lies
+        strictly in the ball stud's perpendicular swivel plane) plus thumb_swivel's gimbal-lock margin (deg)
+        between Axis 1 (+Z_prox) and Axis 3 (+Z_link2) (Audit 2026-12-07, NEON-R4-1)."""
+        frames = A.link_frames(self.size, q)
+        rod_ends = A.rods(self.size, q)
+        tilts: dict[str, float] = {}
+        for f in P.FINGERS:
+            for row in ("B", "C"):
+                p0, p1 = rod_ends[f"{f}_rod_{row}"]
+                u = (p1 - p0) / float(np.linalg.norm(p1 - p0))
+                tilts[f"{f}_rod_{row}_crank"] = math.degrees(math.asin(min(1.0, abs(float(u[0])))))
+                arm_axis = frames[f"{f}_link1" if row == "B" else f"{f}_idler"][:3, 0]
+                tilts[f"{f}_rod_{row}_arm"] = math.degrees(math.asin(min(1.0, abs(float(u @ arm_axis)))))
+            link2_z = frames[f"{f}_link2"][:3, 2]
+            sad_x = frames[f"{f}_middle"][:3, 0]
+            tilts[f"{f}_saddle"] = math.degrees(math.asin(min(1.0, abs(float(link2_z @ sad_x)))))
+        z_p = frames["thumb_proximal"][:3, 2]
+        z_l2 = frames["thumb_link2"][:3, 2]
+        sw_x = frames["thumb_swivel"][:3, 0]
+        tilts["thumb_saddle"] = math.degrees(math.asin(min(1.0, abs(float(z_l2 @ sw_x)))))
+        ang_13 = math.degrees(math.acos(min(1.0, max(-1.0, float(z_p @ z_l2)))))
+        gimbal_margin = min(ang_13, 180.0 - ang_13)
+        return tilts, gimbal_margin
+
+    def stud_shank_clashes(self, q: Mapping[str, float] | None = None, shank_len: float | None = None) -> list[tuple[str, str]]:
+        """Model all 16 M2 ball-stud shanks (Ø2.0 mm x BALL_STUD_SHANK_MAX) at their mounting faces and return
+        any collision against non-parent glove parts, servos, or hand capsules (NEON-R4-2, CARBON-R4-2)."""
+        L = P.BALL_STUD_SHANK_MAX if shank_len is None else float(shank_len)
+        poses = self.pose(q)
+        frames = A.link_frames(self.size, q)
+        caps = {n: _capsule(*c) for n, c in A.hand_capsules(self.size, q).items()}
+
+        def cyl_x_mesh(x0: float, x1: float, y: float, z: float) -> trimesh.Trimesh:
+            m = trimesh.creation.cylinder(1.0, abs(x1 - x0), sections=12)
+            m.apply_transform(K.rot("y", 90.0))
+            m.apply_translation(((x0 + x1) / 2.0, y, z))
+            return m
+
+        tip_b = K.polar(P.ARM_B, P.ARM_PHASE_B_DEG)
+        tip_c = K.polar(P.ARM_C, P.ARM_PHASE_C_DEG)
+        s_by, s_bz = K.polar(P.SADDLE_RHO, P.SADDLE_ETA_DEG)
+        l1_face = P.ARM_X_B - P.BALL_STANDOFF
+        id_face = P.ARM_X_C + P.BALL_STANDOFF
+        shanks: list[tuple[str, str, trimesh.Trimesh, np.ndarray]] = []
+        for f in P.FINGERS:
+            shanks.append((f"{f}_link1_stud", f"{f}_link1", cyl_x_mesh(l1_face - L, l1_face, *tip_b), frames[f"{f}_link1"]))
+            shanks.append((f"{f}_idler_stud", f"{f}_idler", cyl_x_mesh(id_face, id_face + L, *tip_c), frames[f"{f}_idler"]))
+            shanks.append((f"{f}_saddle_stud", f"{f}_saddle", cyl_x_mesh(P.BALL_STANDOFF, P.BALL_STANDOFF + L, s_by, s_bz), frames[f"{f}_middle"]))
+            for row, rad in (("b", P.CRANK_B), ("c", P.CRANK_C)):
+                cname = f"{f}_crank_{row}"
+                shanks.append((f"{cname}_stud", cname, cyl_x_mesh(P.CRANK_T - L, P.CRANK_T, 0.0, rad), poses[cname]))
+        shanks.append(("thumb_swivel_stud", "thumb_swivel", cyl_x_mesh(-P.BALL_STANDOFF - L, -P.BALL_STANDOFF, 0.0, 0.0), frames["thumb_swivel"]))
+
+        hits: set[tuple[str, str]] = set()
+        for sname, parent, mesh, xform in shanks:
+            _, collided = self.manager.in_collision_single(mesh, xform, return_names=True)
+            for other in collided:
+                if other != parent:
+                    hits.add((sname, other))
+            for hname, hmesh in caps.items():
+                mgr = trimesh.collision.CollisionManager()
+                mgr.add_object(hname, hmesh)
+                if mgr.in_collision_single(mesh, xform):
+                    hits.add((sname, hname))
+        return sorted(hits)
+
 
 def main() -> int:
     bad = 0
     for size in P.SIZES:
         scene = Scene(size)
         hits, pinches, bores, self_hits = scene.clashes(), scene.pinch(), scene.bore_intrusions(), scene.self_digit_clashes()
+        stud_hits = scene.stud_shank_clashes()
+        tilts, margin = scene.ball_link_tilts()
+        bad_tilts = [(k, round(v, 2)) for k, v in tilts.items() if v > 22.0]
+        if margin < 30.0:
+            bad_tilts.append(("thumb_swivel_gimbal_margin", round(margin, 2)))
         print(
             f"size {size} home: {len(hits)} clashes, {len(pinches)} pinch gaps under {P.PINCH_CLEARANCE} mm, "
-            f"{len(bores)} bore intrusions, {len(self_hits)} own-digit clashes"
+            f"{len(bores)} bore intrusions, {len(self_hits)} own-digit clashes, {len(stud_hits)} stud-shank clashes, "
+            f"{len(bad_tilts)} ball-link tilt violations (max {max(tilts.values()):.1f} deg, thumb gimbal margin {margin:.1f} deg)"
         )
-        for h in (*hits, *pinches, *bores, *self_hits):
+        for h in (*hits, *pinches, *bores, *self_hits, *stud_hits, *bad_tilts):
             print("  ", h)
-        bad += len(hits) + len(pinches) + len(bores) + len(self_hits)
+        bad += len(hits) + len(pinches) + len(bores) + len(self_hits) + len(stud_hits) + len(bad_tilts)
     return 1 if bad else 0
 
 

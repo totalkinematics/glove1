@@ -182,15 +182,15 @@ HUB_R = 4.5
 PLATE_LINK_T = 2.5  # every arm part is a flat plate this thick
 LINK1_X, IDLER_X, COUPLER_X, LINK2_X = 3.0, -3.0, 0.0, 0.0  # lateral plane of each plate; the mast is at 0
 CRANK_B, CRANK_C = 13.0, 20.0  # rack crank radius (MCP row, PIP row)
-ARM_B, ARM_C = 9.0, 19.5  # driven arm radii: shorter than cranks and vertically separated so adjacent driven balls stay >= ROD_CLEARANCE apart
-CRANK_T, BALL_STANDOFF = 3.0, 3.0  # crank thickness; consistent ball-centre standoff across all 16 ball studs (cranks, link1, idler, saddles)
-STUD_BOSS_T, BALL_STUD_SHANK_MAX = 2.5, 5.0  # +X stud boss on link1 (outboard) and idler (inboard): 5.0 mm tapped depth so 4-5 mm M2 shanks never protrude
+ARM_B, ARM_C = 7.5, 20.0  # driven arm radii: shorter than/matching cranks and vertically separated so adjacent driven balls stay >= ROD_CLEARANCE apart across ALL fanned M & L poses (CARBON-R4-1)
+CRANK_T, BALL_STANDOFF = 3.0, 3.0  # crank thickness; consistent ball-centre standoff across all 16 ball studs (cranks, link1, idler, saddles, thumb_swivel)
+STUD_BOSS_T, BALL_STUD_SHANK_MAX = 2.5, 2.5  # +X stud bosses on link1/idler/thumb_swivel (5.0 mm), cranks (3.0 mm), saddles (2.5 mm) all >= BALL_STUD_SHANK_MAX (2.5 mm): 0.0 mm bare thread protrusion across all 16 studs (NEON-R4-2, CARBON-R4-2)
 ARM_X_B = LINK1_X + PLATE_LINK_T / 2 + STUD_BOSS_T + BALL_STANDOFF  # 9.75: link 1 outer boss face + BALL_STANDOFF
 ARM_X_C = -(abs(IDLER_X) + PLATE_LINK_T / 2 + BALL_STANDOFF)  # -7.25: idler outer face - BALL_STANDOFF (its stud boss grows inboard +X)
-ARM_PHASE_B_DEG = 102.0  # link 1's drive arm leads link 1 by this, keeping it near upright and clear of crank_b at full radial spread
+ARM_PHASE_B_DEG = 102.0  # link 1's drive arm leads link 1 by this, keeping adjacent fanned driven balls >= 1.47 mm apart and crank-rod clearance >= 1.22 mm (CARBON-R4-1)
 # The idler's drive arm leads link 2 by this. The back row's rod flies over the front row's crank and its ball
-# link in the same plane; this phase, the 19.5 mm driven arm and the 20 mm crank keep both intra-finger and
-# adjacent-finger shoulder-axle driven balls >= ROD_CLEARANCE apart over the whole range (NEON-R3-1).
+# link in the same plane; this phase, the 20.0 mm driven arm and the 20 mm crank keep both intra-finger and
+# adjacent-finger shoulder-axle driven balls >= ROD_CLEARANCE apart over the whole range (NEON-R3-1, CARBON-R4-1).
 ARM_PHASE_C_DEG = 228.0
 COUPLER_ARM = 14.0  # coupler pin radius on the idler arm = link 2's arm (parallelogram along link 1)
 COUPLER_PHASE_DEG = 194.5  # the coupler arms stay 33 to 145 deg off link 1 over the whole range: clear of the dead points
@@ -218,7 +218,7 @@ SADDLE_PAD = 1.0  # foam lining
 CAP_WALL = 2.0  # finger cap shell
 
 # --- Thumb arm: direct drive (decisions M8) -------------------------------------------------
-THUMB_HORN = (72.0, 28.0, -14.0)  # horn face of the thumb swing servo; its axis is parallel to +X
+THUMB_HORN = (72.0, 28.0, -13.5)  # horn face of the thumb swing servo (+0.5 mm forward so deck wall to rack index_B is 1.50 mm >= MIN_WALL, NEON-R4-3); axis parallel to +X
 THUMB_FORWARD_DEG = -110.0  # heading of the thumb arm at zero swing, in the YZ plane from +Z towards +Y
 THUMB_ELBOW = 1  # the thumb arm's elbow bends outwards (+X)
 THUMB_LINK1_X, THUMB_T2_FACE_X, THUMB_T3_FACE_X = 3.0, 4.25, 1.25  # link 1 plane (0.5 mm clear of link 2); horn faces of shoulder and elbow servos
@@ -275,12 +275,12 @@ def _finger(n0: int, f: str, abd: tuple, mcp: tuple, pip: tuple) -> list[Joint]:
 # outwards; tests/test_cad.py recomputes the image from cad/kinematics.py and checks them.
 LIMIT_MARGIN_DEG = 3.0
 JOINTS: list[Joint] = [
-    *_finger(1, "index", (-16.0, 19.0), (-45.0, 40.0), (-15.0, 57.0)),
-    *_finger(4, "middle", (-13.0, 13.0), (-52.0, 36.0), (-15.0, 56.0)),
-    *_finger(7, "ring", (-19.0, 16.0), (-49.0, 37.0), (-14.0, 61.0)),
+    *_finger(1, "index", (-16.0, 19.0), (-38.0, 35.0), (-16.0, 59.0)),
+    *_finger(4, "middle", (-13.0, 13.0), (-44.0, 32.0), (-15.0, 57.0)),
+    *_finger(7, "ring", (-19.0, 16.0), (-41.0, 32.0), (-14.0, 62.0)),
     Joint("G10", "thumb_yaw", 10, -29.0, 17.0, 1),
     Joint("G11", "thumb_shoulder", 11, -31.0, 30.0, 1),
-    Joint("G12", "thumb_elbow", 12, -20.0, 67.0, 1),
+    Joint("G12", "thumb_elbow", 12, -21.0, 67.0, 1),
     Joint("G13", "thumb_ip", 13, -13.0, 73.0, -1),  # its crank turns against the IP joint (cad/assembly.py)
 ]
 JOINT_NAMES = tuple(j.name for j in JOINTS)

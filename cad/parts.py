@@ -332,10 +332,36 @@ def thumb_link1() -> cq.Workplane:
 
 
 def thumb_link2() -> cq.Workplane:
-    """Elbow horn to the thumb saddle's ball link. Frame: elbow, +Z to the ball."""
-    out = bar((0, 0), (0, P.THUMB_LINK2 - P.BALL_LINK_D), 8.0, -T / 2, r0=S.horn_d / 2 + 1, r1=4.0)
+    """Elbow horn to the thumb swivel's ball link, with a free-spinning axial M2x12 swivel collar at its tip
+    (NEON-R4-1: Axis 3 along +Z_l2, paired with thumb_swivel on +Z_prox for 0 deg ball-link misalignment).
+    Frame: elbow, +Z to the ball."""
+    hub = cyl_x(S.horn_d / 2 + 1.0, -T / 2, T / 2, 0.0, 0.0)
+    neck = bar((0, 0), (0, 12.0), 8.0, -T / 2, r0=S.horn_d / 2 + 1.0, r1=4.0)
+    # Thickened -X beam from z=10.5 to 51.0 seats flat on -X print bed (291 mm^2) with supports only under 1.5 mm horn hub
+    beam = box(-2.75, T / 2, -4.0, 4.0, 10.5, 40.0)
+    out = hub.union(neck).union(beam)
+    for sy in (-1, 1):
+        ya, yb = sorted((sy * 3.0, sy * 4.8))
+        out = out.union(box(-2.75, T / 2, ya, yb, 38.0, 47.0))
+    # Solid 5.5 mm axial thrust collar at z=[46.5, 51.0] (1.55 mm >= MIN_WALL around M2_CLEAR=2.4 mm bore)
+    collar = cyl_z(3.3, 46.5, 51.0, 0.0, 0.0).intersect(box(-2.75, 2.75, -3.5, 3.5, 46.5, 51.0))
+    bridge = box(-2.75, T / 2, -4.8, 4.8, 46.5, 49.0)
+    out = out.union(bridge).union(collar)
     out = horn_holes_x(out)
-    return out.cut(cyl_z(P.M2_TAP / 2, P.THUMB_LINK2 - P.BALL_LINK_D - 9, P.THUMB_LINK2, 0, 0))
+    out = out.cut(cyl_z(P.M2_CLEAR / 2, 45.5, 52.0, 0.0, 0.0))
+    return out.cut(box(-5.0, 5.0, -2.95, 2.95, 39.5, 46.5))
+
+
+def thumb_swivel() -> cq.Workplane:
+    """Spherical-joint swivel block on thumb_saddle (NEON-R4-1): pivots on thumb_saddle's +Z_prox boss (Axis 1)
+    and carries the standard M2 ball stud along +X (Axis 2, mounting face at x=-BALL_STANDOFF, 5.0 mm tapped boss)
+    so thumb_link2's radial ball link articulates at 0.0 deg out-of-plane tilt across the full M and L thumb workspace.
+    Pure 2D XZ extrusion along Y=[-3.5, +3.5] prints flat on -Y with zero supports. Frame: origin at ball centre."""
+    pts = [(-8.0, -3.5), (-3.0, -3.5), (-3.0, 10.5), (3.5, 10.5), (3.5, 14.0), (-8.0, 14.0)]
+    out = cq.Workplane("ZX").polyline([(z, x) for x, z in pts]).close().extrude(7.0).translate((0.0, -3.5, 0.0))
+    out = out.edges("|Y").fillet(1.2)
+    out = out.cut(cyl_x(P.M2_TAP / 2, -9.0, -2.0, 0.0, 0.0))
+    return out.cut(cyl_z(P.M2_CLEAR / 2, 9.5, 15.0, 0.0, 0.0))
 
 
 def thumb_ip(size: str) -> dict[str, float]:
@@ -374,9 +400,17 @@ def thumb_saddle(size: str) -> cq.Workplane:
         out = out.union(box(fin_x, -r + 1.0, edge - 3.0, edge, za, zb))
         out = out.union(box(fin_x, fin_x + T, edge - 3.0, bed_bot + 0.1, za, zb))
         out = out.union(box(-3.5, 3.5, top - 2.0, bed_bot + 0.1, za, zb))
-    out = out.union(bar((edge + 2.5, z0 + 1.0), (by, bz), 5.0, fin_x, r0=2.0, r1=3.5))
-    out = out.union(bar((edge + 2.5, z1 - 1.0), (by, bz), 5.0, fin_x, r0=2.0, r1=3.5))
-    out = out.cut(cyl_x(P.M2_TAP / 2, fin_x - 1, fin_x + T + 1, by, bz))
+    # Z-axis swivel pivot boss centred on (ball_x, by) (Axis 1 of NEON-R4-1 spherical joint, z=[bz+14.3, bz+18.3]):
+    # leaves 0.30 mm DIN 125 thrust-washer clearance to thumb_swivel hub (z=bz+14.0) across all 360 deg.
+    zb0, zb1 = bz + 14.3, bz + 18.3
+    zb_mid = (zb0 + zb1) / 2
+    struts = bar((edge + 2.5, z0 + 1.0), (by, zb_mid), 5.0, fin_x, r0=2.0, r1=3.0).union(
+        bar((edge + 2.5, z1 - 1.0), (by, zb_mid), 5.0, fin_x, r0=2.0, r1=3.0)
+    ).intersect(box(-50.0, 50.0, -50.0, 50.0, zb0, 100.0))
+    boss = box(ball_x, fin_x + T, by - 3.5, by + 3.5, zb0, zb1).union(cyl_z(3.5, zb0, zb1, ball_x, by))
+    out = out.union(struts).union(boss)
+    out = out.cut(cyl_z(P.M2_CLEAR / 2, zb0 - 1.0, zb1 + 1.0, ball_x, by))
+    out = out.cut(cyl_z(3.8, zb1 + 0.01, zb1 + 6.0, ball_x, by))  # room above boss for jammed M2 locknuts
     bed = box(min(bx0 - 1.0, fin_x), bx1, bed_bot, bed_y, z0, body[1] + 4.5)
     out = out.union(bed)
     # Longitudinal YZ-plane cable-tie slots strictly outside servo_thumb_ip Z=[10.5, 44.5], inboard of the -X horn
@@ -490,7 +524,8 @@ def all_parts() -> dict[str, tuple[cq.Workplane, int, str, str]]:
         "crank_b": (crank(P.CRANK_B), n, "PETG", "both"), "crank_c": (crank(P.CRANK_C), n, "PETG", "both"),
         "crank_ip": (crank(P.THUMB_IP_CRANK, tip_d=P.PIN_BORE), 1, "PETG", "both"),
         "thumb_carriage": (thumb_carriage(), 1, "PETG", "both"), "thumb_link1": (thumb_link1(), 1, "PETG", "both"),
-        "thumb_link2": (thumb_link2(), 1, "PETG", "both"), "cuff": (cuff(), 1, "PETG", "worn"),
+        "thumb_link2": (thumb_link2(), 1, "PETG", "both"), "thumb_swivel": (thumb_swivel(), 1, "PETG", "both"),
+        "cuff": (cuff(), 1, "PETG", "worn"),
         "arm_adapter": (arm_adapter(), 1, "PETG", "execution"), "standin_hand_M": (standin_hand("M"), 1, "TPU", "execution"),
     }  # fmt: skip
     for size in P.SIZES:

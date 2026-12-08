@@ -71,6 +71,7 @@ def instances(size: str) -> list[Instance]:
         Instance("servo_thumb_elbow", "thumb_link1", "servo",
                  servo_frame((P.THUMB_T3_FACE_X, 0, P.THUMB_LINK1), (-1, 0, 0), (0, 0, 1))),
         Instance("thumb_link2", "thumb_link2", "thumb_link2", eye),
+        Instance("thumb_swivel", "thumb_swivel", "thumb_swivel", eye),
         Instance("thumb_saddle", "thumb_proximal", f"thumb_saddle_{size}", eye),
         Instance("servo_thumb_ip", "thumb_proximal", "servo", servo_frame((g["face"], g["y"], g["z"]), (-1, 0, 0), (0, 0, -1))),
         Instance("thumb_ip_crank", "thumb_ip_crank", "crank_ip", _crank_local(-1)),
@@ -103,6 +104,12 @@ def link_frames(size: str, q: Mapping[str, float] | None = None) -> dict[str, np
     out["thumb_carriage"], out["thumb_link1"], out["thumb_link2"] = fr["carriage"], fr["link1"], fr["link2"]
     for name, m in K.thumb_frames(hand, q["thumb_opp"], q["thumb_abd"], q["thumb_mcp"], q["thumb_ip"]).items():
         out[f"thumb_{name}"] = m
+    # NEON-R4-1: thumb_swivel frame sits at P_ball, +Z along thumb_proximal +Z (Axis 1), +X along u2 = norm(Z_prox x Z_l2) (Axis 2 ball stud)
+    z_p, z_l2 = out["thumb_proximal"][:3, 2], out["thumb_link2"][:3, 2]
+    u2 = np.cross(z_p, z_l2)
+    u2 /= float(np.linalg.norm(u2))
+    p_ball = K.saddle_ball(out["thumb_proximal"], P.THUMB_RHO, P.THUMB_ETA_DEG, K.thumb_ball_x(hand))
+    out["thumb_swivel"] = frame(u2, np.cross(z_p, u2), z_p, p_ball)
     g = thumb_ip(size)  # the IP parallelogram rides on the proximal phalanx
     crank = out["thumb_proximal"] @ K.trans(g["face"], g["y"], g["z"]) @ K.plane(g["crank0"] - q["thumb_ip"])
     out["thumb_ip_crank"] = crank
