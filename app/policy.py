@@ -9,7 +9,9 @@ joint limits and under its torque cap, and releases the joints if the runner sto
 from __future__ import annotations
 
 import importlib
+import lzma
 import math
+import struct
 import threading
 import time
 import zipfile
@@ -35,7 +37,18 @@ class ReplayPolicy:
             loaded = np.load(episode, allow_pickle=False)
         except zipfile.BadZipFile as exc:
             raise ValueError(f"episode {episode} is not a valid .npz archive: {exc}") from exc
-        except (OSError, zlib.error, NotImplementedError, ValueError, EOFError, RuntimeError) as exc:
+        except (
+            OSError,
+            lzma.LZMAError,
+            zipfile.LargeZipFile,
+            struct.error,
+            OverflowError,
+            zlib.error,
+            NotImplementedError,
+            ValueError,
+            EOFError,
+            RuntimeError,
+        ) as exc:
             raise ValueError(f"episode {episode} is corrupt or unreadable: {exc}") from exc
         if not isinstance(loaded, np.lib.npyio.NpzFile):
             if hasattr(loaded, "close"):
@@ -52,26 +65,40 @@ class ReplayPolicy:
                 names = [str(n) for n in raw_names]
                 raw_t = np.array(data["t_joint"])
                 raw_servo = np.array(data["servo_deg"])
-        except (zipfile.BadZipFile, zlib.error, NotImplementedError, OSError, ValueError, EOFError, TypeError, KeyError, RuntimeError) as exc:
+        except (
+            zipfile.BadZipFile,
+            zipfile.LargeZipFile,
+            lzma.LZMAError,
+            struct.error,
+            OverflowError,
+            zlib.error,
+            NotImplementedError,
+            OSError,
+            ValueError,
+            EOFError,
+            TypeError,
+            KeyError,
+            RuntimeError,
+        ) as exc:
             if isinstance(exc, ValueError) and str(exc).startswith(f"episode {episode}"):
                 raise
             raise ValueError(f"episode {episode} is corrupt or unreadable: {exc}") from exc
         if names != list(P.JOINT_NAMES):
             raise ValueError(f"episode {episode} was recorded with another joint table: {names}")
-        if not (np.issubdtype(raw_t.dtype, np.integer) or np.issubdtype(raw_t.dtype, np.floating)):
+        if raw_t.dtype.kind not in ("i", "u", "f"):
             raise ValueError(f"episode {episode} timestamps t_joint must be real numeric values, got dtype {raw_t.dtype}")
-        if not (np.issubdtype(raw_servo.dtype, np.integer) or np.issubdtype(raw_servo.dtype, np.floating)):
+        if raw_servo.dtype.kind not in ("i", "u", "f"):
             raise ValueError(f"episode {episode} servo_deg must be real numeric values, got dtype {raw_servo.dtype}")
         servo_deg = raw_servo.astype(np.float64)
         if raw_t.ndim != 1 or len(raw_t) == 0 or servo_deg.shape != (len(raw_t), len(P.JOINTS)):
             raise ValueError(f"episode {episode} has no joint samples, or servo_deg is {servo_deg.shape}, not (n, {len(P.JOINTS)})")
         if not np.all(np.isfinite(servo_deg)):
             raise ValueError(f"episode {episode} servo_deg contains non-finite values")
-        if np.issubdtype(raw_t.dtype, np.integer):
+        if raw_t.dtype.kind in ("i", "u"):
             if len(raw_t) > 1 and not np.all(raw_t[1:] >= raw_t[:-1]):
                 raise ValueError(f"episode {episode} timestamps t_joint must be finite and non-decreasing")
             span = int(raw_t[-1]) - int(raw_t[0])
-            if np.issubdtype(raw_t.dtype, np.unsignedinteger):
+            if raw_t.dtype.kind == "u":
                 t_s = (raw_t - raw_t[0]).astype(np.float64) / 1e9
             elif span <= 0x7FFFFFFFFFFFFFFF:
                 t_s = (raw_t.astype(np.int64) - np.int64(raw_t[0])).astype(np.float64) / 1e9

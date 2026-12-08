@@ -155,7 +155,7 @@ bool Controller::begin(uint32_t now_ms) {
 }
 
 double Controller::limit(int j, double want, double deg) const {
-  if (!(want == want)) return 0.0;  // NaN
+  if (j < 0 || j >= NUM_JOINTS || !(want == want) || !(deg == deg)) return 0.0;  // OOB index or NaN
   double ma = clamp(want, -(double)cap_ma_, (double)cap_ma_);
   if ((deg >= JOINTS[j].hi && ma > 0.0) || (deg <= JOINTS[j].lo && ma < 0.0)) ma = 0.0;  // never push further out
   return ma;

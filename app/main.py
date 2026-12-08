@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import lzma
 import math
+import struct
 import time
 import zipfile
 import zlib
@@ -49,19 +51,24 @@ def _load_home_counts(path: Path) -> list[int]:
     return raw
 
 
-def _validate_home_output_path(path: Path) -> None:
+def _validate_home_output_path(path: str | Path) -> Path:
     """Validate a `home --home` output path before opening hardware links."""
-    if path.name in ("", ".", "..") or (path.exists() and path.is_dir()):
-        raise ValueError(f"home path {path} is a directory")
-    if path.is_symlink() and not path.exists():
-        raise ValueError(f"home path {path} is a broken symlink")
-    for parent in path.parents:
+    raw = str(path)
+    if not raw or raw.endswith(("/", "\\")) or raw in (".", "..") or raw.endswith(("/.", "\\.", "/..", "\\..")):
+        raise ValueError(f"home path {raw!r} must be a file path, not a directory")
+    p = Path(path)
+    if p.name in ("", ".", "..") or (p.exists() and p.is_dir()):
+        raise ValueError(f"home path {p} is a directory")
+    if p.is_symlink() and not p.exists():
+        raise ValueError(f"home path {p} is a broken symlink")
+    for parent in p.parents:
         if parent.exists():
             if not parent.is_dir():
-                raise ValueError(f"home path {path} has non-directory ancestor {parent}")
+                raise ValueError(f"home path {p} has non-directory ancestor {parent}")
             break
         if parent.is_symlink():
-            raise ValueError(f"home path {path} has broken symlink ancestor {parent}")
+            raise ValueError(f"home path {p} has broken symlink ancestor {parent}")
+    return p
 
 
 def demo_operator(t: float) -> dict[str, float]:
@@ -79,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port")
     ap.add_argument("--hand1-port")
     ap.add_argument("--size", choices=P.SIZES, default="M")
-    ap.add_argument("--home", type=Path, help="home counts file")
+    ap.add_argument("--home", help="home counts file")
     ap.add_argument("--arm", choices=(*P.FINGERS, "thumb"), help="home: take this arm's home only, keep the rest of FILE")
     ap.add_argument("--seconds", type=float, default=None, help="duration in seconds for record, teleop, run, hold (default: 10.0)")
     ap.add_argument("--gain", type=float, default=None, help="teleop: operator N.m per hand1 N.m (default: 1.0)")
@@ -138,15 +145,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run" and not args.target:
         ap.error("run needs a policy")
     saved_home: list[int] | None = None
+    home_path: Path | None = None
     record_out: Path | None = None
     try:
         if args.command == "home":
             assert args.home is not None
-            _validate_home_output_path(args.home)
-            if args.arm and args.home.exists():
-                saved_home = _load_home_counts(args.home)
-        elif args.home:
-            saved_home = _load_home_counts(args.home)
+            home_path = _validate_home_output_path(args.home)
+            if args.arm and home_path.exists():
+                saved_home = _load_home_counts(home_path)
+        elif args.home is not None:
+            raw_home = args.home
+            if not raw_home or raw_home.endswith(("/", "\\")) or raw_home in (".", "..") or raw_home.endswith(("/.", "\\.", "/..", "\\..")):
+                raise ValueError(f"home path {raw_home!r} must be a file path, not a directory")
+            saved_home = _load_home_counts(Path(raw_home))
         if args.command == "record":
             assert args.target is not None
             record_out = validate_episode_output_path(args.target)
@@ -157,7 +168,21 @@ def main(argv: list[str] | None = None) -> int:
         assert args.target is not None
         try:
             policy = load_policy(args.target)
-        except (OSError, ValueError, KeyError, ImportError, AttributeError, TypeError, SyntaxError, zipfile.BadZipFile, zlib.error) as exc:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            ImportError,
+            AttributeError,
+            TypeError,
+            SyntaxError,
+            zipfile.BadZipFile,
+            zipfile.LargeZipFile,
+            lzma.LZMAError,
+            struct.error,
+            OverflowError,
+            zlib.error,
+        ) as exc:
             ap.error(f"run: cannot load policy {args.target!r}: {exc}")
     allow_execution = args.execution or args.command in ("info", "home")
     operator = None if args.command == "run" else demo_operator  # a policy runs with nothing in the glove
@@ -167,18 +192,18 @@ def main(argv: list[str] | None = None) -> int:
         print(glove.version())
         glove.check(allow_execution=allow_execution)  # record and teleop are worn and always refuse execution mode (safety S1)
         if args.command == "home":
-            assert args.home is not None
+            assert home_path is not None
             if args.arm:  # this arm's present pose; the other arms keep FILE's home, or mid travel
                 start = saved_home if saved_home is not None else [HOME_COUNTS] * len(P.JOINTS)
                 now = glove.present_counts()
                 merged = [n if name.startswith(args.arm) else s for name, n, s in zip(P.JOINT_NAMES, now, start, strict=True)]
-                args.home.parent.mkdir(parents=True, exist_ok=True)
+                home_path.parent.mkdir(parents=True, exist_ok=True)
                 counts = glove.set_home(merged)
             else:
-                args.home.parent.mkdir(parents=True, exist_ok=True)
+                home_path.parent.mkdir(parents=True, exist_ok=True)
                 counts = glove.set_home()
-            args.home.write_text(json.dumps(counts))
-            print(f"home counts -> {args.home}")
+            home_path.write_text(json.dumps(counts))
+            print(f"home counts -> {home_path}")
         elif saved_home is not None:
             glove.set_home(saved_home)
         if args.command == "info":

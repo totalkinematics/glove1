@@ -45,15 +45,18 @@ _HAND1_REASONS = frozenset({"boot", "none", "host", "timeout", "rail", "board"})
 
 
 def _parse_hand1_float(token: str) -> float | None:
-    """Mirror tkhand firmware/src/controller.cpp parse_float(): plain ASCII float narrowed to IEEE-754 float32 with |v| < 1e6."""
+    """Mirror hand1 firmware/src/controller.cpp parse_float(): plain ASCII float, flush |d| < 1e-30 to 0.0,
+    narrowed to IEEE-754 float32 with |v| < 1e6."""
     if not _ASCII_FLOAT_RE.fullmatch(token):
         return None
     try:
         d = float(token)
     except ValueError:
         return None
-    if not (-1.0e6 < d < 1.0e6):
+    if not (-1.0e7 < d < 1.0e7):
         return None
+    if abs(d) < 1.0e-30:
+        d = 0.0
     v = struct.unpack("<f", struct.pack("<f", d))[0]
     return v if -1.0e6 < v < 1.0e6 else None
 
@@ -164,7 +167,7 @@ class Hand1:
 
 class SimHand1:
     """A stand-in for hand1 that answers the bridge's commands (E, X, H, V, P <18 deg>, Q, L) as hand1's firmware does
-    (tkhand firmware/src/controller.cpp at ef18ba1): goals slew at hand1's rate and the estimate follows them at
+    (hand1 firmware/src/controller.cpp): goals slew at hand1's rate and the estimate follows them at
     servo speed; E from off goes straight to the latest pose, unslewed, and after a stop only once a new P has come;
     P refuses a value that is not a number and changes nothing; only E, H and P keep the hand on, not Q or V, and Q's
     third field is the uint32 ms since the last of them; fail("board") stops within one period and fail("rail") debounces across
@@ -223,10 +226,15 @@ class SimHand1:
             else:
                 self._low_rail = 0
             step = HAND1_SLEW_DEG_PER_S * HAND1_PERIOD_MS / 1000.0
-            for n in HAND1_NAMES:
-                self.target[n] += min(max(self.goal[n] - self.target[n], -step), step)
-                est = HAND1_EST_DEG_PER_S[n] * HAND1_PERIOD_MS / 1000.0  # the estimate follows at servo speed, as hand1's does
-                self.estimate[n] += min(max(min(self.target[n], self.blocked.get(n, 1e9)) - self.estimate[n], -est), est)
+            for n in self.limits:
+                home = self.homes.get(n, 0.0)
+                goal = self.goal.get(n, home)
+                target = self.target.get(n, home)
+                target += min(max(goal - target, -step), step)
+                self.target[n] = target
+                est = HAND1_EST_DEG_PER_S.get(n, HAND1_SLEW_DEG_PER_S) * HAND1_PERIOD_MS / 1000.0  # the estimate follows at servo speed, as hand1's does
+                cur_est = self.estimate.get(n, home)
+                self.estimate[n] = cur_est + min(max(min(target, self.blocked.get(n, 1e9)) - cur_est, -est), est)
             if self.fault == "board":
                 self._stop("board")
 
@@ -249,7 +257,7 @@ class SimHand1:
             return "ERR empty command"
         if len(tokens) > max(len(HAND1_NAMES), len(self.limits)) + 2:
             return "ERR too many fields"
-        if len(tokens[0]) != 1:
+        if len(tokens[0]) != 1 or not tokens[0].isascii():
             return "ERR unknown command"
         cmd = tokens[0].upper()
         nt = len(tokens)
@@ -270,7 +278,9 @@ class SimHand1:
             if not self.enabled and self.need_pose:
                 return "ERR send P first: after a stop E needs a new pose"
             if not self.enabled:
-                self.target = dict(self.goal)  # straight to the latest pose sent, unslewed, as hand1 does from off; the estimate follows
+                self.target = {n: self.goal.get(n, self.homes.get(n, 0.0)) for n in self.limits}  # straight to the latest pose sent, unslewed, as hand1 does from off; the estimate follows
+                for n in self.limits:
+                    self.estimate.setdefault(n, self.homes.get(n, 0.0))
             self.enabled, self._low_rail, self.reason, self._last_cmd = True, 0, "none", now
             return "OK E"
         if cmd == "X" and nt == 1:
@@ -292,8 +302,8 @@ class SimHand1:
                 f" {code} {n} {fixed2(lo)} {fixed2(hi)} {fixed2(self.homes.get(n, 0.0))}" for n, (code, lo, hi) in self.limits.items()
             )
         if cmd == "Q" and nt == 1:  # a query neither drives the hand nor keeps it on (hand1 M16)
-            t = " ".join(fixed2(self.target[n]) for n in HAND1_NAMES)
-            e = " ".join(fixed2(self.estimate[n]) for n in HAND1_NAMES)
+            t = " ".join(fixed2(self.target.get(n, self.homes.get(n, 0.0))) for n in self.limits)
+            e = " ".join(fixed2(self.estimate.get(n, self.homes.get(n, 0.0))) for n in self.limits)
             return f"Q {int(self.enabled)} {self.reason} {since} {t} | {e}"
         return "ERR unknown command or wrong arguments"
 

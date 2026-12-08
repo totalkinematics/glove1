@@ -77,18 +77,22 @@ class SimLink:
     def __init__(self, sim: SimGlove | None = None, clock: Callable[[], int] = time.monotonic_ns) -> None:
         self.sim, self.clock = sim or SimGlove(), clock
         self.connected = True
-        self._last_ms = clock() // 1_000_000
+        self._last_ms = (clock() // 1_000_000) & 0xFFFFFFFF
         self.sim.begin(self._last_ms)
 
     def poll(self, now_ms: int | None = None) -> None:
-        now = self.clock() // 1_000_000 if now_ms is None else now_ms
-        while self._last_ms + P.CONTROL_PERIOD_MS <= now:
-            self._last_ms += P.CONTROL_PERIOD_MS
+        now = (self.clock() // 1_000_000 if now_ms is None else int(now_ms)) & 0xFFFFFFFF
+        dt = (now - self._last_ms) & 0xFFFFFFFF
+        if dt >= 0x80000000:
+            return  # signed backward clock jitter: never advance ticks backwards
+        while dt >= P.CONTROL_PERIOD_MS:
+            self._last_ms = (self._last_ms + P.CONTROL_PERIOD_MS) & 0xFFFFFFFF
+            dt -= P.CONTROL_PERIOD_MS
             self.sim.tick(self._last_ms)
 
     def request(self, line: str, timeout_s: float | None = None) -> str:
         _validate_request_line(line)
-        now = self.clock() // 1_000_000
+        now = (self.clock() // 1_000_000) & 0xFFFFFFFF
         self.poll(now)
         if not self.connected:
             raise LinkError("link down")
@@ -205,8 +209,8 @@ class SerialLink:
             self._port.reset_input_buffer()
             self._dirty_tx = True
             self._write_all(wire)
-            self._dirty_tx = False
             raw = self._readline_nonempty(timeout_s, skip_late_poison=self._owed_poison_errs > 0)
+            self._dirty_tx = False
         except self._serial_error as e:  # unplugged, short write, or a write that timed out
             self._dirty_tx = True
             self._reset_output_buffer()
@@ -280,7 +284,7 @@ class GloveClient:
             values = [float(t) for t in tokens[4:]]
         except ValueError:
             raise GloveError(f"{line[:1]}: {reply}") from None
-        if not (0 <= glove_ms <= 0xFFFFFFFF) or not all(math.isfinite(v) for v in values):
+        if not (0 <= glove_ms <= 0xFFFFFFFF) or not all(math.isfinite(v) and abs(v) < 2.0e7 for v in values):
             raise GloveError(f"{line[:1]}: invalid state value in {reply}")
         return State((t0 + t1) // 2, glove_ms, tokens[2] == "1", tuple(values[:N]), tuple(values[N:]), fresh=tokens[3] == "1")
 

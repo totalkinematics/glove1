@@ -272,7 +272,7 @@ class SimController:
         return not self.fault
 
     def limit(self, j: int, want: float, deg: float) -> float:
-        if want != want:
+        if j < 0 or j >= N or want != want or deg != deg:
             return 0.0
         ma = clamp(want, -float(self.cap_ma), float(self.cap_ma))
         if (deg >= P.JOINTS[j].hi and ma > 0.0) or (deg <= P.JOINTS[j].lo and ma < 0.0):
@@ -522,31 +522,38 @@ class SimGlove:
         self.operator, self.hand = operator, P.HANDS[size]
         self.deg = [0.0] * N  # true servo angles from home
         self.speed = [0.0] * N
-        self.now_ms = self.start_ms = 0
+        self.now_ms = self.start_ms = self._elapsed_ms = 0
 
     def begin(self, now_ms: int) -> None:
-        self.now_ms = self.start_ms = now_ms  # the operator's time starts here
+        now32 = int(now_ms) & 0xFFFFFFFF
+        self.now_ms = self.start_ms = now32  # the operator's time starts here
+        self._elapsed_ms = 0
         if self.operator is not None:
             held = K.servo_angles(self.hand, K.full(self.operator(0.0)))
             self.deg = [held[j.name] for j in P.JOINTS]
         self.speed = [0.0] * N
         self._place()
-        self.controller.begin(now_ms)
+        self.controller.begin(now32)
 
     def _place(self) -> None:
         for s, joint, deg in zip(self.bus.servo, P.JOINTS, self.deg):
             s.position = HOME_COUNTS + round(joint.sign * deg / DEG_PER_COUNT)
 
     def tick(self, now_ms: int) -> None:
-        dt = (now_ms - self.now_ms) / 1000.0
-        self.now_ms = now_ms
-        self.bus.advance(round(dt * 1000))
+        now32 = int(now_ms) & 0xFFFFFFFF
+        raw_dt = (now32 - self.now_ms) & 0xFFFFFFFF
+        if raw_dt >= 0x80000000:
+            raw_dt = 0
+        self.now_ms = now32
+        self._elapsed_ms += raw_dt
+        dt = raw_dt / 1000.0
+        self.bus.advance(raw_dt)
         drive = [j.sign * (s.goal if s.driving() else 0) for j, s in zip(P.JOINTS, self.bus.servo)]
         if self.operator is None:
             self.speed = [w + (self.FREE_DEG_S_PER_MA * i - w) * dt / self.MOTOR_LAG_S for w, i in zip(self.speed, drive)]
             self.deg = [clamp(d + w * dt, j.lo - 5, j.hi + 5) for d, w, j in zip(self.deg, self.speed, P.JOINTS)]
         else:
-            q = K.full(self.operator((now_ms - self.start_ms) / 1000.0))
+            q = K.full(self.operator(self._elapsed_ms / 1000.0))
             if any(drive):  # torque on the hand's joints = J^T (servo torque)
                 servo_nm = [P.servo_torque_nm(i) for i in drive]
                 for name, nm in zip(K.HAND_NAMES, K.jacobian(self.hand, q).T @ servo_nm):
@@ -555,7 +562,7 @@ class SimGlove:
             blend = 1.0 - math.exp(-dt / self.LAG_S)
             self.deg = [d + (held[j.name] - d) * blend for d, j in zip(self.deg, P.JOINTS)]
         self._place()
-        self.controller.tick(now_ms)
+        self.controller.tick(now32)
 
     def handle(self, line: str, now_ms: int) -> str:
         return self.controller.handle(line, now_ms)[1]

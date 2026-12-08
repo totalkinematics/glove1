@@ -2,6 +2,7 @@
 // Python simulator (tests/test_app.py). Script lines: "@ <ms>" runs that long, ticking every control
 // period; "! <joint index> <counts>" moves a servo; "~ <0|1>" toggles bus power; "# execution" as the
 // first line fits the mode jumper; anything else is a command.
+#include <memory>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +12,7 @@
 int main() {
   static char line[1024], reply[1024];
   FakeBus bus;
-  glove1::Controller *c = nullptr;
+  std::unique_ptr<glove1::Controller> c;
   uint32_t now = 0;
   while (fgets(line, sizeof line, stdin)) {
     line[strcspn(line, "\n")] = 0;
@@ -20,7 +21,7 @@ int main() {
         now = (uint32_t)strtoul(line + 8, nullptr, 10);
         continue;
       }
-      c = new glove1::Controller(bus, !strcmp(line, "# execution"));
+      c = std::make_unique<glove1::Controller>(bus, !strcmp(line, "# execution"));
       printf("%s\n", c->begin(now) ? "BEGIN ok" : "BEGIN fault");
       if (line[0] == '#') continue;
     }

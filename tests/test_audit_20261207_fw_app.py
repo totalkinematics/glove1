@@ -4259,8 +4259,11 @@ def test_r15_link_validation_parity_and_sim_hand1_vs_tkhand_cpp(tmp_path, monkey
     assert caught == [], [str(w.message) for w in caught]
     assert h.request("P " + " ".join(["999999.96", "-999999.96"] + ["0"] * (n - 2))) == "OK P clamped=2"
     assert h.request("P " + " ".join(["15.0000001"] + ["0"] * (n - 1))) == "OK P clamped=0"  # float32 rounds to 15.0f
-    assert h.request("P " + " ".join(["0", "-1e-35"] + ["0"] * (n - 2))) == "OK P clamped=1"  # float32 non-zero < 0.0f
+    assert h.request("P " + " ".join(["0", "-1e-29"] + ["0"] * (n - 2))) == "OK P clamped=1"  # above 1e-30 flush -> < 0.0f
+    assert h.request("P " + " ".join(["0", "-1e-35"] + ["0"] * (n - 2))) == "OK P clamped=0"  # flushed |d| < 1e-30 -> 0.0
     assert h.request("P " + " ".join(["0", "-1e-46"] + ["0"] * (n - 2))) == "OK P clamped=0"  # float32 underflows to -0.0f
+    assert h.request("\u00e9") == "ERR unknown command"
+    assert h.request("\u017f J01 5") == "ERR unknown command"
 
     # 3. Cross-repo differential replay against real compiled tkhand C++ LineReader + Controller::handle.
     tk_src = HAND1_REPO / "firmware" / "src"
@@ -4341,6 +4344,9 @@ int main() {
     )
     assert comp.returncode == 0, comp.stderr
 
+    tk_ctrl_src = (tk_src / "controller.cpp").read_text()
+    has_flush_1e30 = "1.0e-30" in tk_ctrl_src or "1e-30" in tk_ctrl_src
+    has_v_seq = "is_alnum_token" in tk_ctrl_src
     replay_lines = [
         "",
         "   ,\t ",
@@ -4355,13 +4361,17 @@ int main() {
         "Q 1",
         "L foo",
         "EE",
+        "\u00e9",
+        "\u017f J01 5",
+        "V",
+        "V a b",
         "P " + " ".join(["0"] * (n + 5)),
         "P " + " ".join(["0.0000000000000"] * n),
         "P " + " ".join(["999999.97"] + ["0"] * (n - 1)),
         "P " + " ".join(["-999999.97"] + ["0"] * (n - 1)),
         "P " + " ".join(["999999.96", "-999999.96"] + ["0"] * (n - 2)),
         "P " + " ".join(["15.0000001"] + ["0"] * (n - 1)),
-        "P " + " ".join(["0", "-1e-35"] + ["0"] * (n - 2)),
+        "P " + " ".join(["0", "-1e-29"] + ["0"] * (n - 2)),
         "P " + " ".join(["0", "-1e-46"] + ["0"] * (n - 2)),
         "P " + " ".join(["1_0"] + ["0"] * (n - 1)),
         "P " + " ".join(["\uff11\uff10"] + ["0"] * (n - 1)),
@@ -4376,6 +4386,10 @@ int main() {
         "  x  ",
         "Q",
     ]
+    if has_flush_1e30:
+        replay_lines.append("P " + " ".join(["0", "-1e-35"] + ["0"] * (n - 2)))
+    if has_v_seq:
+        replay_lines.extend(["V 42", "V abc9Z", "V bad-1"])
     hex_input = "\n".join(line.encode("utf-8").hex() for line in replay_lines) + "\n"
     run = subprocess.run([str(exe)], input=hex_input, capture_output=True, text=True, timeout=60)
     assert run.returncode == 0 and run.stderr == "", run.stdout + run.stderr
@@ -5374,6 +5388,323 @@ int main() {
         t_sim[0] = t
         sim_out.append(sim_h.request(cmd))
     assert sim_out == cpp_out
+
+
+# --- Round 17 (NEON-R16-1, NEON-R16-2): ReplayPolicy timedelta64 rejection & corrupt LZMA/npy overflow --
+def test_r17_neon1_neon2_replay_policy_timedelta64_and_corrupt_lzma_overflow(tmp_path):
+    """ReplayPolicy must use strict dtype.kind in ('i', 'u', 'f') so timedelta64/NaT never slips past
+    np.issubdtype(..., np.integer), and must wrap lzma.LZMAError, zipfile.LargeZipFile, struct.error,
+    and OverflowError into clean ValueError so CLI `run` exits 2 with zero traceback."""
+    import io
+    import os
+    import struct
+    import subprocess
+    import sys
+    import warnings
+    import zipfile
+    from pathlib import Path
+
+    import numpy as np
+
+    from app.policy import ReplayPolicy
+
+    names = np.array(P.JOINT_NAMES)
+
+    # 1. NEON-R16-1: timedelta64 (with NaT and valid values, ns and s units) rejected cleanly as ValueError.
+    td_servo_nat = np.zeros((2, N), dtype="timedelta64[ns]")
+    td_servo_nat[0, 0] = np.timedelta64("NaT", "ns")
+    td_cases = {
+        "td_servo_nat.npz": {"t_joint": np.array([0, 10_000_000], np.int64), "servo_deg": td_servo_nat, "joint_names": names},
+        "td_servo_ok.npz": {"t_joint": np.array([0, 10_000_000], np.int64), "servo_deg": np.zeros((2, N), dtype="timedelta64[ns]"), "joint_names": names},
+        "td_t_ns.npz": {"t_joint": np.array([0, 10_000_000], dtype="timedelta64[ns]"), "servo_deg": np.zeros((2, N)), "joint_names": names},
+        "td_t_nat_single.npz": {"t_joint": np.array([np.timedelta64("NaT", "ns")], dtype="timedelta64[ns]"), "servo_deg": np.zeros((1, N)), "joint_names": names},
+        "td_t_sec.npz": {"t_joint": np.array([0, 10], dtype="timedelta64[s]"), "servo_deg": np.zeros((2, N)), "joint_names": names},
+        "dt_t_ns.npz": {"t_joint": np.array([0, 10], dtype="datetime64[ns]"), "servo_deg": np.zeros((2, N)), "joint_names": names},
+    }
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for fname, payload in td_cases.items():
+            p = tmp_path / fname
+            np.savez(p, **payload)
+            with pytest.raises(ValueError, match="episode"):
+                ReplayPolicy(p)
+    assert caught == [], [str(w.message) for w in caught]
+
+    # 2. NEON-R16-2: bit-flipped ZIP_LZMA .npz (lzma.LZMAError) and crafted overflowing .npy shape (OverflowError).
+    p_lzma = tmp_path / "bad_lzma.npz"
+    with zipfile.ZipFile(p_lzma, "w", compression=zipfile.ZIP_LZMA) as zf:
+        for k, v in (
+            ("joint_names", names),
+            ("t_joint", np.array([0, 10_000_000], np.int64)),
+            ("servo_deg", np.zeros((2, N))),
+        ):
+            buf = io.BytesIO()
+            np.save(buf, v)
+            zf.writestr(f"{k}.npy", buf.getvalue())
+    raw_lzma = bytearray(p_lzma.read_bytes())
+    raw_lzma[60] ^= 0xFF
+    p_lzma.write_bytes(bytes(raw_lzma))
+
+    p_ovf = tmp_path / "ovf_shape.npz"
+    with zipfile.ZipFile(p_ovf, "w") as zf:
+        hdr = b"{'descr': '|S1', 'fortran_order': False, 'shape': (10000000000000000000000000,), }\n"
+        npy = b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr)) + hdr
+        for k in ("joint_names", "t_joint", "servo_deg"):
+            zf.writestr(f"{k}.npy", npy)
+
+    p_trunc_hdr = tmp_path / "trunc_hdr.npz"
+    with zipfile.ZipFile(p_trunc_hdr, "w") as zf:
+        for k in ("joint_names", "t_joint", "servo_deg"):
+            zf.writestr(f"{k}.npy", b"\x93NUMPY\x01\x00\x05")
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ, PYTHONPATH=repo_root, PYTHONDONTWRITEBYTECODE="1")
+    for bad_p in (p_lzma, p_ovf, p_trunc_hdr):
+        with pytest.raises(ValueError, match="episode"):
+            ReplayPolicy(bad_p)
+        proc = subprocess.run(
+            [sys.executable, "-m", "app.main", "run", str(bad_p), "--sim", "--seconds", "0.1"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 2, (bad_p.name, proc.returncode, proc.stderr)
+        assert "cannot load policy" in proc.stderr and "Traceback" not in proc.stderr, (bad_p.name, proc.stderr)
+
+
+# --- Round 17 (NEON-R16-3, CARBON-R16-5, NEON-R16-4): --home str validation & eager Recorder size check -
+def test_r17_neon3_carbon5_neon4_home_trailing_slash_dot_and_eager_recorder_size(tmp_path, monkeypatch, capsys):
+    """CLI --home must preserve raw str so trailing / or /. is rejected pre-link (exit 2, zero opens, no
+    file created), empty --home '' is rejected on read subcommands too, and Recorder.__init__ validates
+    size eagerly raising ValueError."""
+    from app.link import HOME_COUNTS
+    from app.recorder import Recorder
+
+    opens: list[str] = []
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+
+    valid_home = tmp_path / "home.json"
+    valid_home.write_text(json.dumps([HOME_COUNTS] * N))
+
+    bad_argvs = [
+        ["home", "--sim", "--home", str(tmp_path / "newdir") + "/"],
+        ["home", "--sim", "--home", str(tmp_path / "newdir_dot") + "/."],
+        ["home", "--sim", "--home", str(tmp_path / "newdir_bs") + "\\"],
+        ["home", "--sim", "--home", str(tmp_path / "newdir_bsdot") + "\\."],
+        ["home", "--sim", "--home", "."],
+        ["home", "--sim", "--home", ".."],
+        ["home", "--sim", "--home", ""],
+        ["info", "--sim", "--home", ""],
+        ["info", "--sim", "--home", str(valid_home) + "/"],
+        ["info", "--sim", "--home", str(valid_home) + "/."],
+        ["record", str(tmp_path / "ep_dot") + "/.", "--sim", "--seconds", "0.1"],
+    ]
+    for argv in bad_argvs:
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(argv)
+        assert exc_info.value.code == 2, (argv, exc_info.value.code)
+        err = capsys.readouterr().err
+        assert "Traceback" not in err, (argv, err)
+    assert opens == []
+    assert not (tmp_path / "newdir").exists()
+    assert not (tmp_path / "newdir_dot").exists()
+    assert not (tmp_path / "ep_dot.npz").exists()
+
+    # NEON-R16-4: Recorder.__init__ validates size eagerly with ValueError (even for unhashable types).
+    _, _, _, glove = _rig(cli.demo_operator)
+    for bad_size in ("XL", "S", "", None, 123, ["M"]):
+        with pytest.raises(ValueError, match="size"):
+            Recorder(glove, size=bad_size)  # type: ignore[arg-type]
+    for good_size in P.SIZES:
+        rec = Recorder(glove, size=good_size)
+        assert rec.size == good_size and rec.hand is P.HANDS[good_size]
+
+
+# --- Round 17 (CARBON-R16-1, CARBON-R16-2): SimHand1 non-ASCII, 1e-30 flush, and custom self.limits -----
+def test_r17_carbon1_carbon2_sim_hand1_custom_limits_non_ascii_and_subnormal_flush():
+    """SimHand1 must flush |d| < 1e-30 -> 0.0, reject non-ASCII 1-codepoint tokens before .upper(), and
+    iterate self.limits consistently across _run(), E, P, L, and Q (never KeyError on subset/renamed
+    limits and always matching self.limits order on reordered limits)."""
+    from app.mapping import HAND1
+    from app.teleop import SimHand1
+
+    # 1. Non-ASCII 1-codepoint tokens return 'ERR unknown command' before .upper() (including U+017F 'ſ' -> 'S').
+    sh0 = SimHand1(lambda: 0)
+    assert sh0.request("\u00e9") == "ERR unknown command"
+    assert sh0.request("\u017f") == "ERR unknown command"
+    assert sh0.request("\u017f J01 5") == "ERR unknown command"
+
+    # 2. Subsetted/renamed self.limits: direct Q, P -> E -> Q -> +10 ms tick -> +20 ms tick -> Q, and E without P.
+    now = [0]
+    sh = SimHand1(lambda: now[0])
+    sh.limits = {"j1": ("J01", -10.0, 10.0), "j2": ("J02", 0.0, 50.0)}
+    assert sh.request("Q") == "Q 0 boot 0 0.00 0.00 | 0.00 0.00"
+    assert sh.request("P 5 25") == "OK P clamped=0"
+    assert sh.request("E") == "OK E"
+    assert sh.request("Q") == "Q 1 none 0 5.00 25.00 | 0.00 0.00"
+    now[0] = 10
+    assert sh.request("H") == "OK H"
+    q10 = sh.request("Q")
+    assert q10 == "Q 1 none 0 5.00 25.00 | 3.60 3.60", q10
+    now[0] = 20
+    q20 = sh.request("Q")
+    assert q20 == "Q 1 none 10 5.00 25.00 | 5.00 7.20", q20
+
+    # E directly without P on renamed limits also works cleanly.
+    now_e = [0]
+    sh_e = SimHand1(lambda: now_e[0])
+    sh_e.limits = {"alpha": ("A1", -5.0, 5.0)}
+    sh_e.homes = {"alpha": 2.0}
+    assert sh_e.request("E") == "OK E"
+    now_e[0] = 10
+    assert sh_e.request("Q") == "Q 1 none 10 2.00 | 2.00"
+
+    # 3. Reordered self.limits: Q target and estimate order match L and P.
+    now_rev = [0]
+    sh_rev = SimHand1(lambda: now_rev[0])
+    sh_rev.limits = dict(reversed(list(HAND1.items())))
+    assert sh_rev.request("P 45 " + " ".join(["0"] * 17)) == "OK P clamped=0"
+    assert sh_rev.request("E") == "OK E"
+    assert sh_rev.request("L").split(";")[0] == "L J18 forearm_roll -90.00 90.00 0.00"
+    q_rev = sh_rev.request("Q")
+    head, est = q_rev.split("|")
+    t_vals = head.split()[4:]
+    e_vals = est.split()
+    assert t_vals[0] == "45.00" and all(v == "0.00" for v in t_vals[1:]), t_vals
+    assert all(v == "0.00" for v in e_vals), e_vals
+    now_rev[0] = 10
+    q_rev10 = sh_rev.request("Q")
+    e_vals10 = q_rev10.split("|")[1].split()
+    assert float(e_vals10[0]) > 3.0 and all(v == "0.00" for v in e_vals10[1:]), e_vals10
+
+
+# --- Round 17 (CARBON-R16-3): SimGlove.tick() & SimLink.poll() uint32 rollover and backward jitter ------
+def test_r17_carbon3_sim_glove_and_sim_link_uint32_rollover_and_backward_jitter():
+    """SimGlove.tick() and SimLink.poll() must use 32-bit unsigned modular deltas with signed backward-jitter
+    clamping so 0xFFFFFFFA -> 0x00000004 rollover never overflows math.exp or makes Servo.quiet_ms negative."""
+    import math
+
+    # 1. Direct SimGlove with operator across 0xFFFFFFFA -> 4 rollover and backward jitter.
+    g_op = SimGlove(cli.demo_operator)
+    g_op.begin(0xFFFFFFFA)
+    g_op.tick(4)  # +10 ms across uint32 wrap (previously raised OverflowError in math.exp!)
+    assert g_op.now_ms == 4
+    assert all(s.quiet_ms >= 0 for s in g_op.bus.servo)
+    assert all(math.isfinite(d) for d in g_op.deg)
+
+    # Backward jitter on SimGlove(operator): no OverflowError, quiet_ms stays non-negative.
+    g_back_op = SimGlove(cli.demo_operator)
+    g_back_op.begin(100)
+    deg_before = list(g_back_op.deg)
+    g_back_op.tick(90)
+    assert all(s.quiet_ms >= 0 for s in g_back_op.bus.servo)
+    assert g_back_op.deg == deg_before
+
+    # 2. Direct SimGlove(None) across rollover and backward jitter: quiet_ms never goes negative and watchdog trips.
+    g_free = SimGlove(None)
+    g_free.begin(0xFFFFFFFA)
+    g_free.handle("E", 0xFFFFFFFA)
+    g_free.bus.fail_frames = 100  # silence bus traffic so servo quiet_ms accumulates
+    g_free.tick(4)
+    assert all(s.quiet_ms == 10 for s in g_free.bus.servo)
+    g_free.tick(0xFFFFFFFE)  # -6 ms backward jitter: quiet_ms must NOT decrease or go negative!
+    assert all(s.quiet_ms == 10 for s in g_free.bus.servo)
+    g_free.tick(0x00000018)  # forward again
+
+    # 3. SimLink.poll() and SimLink.request() across 0xFFFFFFFA -> 0x00000004 rollover and backward jitter.
+    t_ms = [0xFFFFFFFA]
+    sl = SimLink(SimGlove(cli.demo_operator), clock=lambda: t_ms[0] * 1_000_000)
+    assert sl._last_ms == 0xFFFFFFFA
+    t_ms[0] = 0xFFFFFFF0  # backward jitter before rollover -> poll must ignore
+    sl.poll()
+    assert sl._last_ms == 0xFFFFFFFA
+    t_ms[0] = 4  # +10 ms across uint32 wrap -> must run tick(4)!
+    rep = sl.request("H")
+    assert rep.startswith("S 4 0 1 "), rep
+    assert sl._last_ms == 4
+    t_ms[0] = 14
+    rep2 = sl.request("H")
+    assert rep2.startswith("S 14 0 1 "), rep2
+    assert sl._last_ms == 14
+
+
+# --- Round 17 (Deep-Audit App Hardening): SerialLink._dirty_tx timing, GloveClient._state bounds, limit() -
+def test_r17_deep_audit_serial_dirty_tx_state_angle_bounds_and_sim_limit(monkeypatch):
+    """SerialLink.request() must keep _dirty_tx=True throughout _readline_nonempty() and only clear it after
+    _readline_nonempty() succeeds; GloveClient._state() must bound state angles to |v| < 2.0e7 so
+    present_counts() never raises OverflowError; SimController.limit() must fail safe on OOB j and NaN deg."""
+    import serial
+
+    from app.link import HOME_COUNTS, LinkError, SerialLink
+    dirty_during_read: list[bool] = []
+    link_ref: list[SerialLink] = []
+
+    class _ObservePort:
+        def __init__(self, *_a, **_kw) -> None:
+            self.timeout = 0.2
+            self.write_timeout = 0.2
+            self.replies: list[bytes] = []
+            self.raise_on_read: BaseException | None = None
+
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def reset_output_buffer(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def readline(self) -> bytes:
+            dirty_during_read.append(link_ref[0]._dirty_tx)
+            if self.raise_on_read is not None:
+                exc, self.raise_on_read = self.raise_on_read, None
+                raise exc
+            return self.replies.pop(0) if self.replies else b""
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(serial, "Serial", _ObservePort)
+    slink = SerialLink("/dev/fake", timeout_s=0.2)
+    link_ref.append(slink)
+    slink._port.replies = [b"OK\r\n"]
+    assert slink.request("X") == "OK"
+    assert dirty_during_read == [True] and not slink._dirty_tx
+
+    dirty_during_read.clear()
+    slink._port.raise_on_read = serial.SerialException("read fault")
+    with pytest.raises(LinkError, match="read fault"):
+        slink.request("X")
+    assert dirty_during_read == [True] and slink._dirty_tx
+
+    # 2. GloveClient._state() bounds angles to |v| < 2.0e7 so present_counts() can never raise OverflowError.
+    good_q = f"OK en=0 reason=boot mode=worn cap_ma={P.WORN_CURRENT_CAP_MA} age_ms=0 bus=ok read_us=0 bus_err=0"
+    good_z = "OK " + " ".join([str(HOME_COUNTS)] * N)
+    zeros_ma = " ".join(["0"] * N)
+    for bad_ang in ("2.0e7", "-2.0e7", "1e308", "-1e308"):
+        bad_s = f"S 0 0 1 {bad_ang} " + " ".join(["0.00"] * (N - 1)) + " " + zeros_ma
+        g_bad = GloveClient(_CannedLink({"Q": good_q, "Z": good_z, "H": bad_s}))
+        with pytest.raises(GloveError, match="invalid state value"):
+            g_bad.heartbeat()
+        with pytest.raises(GloveError, match="invalid state value"):
+            g_bad.present_counts()
+    # Boundary just below 2.0e7 succeeds cleanly (including present_counts() with zero OverflowError).
+    ok_s = "S 0 0 1 19999999.99 " + " ".join(["0.00"] * (N - 1)) + " " + zeros_ma
+    g_ok = GloveClient(_CannedLink({"Q": good_q, "Z": good_z, "H": ok_s}))
+    st_ok = g_ok.heartbeat()
+    assert st_ok.angles[0] == pytest.approx(19999999.99)
+    assert isinstance(g_ok.present_counts()[0], int)
+
+    # 3. SimController.limit() mirrors C++ Controller::limit(): returns 0.0 on OOB j or NaN deg/want.
+    from app.sim import SimBus, SimController
+
+    sc = SimController(SimBus(), False)
+    assert sc.limit(-1, 50.0, 0.0) == 0.0
+    assert sc.limit(N, 50.0, 0.0) == 0.0
+    assert sc.limit(0, 50.0, float("nan")) == 0.0
+    assert sc.limit(0, float("nan"), 0.0) == 0.0
+    assert sc.limit(0, 50.0, 0.0) == 50.0
+
 
 
 

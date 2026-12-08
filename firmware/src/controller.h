@@ -88,8 +88,11 @@ class Controller {
   // SERIAL_BYTES_PER_PASS have been taken. True when `reply` holds that line's answer. Call once per loop pass.
   template <class Source>
   bool pump(Source &in, uint32_t now_ms, char *reply, size_t cap) {
-    for (int n = 0; n < SERIAL_BYTES_PER_PASS && in.available() > 0; n++)
-      if (feed((char)in.read(), now_ms, reply, cap)) return true;
+    for (int n = 0; n < SERIAL_BYTES_PER_PASS && in.available() > 0; n++) {
+      const int c = in.read();
+      if (c < 0) break;
+      if (feed((char)c, now_ms, reply, cap)) return true;
+    }
     return false;
   }
   // Call every CONTROL_PERIOD_MS: link timeout, read, limit, write.

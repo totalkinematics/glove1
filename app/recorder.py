@@ -189,7 +189,7 @@ separated single-tick misses (OPUS-R9-1, OPUS-R10-2)."""
 def validate_episode_output_path(path: str | Path) -> Path:
     """Validate and normalize an episode output path to `.npz`, rejecting directories and invalid ancestors."""
     raw = str(path)
-    if not raw or raw.endswith(("/", "\\")):
+    if not raw or raw.endswith(("/", "\\")) or raw in (".", "..") or raw.endswith(("/.", "\\.", "/..", "\\..")):
         raise ValueError(f"episode output path {raw!r} must be a file path, not a directory")
     p = Path(path)
     if p.name in ("", ".", "..") or (p.exists() and p.is_dir()):
@@ -214,7 +214,10 @@ class Recorder:
 
     def __init__(self, glove: GloveClient, camera=None, tracker=None, size: str = "M",
                  clock: Callable[[], int] = time.monotonic_ns, sleep: Callable[[float], None] = time.sleep) -> None:  # fmt: skip
+        if not isinstance(size, str) or size not in P.HANDS:
+            raise ValueError(f"unknown hand size {size!r}; expected one of {', '.join(P.SIZES)}")
         self.glove, self.camera, self.tracker, self.size = glove, camera, tracker, size
+        self.hand = P.HANDS[size]
         self.clock, self.sleep = clock, sleep
         self._cam_thread: threading.Thread | None = None
         self.reset()
@@ -227,7 +230,7 @@ class Recorder:
         self.joint, self.frames, self.poses = [], [], []
 
     def _append_joint(self, s) -> None:
-        hand = K.hand_angles(P.HANDS[self.size], s.named())
+        hand = K.hand_angles(self.hand, s.named())
         self.joint.append((s.host_ns, s.glove_ms, s.angles, tuple(hand[n] for n in K.HAND_NAMES), s.currents))
 
     def _abort_enabled(self) -> None:

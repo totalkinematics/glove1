@@ -2096,7 +2096,104 @@ static void test_out_of_order_read_dt_clamped_to_zero() {  // Council R14, CARBO
   }
 }
 
+static void test_r17_deep_audit_drain_budget_pump_negative_read_and_limit_guards() {
+  // 1. dxl2::BUS_DRAIN_MAX_US is 5000 us (covers 12 stuffed status packets) while still early-exiting at BUS_IDLE_US.
+  CHECK(dxl2::BUS_DRAIN_MAX_US == 5000u);
+  {
+    FakeClock clk;
+    clk.step_us = 10;
+    FakeUart uart;
+    uart.clk = &clk;
+    dxl2::Transport<FakeUart, FakeClock> proto(uart, clk);
+    // Trigger need_idle_wait_ via H0 timeout.
+    uint32_t v = 0;
+    CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, v, 1));
+    CHECK(proto.idle_wait_pending());
+    // Quiet bus early-exits right after BUS_IDLE_US (<< BUS_DRAIN_MAX_US).
+    const uint32_t t_quiet0 = clk.us;
+    proto.prepare_bus();
+    const uint32_t quiet_dt = clk.us - t_quiet0;
+    CHECK(quiet_dt >= dxl2::BUS_IDLE_US && quiet_dt < 1000u);
+
+    // Continuous trailing bytes for 3500 us (> old 3000 us cap) are fully drained before returning when bus goes quiet.
+    CHECK(!proto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, v, 1));
+    CHECK(proto.idle_wait_pending());
+    struct BurstUart {
+      FakeClock *clk = nullptr;
+      uint32_t burst_end_us = 0;
+      uint32_t next_byte_us = 0;
+      int drained = 0;
+      int available() {
+        if (clk->us <= burst_end_us && clk->us >= next_byte_us) return 1;
+        return 0;
+      }
+      int read() {
+        if (available() <= 0) return -1;
+        next_byte_us = clk->us + 100;  // 1 byte every 100 us (< BUS_IDLE_US = 300 us)
+        drained++;
+        return 0x55;
+      }
+      size_t write(const uint8_t *, size_t n) { return n; }
+      void flush() {}
+    };
+    BurstUart bu;
+    bu.clk = &clk;
+    dxl2::Transport<BurstUart, FakeClock> bproto(bu, clk);
+    CHECK(!bproto.read_reg(3, glove1::ADDR_PRESENT_POSITION, 4, v, 1));
+    const uint32_t t_b0 = clk.us;
+    bu.burst_end_us = t_b0 + 3600u;
+    bu.next_byte_us = t_b0;
+    bproto.prepare_bus();
+    const uint32_t burst_dt = clk.us - t_b0;
+    CHECK(bu.drained >= 35 && burst_dt >= 3500u + dxl2::BUS_IDLE_US && burst_dt < dxl2::BUS_DRAIN_MAX_US);
+  }
+
+  // 2. Controller::pump() breaks cleanly on in.read() < 0 without feeding bogus 0xFF into line_.
+  {
+    struct NegativeReadSource {
+      int neg_left = 3;
+      const char *after = "V\n";
+      size_t pos = 0;
+      int available() const { return (neg_left > 0 || after[pos] != '\0') ? 1 : 0; }
+      int read() {
+        if (neg_left > 0) {
+          neg_left--;
+          return -1;
+        }
+        return after[pos] ? (unsigned char)after[pos++] : -1;
+      }
+    };
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    NegativeReadSource src;
+    char out[256] = {};
+    // First 3 pump passes hit read() == -1 and must stop without injecting 0xFF into line_.
+    CHECK(!r.c.pump(src, r.now, out, sizeof out));
+    CHECK(!r.c.pump(src, r.now, out, sizeof out));
+    CHECK(!r.c.pump(src, r.now, out, sizeof out));
+    // Fourth pass reads "V\n" cleanly with no leading 0xFF corruption!
+    CHECK(r.c.pump(src, r.now, out, sizeof out));
+    CHECK(!strncmp(out, "OK " GLOVE1_NAME " ", 10));
+  }
+
+  // 3. Controller::limit() returns 0.0 on OOB joint index (j < 0 or j >= NUM_JOINTS) and NaN deg/want.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    CHECK(r.c.limit(-1, 50.0, 0.0) == 0.0);
+    CHECK(r.c.limit(-100, -50.0, 0.0) == 0.0);
+    CHECK(r.c.limit(NUM_JOINTS, 50.0, 0.0) == 0.0);
+    CHECK(r.c.limit(999, 50.0, 0.0) == 0.0);
+    const double nan_val = 0.0 / 0.0;
+    CHECK(r.c.limit(0, 50.0, nan_val) == 0.0);
+    CHECK(r.c.limit(0, -50.0, nan_val) == 0.0);
+    CHECK(r.c.limit(0, nan_val, 0.0) == 0.0);
+    CHECK(r.c.limit(0, 50.0, 0.0) == 50.0);
+  }
+}
+
 int main() {
+  test_r17_deep_audit_drain_budget_pump_negative_read_and_limit_guards();
   test_out_of_order_read_dt_clamped_to_zero();
   test_bus_errors_saturates_and_reports_in_q();
   test_dxl2_transport_hardening();

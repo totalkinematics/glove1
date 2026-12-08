@@ -26,9 +26,9 @@ enum : uint8_t {
 };
 
 // Half-duplex bus-idle guard after an aborted Sync Read: wait until RX is silent for BUS_IDLE_US
-// (bounded by BUS_DRAIN_MAX_US, covering up to 12 remaining 21-byte status packets at 1 Mbps).
+// (bounded by BUS_DRAIN_MAX_US, covering up to 12 remaining stuffed status packets at 1 Mbps).
 const uint32_t BUS_IDLE_US = 300;
-const uint32_t BUS_DRAIN_MAX_US = 3000;
+const uint32_t BUS_DRAIN_MAX_US = 5000;
 // Bounded RX byte budget per rx_status() call so a continuous garbage/echo stream can never hang past timeout.
 const size_t MAX_RX_SCAN_BYTES = 1024;
 
