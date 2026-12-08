@@ -3822,9 +3822,12 @@ def test_r14_ascii_wire_parsing_overflow_cli_ordering_policy_spec_and_docs(tmp_p
     with pytest.raises(GloveError):
         cli._load_home_counts(tmp_path)
 
-    # Invalid policy spec on `run` fails with ValueError BEFORE opening link or sending Z.
-    with pytest.raises(ValueError, match="policy"):
+    # Invalid policy spec on `run` exits cleanly with code 2 (no raw traceback) BEFORE opening link or sending Z.
+    with pytest.raises(SystemExit) as exc_info:
         cli.main(["run", "app.policy", "--sim", "--home", str(valid_home), "--seconds", "0.1"])
+    assert exc_info.value.code == 2
+    run_err = capsys.readouterr().err
+    assert "cannot load policy" in run_err and "Traceback" not in run_err
     assert link_opens == []
 
     # 5. Stale text & docs cleanup (OPUS-R13-2).
@@ -4410,6 +4413,89 @@ def test_r15_glove_client_bounds_glove_ms_to_uint32(tmp_path):
         reply = f"S {bad_ms} 0 1 {ang_cur}"
         with pytest.raises(GloveError):
             GloveClient(_CannedLink({"H": reply})).heartbeat()
+
+
+# --- Round 15 (OPUS-R14-1): Clean CLI exit 2 (no traceback) for all load_policy() failures -------------
+def test_r15_opus1_cli_run_policy_load_errors_exit_2_without_traceback(tmp_path, monkeypatch, capsys):
+    """ReplayPolicy must validate required .npz keys and archive integrity into clean ValueError (never raw
+    KeyError, BadZipFile, or misleading pickle errors), and CLI `run` must turn all load_policy() failures
+    into a clean exit-2 usage error before opening any link, with zero raw traceback."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import numpy as np
+
+    from app.link import HOME_COUNTS
+    from app.policy import ReplayPolicy, load_policy
+
+    # Construct malformed .npz test files.
+    no_t_joint = tmp_path / "no_t_joint.npz"
+    np.savez(no_t_joint, servo_deg=np.zeros((2, N)), joint_names=np.array(P.JOINT_NAMES))
+    no_servo_deg = tmp_path / "no_servo_deg.npz"
+    np.savez(no_servo_deg, t_joint=np.array([0, 10_000_000], np.int64), joint_names=np.array(P.JOINT_NAMES))
+    no_names = tmp_path / "no_names.npz"
+    np.savez(no_names, t_joint=np.array([0, 10_000_000], np.int64), servo_deg=np.zeros((2, N)))
+    non_zip = tmp_path / "non_zip.npz"
+    non_zip.write_text("not a zip archive")
+    corrupt_zip = tmp_path / "corrupt_zip.npz"
+    corrupt_zip.write_bytes(b"PK\x03\x04corrupt_zip_payload")
+    npy_as_npz = tmp_path / "npy_as_npz.npz"
+    with open(npy_as_npz, "wb") as f:
+        np.save(f, np.zeros((2, N)))
+    bad_dtype = tmp_path / "bad_dtype.npz"
+    np.savez(bad_dtype, t_joint=np.array(["a", "b"]), servo_deg=np.zeros((2, N)), joint_names=np.array(P.JOINT_NAMES))
+    dir_npz = tmp_path / "dir.npz"
+    dir_npz.mkdir()
+    missing_npz = tmp_path / "missing.npz"
+
+    # 1. ReplayPolicy raises clean ValueError (never KeyError/BadZipFile/TypeError/pickled message).
+    for bad_ep in (no_t_joint, no_servo_deg, no_names, non_zip, corrupt_zip, npy_as_npz, bad_dtype):
+        with pytest.raises(ValueError, match="episode") as exc_info:
+            ReplayPolicy(bad_ep)
+        assert "pickled" not in str(exc_info.value).lower(), (bad_ep, exc_info.value)
+
+    for bad_spec in (".rel:f", "app.policy:CAMERA_HZ"):
+        with pytest.raises(ValueError, match="policy"):
+            load_policy(bad_spec)
+
+    # 2. cli.main() catches every load_policy() failure pre-link and exits 2 with zero link opens.
+    valid_home = tmp_path / "home.json"
+    valid_home.write_text(json.dumps([HOME_COUNTS] * N))
+    link_opens: list[str] = []
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: link_opens.append("sim"))
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: link_opens.append("serial"))
+
+    opus_seven = (
+        "bogus",
+        "app.policy:",
+        str(missing_npz),
+        "nosuch.mod:f",
+        "app.policy:nope",
+        str(no_t_joint),
+        str(non_zip),
+    )
+    extra_cases = (str(corrupt_zip), str(npy_as_npz), str(dir_npz), ".rel:f", "app.policy:CAMERA_HZ")
+    for spec in (*opus_seven, *extra_cases):
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(["run", spec, "--sim", "--home", str(valid_home), "--seconds", "0.1"])
+        assert exc_info.value.code == 2, (spec, exc_info.value.code)
+        err = capsys.readouterr().err
+        assert "cannot load policy" in err and "Traceback" not in err, (spec, err)
+    assert link_opens == []
+
+    # 3. End-to-end subprocess check on all 7 Opus R14 inputs: exit 2, clean error message, zero Traceback.
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ, PYTHONPATH=repo_root, PYTHONDONTWRITEBYTECODE="1")
+    for spec in opus_seven:
+        proc = subprocess.run(
+            [sys.executable, "-m", "app.main", "run", spec, "--sim", "--seconds", "0.1"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 2, (spec, proc.returncode, proc.stderr)
+        assert "cannot load policy" in proc.stderr and "Traceback" not in proc.stderr, (spec, proc.stderr)
+
 
 
 

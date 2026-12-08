@@ -12,6 +12,7 @@ import importlib
 import math
 import threading
 import time
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -27,13 +28,34 @@ class ReplayPolicy:
     """Plays a recorded episode back: at time t it asks for the servo angles the recording had at t."""
 
     def __init__(self, episode: Path) -> None:
-        with np.load(episode) as data:  # closes the file; the arrays are copied out below
-            names = [str(n) for n in data["joint_names"]] if "joint_names" in data else None
-            t_joint, servo_deg = np.array(data["t_joint"]), np.array(data["servo_deg"], float)
+        try:
+            with zipfile.ZipFile(episode, "r"):
+                pass
+            loaded = np.load(episode, allow_pickle=False)
+        except zipfile.BadZipFile as exc:
+            raise ValueError(f"episode {episode} is not a valid .npz archive: {exc}") from exc
+        except (ValueError, EOFError) as exc:
+            raise ValueError(f"episode {episode} is corrupt or unreadable: {exc}") from exc
+        if not isinstance(loaded, np.lib.npyio.NpzFile):
+            raise ValueError(f"episode {episode} is not a valid .npz archive")
+        try:
+            with loaded as data:  # closes the file; the arrays are copied out below
+                missing = sorted({"t_joint", "servo_deg", "joint_names"} - set(data.files))
+                if missing:
+                    raise ValueError(f"episode {episode} is missing required arrays: {', '.join(missing)}")
+                names = [str(n) for n in data["joint_names"]]
+                t_joint = np.array(data["t_joint"])
+                servo_deg = np.array(data["servo_deg"], float)
+        except (zipfile.BadZipFile, ValueError, EOFError, TypeError, KeyError) as exc:
+            if isinstance(exc, ValueError) and str(exc).startswith(f"episode {episode}"):
+                raise
+            raise ValueError(f"episode {episode} is corrupt or unreadable: {exc}") from exc
         if names != list(P.JOINT_NAMES):
             raise ValueError(f"episode {episode} was recorded with another joint table: {names}")
         if t_joint.ndim != 1 or len(t_joint) == 0 or servo_deg.shape != (len(t_joint), len(P.JOINTS)):
             raise ValueError(f"episode {episode} has no joint samples, or servo_deg is {servo_deg.shape}, not (n, {len(P.JOINTS)})")
+        if not np.issubdtype(t_joint.dtype, np.number) or np.issubdtype(t_joint.dtype, np.complexfloating):
+            raise ValueError(f"episode {episode} timestamps t_joint must be real numeric values")
         if not np.all(np.isfinite(t_joint)) or (len(t_joint) > 1 and not np.all(np.diff(t_joint) >= 0)):
             raise ValueError(f"episode {episode} timestamps t_joint must be finite and non-decreasing")
         if not np.all(np.isfinite(servo_deg)):
@@ -50,9 +72,12 @@ def load_policy(spec: str):
     if spec.endswith(".npz"):
         return ReplayPolicy(Path(spec))
     module, sep, factory = spec.partition(":")
-    if not sep or not module.strip() or not factory.strip() or ":" in factory:
+    if not sep or not module.strip() or not factory.strip() or ":" in factory or module.startswith("."):
         raise ValueError(f"invalid policy spec {spec!r}: expected 'path/to/episode.npz' or 'package.module:factory'")
-    return getattr(importlib.import_module(module), factory)()
+    fn = getattr(importlib.import_module(module), factory)
+    if not callable(fn):
+        raise ValueError(f"policy factory {spec!r} is not callable")
+    return fn()
 
 
 class Runner:

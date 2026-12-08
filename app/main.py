@@ -21,6 +21,7 @@ import argparse
 import json
 import math
 import time
+import zipfile
 from pathlib import Path
 
 from app.link import HOME_COUNTS, ZERO_TRIM_LIMIT_COUNTS, GloveClient, GloveError, SerialLink, SimLink
@@ -118,7 +119,13 @@ def main(argv: list[str] | None = None) -> int:
             saved_home = _load_home_counts(args.home)
     except (OSError, ValueError, GloveError) as exc:
         ap.error(str(exc))
-    policy = load_policy(args.target) if args.command == "run" else None
+    policy = None
+    if args.command == "run":
+        assert args.target is not None
+        try:
+            policy = load_policy(args.target)
+        except (OSError, ValueError, KeyError, ImportError, AttributeError, TypeError, SyntaxError, zipfile.BadZipFile) as exc:
+            ap.error(f"run: cannot load policy {args.target!r}: {exc}")
     allow_execution = args.execution or args.command in ("info", "home")
     operator = None if args.command == "run" else demo_operator  # a policy runs with nothing in the glove
     link = SimLink(SimGlove(operator, args.size, execution_mode=args.execution)) if args.sim else SerialLink(args.port)
