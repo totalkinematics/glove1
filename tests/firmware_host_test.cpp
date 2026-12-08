@@ -2517,6 +2517,73 @@ static void test_r19_carbon2_handle_enforces_line_length_cap() {
   }
 }
 
+static void test_configure_safety_order_hw_error_and_wdt_pets() {  // Audit 2026-12-08, NEON-R22-3
+  struct ConfigureSafetySpyBus : FakeBus {
+    bool forbid_driving_on_write = false;
+    bool check_mode_goal_capped = false;
+    int cap_ma = WORN_CURRENT_CAP_MA;
+    int saw_driving_during_cfg = 0;
+    int saw_uncapped_mode_goal = 0;
+
+    bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t width) override {
+      const bool ok = FakeBus::write(id, addr, value, width);
+      const int j = find(id);
+      if (ok && j >= 0) {
+        if (forbid_driving_on_write && servo[j].driving()) saw_driving_during_cfg++;
+        if (check_mode_goal_capped && addr == glove1::ADDR_OPERATING_MODE && abs(servo[j].goal) > cap_ma)
+          saw_uncapped_mode_goal++;
+      }
+      return ok;
+    }
+  };
+
+  // M3: TORQUE_ENABLE=0 must precede BUS_WATCHDOG=0 so a tripped servo never re-energizes during configure().
+  {
+    ConfigureSafetySpyBus bus;
+    for (auto &s : bus.servo) {
+      s.mode = glove1::MODE_CURRENT;
+      s.current_limit = WORN_CURRENT_CAP_MA;
+      s.return_delay = glove1::RETURN_DELAY_2US;
+      s.torque = 1;
+      s.watchdog = SERVO_BUS_WATCHDOG_MS / 20;
+      s.tripped = true;
+      s.goal = WORN_CURRENT_CAP_MA;
+    }
+    bus.forbid_driving_on_write = true;
+    glove1::Controller c(bus, false);
+    CHECK(c.begin(1000) && !c.fault() && !strcmp(c.reason(), "boot"));
+    CHECK(bus.saw_driving_during_cfg == 0);
+  }
+
+  // M6: ADDR_CURRENT_LIMIT must precede ADDR_OPERATING_MODE on factory servos (goal never spikes to 1750 mA).
+  {
+    ConfigureSafetySpyBus bus;
+    bus.check_mode_goal_capped = true;
+    glove1::Controller c(bus, false);
+    CHECK(c.begin(1000) && !c.fault());
+    CHECK(bus.saw_uncapped_mode_goal == 0);
+  }
+
+  // M5: begin() must fail into fault state when any servo already has latched HARDWARE_ERROR_STATUS != 0.
+  {
+    Rig r;
+    r.bus.servo[3].hw_error = 0x20;
+    CHECK(!r.c.begin(r.now) && r.c.fault() && !strcmp(r.c.reason(), "fault"));
+  }
+
+  // M10 & M11: configure() must pet WDT per servo during begin() (>= NUM_JOINTS), and E must pet during both
+  // configure() and its per-servo enable loop (>= 2 * NUM_JOINTS).
+  {
+    Rig r;
+    r.bus.watchdog_pets = 0;
+    CHECK(r.c.begin(r.now));
+    CHECK(r.bus.watchdog_pets >= NUM_JOINTS);
+    r.bus.watchdog_pets = 0;
+    CHECK(r.cmd("E") && r.c.enabled());
+    CHECK(r.bus.watchdog_pets >= 2 * NUM_JOINTS);
+  }
+}
+
 int main() {
   test_r19_carbon2_handle_enforces_line_length_cap();
   test_r18_carbon3_begin_resets_zero_bus_errors_pd_and_feed_state();
@@ -2567,6 +2634,7 @@ int main() {
   test_servos_stop_alone_if_the_controller_dies();
   test_position_goals_are_clamped_slewed_and_capped();
   test_home_capture_and_parsing();
+  test_configure_safety_order_hw_error_and_wdt_pets();
   printf("%d failures\n", failures);
   return failures ? 1 : 0;
 }

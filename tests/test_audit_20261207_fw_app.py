@@ -9102,8 +9102,7 @@ def test_r22_carbon_r21_1_recorder_live_bus_reset_and_direct_require_home():
     with pytest.raises(GloveError, match="controller reset during recording"):
         rec_b.record(0.10)
     assert step2[0] == 2, f"expected immediate abort on post-reset tick, ran {step2[0]} steps"
-    assert len(rec_b.joint) == 2
-    assert all(abs(row[2][0]) < 1e-6 for row in rec_b.joint), [row[2][0] for row in rec_b.joint]
+    assert len(rec_b.joint) == 0, f"expected atomic rollback on reset, got {len(rec_b.joint)} rows"
 
     # 1c. Forward-clock boot-window live-bus reset (glove_ms jumps forward, 2048 fallback stays reachable):
     # q_tail catches homed=0 and rolls back rec.joint to joint_start so zero unhomed rows remain.
@@ -9140,8 +9139,8 @@ def test_r22_carbon_r21_1_recorder_live_bus_reset_and_direct_require_home():
     rec_d.sample_joints()
     assert len(rec_d.joint) == 2 and all(abs(row[2][0]) < 1e-6 for row in rec_d.joint)
 
-    # 1e. Direct sample_joints() with require_home=True rejects unhomed controller on both fresh & stale ticks,
-    # and catches mid-session live-bus reset on a subsequent direct call.
+    # 1e. Direct sample_joints() with require_home=True catches backward-clock live-bus reset, forward-clock
+    # live-bus reset, and keeps rejecting on retries (never appending unhomed rows until re-homed) (NEON-R22-1, OPUS-R22-1).
     host5, ctrl5, sim5, link5, glove5 = _make_calibrated_sim(trimmed_small)
     rec_e = Recorder(glove5, clock=host5, require_home=True)
     rec_e.sample_joints()  # homed -> succeeds
@@ -9149,10 +9148,102 @@ def test_r22_carbon_r21_1_recorder_live_bus_reset_and_direct_require_home():
     host5.advance_ms(10)
     ctrl5.now_ns = 50_000_000
     link5._last_ms = 50
-    sim5.controller.begin(50)  # live-bus reset drops homed -> 0
+    sim5.controller.begin(50)  # live-bus backward reset drops homed -> 0
     with pytest.raises(GloveError, match="controller reset during recording"):
         rec_e.sample_joints()
     assert len(rec_e.joint) == 1
+    # Retry after caught backward-clock reset must STILL raise and never append unhomed data (Opus E7 / NEON-R22-1).
+    host5.advance_ms(10)
+    ctrl5.advance_ms(10)
+    link5.poll()
+    with pytest.raises(GloveError, match="home"):
+        rec_e.sample_joints()
+    assert len(rec_e.joint) == 1
+    # Re-homing restores normal direct sampling.
+    glove5.set_home(trimmed_small)
+    host5.advance_ms(10)
+    ctrl5.advance_ms(10)
+    link5.poll()
+    rec_e.sample_joints()
+    assert len(rec_e.joint) == 2 and abs(rec_e.joint[-1][2][0]) < 1e-6
+
+    # Direct forward-clock reset (uptime ahead of last sample) must also be caught immediately (Opus E1/E8).
+    host5.advance_ms(60_000)
+    ctrl5.now_ns = 60_005_000_000
+    link5._last_ms = 60_005
+    sim5.controller.begin(60_005)
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec_e.sample_joints()
+    assert len(rec_e.joint) == 2
+    # Retry after stale-tick reset must also still raise.
+    sim5.bus.fail_reads = 1
+    host5.advance_ms(10)
+    ctrl5.advance_ms(10)
+    link5.poll()
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec_e.sample_joints()
+    sim5.bus.fail_reads = 0
+    host5.advance_ms(10)
+    ctrl5.advance_ms(10)
+    link5.poll()
+    with pytest.raises(GloveError, match="home"):
+        rec_e.sample_joints()
+    assert len(rec_e.joint) == 2
+
+    # 1f. Forward-clock reset mid-loop caught via (a) transient stale tick and (b) K.Unreachable must roll back
+    # all post-reset unhomed rows atomically to joint_start (NEON-R22-2).
+    for mode in ("stale", "unreachable"):
+        host_m, ctrl_m, sim_m, link_m, glove_m = _make_calibrated_sim(trimmed_small, start_ns=10_000_000)
+        rec_m = Recorder(glove_m, clock=host_m, require_home=True)
+        rec_m.sample_joints()
+        assert len(rec_m.joint) == 1
+        step_m = [0]
+
+        def _sleep_m(sec: float, _m=mode, _h=host_m, _c=ctrl_m, _s=sim_m, _l=link_m, _st=step_m) -> None:
+            _st[0] += 1
+            dt_ms = max(sec * 1000.0, 10.0)
+            _h.advance_ms(dt_ms)
+            if _st[0] == 1:
+                _c.now_ns = 30_000_000  # forward reset: next tick appends 1 unhomed row (+8.79 deg)
+                _l._last_ms = 30
+                _s.controller.begin(30)
+            elif _st[0] == 2:
+                _c.advance_ms(dt_ms)
+                if _m == "stale":
+                    _s.bus.fail_reads = 1
+                else:
+                    for sv, val in zip(_s.bus.servo, trimmed_home):
+                        sv.position = val
+                _l.poll()
+            else:
+                _c.advance_ms(dt_ms)
+                _l.poll()
+
+        rec_m.sleep = _sleep_m
+        with pytest.raises(GloveError, match="controller reset during recording"):
+            rec_m.record(0.06)
+        assert len(rec_m.joint) == 1 and abs(rec_m.joint[0][2][0]) < 1e-6, (mode, rec_m.joint)
+
+    # 1g. Homed record() on SimLink with default require_home=None pins _record_require_homed = was_homed (Opus R08).
+    host_d, ctrl_d, sim_d, link_d, glove_d = _make_calibrated_sim(trimmed_home)
+    step_d = [0]
+
+    def sleep_default_homed(sec: float) -> None:
+        step_d[0] += 1
+        dt_ms = max(sec * 1000.0, 10.0)
+        host_d.advance_ms(dt_ms)
+        if step_d[0] == 2:
+            ctrl_d.now_ns = 50_000_000
+            link_d._last_ms = 50
+            sim_d.controller.begin(50)
+        else:
+            ctrl_d.advance_ms(dt_ms)
+            link_d.poll()
+
+    rec_dh = Recorder(glove_d, clock=host_d, sleep=sleep_default_homed, require_home=None)
+    with pytest.raises(GloveError, match="controller reset during recording"):
+        rec_dh.record(0.05)
+    assert len(rec_dh.joint) == 0
 
     # Fresh direct Recorder on an already-unhomed controller with require_home=True: both fresh and stale reject.
     rec_f = Recorder(glove5, clock=host5, require_home=True)
