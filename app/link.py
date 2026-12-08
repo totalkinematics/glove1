@@ -9,14 +9,14 @@ stamps everything with (decisions A2).
 from __future__ import annotations
 
 import math
-import numbers
 import re
 import secrets
 import threading
 import time
-from collections.abc import Callable, Mapping, Set
+from collections.abc import Callable
 from dataclasses import dataclass
 
+from app.mapping import _preview, finite_int_vector, finite_real, finite_vector
 from app.sim import SimGlove
 from cad import parameters as P
 
@@ -27,7 +27,8 @@ ZERO_TRIM_LIMIT_COUNTS = round(P.ZERO_TRIM_LIMIT_DEG * P.SERVO_COUNTS_PER_REV / 
 ENABLE_TIMEOUT_S = 3.5
 _QUERY_REQUIRED_KEYS = frozenset({"en", "reason", "mode", "cap_ma", "age_ms", "bus", "read_us", "bus_err", "homed"})
 _CAPTURE = object()
-_NON_VECTOR_TYPES = (str, bytes, bytearray, memoryview, Mapping, Set)
+_MAX_BAUD = 0x7FFFFFFF  # C signed 32-bit int max for macOS pyserial IOSSIOSPEED
+_MAX_TIMEOUT_S = 3600.0
 _ASCII_UINT_RE = re.compile(r"\A[0-9]{1,20}\Z", re.ASCII)  # firmware put_uint() emits at most 20 ASCII digits (uint64)
 _ASCII_FLOAT_RE = re.compile(r"\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z", re.ASCII)
 _GLOVE1_NAME_BYTES = P.FIRMWARE_NAME.encode("ascii")
@@ -55,6 +56,31 @@ def _validate_request_line(line: str) -> bytes:
     if not isinstance(line, str) or not line or not line.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
         raise ValueError("request line must be non-empty single-line printable ASCII without CR, LF, NUL, or control characters")
     return (line + "\n").encode("ascii")
+
+
+def _validate_port(port: object) -> str:
+    if (
+        not isinstance(port, str)
+        or not port
+        or not port.strip()
+        or not port.isprintable()
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in port)
+    ):
+        raise ValueError(f"port must be a non-empty printable serial device path, got {_preview(port)}")
+    return port
+
+
+def _validate_baud(baud: object) -> int:
+    if isinstance(baud, bool) or not isinstance(baud, int) or not (1 <= baud <= _MAX_BAUD):
+        raise ValueError(f"baud must be an integer in 1..{_MAX_BAUD}, got {_preview(baud)}")
+    return baud
+
+
+def _validate_timeout_s(timeout_s: object) -> float:
+    val = finite_real(timeout_s, "timeout_s")
+    if not (0.0 < val <= _MAX_TIMEOUT_S):
+        raise ValueError(f"timeout_s must be in (0, {_MAX_TIMEOUT_S:g}], got {_preview(timeout_s)}")
+    return val
 
 
 def _is_sync_reply(stripped: bytes, seq_bytes: bytes) -> bool:
@@ -127,6 +153,8 @@ class SimLink:
 
     def request(self, line: str, timeout_s: float | None = None) -> str:
         _validate_request_line(line)
+        if timeout_s is not None:
+            _validate_timeout_s(timeout_s)
         now = (self.clock() // 1_000_000) & 0xFFFFFFFF
         self.poll(now)
         if not self.connected:
@@ -148,6 +176,10 @@ class SerialLink:
     _sync_seq: int = 0
 
     def __init__(self, port: str, baud: int = P.USB_BAUD, timeout_s: float = 0.5) -> None:  # E configures 13 servos
+        port = _validate_port(port)
+        baud = _validate_baud(baud)
+        timeout_val = _validate_timeout_s(timeout_s)
+
         import serial  # pyserial
 
         try:  # pyserial's POSIX backend lets termios.error, which is neither of the others, out of tcflush on an unplug
@@ -157,12 +189,12 @@ class SerialLink:
         except ImportError:
             posix = ()
         self._serial_error = (serial.SerialException, OSError, *posix)  # SerialTimeoutException (a blocked write) is one
-        self._timeout_s = timeout_s
+        self._timeout_s = timeout_val
         self._dirty_tx = True  # resync any stale device-side partial line or unread reply on port open (DF-2)
         self._first_flush = True
         self._sync_seq = _fresh_sync_seq()
         try:  # a write that cannot go out times out as a read does, rather than block the caller's release
-            self._port = serial.Serial(port, baud, timeout=timeout_s, write_timeout=timeout_s)
+            self._port = serial.Serial(port, baud, timeout=timeout_val, write_timeout=timeout_val)
         except self._serial_error as e:
             raise LinkError(f"cannot open {port}: {e}") from e
 
@@ -190,14 +222,14 @@ class SerialLink:
         """Read one newline-terminated non-empty reply line within the deadline, skipping standalone
         blank CR/LF or NUL+CR/LF framing separators (e.g. glove1/hand1 ReplyTx recovery separator).
         Non-empty poisoned prefixes (b'<prefix>\\x00\\r\\n') are returned so request() rejects them immediately."""
-        budget = self._timeout_s if timeout_s is None else timeout_s
+        budget = _validate_timeout_s(self._timeout_s if timeout_s is None else timeout_s)
         deadline = time.monotonic() + budget
         prev = getattr(self._port, "timeout", self._timeout_s)
         timeout_changed = False
         try:
-            if timeout_s is not None and timeout_s != prev:
+            if timeout_s is not None and budget != prev:
                 timeout_changed = True
-                self._port.timeout = timeout_s
+                self._port.timeout = budget
             for _ in range(64):
                 raw = self._port.readline()
                 if not raw.endswith(b"\n"):
@@ -228,10 +260,11 @@ class SerialLink:
         self._sync_seq += 1
         seq_bytes = str(self._sync_seq).encode("ascii")
         self._write_all(b"\x00\nV " + seq_bytes + b"\n")
-        budget = self._timeout_s if timeout_s is None else timeout_s
+        base_timeout = _validate_timeout_s(self._timeout_s)
+        budget = base_timeout if timeout_s is None else _validate_timeout_s(timeout_s)
         if self._first_flush:
             self._first_flush = False
-            if self._timeout_s >= 0.5:
+            if base_timeout >= 0.5:
                 budget = max(budget, ENABLE_TIMEOUT_S)
         deadline = time.monotonic() + budget
         prev = getattr(self._port, "timeout", self._timeout_s)
@@ -266,10 +299,11 @@ class SerialLink:
 
     def request(self, line: str, timeout_s: float | None = None) -> str:
         wire = _validate_request_line(line)
+        req_timeout = None if timeout_s is None else _validate_timeout_s(timeout_s)
         try:
             if self._dirty_tx:
                 try:
-                    self._flush_dirty_tx(timeout_s=timeout_s, reset_out=(line != "X"))
+                    self._flush_dirty_tx(timeout_s=req_timeout, reset_out=(line != "X"))
                 except LinkError:
                     if line == "X":
                         # _flush_dirty_tx() already wrote b"\x00\nV <seq>\n" to poison any partial line; even if
@@ -283,7 +317,7 @@ class SerialLink:
             self._port.reset_input_buffer()
             self._dirty_tx = True
             self._write_all(wire)
-            raw = self._readline_nonempty(timeout_s)
+            raw = self._readline_nonempty(req_timeout)
         except LinkError:
             self._dirty_tx = True
             raise
@@ -476,26 +510,7 @@ class GloveClient:
         return self._state("H")
 
     def _finite_vector(self, values, what: str) -> list[float]:
-        if isinstance(values, _NON_VECTOR_TYPES):
-            raise GloveError(f"{what} must be {N} finite numbers")
-        try:
-            items = list(values)
-        except TypeError:
-            raise GloveError(f"{what} must be {N} finite numbers") from None
-        if len(items) != N:
-            raise GloveError(f"{what} must be {N} finite numbers")
-        vec: list[float] = []
-        for v in items:
-            if isinstance(v, bool) or not isinstance(v, numbers.Real):
-                raise GloveError(f"{what} must be {N} finite numbers")
-            try:
-                fv = float(v)
-            except (OverflowError, ValueError, TypeError):
-                raise GloveError(f"{what} must be {N} finite numbers") from None
-            if not math.isfinite(fv):
-                raise GloveError(f"{what} must be {N} finite numbers")
-            vec.append(fv)
-        return vec
+        return finite_vector(values, N, what, message=f"{what} must be {N} finite numbers", err_type=GloveError)
 
     def torque(self, ma) -> State:
         """Ask for joint currents (mA, joint sign). The controller clamps them to its cap; the clip here only
@@ -536,18 +551,10 @@ class GloveClient:
         """Take the present pose as home (no argument), or restore saved integer counts (docs/calibration.md)."""
         if counts is _CAPTURE:
             return self._parse_counts(self._ok("Z"))
-        if isinstance(counts, _NON_VECTOR_TYPES):
-            raise GloveError(f"home counts must be {N} integers")
-        try:
-            items = list(counts)
-        except TypeError:
-            raise GloveError(f"home counts must be {N} integers") from None
-        if len(items) != N or not all(isinstance(c, numbers.Integral) and not isinstance(c, bool) for c in items):
-            raise GloveError(f"home counts must be {N} integers")
-        ints = [int(c) for c in items]
+        ints = finite_int_vector(counts, N, "home counts", message=f"home counts must be {N} integers", err_type=GloveError)
         lo, hi = HOME_COUNTS - ZERO_TRIM_LIMIT_COUNTS, HOME_COUNTS + ZERO_TRIM_LIMIT_COUNTS
         if not all(lo <= c <= hi for c in ints):
-            raise GloveError(f"home counts outside trim limit [{lo}, {hi}]: {ints!r}")
+            raise GloveError(f"home counts outside trim limit [{lo}, {hi}]: {_preview(ints)}")
         got = self._parse_counts(self._ok("Z " + " ".join(str(c) for c in ints)))
         if got != ints:
             raise self._protocol_error(f"Z: controller stored {got}, sent {ints}")

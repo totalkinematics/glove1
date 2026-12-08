@@ -2440,7 +2440,80 @@ static void test_r18_carbon3_begin_resets_zero_bus_errors_pd_and_feed_state() {
   }
 }
 
+static void test_r19_carbon2_handle_enforces_line_length_cap() {
+  // CARBON-R18-2: Direct Controller::handle() must enforce the same 512-byte line cap (sizeof line_)
+  // as Controller::feed() and Python SimController.handle(): 511 bytes accepted, >= 512 bytes rejected
+  // with "ERR line too long" without executing or refreshing last_cmd_ms_.
+  char line511[512];
+  memset(line511, ' ', 510);
+  line511[510] = 'H';
+  line511[511] = '\0';
+
+  char line512[513];
+  memset(line512, ' ', 511);
+  line512[511] = 'H';
+  line512[512] = '\0';
+
+  char line513[514];
+  memset(line513, ' ', 512);
+  line513[512] = 'H';
+  line513[513] = '\0';
+
+  char line512_e[513];
+  memset(line512_e, ' ', 511);
+  line512_e[511] = 'E';
+  line512_e[512] = '\0';
+
+  // 1. 512-byte "E" while disabled is rejected and does NOT enable.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now));
+    CHECK(!r.c.handle(line512_e, r.now, reply, sizeof reply));
+    CHECK(!strcmp(reply, "ERR line too long"));
+    CHECK(!r.c.enabled() && r.torque_on() == 0);
+  }
+
+  // 2. 511-byte "H" is accepted and refreshes last_cmd_ms_; 512-byte and 513-byte "H" are rejected
+  //    without refreshing last_cmd_ms_, so link timeout fires at 110 ms.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+    r.run(90);
+    CHECK(r.c.handle(line511, r.now, reply, sizeof reply) && !strncmp(reply, "S ", 2));
+    r.run(20);
+    CHECK(r.c.enabled() && r.torque_on() == NUM_JOINTS);
+
+    // Now test 512-byte and 513-byte rejections at 90 ms -> release after +20 ms.
+    const char *const overlongs[] = {line512, line513};
+    for (const char *over : overlongs) {
+      CHECK(r.cmd("E") && r.c.enabled());
+      r.run(90);
+      CHECK(!r.c.handle(over, r.now, reply, sizeof reply));
+      CHECK(!strcmp(reply, "ERR line too long"));
+      r.run(20);  // 110 ms since E: rejected >=512-byte line did NOT refresh last_cmd_ms_
+      CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+    }
+  }
+
+  // 3. >=512-byte line arriving after LINK_TIMEOUT_MS still runs check_link_timeout() first,
+  //    and null / zero-cap reply buffers stay safe under ASan+UBSan.
+  {
+    Rig r;
+    CHECK(r.c.begin(r.now) && r.cmd("E") && r.c.enabled());
+    r.now += LINK_TIMEOUT_MS + 1;
+    CHECK(!r.c.handle(line512, r.now, reply, sizeof reply));
+    CHECK(!strcmp(reply, "ERR line too long"));
+    CHECK(!r.c.enabled() && r.torque_on() == 0 && !strcmp(r.c.reason(), "link"));
+
+    CHECK(!r.c.handle(line512, r.now, nullptr, 0));
+    char tiny[8] = {};
+    CHECK(!r.c.handle(line512, r.now, tiny, sizeof tiny));
+    CHECK(tiny[sizeof tiny - 1] == '\0' && !strncmp(tiny, "ERR lin", 7));
+  }
+}
+
 int main() {
+  test_r19_carbon2_handle_enforces_line_length_cap();
   test_r18_carbon3_begin_resets_zero_bus_errors_pd_and_feed_state();
   test_r18_neon1_v_seq_tag_echo_and_rejection();
   test_r17_deep_fold_single_clock_z_integers_bounds_fresh_and_homed();

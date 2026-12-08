@@ -387,6 +387,13 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
   }
   if (!line) line = "";
   char *p = reply, *end = reply + cap - 1;
+  size_t line_len = 0;
+  while (line_len < sizeof line_ && line[line_len] != '\0') line_len++;
+  if (line_len >= sizeof line_) {
+    put(p, end, "ERR line too long");
+    *p = 0;
+    return false;
+  }
   while (blank(*line)) line++;
   const char cmd = *line;
   const char *args = cmd ? line + 1 : line;

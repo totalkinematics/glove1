@@ -17,14 +17,22 @@ load, and the feedback, are zero. Only SimHand1's `blocked` makes them otherwise
 from __future__ import annotations
 
 import math
-import numbers
 import re
 import struct
 from collections.abc import Mapping
-from decimal import Decimal
 
 from app.link import _ASCII_FLOAT_RE, _ASCII_UINT_RE, GloveClient, GloveError, LinkError, SerialLink, State
-from app.mapping import HAND1, HAND1_NAMES, feedback_torques, servo_currents, to_hand1
+from app.mapping import (
+    HAND1,
+    HAND1_NAMES,
+    _preview,
+    feedback_torques,
+    finite_real,
+    finite_vector,
+    servo_currents,
+    to_hand1,
+    validate_hand_size,
+)
 from app.sim import fixed2
 from cad import kinematics as K
 from cad import parameters as P
@@ -104,15 +112,7 @@ class Hand1:
         for n in HAND1_NAMES:
             if n not in goals:
                 raise ValueError(f"hand1 P: missing goal {n!r}")
-            v = goals[n]
-            if isinstance(v, bool) or not isinstance(v, (numbers.Real, Decimal)):
-                raise ValueError(f"hand1 P: goal for {n!r} must be a finite real number, got {v!r}")
-            try:
-                fv = float(v)
-            except (OverflowError, TypeError, ValueError):
-                raise ValueError(f"hand1 P: goal for {n!r} must be a finite real number, got {v!r}") from None
-            if not math.isfinite(fv):
-                raise ValueError(f"hand1 P: goal for {n!r} must be finite, got {v!r}")
+            fv = finite_real(goals[n], f"hand1 P: goal for {n!r}")
             vals.append(min(max(fv, -9999.0), 9999.0))
         reply = self._ok("P " + " ".join(f"{v:.2f}" for v in vals), ("OK P clamped=",))
         clamped_raw = reply[len("OK P clamped=") :]
@@ -335,12 +335,15 @@ class Bridge:
     def __init__(self, glove: GloveClient, hand1: Hand1, size: str = "M", feedback_gain: float = 1.0,
                  allow_curled: bool = False, start_tol_deg: float = START_HOME_TOL_DEG,
                  require_home: bool | None = None) -> None:  # fmt: skip
-        if isinstance(feedback_gain, bool) or not (math.isfinite(feedback_gain) and feedback_gain >= 0.0):
-            raise ValueError(f"feedback_gain {feedback_gain!r} must be a non-negative finite number")
-        if isinstance(start_tol_deg, bool) or not (math.isfinite(start_tol_deg) and start_tol_deg >= 0.0):
-            raise ValueError(f"start_tol_deg {start_tol_deg!r} must be a non-negative finite number")
-        self.glove, self.hand1, self.hand, self.gain = glove, hand1, P.HANDS[size], float(feedback_gain)
-        self.allow_curled, self.start_tol_deg = allow_curled, float(start_tol_deg)
+        gain_f = finite_real(feedback_gain, "feedback_gain")
+        if gain_f < 0.0:
+            raise ValueError(f"feedback_gain {_preview(feedback_gain)} must be a non-negative finite number")
+        tol_f = finite_real(start_tol_deg, "start_tol_deg")
+        if tol_f < 0.0:
+            raise ValueError(f"start_tol_deg {_preview(start_tol_deg)} must be a non-negative finite number")
+        hand = validate_hand_size(size)
+        self.glove, self.hand1, self.hand, self.gain = glove, hand1, hand, gain_f
+        self.allow_curled, self.start_tol_deg = allow_curled, tol_f
         self.require_home = require_home
         self.currents = [0.0] * len(P.JOINTS)
         self.cap_ma = float(P.WORN_CURRENT_CAP_MA)
@@ -412,10 +415,9 @@ class Bridge:
         goals = to_hand1(operator)
         self.hand1.command(goals)
         torque = feedback_torques(self.hand1.loads(), self.gain)
-        currents = servo_currents(self.hand, operator, torque, cap_ma=self.cap_ma)
+        raw_currents = servo_currents(self.hand, operator, torque, cap_ma=self.cap_ma)
+        currents = finite_vector(raw_currents, len(P.JOINTS), "servo currents", message="servo currents must be finite")
         for arm in ARM_JOINTS:  # one arm's servos share a linkage: scale them together
-            if not all(not isinstance(currents[j], bool) and math.isfinite(currents[j]) for j in arm):
-                raise ValueError("servo currents must be finite")
             peak = max(abs(currents[j]) for j in arm)
             if peak > self.cap_ma:
                 for j in arm:

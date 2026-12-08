@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import importlib
 import lzma
-import math
 import struct
 import threading
 import time
@@ -22,6 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from app.link import GloveClient, SerialLink, State
+from app.mapping import _preview, finite_real, finite_vector, validate_hand_size
 from app.recorder import CAMERA_HZ, CAMERA_JOIN_TIMEOUT_S
 from cad import kinematics as K
 from cad import parameters as P
@@ -149,12 +149,14 @@ class Runner:
         hz must be above 1000 / LINK_TIMEOUT_MS: a slower runner would have the controller release between steps."""
         if not callable(getattr(policy, "act", None)):
             raise ValueError(f"policy {policy!r} must define a callable act(observation) method")
-        if isinstance(hz, bool) or not (math.isfinite(hz) and hz > 1000.0 / P.LINK_TIMEOUT_MS):  # also refuses 0, nan and inf (no period at all)
-            raise ValueError(f"hz {hz} must be above {1000.0 / P.LINK_TIMEOUT_MS:g}: the controller releases after {P.LINK_TIMEOUT_MS} ms")
+        hz_f = finite_real(hz, "hz")
+        if not (hz_f > 1000.0 / P.LINK_TIMEOUT_MS):  # also refuses 0, nan and inf (no period at all)
+            raise ValueError(f"hz {hz_f} must be above {1000.0 / P.LINK_TIMEOUT_MS:g}: the controller releases after {P.LINK_TIMEOUT_MS} ms")
+        hand = validate_hand_size(size)
         self.glove, self.policy, self.camera, self.tracker = glove, policy, camera, tracker
         self.allow_execution = allow_execution
         self.require_home = require_home
-        self.hand, self.period_ns, self.clock, self.sleep = P.HANDS[size], 1e9 / hz, clock, sleep
+        self.hand, self.period_ns, self.clock, self.sleep = hand, 1e9 / hz_f, clock, sleep
         self._cam_thread: threading.Thread | None = None
         self._cam_lock = threading.Lock()
         self._latest_frame: np.ndarray | None = None
@@ -187,8 +189,9 @@ class Runner:
         """Run the policy for `seconds`, then release the joints. Returns the states seen.
         Decouples blocking real-time camera reads onto a background thread so 50 Hz position commands never
         stall or trip the controller's 100 ms link timeout (Council R6, CARBON-R6-2)."""
-        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not (math.isfinite(seconds) and seconds > 0.0):
-            raise ValueError(f"seconds must be a finite positive number, got {seconds!r}")
+        seconds_f = finite_real(seconds, "seconds")
+        if not (seconds_f > 0.0):
+            raise ValueError(f"seconds must be a finite positive number, got {_preview(seconds)}")
         if self.camera_thread_alive:
             raise RuntimeError("previous camera reader thread is still running")
         self.glove.check(
@@ -205,7 +208,7 @@ class Runner:
         try:
             state = self.glove.enable()
             start = self.clock()
-            end_ns = start + seconds * 1e9
+            end_ns = start + seconds_f * 1e9
             if async_cam:
                 cam_period_s = 1.0 / CAMERA_HZ
                 with self._cam_lock:
@@ -237,9 +240,13 @@ class Runner:
                         err = cam_err[0] if cam_err else None
                     if err is not None:
                         raise err
-                action = np.asarray(self.policy.act(self.observe(state, (now - start) / 1e9)), float)
-                if action.shape != (len(P.JOINTS),) or not np.all(np.isfinite(action)):
-                    raise ValueError("a policy must return 13 finite servo angles")
+                raw_action = self.policy.act(self.observe(state, (now - start) / 1e9))
+                action = finite_vector(
+                    raw_action,
+                    len(P.JOINTS),
+                    "policy action",
+                    message=f"a policy must return {len(P.JOINTS)} finite servo angles",
+                )
                 state = self.glove.position(action)
                 states.append(state)
                 self.sleep(max(0.0, (now + self.period_ns - self.clock()) / 1e9))

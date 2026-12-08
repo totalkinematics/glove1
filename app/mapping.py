@@ -7,9 +7,10 @@ when one is beside this repo. MAP gives, for each hand1 joint, the operator join
 
 from __future__ import annotations
 
+import itertools
 import math
 import numbers
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from decimal import Decimal
 
 import numpy as np
@@ -47,16 +48,122 @@ MATRIX = np.array([[MAP[h].get(o, 0.0) for o in K.HAND_NAMES] for h in HAND1_NAM
 FEEDBACK = np.array([[0.0 if h in COPIES else MAP[h].get(o, 0.0) for o in K.HAND_NAMES] for h in HAND1_NAMES])
 
 
-def _finite_real(v, what: str) -> float:
-    if isinstance(v, bool) or not isinstance(v, (numbers.Real, Decimal)):
-        raise ValueError(f"{what} must be a finite number, got {v!r}")
+_EXCLUDED_SCALAR_TYPES = (bool, np.bool_, np.timedelta64, np.datetime64)
+_NON_VECTOR_TYPES = (str, bytes, bytearray, memoryview, Mapping, Set)
+
+
+def _preview(v: object, limit: int = 48) -> str:
+    try:
+        text = repr(v)
+    except Exception:
+        return f"<{type(v).__name__}>"
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def finite_real(v: object, what: str) -> float:
+    """Validate a single finite non-bool real scalar (int, float, Decimal, NumPy int/float) -> float."""
+    if isinstance(v, _EXCLUDED_SCALAR_TYPES) or not isinstance(v, (numbers.Real, Decimal)):
+        raise ValueError(f"{what} must be a finite number, got {_preview(v)}")
     try:
         fv = float(v)
     except (OverflowError, TypeError, ValueError):
-        raise ValueError(f"{what} must be a finite number, got {v!r}") from None
+        raise ValueError(f"{what} must be a finite number, got {_preview(v)}") from None
     if not math.isfinite(fv):
-        raise ValueError(f"{what} must be finite, got {v!r}")
+        raise ValueError(f"{what} must be finite, got {_preview(v)}")
     return fv
+
+
+_finite_real = finite_real
+
+
+def finite_vector(
+    values: object,
+    n: int,
+    what: str,
+    *,
+    message: str | None = None,
+    err_type: type[Exception] = ValueError,
+) -> list[float]:
+    """Validate a 1-D length-`n` sequence/array of finite non-bool real numbers -> list[float]."""
+    msg = message if message is not None else f"{what} must be {n} finite numbers"
+    if isinstance(values, _NON_VECTOR_TYPES):
+        raise err_type(msg)
+    if isinstance(values, np.ndarray):
+        if isinstance(values, np.ma.MaskedArray) and np.ma.is_masked(values):
+            raise err_type(msg)
+        raw = values.data if isinstance(values, np.ma.MaskedArray) else values
+        if raw.ndim != 1 or raw.shape != (n,):
+            raise err_type(msg)
+        if raw.dtype.kind in ("i", "u", "f"):
+            with np.errstate(over="ignore", invalid="ignore"):
+                arr = raw.astype(np.float64, copy=False)
+            if not bool(np.all(np.isfinite(arr))):
+                raise err_type(msg)
+            return [float(x) for x in arr.tolist()]
+        if raw.dtype.kind != "O":
+            raise err_type(msg)
+        items = raw.tolist()
+    else:
+        try:
+            it = iter(values)  # type: ignore[arg-type]
+        except TypeError:
+            raise err_type(msg) from None
+        items = list(itertools.islice(it, n + 1))
+        if len(items) != n:
+            raise err_type(msg)
+    out: list[float] = []
+    for v in items:
+        try:
+            out.append(finite_real(v, what))
+        except ValueError:
+            raise err_type(msg) from None
+    return out
+
+
+def finite_int_vector(
+    values: object,
+    n: int,
+    what: str,
+    *,
+    message: str | None = None,
+    err_type: type[Exception] = ValueError,
+) -> list[int]:
+    """Validate a 1-D length-`n` sequence/array of non-bool integers (excluding timedelta64) -> list[int]."""
+    msg = message if message is not None else f"{what} must be {n} integers"
+    if isinstance(values, _NON_VECTOR_TYPES):
+        raise err_type(msg)
+    if isinstance(values, np.ndarray):
+        if isinstance(values, np.ma.MaskedArray) and np.ma.is_masked(values):
+            raise err_type(msg)
+        raw = values.data if isinstance(values, np.ma.MaskedArray) else values
+        if raw.ndim != 1 or raw.shape != (n,):
+            raise err_type(msg)
+        if raw.dtype.kind in ("i", "u"):
+            return [int(x) for x in raw.tolist()]
+        if raw.dtype.kind != "O":
+            raise err_type(msg)
+        items = raw.tolist()
+    else:
+        try:
+            it = iter(values)  # type: ignore[arg-type]
+        except TypeError:
+            raise err_type(msg) from None
+        items = list(itertools.islice(it, n + 1))
+        if len(items) != n:
+            raise err_type(msg)
+    out: list[int] = []
+    for v in items:
+        if isinstance(v, _EXCLUDED_SCALAR_TYPES) or not isinstance(v, numbers.Integral):
+            raise err_type(msg)
+        out.append(int(v))
+    return out
+
+
+def validate_hand_size(size: object) -> P.Hand:
+    """Resolve a hand size key cleanly, raising ValueError instead of KeyError/TypeError on invalid inputs."""
+    if not isinstance(size, str) or size not in P.HANDS:
+        raise ValueError(f"unknown hand size {_preview(size)}; expected one of {', '.join(P.SIZES)}")
+    return P.HANDS[size]
 
 
 def to_hand1(operator: Mapping[str, float]) -> dict[str, float]:

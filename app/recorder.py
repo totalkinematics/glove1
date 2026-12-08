@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 
 from app.link import GloveClient, GloveError, SerialLink
+from app.mapping import _preview, finite_real, validate_hand_size
 from cad import kinematics as K
 from cad import parameters as P
 
@@ -227,10 +228,8 @@ class Recorder:
     def __init__(self, glove: GloveClient, camera=None, tracker=None, size: str = "M",
                  clock: Callable[[], int] = time.monotonic_ns, sleep: Callable[[float], None] = time.sleep,
                  require_home: bool | None = None) -> None:  # fmt: skip
-        if not isinstance(size, str) or size not in P.HANDS:
-            raise ValueError(f"unknown hand size {size!r}; expected one of {', '.join(P.SIZES)}")
+        self.hand = validate_hand_size(size)
         self.glove, self.camera, self.tracker, self.size = glove, camera, tracker, size
-        self.hand = P.HANDS[size]
         self.clock, self.sleep = clock, sleep
         self.require_home = require_home
         self._cam_thread: threading.Thread | None = None
@@ -282,8 +281,9 @@ class Recorder:
         """Run the loop for `seconds` of the clock. Each stream is taken when its next time comes up.
         Refuses to record when the servo bus is down or joints are enabled, skips invalid tracker poses, and
         decouples blocking real-time camera reads onto a background thread so 100 Hz joint logging never stalls (GLOVE1-FWA-9)."""
-        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not (math.isfinite(seconds) and seconds > 0.0):
-            raise ValueError(f"seconds must be a finite positive number, got {seconds!r}")
+        seconds_f = finite_real(seconds, "seconds")
+        if not (seconds_f > 0.0):
+            raise ValueError(f"seconds must be a finite positive number, got {_preview(seconds)}")
         if self.camera_thread_alive:
             raise RuntimeError("previous camera reader thread is still running")
         q_init = self.glove.query()
@@ -297,7 +297,7 @@ class Recorder:
             raise GloveError("servo bus is down (hub switched off?): refusing to record empty joint samples")
         joint_start = len(self.joint)
         start = self.clock()
-        end_ns = start + seconds * 1e9
+        end_ns = start + seconds_f * 1e9
         async_cam = self.camera is not None and getattr(self.camera, "blocking", True) and self.clock is time.monotonic_ns
         # only the streams that are there: an absent one left due at start, and the loop slept for zero, spinning
         period = {"joint": 1e9 / JOINT_HZ}

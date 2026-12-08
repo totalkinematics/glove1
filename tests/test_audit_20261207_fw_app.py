@@ -7386,5 +7386,418 @@ def test_r18_opus1_df6_timing_faithful_immediate_heartbeat_and_enable_followup(m
     run_p6b_case("enable")
 
 
+# --- Round 19 (Blind Neon R18-1..2 & Blind Carbon R18-1..3) ---
+def test_r19_neon1_carbon1_runner_rejects_coerced_policy_actions_and_releases():
+    """NEON-R18-1 + CARBON-R18-1: Runner.run() must validate raw policy.act() output BEFORE float coercion,
+    rejecting bool, np.bool_, str, timedelta64/datetime64 (including NaT), complex, mappings, sets,
+    wrong-shaped arrays, masked arrays, infinite iterators, and overflowing ints cleanly with ValueError,
+    sending zero P commands and releasing all 13 servos."""
+    import itertools
+    from decimal import Decimal
+
+    import numpy as np
+
+    from app.policy import Runner
+
+    bad_payloads = [
+        ("list_bool_true", [True] * N),
+        ("list_bool_mixed", [True, False] * 6 + [True]),
+        ("ndarray_bool", np.ones(N, dtype=bool)),
+        ("list_np_bool", [np.bool_(True)] * N),
+        ("list_str", ["15.0"] * N),
+        ("ndarray_str", np.array(["15.0"] * N)),
+        ("timedelta64_nat", np.full(N, np.timedelta64("NaT", "ns"))),
+        ("datetime64_nat", np.full(N, np.datetime64("NaT", "ns"))),
+        ("timedelta64_val", np.array([10] * N, dtype="timedelta64[ns]")),
+        ("datetime64_val", np.array([10] * N, dtype="datetime64[ns]")),
+        ("list_timedelta64", [np.timedelta64(10, "ns")] * N),
+        ("list_datetime64", [np.datetime64(10, "ns")] * N),
+        ("ndarray_obj_bool", np.array([True] * N, dtype=object)),
+        ("ndarray_obj_str", np.array(["15.0"] * N, dtype=object)),
+        ("dict_pose", {n: 0.0 for n in P.JOINT_NAMES}),
+        ("ndarray_2d_col", np.zeros((N, 1))),
+        ("ndarray_2d_row", np.zeros((1, N))),
+        ("list_complex", [1 + 0j] * N),
+        ("ndarray_complex", np.zeros(N, dtype=np.complex128)),
+        ("big_int_10_400", [10**400] * N),
+        ("big_int_10_5000", [10**5000] * N),
+        ("nan_list", [float("nan")] * N),
+        ("inf_list", [float("inf")] * N),
+        ("decimal_nan", [Decimal("NaN")] * N),
+        ("decimal_snan", [Decimal("sNaN")] * N),
+        ("decimal_overflow", [Decimal("1e500")] * N),
+        ("masked_array", np.ma.array([0.0] * N, mask=[True] + [False] * (N - 1))),
+        ("infinite_iter", itertools.repeat(0.0)),
+        ("str_13", "0" * N),
+        ("bytes_13", b"\x00" * N),
+        ("set_13", set(range(N))),
+        ("none", None),
+    ]
+
+    for label, payload in bad_payloads:
+        clk = ManualClock(1_000_000_000)
+        sg = SimGlove(None, execution_mode=True)
+        sl = SimLink(sg, clk)
+        sent_p: list[str] = []
+        orig_req = sl.request
+
+        def _spy(line: str, timeout_s=None, _o=orig_req, _p=sent_p):
+            if line.startswith("P "):
+                _p.append(line)
+            return _o(line, timeout_s=timeout_s)
+
+        sl.request = _spy  # type: ignore[method-assign]
+        gc = GloveClient(sl, clk)
+        pol = type("BadPol", (), {"act": lambda _self, _obs, v=payload: v})()
+        runner = Runner(
+            gc,
+            pol,
+            clock=clk,
+            sleep=lambda s, c=clk, l=sl: (c.advance_ms(max(s, 0.001) * 1000), l.poll()),
+            allow_execution=True,
+        )
+        with pytest.raises(ValueError, match="13 finite servo angles"):
+            runner.run(0.03)
+        assert sent_p == [], f"{label} sent live P command: {sent_p}"
+        assert sum(1 for s in sg.bus.servo if s.torque) == 0, f"{label} left torque on"
+        assert sg.controller.reason == "stop", f"{label} did not release cleanly"
+
+    # Positive controls: valid int, float, Decimal, NumPy int/float arrays, object Decimal array, generator all succeed.
+    good_payloads = [
+        [0.0] * N,
+        [1] * N,
+        np.zeros(N, dtype=np.int64),
+        np.full(N, 0.5, dtype=np.float32),
+        [Decimal("0.5")] * N,
+        np.array([Decimal("0.5")] * N, dtype=object),
+    ]
+    for payload in good_payloads:
+        clk = ManualClock(1_000_000_000)
+        sg = SimGlove(None, execution_mode=True)
+        sl = SimLink(sg, clk)
+        gc = GloveClient(sl, clk)
+        pol = type("GoodPol", (), {"act": lambda _self, _obs, v=payload: v})()
+        states = Runner(
+            gc,
+            pol,
+            clock=clk,
+            sleep=lambda s, c=clk, l=sl: (c.advance_ms(max(s, 0.001) * 1000), l.poll()),
+            allow_execution=True,
+        ).run(0.03)
+        assert len(states) >= 1 and sum(1 for s in sg.bus.servo if s.torque) == 0
+
+
+def test_r19_neon2_carbon3_uniform_scalar_size_and_link_validation(monkeypatch):
+    """NEON-R18-2 + CARBON-R18-3: Uniform finite non-bool real validation (rejecting bool, np.bool_,
+    np.timedelta64, np.datetime64, str, complex, NaN, inf, 10**400/10**5000 with ValueError; accepting
+    int/float/Decimal/np.integer/np.floating), uniform ValueError on invalid hand size across
+    Recorder/Runner/Bridge/SimGlove, and eager port/baud/timeout_s validation in SerialLink and SimLink."""
+    import os
+    from decimal import Decimal
+
+    import numpy as np
+    import serial
+
+    from app import mapping as M
+    from app import teleop as teleop_mod
+    from app.link import HOME_COUNTS, SerialLink
+    from app.policy import Runner
+    from app.recorder import Recorder
+    from app.teleop import Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+
+    bad_reals = (
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        "1.0",
+        b"1.0",
+        None,
+        1 + 0j,
+        np.complex128(1 + 0j),
+        np.timedelta64(10, "ns"),
+        np.timedelta64("NaT", "ns"),
+        np.datetime64(10, "ns"),
+        np.datetime64("NaT", "ns"),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("1e500"),
+        10**400,
+        10**5000,
+    )
+
+    # 1. Shared scalar validator in app/mapping.py + Hand1.command + GloveClient._finite_vector / set_home.
+    for bad in bad_reals:
+        with pytest.raises(ValueError):
+            M._finite_real(bad, "x")
+        with pytest.raises(ValueError):
+            M.to_hand1({**K.HAND_HOME, "index_mcp": bad})  # type: ignore[dict-item]
+        with pytest.raises(ValueError):
+            M.feedback_torques({"index_mcp_flex": bad}, gain=1.0)  # type: ignore[dict-item]
+        with pytest.raises(ValueError):
+            M.servo_currents(P.HANDS["M"], K.HAND_HOME, {"index_mcp": bad})  # type: ignore[dict-item]
+
+    clk, sg, sl, gc = _rig(lambda _t: {})
+    h1 = SimHand1(lambda: clk() // 1_000_000)
+    hand1 = Hand1(h1)
+    for bad in (np.bool_(True), np.timedelta64(10, "ns"), np.datetime64("NaT", "ns"), "1.0", 10**400):
+        with pytest.raises(ValueError):
+            hand1.command({**dict.fromkeys(M.HAND1_NAMES, 0.0), "index_mcp_flex": bad})  # type: ignore[dict-item]
+        with pytest.raises(GloveError):
+            gc.position([bad] * N)
+        with pytest.raises(GloveError):
+            gc.torque([bad] * N)
+        with pytest.raises(GloveError):
+            gc.set_home([bad] * N)
+    # Valid Decimal / NumPy scalars accepted by GloveClient and Hand1.
+    assert gc.set_home([np.int64(HOME_COUNTS)] * N) == [HOME_COUNTS] * N
+    assert gc.set_home(np.full(N, HOME_COUNTS, dtype=np.int64)) == [HOME_COUNTS] * N
+    gc.enable()
+    gc.position([Decimal("0.0")] * N)
+    gc.torque([np.float32(0.0)] * N)
+    gc.stop()
+    hand1.command(dict.fromkeys(M.HAND1_NAMES, Decimal("0.0")))
+
+    # 2. Bridge.__init__, Bridge.step, Runner.__init__, Runner.run, Recorder.record: uniform ValueError on bad reals
+    #    and acceptance of np.int64 / np.float32 / Decimal!
+    zero_pol = type("ZeroPol", (), {"act": lambda _self, _obs: [0.0] * N})()
+    for bad in bad_reals:
+        with pytest.raises(ValueError):
+            Bridge(gc, hand1, feedback_gain=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            Bridge(gc, hand1, start_tol_deg=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="hz"):
+            Runner(gc, zero_pol, hz=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            Runner(gc, zero_pol, clock=clk, sleep=lambda _s: None).run(bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            Recorder(gc, clock=clk, sleep=lambda _s: None).record(bad)  # type: ignore[arg-type]
+
+    # Negative / non-positive rejections on seconds, feedback_gain, start_tol_deg, hz.
+    for nonpos in (0, 0.0, -1.0, Decimal("0"), Decimal("1e-500")):
+        with pytest.raises(ValueError):
+            Recorder(gc, clock=clk, sleep=lambda _s: None).record(nonpos)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            Runner(gc, zero_pol, clock=clk, sleep=lambda _s: None).run(nonpos)  # type: ignore[arg-type]
+    for neg in (-0.1, np.float32(-1.0), Decimal("-0.01")):
+        with pytest.raises(ValueError):
+            Bridge(gc, hand1, feedback_gain=neg)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            Bridge(gc, hand1, start_tol_deg=neg)  # type: ignore[arg-type]
+
+    # Bridge.step() rejects np.bool_, np.timedelta64, str, None, 10**400 immediately without mutating self.currents!
+    for bad_cur in (np.bool_(True), np.bool_(False), np.timedelta64(10, "ns"), "1.0", None, 10**400):
+        c2, _, _, g2 = _rig(lambda _t: {})
+        b2 = Bridge(g2, Hand1(SimHand1(lambda: c2() // 1_000_000)))
+        b2.start()
+        monkeypatch.setattr(teleop_mod, "servo_currents", lambda *_a, v=bad_cur, **_kw: [v] + [0.0] * (N - 1))
+        with pytest.raises(ValueError, match="finite"):
+            b2.step()
+        assert b2.currents == [0.0] * N
+        b2.stop()
+        monkeypatch.undo()
+
+    # Valid np.int64 / np.float32 / Decimal accepted end-to-end by Recorder.record, Runner, and Bridge!
+    for dur in (np.int64(1), np.float32(0.03), Decimal("0.03")):
+        c3, _, l3, g3 = _rig(lambda _t: {})
+        rec = Recorder(g3, clock=c3, sleep=lambda s, c=c3, l=l3: (c.advance_ms(max(s, 0.001) * 1000), l.poll()))
+        rec.record(dur)
+        assert len(rec.joint) >= 1
+        r3 = Runner(
+            g3,
+            zero_pol,
+            hz=np.float32(50.0),
+            clock=c3,
+            sleep=lambda s, c=c3, l=l3: (c.advance_ms(max(s, 0.001) * 1000), l.poll()),
+        )
+        states = r3.run(dur)
+        assert len(states) >= 1
+    b_ok = Bridge(gc, hand1, feedback_gain=Decimal("0.5"), start_tol_deg=np.float32(15.0))
+    assert b_ok.gain == pytest.approx(0.5) and b_ok.start_tol_deg == pytest.approx(15.0)
+
+    # 3. Invalid hand size raises ValueError (never KeyError/TypeError) across Recorder, Runner, Bridge, SimGlove.
+    for bad_size in ("XL", "", "m", None, 123, ["M"]):
+        with pytest.raises(ValueError, match="hand size"):
+            Recorder(gc, size=bad_size)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="hand size"):
+            Runner(gc, zero_pol, size=bad_size)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="hand size"):
+            Bridge(gc, hand1, size=bad_size)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="hand size"):
+            SimGlove(None, size=bad_size)  # type: ignore[arg-type]
+
+    # 4. Eager port / baud / timeout_s validation in SerialLink.__init__, SerialLink.request, and SimLink.request!
+    open_calls: list[tuple] = []
+
+    class _CountingPort:
+        def __init__(self, port, baud, timeout=None, write_timeout=None) -> None:
+            open_calls.append((port, baud, timeout, write_timeout))
+            self.timeout = timeout
+            self.write_timeout = write_timeout
+            self.writes: list[bytes] = []
+
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def reset_output_buffer(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(data)
+            return len(data)
+
+        def readline(self) -> bytes:
+            return b"OK\r\n"
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(serial, "Serial", _CountingPort)
+    for bad_port in ("", "   ", None, 123, "/dev/tty\x00", "/dev/tty\n", "/dev/tty\r", "/dev/tty\x7f"):
+        with pytest.raises(ValueError, match="port"):
+            SerialLink(bad_port)  # type: ignore[arg-type]
+    for bad_baud in (0, -1, 0x80000000, 10**400, True, False, np.bool_(True), 115200.0, "115200", None):
+        with pytest.raises(ValueError, match="baud"):
+            SerialLink("/dev/glove", baud=bad_baud)  # type: ignore[arg-type]
+    bad_timeouts = (
+        0.0,
+        -0.1,
+        3600.1,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        np.bool_(True),
+        np.timedelta64(1, "s"),
+        np.datetime64(1, "s"),
+        "0.5",
+        None,
+        10**400,
+        Decimal("0"),
+        Decimal("1e-500"),
+    )
+    for bad_t in bad_timeouts:
+        with pytest.raises(ValueError, match="timeout_s"):
+            SerialLink("/dev/glove", timeout_s=bad_t)  # type: ignore[arg-type]
+    assert open_calls == [], "invalid SerialLink args must fail BEFORE opening serial.Serial"
+
+    # Valid Decimal / np.float32 / np.int64 timeout_s and boundary bauds (1, 0x7FFFFFFF) open with float timeout.
+    slink = SerialLink("/dev/glove", baud=0x7FFFFFFF, timeout_s=Decimal("0.25"))
+    assert open_calls[-1] == ("/dev/glove", 0x7FFFFFFF, 0.25, 0.25) and isinstance(slink._timeout_s, float)
+    slink._dirty_tx = False
+    for bad_t in bad_timeouts:
+        if bad_t is None:
+            continue  # None means use default self._timeout_s
+        with pytest.raises(ValueError, match="timeout_s"):
+            slink.request("Q", timeout_s=bad_t)  # type: ignore[arg-type]
+        assert slink._dirty_tx is False and slink._port.writes == []
+        with pytest.raises(ValueError, match="timeout_s"):
+            sl.request("Q", timeout_s=bad_t)  # type: ignore[arg-type]
+    # Valid non-float real timeout_s accepted in both SerialLink.request and SimLink.request.
+    assert slink.request("Q", timeout_s=np.float32(0.5)) == "OK"
+    assert sl.request("Q", timeout_s=Decimal("0.5")).startswith("OK ")
+    assert sl.request("Q", timeout_s=np.int64(1)).startswith("OK ")
+
+    # Real POSIX pty sanity check: bad timeout_s / baud fail before touching the pty; valid Decimal timeout opens cleanly.
+    monkeypatch.undo()
+    master_fd, slave_fd = os.openpty()
+    try:
+        slave_path = os.ttyname(slave_fd)
+        with pytest.raises(ValueError, match="timeout_s"):
+            SerialLink(slave_path, timeout_s=float("nan"))
+        with pytest.raises(ValueError, match="timeout_s"):
+            SerialLink(slave_path, timeout_s=float("inf"))
+        with pytest.raises(ValueError, match="baud"):
+            SerialLink(slave_path, baud=0)
+        real_link = SerialLink(slave_path, baud=115200, timeout_s=Decimal("0.1"))
+        try:
+            assert real_link._timeout_s == pytest.approx(0.1)
+            with pytest.raises(ValueError, match="timeout_s"):
+                real_link.request("Q", timeout_s=float("nan"))
+        finally:
+            real_link.close()
+    finally:
+        os.close(master_fd)
+        os.close(slave_fd)
+
+
+@pytest.mark.parametrize("execution", [False, True])
+def test_r19_carbon2_handle_512_byte_line_cap_cpp_python_parity(tmp_path, execution):
+    """CARBON-R18-2: Direct C++ Controller::handle() (via firmware_replay) and Python SimController.handle()
+    must agree byte-for-byte on 511-byte (accepted, refreshes link timeout) and >=512-byte (rejected with
+    'ERR line too long' without executing or refreshing last_cmd_ms_) lines."""
+    import subprocess
+
+    from app.sim import SimBus, SimController
+    from tests.test_firmware import build
+
+    line511_h = " " * 510 + "H"
+    line512_h = " " * 511 + "H"
+    line513_h = " " * 512 + "H"
+    line512_e = " " * 511 + "E"
+    assert len(line511_h) == 511 and len(line512_h) == 512 and len(line513_h) == 513 and len(line512_e) == 512
+
+    script = [
+        *(["# execution"] if execution else []),
+        line512_e,  # rejected while disabled -> stays disabled
+        "Q",
+        "E",
+        "@ 90",
+        line511_h,  # exact 511 bytes -> accepted, refreshes last_cmd_ms_
+        "@ 20",
+        "Q",  # en=1 age_ms=20 (Q is an accepted command and resets last_cmd_ms_)
+        "@ 90",  # age_ms=90 since Q
+        line512_h,  # exact 512 bytes -> ERR line too long, does NOT refresh last_cmd_ms_
+        "@ 20",  # age_ms=110 -> released with reason=link
+        "Q",
+        "E",
+        "@ 90",
+        line513_h,  # 513 bytes -> ERR line too long, does NOT refresh last_cmd_ms_
+        "@ 20",
+        "Q",
+        "E",
+        "@ 110",
+        line512_h,  # arrives after timeout -> releases first AND returns ERR line too long
+        "Q",
+    ]
+
+    exe = build(tmp_path, "firmware_replay.cpp")
+    fw_run = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60)
+    assert fw_run.returncode == 0 and fw_run.stderr.strip() == "", fw_run.stdout + fw_run.stderr
+    fw_lines = fw_run.stdout.splitlines()
+
+    bus = SimBus()
+    sim, now, py_lines = SimController(bus, execution), 0, []
+    py_lines.append("BEGIN ok" if sim.begin(now) else "BEGIN fault")
+    for line in script:
+        if line.startswith("#"):
+            continue
+        if line.startswith("@"):
+            for _ in range(0, int(line[1:]), P.CONTROL_PERIOD_MS):
+                now += P.CONTROL_PERIOD_MS
+                bus.advance(P.CONTROL_PERIOD_MS)
+                sim.tick(now)
+        else:
+            py_lines.append(sim.handle(line, now)[1])
+
+    assert fw_lines == py_lines
+    assert py_lines[1] == "ERR line too long" and "en=0 reason=boot" in py_lines[2]
+    assert py_lines[4].startswith("S 90 1 1 ")
+    assert "en=1 reason=none" in py_lines[5] and "age_ms=20" in py_lines[5]
+    assert py_lines[6] == "ERR line too long"
+    assert "en=0 reason=link" in py_lines[7] and "age_ms=110" in py_lines[7]
+    assert py_lines[9] == "ERR line too long"
+    assert "en=0 reason=link" in py_lines[10] and "age_ms=110" in py_lines[10]
+    assert py_lines[12] == "ERR line too long"
+    assert "en=0 reason=link" in py_lines[13]
+
+
+
 
 

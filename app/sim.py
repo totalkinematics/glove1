@@ -13,6 +13,7 @@ import math
 import re
 from collections.abc import Callable, Mapping
 
+from app.mapping import validate_hand_size
 from cad import kinematics as K
 from cad import parameters as P
 
@@ -568,9 +569,10 @@ class SimGlove:
 
     def __init__(self, operator: Callable[[float], Mapping[str, float]] | None = None, size: str = "M",
                  execution_mode: bool = False) -> None:  # fmt: skip
+        self.hand = validate_hand_size(size)
         self.bus = SimBus()
         self.controller = SimController(self.bus, execution_mode)
-        self.operator, self.hand = operator, P.HANDS[size]
+        self.operator = operator
         self.deg = [0.0] * N  # true servo angles from home
         self.speed = [0.0] * N
         self.now_ms = self.start_ms = self._elapsed_ms = 0
