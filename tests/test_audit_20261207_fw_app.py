@@ -13598,4 +13598,666 @@ def test_r32_pin_policy_runner_post_loop_camera_error():
     assert not runner.camera_thread_alive
 
 
+# --- Round 33 (OPUS-R32-1, NEON-R32-1..3, CARBON-R32-1..2): pin open-hand boundary, teardown/rollback & Vive/fallback ---
+def test_r33_pin_start_home_tol_deg_boundary(monkeypatch):
+    """OPUS-R32-1: pin the exact START_HOME_TOL_DEG = 15.0 deg open-hand boundary in Bridge.start()
+    for both finger (0 deg home) and thumb (non-zero 30 deg home), inside/at/just-outside ±15 deg."""
+    from app import teleop as teleop_mod
+    from app.teleop import START_HOME_TOL_DEG, Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+
+    assert START_HOME_TOL_DEG == 15.0
+
+    # 1. Exact boundary sweep via monkeypatched K.hand_angles: inclusive at ±15.0 deg, refused at ±15.01 / ±15.5 deg.
+    for joint in ("index_mcp", "thumb_opp"):
+        home_val = K.HAND_HOME[joint]
+        for delta in (-START_HOME_TOL_DEG, -(START_HOME_TOL_DEG - 0.5), 0.0, START_HOME_TOL_DEG - 0.5, START_HOME_TOL_DEG):
+            pose = {**K.HAND_HOME, joint: home_val + delta}
+            monkeypatch.setattr(teleop_mod.K, "hand_angles", lambda _h, _s, _p=pose: dict(_p))
+            clock, sim, _link, glove = _rig(lambda _t: K.HAND_HOME)
+            h1 = SimHand1(lambda _c=clock: _c() // 1_000_000)
+            bridge = Bridge(glove, Hand1(h1), require_home=False)
+            bridge.start()
+            assert sim.controller.enabled and sum(1 for s in sim.bus.servo if s.torque) == N, (joint, delta)
+            assert h1.enabled, (joint, delta)
+            bridge.stop()
+            assert not sim.controller.enabled and not h1.enabled, (joint, delta)
+
+        for delta in (
+            -(START_HOME_TOL_DEG + 0.5),
+            -(START_HOME_TOL_DEG + 0.01),
+            START_HOME_TOL_DEG + 0.01,
+            START_HOME_TOL_DEG + 0.5,
+        ):
+            pose = {**K.HAND_HOME, joint: home_val + delta}
+            monkeypatch.setattr(teleop_mod.K, "hand_angles", lambda _h, _s, _p=pose: dict(_p))
+            clock, sim, _link, glove = _rig(lambda _t: K.HAND_HOME)
+            h1 = SimHand1(lambda _c=clock: _c() // 1_000_000)
+            bridge = Bridge(glove, Hand1(h1), require_home=False)
+            with pytest.raises(RuntimeError, match=rf"open your hand.*{joint}"):
+                bridge.start()
+            assert not sim.controller.enabled and sum(1 for s in sim.bus.servo if s.torque) == 0, (joint, delta)
+            assert not h1.enabled, (joint, delta)
+    monkeypatch.undo()
+
+    # 2. End-to-end unpatched SimGlove / K.hand_angles boundary check (14 deg accepted vs 16 deg refused).
+    for joint, inside_deg, outside_deg in (
+        ("index_mcp", 14.0, 16.0),
+        ("thumb_opp", K.HAND_HOME["thumb_opp"] + 14.0, K.HAND_HOME["thumb_opp"] + 16.0),
+    ):
+        clock_ok, sim_ok, link_ok, glove_ok = _rig(lambda _t, _j=joint, _v=inside_deg: {**K.HAND_HOME, _j: _v})
+        clock_ok.advance_ms(P.CONTROL_PERIOD_MS)
+        link_ok.poll()
+        h1_ok = SimHand1(lambda _c=clock_ok: _c() // 1_000_000)
+        b_ok = Bridge(glove_ok, Hand1(h1_ok), require_home=False)
+        b_ok.start()
+        assert sim_ok.controller.enabled and h1_ok.enabled
+        b_ok.stop()
+
+        clock_bad, sim_bad, link_bad, glove_bad = _rig(lambda _t, _j=joint, _v=outside_deg: {**K.HAND_HOME, _j: _v})
+        clock_bad.advance_ms(P.CONTROL_PERIOD_MS)
+        link_bad.poll()
+        h1_bad = SimHand1(lambda _c=clock_bad: _c() // 1_000_000)
+        with pytest.raises(RuntimeError, match=rf"open your hand.*{joint}"):
+            Bridge(glove_bad, Hand1(h1_bad), require_home=False).start()
+        assert not sim_bad.controller.enabled and sum(1 for s in sim_bad.bus.servo if s.torque) == 0
+        assert not h1_bad.enabled
+
+
+def test_r33_pin_teleop_hold_teardown_and_bridge_rollback(monkeypatch, tmp_path):
+    """NEON-R32-1 (& NEON-R32-3 overrun clamps):
+    1. Bridge._rollback() still stops hand1 (X) and clears flags when glove.stop() raises LinkError or KeyboardInterrupt,
+       and preserves the primary startup exception even if hand1.stop() also raises.
+    2. Normal-exit cli.main(['teleop', ...]) runs `else: bridge.stop()` (sending glove X then hand1 X, both --sim and --port)
+       and propagates a clean-exit bridge.stop() failure.
+    3. Exception-exit cli.main(['teleop', ...]) preserves primary loop errors when bridge.stop() raises, and never calls
+       bridge.stop() when bridge.start() fails before `started = True`.
+    4. Exception-exit cli.main(['hold', ...]) preserves primary loop errors when glove.stop() raises.
+    5. CLI teleop & hold overrun clamps (`if next_t < now: next_t = now`) prevent catch-up bursts after a slow step."""
+    from app.link import HOME_COUNTS, LinkError
+    from app.teleop import Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+
+    # 1. Bridge._rollback() fault isolation when hand1.enable() fails after glove.enable().
+    for case_name, glove_stop_exc, hand1_stop_exc in (
+        ("glove_link_err", LinkError("glove X failed in rollback"), None),
+        ("glove_kbint", KeyboardInterrupt("second Ctrl-C in rollback"), None),
+        ("hand1_link_err", None, LinkError("hand1 X failed in rollback")),
+        ("both_fail", LinkError("glove X failed"), LinkError("hand1 X failed")),
+    ):
+        clock, sim, _link, glove = _rig(lambda _t: K.HAND_HOME)
+        h1 = SimHand1(lambda _c=clock: _c() // 1_000_000)
+        rollback_order: list[str] = []
+        orig_h1_req = h1.request
+
+        def _spy_h1(line: str, _o=orig_h1_req, _ord=rollback_order, _hexc=hand1_stop_exc) -> str:
+            cmd = line.split()[0]
+            if cmd == "E":
+                raise RuntimeError("hand1 E failed mid-start")
+            if cmd == "X":
+                _ord.append("hand1_X")
+                if _hexc is not None:
+                    raise _hexc
+            return _o(line)
+
+        h1.request = _spy_h1  # type: ignore[method-assign]
+        orig_g_stop = glove.stop
+
+        def _spy_g_stop(_o=orig_g_stop, _ord=rollback_order, _gexc=glove_stop_exc) -> None:
+            _ord.append("glove_X")
+            if _gexc is not None:
+                raise _gexc
+            _o()
+
+        glove.stop = _spy_g_stop  # type: ignore[method-assign]
+        bridge = Bridge(glove, Hand1(h1), require_home=False)
+        with pytest.raises(RuntimeError, match="hand1 E failed mid-start"):
+            bridge.start()
+
+        assert rollback_order == ["glove_X", "hand1_X"], (case_name, rollback_order)
+        assert bridge._glove_enabled is False and bridge._hand1_enabled is False, case_name
+        if glove_stop_exc is None:
+            assert not sim.controller.enabled and sim.controller.reason == "stop", case_name
+            assert sum(1 for s in sim.bus.servo if s.torque) == 0, case_name
+        if hand1_stop_exc is None:
+            assert not h1.enabled and h1.reason == "host", case_name
+
+    # 2a. Normal-exit cli.main(['teleop', '--sim', ...]) sends glove X then hand1 X and disables both.
+    orig_sim_link = cli.SimLink
+    orig_sim_hand1 = cli.SimHand1
+    clock_s, _, reg_s = _patch_cli_clock(monkeypatch, patch_sim_link=False)
+    ord_s: list[tuple[str, str]] = []
+    g_cmds_s: list[str] = []
+    h_cmds_s: list[str] = []
+    g_sim_s: list[SimGlove] = []
+    h_sim_s: list[SimHand1] = []
+
+    def _mk_g_sim(sim=None, _clk=None):
+        lnk = reg_s(orig_sim_link(sim, clock_s))
+        g_sim_s.append(lnk.sim)
+        orig_req = lnk.request
+
+        def _req(line: str, timeout_s=None) -> str:
+            cmd = line.split()[0]
+            g_cmds_s.append(cmd)
+            ord_s.append(("glove", cmd))
+            return orig_req(line, timeout_s=timeout_s)
+
+        lnk.request = _req  # type: ignore[method-assign]
+        return lnk
+
+    def _mk_h_sim(clock_ms=None):
+        h1 = orig_sim_hand1(clock_ms)
+        h_sim_s.append(h1)
+        orig_req = h1.request
+
+        def _req(line: str) -> str:
+            cmd = line.split()[0]
+            h_cmds_s.append(cmd)
+            ord_s.append(("hand1", cmd))
+            return orig_req(line)
+
+        h1.request = _req  # type: ignore[method-assign]
+        return h1
+
+    monkeypatch.setattr(cli, "SimLink", _mk_g_sim)
+    monkeypatch.setattr(cli, "SimHand1", _mk_h_sim)
+    assert cli.main(["teleop", "--sim", "--seconds", "0.05"]) == 0
+    assert "T" in g_cmds_s and "P" in h_cmds_s
+    assert ord_s[-2:] == [("glove", "X"), ("hand1", "X")], ord_s[-4:]
+    assert not g_sim_s[0].controller.enabled and g_sim_s[0].controller.reason == "stop"
+    assert sum(1 for s in g_sim_s[0].bus.servo if s.torque) == 0
+    assert not h_sim_s[0].enabled and h_sim_s[0].reason == "host"
+    monkeypatch.undo()
+
+    # 2b. Normal-exit hardware --port --hand1-port --home teleop also sends glove X then hand1 X and closes both links.
+    home_file = tmp_path / "home_r33.json"
+    home_file.write_text(json.dumps([HOME_COUNTS] * N))
+    clock_hw, _, reg_hw = _patch_cli_clock(monkeypatch, patch_sim_link=False)
+    hw_g_sim = SimGlove(cli.demo_operator)
+    hw_g_lnk = reg_hw(SimLink(hw_g_sim, clock_hw))
+    hw_h1 = SimHand1(lambda: clock_hw() // 1_000_000)
+    hw_ord: list[tuple[str, str]] = []
+    hw_closed: list[str] = []
+
+    class _FakeTeleopSerial:
+        def __init__(self, port: str, *_a, **_kw) -> None:
+            self.port = port
+
+        def request(self, line: str, timeout_s=None) -> str:
+            cmd = line.split()[0]
+            if self.port == "/dev/glove":
+                hw_ord.append(("glove", cmd))
+                return hw_g_lnk.request(line, timeout_s=timeout_s)
+            hw_ord.append(("hand1", cmd))
+            return hw_h1.request(line)
+
+        def close(self) -> None:
+            hw_closed.append(self.port)
+            if self.port == "/dev/glove":
+                hw_g_lnk.close()
+            else:
+                hw_h1.close()
+
+    monkeypatch.setattr(cli, "SerialLink", _FakeTeleopSerial)
+    assert (
+        cli.main(
+            [
+                "teleop",
+                "--port",
+                "/dev/glove",
+                "--hand1-port",
+                "/dev/hand1",
+                "--home",
+                str(home_file),
+                "--seconds",
+                "0.05",
+            ]
+        )
+        == 0
+    )
+    assert ("glove", "T") in hw_ord and ("hand1", "P") in hw_ord
+    assert hw_ord[-2:] == [("glove", "X"), ("hand1", "X")], hw_ord[-4:]
+    assert hw_closed == ["/dev/hand1", "/dev/glove"]
+    assert not hw_g_sim.controller.enabled and hw_g_sim.controller.reason == "stop"
+    assert sum(1 for s in hw_g_sim.bus.servo if s.torque) == 0
+    assert not hw_h1.enabled and hw_h1.reason == "host"
+    monkeypatch.undo()
+
+    # 2c. Clean-finish teleop propagates bridge.stop() error while still stopping hand1 and closing both links.
+    clock_ce, _, reg_ce = _patch_cli_clock(monkeypatch, patch_sim_link=False)
+    ce_closed: list[str] = []
+    ce_h1_ref: list[SimHand1] = []
+
+    def _mk_g_fail_x(sim=None, _clk=None):
+        lnk = reg_ce(orig_sim_link(sim, clock_ce))
+        orig_req = lnk.request
+        orig_close = lnk.close
+
+        def _req(line: str, timeout_s=None) -> str:
+            if line == "X":
+                raise LinkError("glove X failed on clean finish")
+            return orig_req(line, timeout_s=timeout_s)
+
+        def _close() -> None:
+            ce_closed.append("glove")
+            orig_close()
+
+        lnk.request = _req  # type: ignore[method-assign]
+        lnk.close = _close  # type: ignore[method-assign]
+        return lnk
+
+    def _mk_h_track(clock_ms=None):
+        h1 = orig_sim_hand1(clock_ms)
+        ce_h1_ref.append(h1)
+        orig_close = h1.close
+
+        def _close() -> None:
+            ce_closed.append("hand1")
+            orig_close()
+
+        h1.close = _close  # type: ignore[method-assign]
+        return h1
+
+    monkeypatch.setattr(cli, "SimLink", _mk_g_fail_x)
+    monkeypatch.setattr(cli, "SimHand1", _mk_h_track)
+    with pytest.raises(LinkError, match="glove X failed on clean finish"):
+        cli.main(["teleop", "--sim", "--seconds", "0.05"])
+    assert not ce_h1_ref[0].enabled and ce_h1_ref[0].reason == "host"
+    assert ce_closed == ["hand1", "glove"]
+    monkeypatch.undo()
+
+    # 3a. Teleop loop exception + failing bridge.stop() preserves primary loop error and still stops hand1.
+    clock_te, base_sleep_te, reg_te = _patch_cli_clock(monkeypatch, patch_sim_link=False)
+    te_h1_ref: list[SimHand1] = []
+    te_x_attempts = [0]
+
+    def _mk_g_fail_x_exc(sim=None, _clk=None):
+        lnk = reg_te(orig_sim_link(sim, clock_te))
+        orig_req = lnk.request
+
+        def _req(line: str, timeout_s=None) -> str:
+            if line == "X":
+                te_x_attempts[0] += 1
+                raise LinkError("glove X failed during exc teardown")
+            return orig_req(line, timeout_s=timeout_s)
+
+        lnk.request = _req  # type: ignore[method-assign]
+        return lnk
+
+    def _mk_h_te(clock_ms=None):
+        h1 = orig_sim_hand1(clock_ms)
+        te_h1_ref.append(h1)
+        return h1
+
+    te_sleeps = [0]
+
+    def _fail_sleep_te(s: float) -> None:
+        te_sleeps[0] += 1
+        if te_sleeps[0] == 3:
+            raise RuntimeError("teleop loop boom")
+        base_sleep_te(s)
+
+    monkeypatch.setattr(cli, "SimLink", _mk_g_fail_x_exc)
+    monkeypatch.setattr(cli, "SimHand1", _mk_h_te)
+    monkeypatch.setattr(cli.time, "sleep", _fail_sleep_te)
+    with pytest.raises(RuntimeError, match="teleop loop boom"):
+        cli.main(["teleop", "--sim", "--seconds", "1.0"])
+    assert te_x_attempts[0] == 1
+    assert not te_h1_ref[0].enabled and te_h1_ref[0].reason == "host"
+    monkeypatch.undo()
+
+    # 3b. Teleop bridge.start() failure before `started = True` must NOT invoke bridge.stop() or send X.
+    clock_ns, _, reg_ns = _patch_cli_clock(monkeypatch, patch_sim_link=False)
+    ns_stop_calls = [0]
+    ns_g_cmds: list[str] = []
+    ns_h_cmds: list[str] = []
+    orig_bridge_stop = Bridge.stop
+
+    def _spy_bridge_stop(self) -> None:
+        ns_stop_calls[0] += 1
+        orig_bridge_stop(self)
+
+    def _mk_g_curled(sim=None, _clk=None):
+        curled_sim = SimGlove(lambda _t: {"index_mcp": 50.0})
+        lnk = reg_ns(orig_sim_link(curled_sim, clock_ns))
+        orig_req = lnk.request
+
+        def _req(line: str, timeout_s=None) -> str:
+            ns_g_cmds.append(line.split()[0])
+            return orig_req(line, timeout_s=timeout_s)
+
+        lnk.request = _req  # type: ignore[method-assign]
+        return lnk
+
+    def _mk_h_ns(clock_ms=None):
+        h1 = orig_sim_hand1(clock_ms)
+        orig_req = h1.request
+
+        def _req(line: str) -> str:
+            ns_h_cmds.append(line.split()[0])
+            return orig_req(line)
+
+        h1.request = _req  # type: ignore[method-assign]
+        return h1
+
+    monkeypatch.setattr(cli, "SimLink", _mk_g_curled)
+    monkeypatch.setattr(cli, "SimHand1", _mk_h_ns)
+    monkeypatch.setattr(Bridge, "stop", _spy_bridge_stop)
+    with pytest.raises(RuntimeError, match="open your hand"):
+        cli.main(["teleop", "--sim", "--seconds", "0.5"])
+    assert ns_stop_calls[0] == 0
+    assert "X" not in ns_g_cmds and "X" not in ns_h_cmds
+    monkeypatch.undo()
+
+    # 4. Hold loop Exception + failing glove.stop() preserves primary loop error.
+    clock_he, base_sleep_he, reg_he = _patch_cli_clock(monkeypatch, patch_sim_link=False)
+    he_x_attempts = [0]
+
+    def _mk_g_hold_fail_x(sim=None, _clk=None):
+        lnk = reg_he(orig_sim_link(sim, clock_he))
+        orig_req = lnk.request
+
+        def _req(line: str, timeout_s=None) -> str:
+            if line == "X":
+                he_x_attempts[0] += 1
+                raise LinkError("hold X failed during exc teardown")
+            return orig_req(line, timeout_s=timeout_s)
+
+        lnk.request = _req  # type: ignore[method-assign]
+        return lnk
+
+    he_sleeps = [0]
+
+    def _fail_sleep_he(s: float) -> None:
+        he_sleeps[0] += 1
+        if he_sleeps[0] == 3:
+            raise RuntimeError("hold loop boom")
+        base_sleep_he(s)
+
+    monkeypatch.setattr(cli, "SimLink", _mk_g_hold_fail_x)
+    monkeypatch.setattr(cli.time, "sleep", _fail_sleep_he)
+    with pytest.raises(RuntimeError, match="hold loop boom"):
+        cli.main(["hold", "index_pip=100", "--sim", "--seconds", "1.0"])
+    assert he_x_attempts[0] == 1
+    monkeypatch.undo()
+
+    # 5. CLI teleop & hold overrun clamps (`if next_t < now: next_t = now`) prevent catch-up bursts after a 60 ms stall.
+    for cmd_argv in (
+        ["teleop", "--sim", "--seconds", "0.20"],
+        ["hold", "index_pip=100", "--sim", "--seconds", "0.20"],
+    ):
+        clock_ov, base_sleep_ov, reg_ov = _patch_cli_clock(monkeypatch, patch_sim_link=False)
+        t_calls = [0]
+        sleep_args: list[float] = []
+
+        def _mk_g_stall(sim=None, _clk=None, _c=clock_ov, _r=reg_ov, _tc=t_calls):
+            lnk = _r(orig_sim_link(sim, _c))
+            orig_req = lnk.request
+
+            def _req(line: str, timeout_s=None) -> str:
+                res = orig_req(line, timeout_s=timeout_s)
+                if line.startswith("T "):
+                    _tc[0] += 1
+                    if _tc[0] == 2:
+                        # 60 ms stall (< 100 ms link timeout, 6 control periods) forces next_t < now.
+                        _c.advance_ms(60.0)
+                        lnk.poll()
+                return res
+
+            lnk.request = _req  # type: ignore[method-assign]
+            return lnk
+
+        def _rec_sleep(s: float, _base=base_sleep_ov, _sa=sleep_args) -> None:
+            _sa.append(s)
+            _base(s)
+
+        monkeypatch.setattr(cli, "SimLink", _mk_g_stall)
+        monkeypatch.setattr(cli.time, "sleep", _rec_sleep)
+        assert cli.main(cmd_argv) == 0
+        zero_sleeps = sum(1 for s in sleep_args if s == 0.0)
+        assert zero_sleeps == 1, (cmd_argv, zero_sleeps, sleep_args)
+        monkeypatch.undo()
+
+
+def test_r33_pin_cli_run_finally_teardown_isolation(monkeypatch, tmp_path):
+    """NEON-R32-2: pin all 3 error-isolation branches in cli.main(['run', ...])'s finally block (app/main.py:419-433):
+    camera.close() error runs tracker.close() & link.close() and propagates; tracker.close() error propagates;
+    and primary Runner.run() errors are never masked when camera.close() and tracker.close() both raise."""
+    import numpy as np
+
+    home_file = tmp_path / "home_run_r33.json"
+    home_file.write_text(json.dumps([2048] * N))
+    events: list[str] = []
+
+    def _run_with_events(
+        *,
+        cam_close_exc: BaseException | None = None,
+        trk_close_exc: BaseException | None = None,
+        bus_down: bool = False,
+        policy_exc: BaseException | None = None,
+    ) -> None:
+        events.clear()
+        clock, _, reg = _patch_cli_clock(monkeypatch, patch_sim_link=False)
+        sim = SimGlove(None, execution_mode=True)
+        inner = reg(SimLink(sim, clock))
+        if bus_down:
+            sim.bus.power = False
+            clock.advance_ms(P.CONTROL_PERIOD_MS)
+            inner.poll()
+
+        class _FakePort:
+            def __init__(self, *_a, **_kw) -> None:
+                pass
+
+            def request(self, line: str, timeout_s=None) -> str:
+                return inner.request(line, timeout_s=timeout_s)
+
+            def close(self) -> None:
+                events.append("link")
+                inner.close()
+
+        class _FakeCam:
+            blocking = False
+
+            def read(self):
+                return np.zeros((2, 2, 3), np.uint8)
+
+            def close(self) -> None:
+                events.append("camera")
+                if cam_close_exc is not None:
+                    raise cam_close_exc
+
+        class _FakeTrk:
+            def read(self):
+                return (0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0)
+
+            def close(self) -> None:
+                events.append("tracker")
+                if trk_close_exc is not None:
+                    raise trk_close_exc
+
+        class _Policy:
+            def act(self, _obs):
+                if policy_exc is not None:
+                    raise policy_exc
+                return [0.0] * N
+
+        monkeypatch.setattr(cli, "SerialLink", _FakePort)
+        monkeypatch.setattr(cli, "RealSenseCamera", _FakeCam)
+        monkeypatch.setattr(cli, "ViveTracker", _FakeTrk)
+        monkeypatch.setattr(cli, "load_policy", lambda _spec: _Policy())
+        try:
+            cli.main(
+                [
+                    "run",
+                    "fake:policy",
+                    "--port",
+                    "/dev/fake",
+                    "--home",
+                    str(home_file),
+                    "--execution",
+                    "--camera",
+                    "--tracker",
+                    "--seconds",
+                    "0.05",
+                ]
+            )
+        finally:
+            monkeypatch.undo()
+
+    # Case A1: clean run, camera.close() raises -> tracker.close() and link.close() still run, error propagates.
+    with pytest.raises(RuntimeError, match="run camera close failed"):
+        _run_with_events(cam_close_exc=RuntimeError("run camera close failed"))
+    assert events == ["camera", "tracker", "link"], events
+
+    # Case A2: clean run, both camera.close() and tracker.close() raise -> first close_err (camera) wins, all close.
+    with pytest.raises(RuntimeError, match="run camera close first"):
+        _run_with_events(
+            cam_close_exc=RuntimeError("run camera close first"),
+            trk_close_exc=RuntimeError("run tracker close second"),
+        )
+    assert events == ["camera", "tracker", "link"], events
+
+    # Case B: clean run, tracker.close() raises -> link.close() still runs, tracker close error propagates.
+    with pytest.raises(RuntimeError, match="run tracker close failed"):
+        _run_with_events(trk_close_exc=RuntimeError("run tracker close failed"))
+    assert events == ["camera", "tracker", "link"], events
+
+    # Case C1: failing Runner.run() (bus down -> GloveError) + both closes raise -> primary GloveError unmasked!
+    with pytest.raises(GloveError, match="ERR fault"):
+        _run_with_events(
+            cam_close_exc=RuntimeError("secondary camera close"),
+            trk_close_exc=RuntimeError("secondary tracker close"),
+            bus_down=True,
+        )
+    assert events == ["camera", "tracker", "link"], events
+
+    # Case C2: failing policy.act() (RuntimeError) + both closes raise -> primary policy error unmasked!
+    with pytest.raises(RuntimeError, match="primary policy act boom"):
+        _run_with_events(
+            cam_close_exc=RuntimeError("secondary camera close"),
+            trk_close_exc=RuntimeError("secondary tracker close"),
+            policy_exc=RuntimeError("primary policy act boom"),
+        )
+    assert events == ["camera", "tracker", "link"], events
+
+
+def test_r33_pin_vivetracker_nonfinite_and_record_fallback_unlink(monkeypatch, tmp_path):
+    """CARBON-R32-2:
+    1. ViveTracker.read() (app/recorder.py:169-170) filters non-finite (NaN / +Inf / -Inf) rotation and translation
+       pose matrices cleanly without emitting warnings or returning non-finite tuples.
+    2. CLI record failed-fallback save (app/main.py:276-289) unlinks the temporary fallback .npz file under both
+       Exception (preserving primary save_exc) and BaseException (KeyboardInterrupt)."""
+    import errno
+    import sys
+    import tempfile
+    import types
+    import warnings
+    from pathlib import Path
+
+    from app.recorder import Recorder, ViveTracker
+
+    # 1. ViveTracker.read() rejects NaN/Inf in rotation and translation with zero warnings, accepts finite matrices.
+    current_mat = [
+        [1.0, 0.0, 0.0, 0.1],
+        [0.0, 1.0, 0.0, 0.2],
+        [0.0, 0.0, 1.0, 0.3],
+    ]
+
+    class _FakePose:
+        bDeviceIsConnected = True
+        bPoseIsValid = True
+
+        @property
+        def mDeviceToAbsoluteTracking(self):
+            return types.SimpleNamespace(m=current_mat)
+
+    class _FakeVR:
+        def getTrackedDeviceClass(self, idx: int) -> int:
+            return 3 if idx == 0 else 0
+
+        def getDeviceToAbsoluteTrackingPose(self, *_a):
+            return [_FakePose()]
+
+    shutdowns: list[int] = []
+    ov = types.SimpleNamespace(
+        VRApplication_Other=0,
+        TrackingUniverseStanding=1,
+        k_unMaxTrackedDeviceCount=4,
+        TrackedDeviceClass_GenericTracker=3,
+        init=lambda _mode: _FakeVR(),
+        shutdown=lambda: shutdowns.append(1),
+    )
+    monkeypatch.setitem(sys.modules, "openvr", ov)
+    tracker = ViveTracker()
+    try:
+        with warnings.catch_warnings(record=True) as w_ok:
+            warnings.simplefilter("always")
+            good = tracker.read()
+        assert good is not None and len(good) == 7
+        assert good[:3] == pytest.approx((0.1, 0.2, 0.3))
+        assert good[3:] == pytest.approx((0.0, 0.0, 0.0, 1.0))
+        assert w_ok == [], [str(w.message) for w in w_ok]
+
+        for row, col, bad_val in (
+            (0, 0, float("nan")),
+            (1, 2, float("inf")),
+            (2, 1, float("-inf")),
+            (0, 3, float("nan")),
+            (1, 3, float("inf")),
+            (2, 3, float("-inf")),
+        ):
+            current_mat = [
+                [1.0, 0.0, 0.0, 0.1],
+                [0.0, 1.0, 0.0, 0.2],
+                [0.0, 0.0, 1.0, 0.3],
+            ]
+            current_mat[row][col] = bad_val
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                res = tracker.read()
+            assert res is None, (row, col, bad_val, res)
+            assert caught == [], (row, col, bad_val, [str(w.message) for w in caught])
+    finally:
+        tracker.close()
+    assert shutdowns == [1]
+    monkeypatch.undo()
+
+    # 2. CLI record failed-fallback temp-file unlink under both Exception (ENOSPC) and BaseException (KeyboardInterrupt).
+    real_mkstemp = tempfile.mkstemp
+    for case_name, fallback_exc, expected_cls, expected_msg in (
+        ("exception_enospc", OSError(errno.ENOSPC, "fallback disk full"), OSError, "primary save failed"),
+        ("base_exception_kbint", KeyboardInterrupt("Ctrl-C during fallback save"), KeyboardInterrupt, "Ctrl-C during fallback save"),
+    ):
+        _patch_cli_clock(monkeypatch)
+        created_fallbacks: list[Path] = []
+        save_calls = [0]
+        target_out = tmp_path / f"primary_{case_name}.npz"
+
+        def _spy_mkstemp(*args, _real=real_mkstemp, _dir=tmp_path, _created=created_fallbacks, **kwargs):
+            kwargs = {**kwargs, "dir": str(_dir)}
+            fd, raw = _real(*args, **kwargs)
+            _created.append(Path(raw))
+            return fd, raw
+
+        def _failing_save(self, path, _calls=save_calls, _fexc=fallback_exc, _created=created_fallbacks):
+            _calls[0] += 1
+            if _calls[0] == 1:
+                raise OSError(errno.EACCES, "primary save failed")
+            # Second call targets the temp fallback file created by mkstemp: confirm it exists before failing.
+            assert len(_created) == 1 and Path(path) == _created[0] and _created[0].exists()
+            raise _fexc
+
+        monkeypatch.setattr(cli.tempfile, "mkstemp", _spy_mkstemp)
+        monkeypatch.setattr(Recorder, "save", _failing_save)
+        try:
+            with pytest.raises(expected_cls, match=expected_msg):
+                cli.main(["record", str(target_out), "--sim", "--seconds", "0.05"])
+        finally:
+            monkeypatch.undo()
+
+        assert save_calls[0] == 2, case_name
+        assert len(created_fallbacks) == 1, case_name
+        assert not created_fallbacks[0].exists(), f"{case_name}: leaked fallback file {created_fallbacks[0]}"
 

@@ -358,3 +358,25 @@ def test_carbon_r25_4_hardware_hold_examples_require_home_and_w4_order(tmp_path,
     assert sleeps[0] == 3
     out = capsys.readouterr().out
     assert f"thumb_ip: {P.WORN_CURRENT_CAP_MA} mA measured at the end" in out, out
+
+
+def test_teleop_start_home_tolerance_matches_docs():  # Council R33, OPUS-R32-1
+    """app/teleop.py START_HOME_TOL_DEG (15 deg) must match every open-hand tolerance number in docs/safety.md S5 and README.md."""
+    from app.teleop import START_HOME_TOL_DEG
+
+    assert START_HOME_TOL_DEG == 15.0
+
+    safety_s5 = DOCS["safety"].split("## S5.", 1)[1]
+    s5_pm = re.search(r"`K\.HAND_HOME`\s*±\s*(\d+(?:\.\d+)?)\s*deg", safety_s5)
+    s5_snap = re.search(r"bounds finger snaps to\s*≤\s*(\d+(?:\.\d+)?)\s*deg", safety_s5)
+    s5_tol = re.search(r"plus up to\s*(\d+(?:\.\d+)?)\s*deg tolerance", safety_s5)
+    assert s5_pm is not None and float(s5_pm.group(1)) == START_HOME_TOL_DEG, safety_s5
+    assert s5_snap is not None and float(s5_snap.group(1)) == START_HOME_TOL_DEG, safety_s5
+    assert s5_tol is not None and float(s5_tol.group(1)) == START_HOME_TOL_DEG, safety_s5
+
+    rm_more = re.search(r"more than\s*(\d+(?:\.\d+)?)\s*deg from\s*`K\.HAND_HOME`", README)
+    rm_snap = re.search(r"bounds finger snaps to\s*≤\s*(\d+(?:\.\d+)?)\s*deg", README)
+    rm_tol = re.search(r"plus up to\s*(\d+(?:\.\d+)?)\s*deg tolerance", README)
+    assert rm_more is not None and float(rm_more.group(1)) == START_HOME_TOL_DEG, README
+    assert rm_snap is not None and float(rm_snap.group(1)) == START_HOME_TOL_DEG, README
+    assert rm_tol is not None and float(rm_tol.group(1)) == START_HOME_TOL_DEG, README

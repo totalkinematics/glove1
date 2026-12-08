@@ -48,7 +48,6 @@ START_HOME_TOL_DEG = 15.0  # max operator-joint distance from K.HAND_HOME to sta
 # How fast hand1's estimate follows its target, joint degrees per second: servo speed over ratio (tkhand
 # firmware/src/controller.cpp tick(), cad/parameters.py); tests/test_mapping.py holds it to a hand1 checkout.
 HAND1_EST_DEG_PER_S = {"index_mcp_abd": 763.9, "index_mcp_flex": 1010.6, "index_pip_flex": 1103.5, "middle_mcp_abd": 734.7, "middle_mcp_flex": 963.2, "middle_pip_flex": 1053.8, "ring_mcp_abd": 763.9, "ring_mcp_flex": 1008.5, "ring_pip_flex": 1102.3, "pinky_mcp_abd": 908.1, "pinky_mcp_flex": 1173.4, "pinky_pip_flex": 1284.6, "thumb_cmc_rot": 458.3, "thumb_cmc_abd": 824.3, "thumb_mcp_flex": 908.3, "wrist_pitch": 205.6, "wrist_yaw": 114.1, "forearm_roll": 364.9}
-ARM_JOINTS = [[i for i, n in enumerate(P.JOINT_NAMES) if n.startswith(arm)] for arm in (*P.FINGERS, "thumb")]
 _HAND1_SEP_RE = re.compile(r"[ \t,]+")
 _HAND1_ALNUM_RE = re.compile(rf"\A[0-9A-Za-z]{{1,{HAND1_SYNC_TAG_MAX_LEN}}}\Z", re.ASCII)
 _HAND1_STOP_REASONS = frozenset({"boot", "host", "timeout", "rail", "board"})
@@ -381,16 +380,12 @@ class Bridge:
     def _rollback(self) -> None:
         if self._glove_enabled:
             self._glove_enabled = False
-            try:
+            with contextlib.suppress(BaseException):
                 self.glove.stop()
-            except Exception:
-                pass
         if self._hand1_enabled:
             self._hand1_enabled = False
-            try:
+            with contextlib.suppress(BaseException):
                 self.hand1.stop()
-            except Exception:
-                pass
 
     def start(self) -> None:
         # Teleop is worn: refuse an already-enabled glove (disarming via X before L), execution mode,
@@ -481,13 +476,7 @@ class Bridge:
         self.hand1.command(goals)
         torque = feedback_torques(self.hand1.loads(), self.gain)
         raw_currents = servo_currents(self.hand, operator, torque, cap_ma=self.cap_ma)
-        currents = finite_vector(raw_currents, len(P.JOINTS), "servo currents", message="servo currents must be finite")
-        for arm in ARM_JOINTS:  # one arm's servos share a linkage: scale them together
-            peak = max(abs(currents[j]) for j in arm)
-            if peak > self.cap_ma:
-                for j in arm:
-                    currents[j] *= self.cap_ma / peak
-        self.currents = currents
+        self.currents = finite_vector(raw_currents, len(P.JOINTS), "servo currents", message="servo currents must be finite")
         return state, goals, torque
 
     def stop(self) -> None:
