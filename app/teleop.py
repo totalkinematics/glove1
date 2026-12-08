@@ -199,8 +199,8 @@ class SimHand1:
     def _stop(self, reason: str) -> None:
         self.enabled, self.reason, self.need_pose = False, reason, True  # the goals stay; the next E waits for a new P
 
-    def _run(self) -> None:
-        now = self.clock_ms()
+    def _run(self, now_ms: int | None = None) -> None:
+        now = self.clock_ms() if now_ms is None else now_ms
         while self._last + HAND1_PERIOD_MS <= now:
             self._last += HAND1_PERIOD_MS
             if not self.enabled:
@@ -226,14 +226,14 @@ class SimHand1:
     def request(self, line: str) -> str:
         if "\r" in line or "\n" in line:
             raise ValueError("request line must not contain CR or LF")
-        self._run()
+        now = self.clock_ms()
+        self._run(now)
         if len(line.replace("\x00", "").encode()) > HAND1_LINE_MAX_LEN:
             return "ERR line too long"
         if "\x00" in line:
             return "ERR bad byte in line"
         if not line:
             raise LinkError("no reply to ''")
-        now = self.clock_ms()
         if self.enabled and now - self._last_cmd > HAND1_TIMEOUT_MS:
             self._stop("timeout")
         tokens = [t for t in _HAND1_SEP_RE.split(line) if t]

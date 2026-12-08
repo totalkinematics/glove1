@@ -4650,6 +4650,266 @@ def test_r15_carbon1_hand1_command_pre_tx_validation_and_probes():
             Hand1(_SpyLink(bad_l)).limits()
 
 
+# --- Round 15 (CARBON-R14-2): Single clock sample in SimLink/SimHand1 + signed raw_read_ms clamp parity ---
+def test_r15_carbon2_single_clock_and_read_dt_clamp_parity(tmp_path):
+    """SimLink.request() and SimHand1.request() must sample their clocks ONCE per request and run every due
+    tick <= now before handling the command; Controller::tick() and SimController.tick() must both clamp
+    signed 32-bit (now_ms - last_read_ms_) < 0 to 0 with bit-for-bit C++/Python parity across -O0..-O3."""
+    import subprocess
+    from pathlib import Path
+
+    from app.link import SimLink
+    from app.mapping import HAND1_NAMES
+    from app.sim import HOME_COUNTS, SimBus, SimController, SimGlove
+    from app.teleop import SimHand1
+    from tests.test_firmware import CXX, FW, HOST_CXX_FLAGS, _sanitizer_flags
+
+    def _seq_clock(values: list[int]):
+        idx = [0]
+
+        def _read() -> int:
+            i = idx[0]
+            idx[0] += 1
+            return values[min(i, len(values) - 1)]
+
+        return _read, idx
+
+    # 1. SimLink.request() samples clock ONCE and never lets handle("E", 11) overtake poll(9.9) or wrap rate[0].
+    clk1, calls1 = _seq_clock([0, 9_900_000, 11_000_000, 12_000_000, 12_000_000])
+    sg1 = SimGlove(None)
+    sl1 = SimLink(sg1, clock=clk1)
+    assert calls1[0] == 1  # __init__ read once
+    sl1.request("E")
+    assert calls1[0] == 2  # request() read clock ONCE (at 9 ms)
+    sg1.deg[0] = 3.515625
+    sl1.request("H")
+    assert calls1[0] == 3  # request() read clock ONCE (at 11 ms -> poll runs tick(10), dt = 1 ms)
+    # rate[0] = 3.515625 / 0.001 = 3515.625 deg/s (never wrapped to ~8.19e-7!)
+    assert sg1.controller.rate[0] > 100.0
+
+    # 2. SimLink.request() runs due bus-loss tick (30 ms) BEFORE handling T at 31 ms (exact CARBON-R14-2 probe).
+    clk2, calls2 = _seq_clock([0, 0, 10_000_000, 20_000_000, 31_000_000])
+    sg2 = SimGlove(None)
+    sl2 = SimLink(sg2, clock=clk2)
+    sl2.request("E")
+    sg2.bus.power = False
+    sl2.poll()  # tick(10): bus_errors=1
+    sl2.poll()  # tick(20): bus_errors=2
+    assert sg2.controller.enabled
+    rep_bus = sl2.request("T " + " ".join(["100"] * N))  # samples 31 ms -> runs tick(30) (bus release) BEFORE T!
+    assert rep_bus == "ERR disabled: bus" and not sg2.controller.enabled
+
+    # Also test a continuously advancing clock straddling 29.9 ms -> 31.0 ms (old code read 29.9 in poll, 31 in handle).
+    clk2b, calls2b = _seq_clock([0, 0, 10_000_000, 20_000_000, 29_900_000, 31_000_000])
+    sg2b = SimGlove(None)
+    sl2b = SimLink(sg2b, clock=clk2b)
+    sl2b.request("E")
+    sg2b.bus.power = False
+    sl2b.poll()
+    sl2b.poll()
+    # At 29.9 ms (single sample), T runs at 29 ms (tick 30 not yet due); next request at 31 ms runs tick(30) first.
+    assert sl2b.request("T " + " ".join(["100"] * N)).startswith("S 29 1 ")
+    assert sl2b.request("T " + " ".join(["100"] * N)) == "ERR disabled: bus"
+    assert not sg2b.controller.enabled
+
+    # 3. SimLink.request() runs due 0x80 HW-error alert tick BEFORE handling T at 11 ms.
+    clk_hw, _ = _seq_clock([0, 0, 11_000_000])
+    sg_hw = SimGlove(None)
+    sl_hw = SimLink(sg_hw, clock=clk_hw)
+    sl_hw.request("E")
+    sg_hw.bus.servo[0].hw_error = 0x20
+    rep_hw = sl_hw.request("T " + " ".join(["100"] * N))
+    assert rep_hw == "ERR disabled: fault" and not sg_hw.controller.enabled
+
+    # 4. SimHand1.request() samples clock_ms() ONCE and runs due board/rail fault ticks BEFORE handling Q.
+    h_clk, h_calls = _seq_clock([0, 0, 0, 11])
+    sh = SimHand1(h_clk)
+    assert h_calls[0] == 1
+    assert sh.request("P " + " ".join(["0"] * len(HAND1_NAMES))) == "OK P clamped=0"
+    assert h_calls[0] == 2
+    assert sh.request("E") == "OK E"
+    assert h_calls[0] == 3
+    sh.fail("board")
+    q_board = sh.request("Q")
+    assert h_calls[0] == 4  # single clock read per request()
+    assert q_board.startswith("Q 0 board "), q_board
+
+    # Rail fault (3 periods = 30 ms) must trip BEFORE handling Q at 31 ms.
+    r_clk, r_calls = _seq_clock([0, 0, 0, 31])
+    sh_rail = SimHand1(r_clk)
+    assert sh_rail.request("P " + " ".join(["0"] * len(HAND1_NAMES))) == "OK P clamped=0"
+    assert sh_rail.request("E") == "OK E"
+    sh_rail.fail("rail")
+    q_rail = sh_rail.request("Q")
+    assert r_calls[0] == 4
+    assert q_rail.startswith("Q 0 rail "), q_rail
+
+    # Also verify CARBON-R14-2's exact ticking sequence [0, 0, 0, 0, 0, 9, 11]: single read never returns
+    # timestamp 11 with enabled=1 after fail("board")!
+    h_clk2, _ = _seq_clock([0, 0, 0, 9, 11])
+    sh2 = SimHand1(h_clk2)
+    sh2.request("P " + " ".join(["0"] * len(HAND1_NAMES)))
+    sh2.request("E")
+    sh2.fail("board")
+    q_9 = sh2.request("Q")  # sampled once at 9 ms -> timestamp 9 (10 ms tick not due yet)
+    assert q_9.startswith("Q 1 none 9 "), q_9
+    q_11 = sh2.request("Q")  # sampled once at 11 ms -> 10 ms board tick runs first -> disabled
+    assert q_11.startswith("Q 0 board 11 "), q_11
+
+    # 5. Python SimController direct out-of-order now_ms < last_read_ms_ + wraparound checks.
+    def _run_py_read_dt_cases() -> list[str]:
+        out: list[str] = []
+        # Case A: now_ms = 10 < last_read_ms_ = 11 (-1 ms) then normal forward tick at 20 ms
+        bus = SimBus()
+        c = SimController(bus, False)
+        c.begin(0)
+        bus.servo[0].position = HOME_COUNTS + 144
+        c.handle("E", 11)
+        c.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", 11)
+        bus.servo[0].position = HOME_COUNTS + 128
+        c.tick(10)
+        out.append(f"A1 en={int(c.enabled)} goal={bus.servo[0].goal} rate={c.rate[0]:.6f}")
+        bus.servo[0].position = HOME_COUNTS + 144
+        c.tick(20)
+        out.append(f"A2 en={int(c.enabled)} goal={bus.servo[0].goal} rate={c.rate[0]:.6f}")
+
+        # Case B: backward across 0 (last_read_ms = 2, now_ms = 0xFFFFFFFE -> -4 ms)
+        bus = SimBus()
+        c = SimController(bus, False)
+        c.begin(0xFFFFFFF2)
+        bus.servo[0].position = HOME_COUNTS + 144
+        c.handle("E", 0xFFFFFFF2)
+        c.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", 0xFFFFFFF2)
+        c.tick(0xFFFFFFFC)
+        c.tick(2)
+        bus.servo[0].position = HOME_COUNTS + 128
+        c.tick(0xFFFFFFFE)
+        out.append(f"B en={int(c.enabled)} goal={bus.servo[0].goal} rate={c.rate[0]:.6f}")
+
+        # Case C: exact INT32_MIN delta (0x80000000 -> negative -> clamped to 0)
+        bus = SimBus()
+        c = SimController(bus, False)
+        c.begin(0x80000000)
+        bus.servo[0].position = HOME_COUNTS + 144
+        c.handle("E", 0x80000000)
+        c.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", 0x80000000)
+        c.tick(0x8000000A)
+        bus.servo[0].position = HOME_COUNTS + 128
+        c.tick(0x0000000A)
+        out.append(f"C en={int(c.enabled)} goal={bus.servo[0].goal} rate={c.rate[0]:.6f}")
+
+        # Case D: forward wraparound across UINT32_MAX (0xFFFFFFFC -> 6, +10 ms)
+        bus = SimBus()
+        c = SimController(bus, False)
+        c.begin(0xFFFFFFF2)
+        bus.servo[0].position = HOME_COUNTS + 144
+        c.handle("E", 0xFFFFFFF2)
+        c.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", 0xFFFFFFF2)
+        c.tick(0xFFFFFFFC)
+        bus.servo[0].position = HOME_COUNTS + 128
+        c.tick(6)
+        out.append(f"D en={int(c.enabled)} goal={bus.servo[0].goal} rate={c.rate[0]:.6f}")
+        return out
+
+    py_lines = _run_py_read_dt_cases()
+    assert py_lines == [
+        "A1 en=1 goal=-38 rate=0.000000",
+        f"A2 en=1 goal={-P.WORN_CURRENT_CAP_MA} rate=140.625000",
+        "B en=1 goal=-38 rate=0.000000",
+        "C en=1 goal=-38 rate=0.000000",
+        "D en=1 goal=47 rate=-140.625000",
+    ], py_lines
+
+    # 6. C++ vs Python bit-for-bit parity across -O0..-O3 (-ffp-contract=off) and fatal ASan+UBSan.
+    if not CXX:
+        return
+    driver = tmp_path / "read_dt_parity.cpp"
+    driver.write_text(
+        r'''#include <cstdio>
+#include "fake_bus.hpp"
+
+int main() {
+  char reply[512];
+  // Case A: now_ms = 10 < last_read_ms_ = 11 (-1 ms), then forward tick at 20 ms
+  {
+    FakeBus bus;
+    glove1::Controller c(bus, false);
+    c.begin(0);
+    bus.servo[0].position = glove1::HOME_COUNTS + 144;
+    c.handle("E", 11, reply, sizeof reply);
+    c.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", 11, reply, sizeof reply);
+    bus.servo[0].position = glove1::HOME_COUNTS + 128;
+    c.tick(10);
+    std::printf("A1 en=%d goal=%d\n", c.enabled() ? 1 : 0, (int)bus.servo[0].goal);
+    bus.servo[0].position = glove1::HOME_COUNTS + 144;
+    c.tick(20);
+    std::printf("A2 en=%d goal=%d\n", c.enabled() ? 1 : 0, (int)bus.servo[0].goal);
+  }
+  // Case B: backward across 0 (last_read_ms_ = 2, now_ms = 0xFFFFFFFE)
+  {
+    FakeBus bus;
+    glove1::Controller c(bus, false);
+    c.begin(0xFFFFFFF2u);
+    bus.servo[0].position = glove1::HOME_COUNTS + 144;
+    c.handle("E", 0xFFFFFFF2u, reply, sizeof reply);
+    c.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", 0xFFFFFFF2u, reply, sizeof reply);
+    c.tick(0xFFFFFFFCu);
+    c.tick(2u);
+    bus.servo[0].position = glove1::HOME_COUNTS + 128;
+    c.tick(0xFFFFFFFEu);
+    std::printf("B en=%d goal=%d\n", c.enabled() ? 1 : 0, (int)bus.servo[0].goal);
+  }
+  // Case C: exact INT32_MIN delta (0x80000000u)
+  {
+    FakeBus bus;
+    glove1::Controller c(bus, false);
+    c.begin(0x80000000u);
+    bus.servo[0].position = glove1::HOME_COUNTS + 144;
+    c.handle("E", 0x80000000u, reply, sizeof reply);
+    c.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", 0x80000000u, reply, sizeof reply);
+    c.tick(0x8000000Au);
+    bus.servo[0].position = glove1::HOME_COUNTS + 128;
+    c.tick(0x0000000Au);
+    std::printf("C en=%d goal=%d\n", c.enabled() ? 1 : 0, (int)bus.servo[0].goal);
+  }
+  // Case D: forward wraparound across UINT32_MAX (0xFFFFFFFCu -> 6u)
+  {
+    FakeBus bus;
+    glove1::Controller c(bus, false);
+    c.begin(0xFFFFFFF2u);
+    bus.servo[0].position = glove1::HOME_COUNTS + 144;
+    c.handle("E", 0xFFFFFFF2u, reply, sizeof reply);
+    c.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", 0xFFFFFFF2u, reply, sizeof reply);
+    c.tick(0xFFFFFFFCu);
+    bus.servo[0].position = glove1::HOME_COUNTS + 128;
+    c.tick(6u);
+    std::printf("D en=%d goal=%d\n", c.enabled() ? 1 : 0, (int)bus.servo[0].goal);
+  }
+  return 0;
+}
+'''
+    )
+    root = Path(__file__).resolve().parents[1]
+    expected_cpp = [line.rsplit(" rate=", 1)[0] for line in py_lines]
+
+    configs: list[tuple[str, list[str]]] = [
+        ("asan+ubsan", [*HOST_CXX_FLAGS, *_sanitizer_flags()]),
+        *[(opt, [*HOST_CXX_FLAGS, opt]) for opt in ("-O0", "-O1", "-O2", "-O3")],
+    ]
+    for label, flags in configs:
+        exe = tmp_path / f"read_dt_{label.replace('+', '_')}"
+        comp = subprocess.run(
+            [CXX, *flags, "-I", str(FW), "-I", str(root / "tests"),
+             str(FW / "src" / "controller.cpp"), str(driver), "-o", str(exe)],
+            capture_output=True, text=True, timeout=120,
+        )
+        assert comp.returncode == 0, f"{label}: {comp.stderr}"
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+        assert run.returncode == 0 and run.stderr == "", f"{label}: {run.stdout + run.stderr}"
+        assert run.stdout.splitlines() == expected_cpp, f"{label}: {run.stdout.splitlines()} != {expected_cpp}"
+
+
+
 
 
 

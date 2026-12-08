@@ -326,7 +326,10 @@ class SimController:
             if self.bus_errors < BUS_ERROR_LIMIT:
                 self.bus_errors += 1
             return
-        if self._read_angles(((now_ms - self.last_read_ms) & 0xFFFFFFFF) / 1000.0):  # rate over the time since the last good read
+        raw_read = (now_ms - self.last_read_ms) & 0xFFFFFFFF
+        if raw_read >= 0x80000000:
+            raw_read = 0
+        if self._read_angles(raw_read / 1000.0):  # rate over the time since the last good read
             self.last_read_ms = now_ms
             if self.bus.hw_alert and self.enabled:
                 self.fault = True

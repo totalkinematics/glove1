@@ -216,7 +216,9 @@ void Controller::tick(uint32_t now_ms) {
   }
 
   // The rate is taken over the time since the last good read, so a read lost in between is no derivative kick.
-  if (read_angles((now_ms - last_read_ms_) / 1000.0)) {
+  int32_t raw_read_ms = (int32_t)(now_ms - last_read_ms_);
+  if (raw_read_ms < 0) raw_read_ms = 0;
+  if (read_angles(raw_read_ms / 1000.0)) {
     last_read_ms_ = now_ms;
     if (bus_.hw_alert() && enabled_) {  // Protocol 2.0 Hardware Error Alert (0x80): release immediately (GLOVE1-FWA-1)
       fault_ = true;

@@ -2031,7 +2031,73 @@ static void test_bus_errors_saturates_and_reports_in_q() {  // OPUS-R10-2, OPUS-
   }
 }
 
+static void test_out_of_order_read_dt_clamped_to_zero() {  // Council R14, CARBON-R14-2
+  // 1. Out-of-order tick (now_ms = 10 < last_read_ms_ = 11): raw_read_ms must clamp to 0 instead of
+  //    wrapping to 4294967.295 s. At target=10.0 deg and angle moving 12.65625 -> 11.25 deg:
+  //    KP*(10.0 - 11.25) = -37.5 mA exact; with rate=0 -> -38 mA; with wrapped rate=-3.27e-7 -> -37 mA.
+  {
+    Rig r;
+    r.now = 0;
+    CHECK(r.c.begin(0));
+    r.bus.servo[0].position = glove1::HOME_COUNTS + 144;  // +12.65625 deg exact
+    CHECK(r.c.handle("E", 11, reply, sizeof reply) && r.c.enabled());
+    CHECK(r.c.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", 11, reply, sizeof reply));
+    r.bus.servo[0].position = glove1::HOME_COUNTS + 128;  // +11.25 deg exact (delta = -1.40625 deg)
+    r.c.tick(10);  // now_ms (10) < last_read_ms_ (11): raw_read_ms clamped to 0, rate[0] = 0.0
+    CHECK(r.c.enabled() && r.bus.servo[0].goal == -38);
+    // Subsequent forward tick at 20 ms uses last_read_ms_ = 10 -> dt = 0.01 s -> full KD damping.
+    r.bus.servo[0].position = glove1::HOME_COUNTS + 144;  // delta = +1.40625 deg -> rate = +140.625 deg/s
+    r.c.tick(20);
+    // KP*(10 - 12.65625) - KD*(+140.625) = -79.6875 - 84.375 = -164.0625 -> clamped to -WORN_CURRENT_CAP_MA (-155).
+    CHECK(r.c.enabled() && r.bus.servo[0].goal == -WORN_CURRENT_CAP_MA);
+  }
+
+  // 2. Out-of-order across uint32_t 0 boundary (last_read_ms_ = 2, now_ms = 0xFFFFFFFE -> delta = -4 ms).
+  {
+    Rig r;
+    r.now = 0xFFFFFFF2u;
+    CHECK(r.c.begin(r.now));
+    r.bus.servo[0].position = glove1::HOME_COUNTS + 144;
+    CHECK(r.c.handle("E", r.now, reply, sizeof reply) && r.c.enabled());
+    CHECK(r.c.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", r.now, reply, sizeof reply));
+    r.c.tick(0xFFFFFFFCu);  // +10 ms: target_[0] slews to 10.0 deg
+    r.c.tick(2u);           // +6 ms across wrap: last_read_ms_ = 2, target_[0] = 10.0 deg
+    r.bus.servo[0].position = glove1::HOME_COUNTS + 128;
+    r.c.tick(0xFFFFFFFEu);  // -4 ms behind last_read_ms_ = 2 -> raw_read_ms clamped to 0 -> goal = -38
+    CHECK(r.c.enabled() && r.bus.servo[0].goal == -38);
+  }
+
+  // 3. Exact INT32_MIN delta (0x80000000u: negative in signed 32-bit -> clamped to 0 -> goal = -38).
+  {
+    Rig r;
+    r.now = 0x80000000u;
+    CHECK(r.c.begin(r.now));
+    r.bus.servo[0].position = glove1::HOME_COUNTS + 144;
+    CHECK(r.c.handle("E", r.now, reply, sizeof reply) && r.c.enabled());
+    CHECK(r.c.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", r.now, reply, sizeof reply));
+    r.c.tick(0x8000000Au);  // target_[0] slews to 10.0 deg, last_read_ms_ = 0x8000000Au
+    r.bus.servo[0].position = glove1::HOME_COUNTS + 128;
+    r.c.tick(0x0000000Au);  // delta = 0x80000000u -> (int32_t)INT32_MIN < 0 -> clamped to 0 -> goal = -38
+    CHECK(r.c.enabled() && r.bus.servo[0].goal == -38);
+  }
+
+  // 4. Forward wraparound across UINT32_MAX (last_read_ms_ = 0xFFFFFFFCu, now_ms = 6u -> +10 ms, NOT clamped!).
+  {
+    Rig r;
+    r.now = 0xFFFFFFF2u;
+    CHECK(r.c.begin(r.now));
+    r.bus.servo[0].position = glove1::HOME_COUNTS + 144;
+    CHECK(r.c.handle("E", r.now, reply, sizeof reply) && r.c.enabled());
+    CHECK(r.c.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", r.now, reply, sizeof reply));
+    r.c.tick(0xFFFFFFFCu);  // +10 ms: target_[0] slews to 10.0 deg, last_read_ms_ = 0xFFFFFFFCu
+    r.bus.servo[0].position = glove1::HOME_COUNTS + 128;  // delta = -1.40625 deg
+    r.c.tick(6u);  // +10 ms forward wraparound -> rate = -140.625 deg/s -> -37.5 - 0.6*(-140.625) = +46.875 -> +47 mA
+    CHECK(r.c.enabled() && r.bus.servo[0].goal == 47);
+  }
+}
+
 int main() {
+  test_out_of_order_read_dt_clamped_to_zero();
   test_bus_errors_saturates_and_reports_in_q();
   test_dxl2_transport_hardening();
   test_dxl2_skips_echoed_and_non_status_frames();

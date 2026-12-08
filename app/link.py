@@ -80,18 +80,19 @@ class SimLink:
         self._last_ms = clock() // 1_000_000
         self.sim.begin(self._last_ms)
 
-    def poll(self) -> None:
-        now = self.clock() // 1_000_000
+    def poll(self, now_ms: int | None = None) -> None:
+        now = self.clock() // 1_000_000 if now_ms is None else now_ms
         while self._last_ms + P.CONTROL_PERIOD_MS <= now:
             self._last_ms += P.CONTROL_PERIOD_MS
             self.sim.tick(self._last_ms)
 
     def request(self, line: str, timeout_s: float | None = None) -> str:
         _validate_request_line(line)
-        self.poll()
+        now = self.clock() // 1_000_000
+        self.poll(now)
         if not self.connected:
             raise LinkError("link down")
-        return self.sim.handle(line, self.clock() // 1_000_000)
+        return self.sim.handle(line, now)
 
     def close(self) -> None:
         self.connected = False
