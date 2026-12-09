@@ -227,6 +227,96 @@ def test_r38_watchdog_comment_and_deadline_constants_match_host_test():  # Counc
     assert "~2.1–2.8 s" in readme_md and "3.72 s" in readme_md and f"{timeout_tag} `ENABLE_TIMEOUT_S`" in readme_md
 
 
+def test_r40_watchdog_registers_derive_nominal_and_min_period():  # Council R40, OPUS-R39-2(b)
+    """Parse SAM D21 GCLK/WDT hardware register writes in firmware/firmware.ino's watchdog_begin()
+    and verify the true hardware nominal WDT period and -40..85 C minimum period match WATCHDOG_MS
+    (500 ms) and tests/firmware_host_test.cpp's WDT_MIN_PERIOD_US (431033 us)."""
+    sketch = (FW / "firmware.ino").read_text()
+    host_test = (ROOT / "tests" / "firmware_host_test.cpp").read_text()
+
+    raw_body = sketch[sketch.index("static void watchdog_begin()") : sketch.index("static void watchdog_feed()")]
+    body = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", raw_body, flags=re.S))
+
+    m_gendiv = re.search(r"GCLK->GENDIV\.reg\s*=\s*([^;]+);", body)
+    m_genctrl = re.search(r"GCLK->GENCTRL\.reg\s*=\s*([^;]+);", body)
+    m_clkctrl = re.search(r"GCLK->CLKCTRL\.reg\s*=\s*([^;]+);", body)
+    m_wdt_cfg = re.search(r"WDT->CONFIG\.reg\s*=\s*([^;]+);", body)
+    m_wdt_ctrl = re.search(r"WDT->CTRL\.reg\s*=\s*([^;]+);", body)
+    assert all((m_gendiv, m_genctrl, m_clkctrl, m_wdt_cfg, m_wdt_ctrl)), body
+
+    gendiv_expr = m_gendiv.group(1)
+    genctrl_expr = m_genctrl.group(1)
+    clkctrl_expr = m_clkctrl.group(1)
+    wdt_cfg_expr = m_wdt_cfg.group(1)
+    wdt_ctrl_expr = m_wdt_ctrl.group(1)
+
+    m_gen_id = re.search(r"\bGCLK_GENDIV_ID\(\s*([^)]+?)\s*\)", gendiv_expr)
+    m_div = re.search(r"\bGCLK_GENDIV_DIV\(\s*([^)]+?)\s*\)", gendiv_expr)
+    m_ctrl_id = re.search(r"\bGCLK_GENCTRL_ID\(\s*([^)]+?)\s*\)", genctrl_expr)
+    m_clk_gen = re.search(r"\bGCLK_CLKCTRL_GEN_GCLK(\d+)\b", clkctrl_expr)
+    assert m_gen_id and m_div and m_ctrl_id and m_clk_gen, (gendiv_expr, genctrl_expr, clkctrl_expr)
+
+    gen_id = int(m_gen_id.group(1), 0)
+    div_val = int(m_div.group(1), 0)
+    assert int(m_ctrl_id.group(1), 0) == gen_id
+    assert int(m_clk_gen.group(1), 0) == gen_id
+    assert re.search(r"\bGCLK_GENCTRL_GENEN\b", genctrl_expr)
+    assert re.search(r"\bGCLK_GENCTRL_SRC_OSCULP32K\b", genctrl_expr)
+    has_divsel = bool(re.search(r"\bGCLK_GENCTRL_DIVSEL\b", genctrl_expr))
+    assert has_divsel, "GCLK2 must use GCLK_GENCTRL_DIVSEL (power-of-two divider)"
+    assert re.search(r"\bGCLK_CLKCTRL_ID_WDT\b", clkctrl_expr)
+    assert re.search(r"\bGCLK_CLKCTRL_CLKEN\b", clkctrl_expr)
+
+    # SAM D21 CMSIS wdt.h WDT_CONFIG_PER_* cycle counts.
+    wdt_per_cycles = {
+        "8": 8,
+        "16": 16,
+        "32": 32,
+        "64": 64,
+        "128": 128,
+        "256": 256,
+        "512": 512,
+        "1K": 1024,
+        "2K": 2048,
+        "4K": 4096,
+        "8K": 8192,
+        "16K": 16384,
+    }
+    m_per = re.search(r"\bWDT_CONFIG_PER_(\d+K?)\b", wdt_cfg_expr)
+    assert m_per and m_per.group(1) in wdt_per_cycles, wdt_cfg_expr
+    assert "WDT_CONFIG_WINDOW" not in wdt_cfg_expr
+    assert re.search(r"\bWDT_CTRL_ENABLE\b", wdt_ctrl_expr)
+    assert not re.search(r"\bWDT_CTRL_WEN\b", wdt_ctrl_expr)
+
+    divider = (1 << (div_val + 1)) if has_divsel else max(1, div_val)
+    per_cycles = wdt_per_cycles[m_per.group(1)]
+    total_osculp_cycles = per_cycles * divider
+
+    # SAM D21 OSCULP32K frequency bounds: 32.768 kHz nominal, 34.570 kHz max at 25 C,
+    # 25.559-38.011 kHz over -40..85 C.
+    assert (total_osculp_cycles * 1000) % 32_768 == 0
+    hw_nominal_ms = (total_osculp_cycles * 1000) // 32_768
+    hw_min_25c_us = (total_osculp_cycles * 1_000_000) // 34_570
+    hw_min_us = (total_osculp_cycles * 1_000_000) // 38_011
+    hw_max_us = (total_osculp_cycles * 1_000_000) // 25_559
+
+    sketch_watchdog_ms = int(re.search(r"\bWATCHDOG_MS\s*=\s*(\d+)\s*;", sketch).group(1))
+    host_watchdog_ms = int(re.search(r"\bSKETCH_WATCHDOG_MS\s*=\s*(\d+)\s*;", host_test).group(1))
+    host_min_25c_us = int(re.search(r"\bWDT_MIN_PERIOD_25C_US\s*==\s*(\d+)ULL\b", host_test).group(1))
+    host_min_us = int(re.search(r"\bWDT_MIN_PERIOD_US\s*==\s*(\d+)ULL\b", host_test).group(1))
+    host_max_us = int(re.search(r"\bWDT_MAX_PERIOD_US\s*==\s*(\d+)ULL\b", host_test).group(1))
+
+    assert hw_nominal_ms == sketch_watchdog_ms == host_watchdog_ms == 500, (
+        hw_nominal_ms,
+        sketch_watchdog_ms,
+        host_watchdog_ms,
+    )
+    assert hw_min_25c_us == host_min_25c_us == 473_936, (hw_min_25c_us, host_min_25c_us)
+    assert hw_min_us == host_min_us == 431_033, (hw_min_us, host_min_us)
+    assert hw_max_us == host_max_us == 641_026, (hw_max_us, host_max_us)
+    assert hw_min_us > 306_650  # leaves > 124 ms margin above worst-case inter-feed gap
+
+
 def test_sketch_uses_nonblocking_usb_reply_tx():  # Council R6, NEON-R6-1
     """SAMD21 Serial.println() blocks up to 70 ms per stalled Bulk IN packet in USBCore.cpp, breaching RELEASE_TIME_MS.
     firmware.ino must route every reply through non-blocking ReplyTx gated on USBDevice.configured() and BK1RDY."""

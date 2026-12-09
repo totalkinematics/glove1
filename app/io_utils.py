@@ -68,9 +68,7 @@ def _check_dest_and_temp_paths(
     *,
     probe_dir: Path,
     fallback_probe_dir: Path | None = None,
-    missing_tail: list[str],
     temp_suffix: str,
-    saw_symlink: bool,
     label: str,
     out: Path,
 ) -> None:
@@ -81,14 +79,9 @@ def _check_dest_and_temp_paths(
     tmp_dest = dest.parent / temp_name
     _check_path_length(dest, path_max=path_max, label=label, out=out)
     _check_path_length(tmp_dest, path_max=path_max, label=label, out=out)
-    if dest.is_absolute() or saw_symlink:
-        real_probe = Path(os.path.realpath(probe_dir))
-        real_dest = real_probe.joinpath(*missing_tail, dest.name)
-        real_tmp = real_dest.parent / temp_name
-        _check_path_length(real_dest, path_max=path_max, label=label, out=out)
-        _check_path_length(real_tmp, path_max=path_max, label=label, out=out)
     # Probe the exact destination and sibling temp strings with the kernel so symlinks whose stored
-    # link text is longer than their canonical target (e.g. './'-padded links) are rejected pre-link.
+    # link text expands past PATH_MAX (e.g. './'-padded or absolute-target links) are rejected pre-link
+    # without prepending os.getcwd() to valid relative paths in deep working directories.
     for candidate in (dest, tmp_dest):
         try:
             os.lstat(candidate)
@@ -109,9 +102,11 @@ def _validate_and_resolve(
     """Validate an output file path in POSIX component order and resolve its write destination.
 
     Returns `(normalized_out, resolved_dest, existing_mode)` where `normalized_out` preserves the caller's
-    path (with `suffix` appended if requested), `resolved_dest` is the canonical target path for atomic
-    replacement (resolving live leaf symlinks and any existing-ancestor `..` traversal), and `existing_mode`
-    is `stat.S_IMODE` when the target already exists or `None` for a new file.
+    path (with `suffix` appended if requested), `resolved_dest` is the validated target path for atomic
+    replacement (preserving relative paths — including `..` and ancestor directory symlinks — in deep
+    working directories, while resolving live leaf symlinks via `os.path.realpath` to update the canonical
+    target without replacing the symlink), and `existing_mode` is `stat.S_IMODE` when the target already
+    exists or `None` for a new file.
     """
     raw = str(path)
     if "\x00" in raw:
@@ -131,7 +126,6 @@ def _validate_and_resolve(
 
     missing_dir: Path | None = None
     missing_tail: list[str] = []
-    saw_symlink = False
     for part in parent_parts:
         if missing_dir is not None:
             if part == "..":
@@ -154,7 +148,7 @@ def _validate_and_resolve(
                 raise
             if not stat.S_ISDIR(st_up.st_mode):
                 raise ValueError(f"{label} {p} has non-directory ancestor {nxt}")
-            cur = Path(os.path.realpath(nxt))
+            cur = nxt
             continue
         nxt = cur / part
         try:
@@ -180,7 +174,6 @@ def _validate_and_resolve(
                 raise ValueError(f"{label} {p}: path exceeds filesystem path limit ({path_max} bytes)") from exc
             raise
         if stat.S_ISLNK(lst.st_mode):
-            saw_symlink = True
             try:
                 st_dir = os.stat(nxt)
             except FileNotFoundError:
@@ -228,9 +221,7 @@ def _validate_and_resolve(
         _check_dest_and_temp_paths(
             dest,
             probe_dir=cur,
-            missing_tail=missing_tail,
             temp_suffix=eff_temp_suffix,
-            saw_symlink=saw_symlink,
             label=label,
             out=out,
         )
@@ -241,17 +232,13 @@ def _validate_and_resolve(
     leaf = cur / out.name
     path_max = _dir_path_max(cur)
     _check_path_length(leaf, path_max=path_max, label=label, out=out)
-    if leaf.is_absolute() or saw_symlink:
-        _check_path_length(Path(os.path.realpath(cur)) / out.name, path_max=path_max, label=label, out=out)
     try:
         lst_leaf = os.lstat(leaf)
     except FileNotFoundError:
         _check_dest_and_temp_paths(
             leaf,
             probe_dir=cur,
-            missing_tail=[],
             temp_suffix=eff_temp_suffix,
-            saw_symlink=saw_symlink,
             label=label,
             out=out,
         )
@@ -294,9 +281,7 @@ def _validate_and_resolve(
         dest,
         probe_dir=dest.parent,
         fallback_probe_dir=cur,
-        missing_tail=[],
         temp_suffix=eff_temp_suffix,
-        saw_symlink=saw_symlink and not is_leaf_symlink,
         label=label,
         out=out,
     )
@@ -332,8 +317,9 @@ def resolve_output_path(
     """Validate an output file path and return `(normalized_out, resolved_dest)` before opening any hardware link.
 
     `normalized_out` preserves the caller's path (with `suffix` appended if requested), while `resolved_dest`
-    is the validated target path used by `atomic_write` (preserving plain relative paths in deep working
-    directories while resolving live leaf symlinks and existing-ancestor `..` traversals)."""
+    is the validated target path used by `atomic_write` (preserving relative paths — including `..` traversals
+    and ancestor directory symlinks — in deep working directories, while resolving live leaf symlinks to their
+    canonical `os.path.realpath` target so atomic replacement never clobbers the symlink)."""
     out, dest, _ = _validate_and_resolve(path, label=label, suffix=suffix, temp_suffix=temp_suffix)
     return out, dest
 
