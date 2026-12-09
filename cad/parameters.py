@@ -152,17 +152,21 @@ THUMB_PLANE0_DEG = -20.0  # heading of the thumb plane at opp = 0, from +X towar
 
 # --- Deck: the plate on the back of the hand (decisions M4, M6) ----------------------------
 PLATE_Y, PLATE_T = 15.0, 3.0  # underside height above the MCP axis (3 mm of padding on a medium hand); thickness
-PLATE_X, PLATE_Z = (-68.5, 70.0), (-90.5, 3.75)  # ulnar edge 5 mm past ulnar strap slots; rear edge 4.5 mm past cover posts; front edge flush with middle-abd pocket rim
-PLATE_CORNER_R = 5.0
-DECK_CBORE_DEPTH = 1.5  # underside counterbore depth (leaves 1.5 mm >= MIN_WALL seat; keeps M2/M3 heads inside 3 mm foam)
-DECK_BRIDGE_LAYER = 0.2  # 0.2 mm print layer height for two-stage sequential bridges above deck's -Y counterbores
-M2_CBORE_D, M3_CBORE_D = 4.4, 6.0  # ISO 4762 M2 (3.8 mm) and M3 (5.5 mm) socket-head counterbore diameters
-PAD_T = 3.0  # self-adhesive foam under the plate
 LANE_X = {"index": 22.0, "middle": 0.0, "ring": -22.0}  # abduction axes on the deck
 LANE_Z = {"index": -11.0, "middle": -8.0, "ring": -13.0}  # 8 mm behind the knuckle: the ball never nears the axis
 SERVO_Y = PLATE_Y + PLATE_T  # servos stand on the plate
 HORN_TOP_Y = SERVO_Y + XL330.d + XL330.horn_t  # top of an abduction servo's horn
 RIM_H, RIM_T = 5.0, 2.0  # cradle rim around each servo footprint
+PLATE_X = (-68.5, 70.0)  # ulnar edge 5 mm past ulnar strap slots
+PLATE_Z = (
+    -90.5,
+    LANE_Z["middle"] + XL330.shaft_from_end + SERVO_POCKET_CLEAR + RIM_T,
+)  # rear edge 4.5 mm past cover posts; front edge flush with middle-abd pocket rim (3.75 mm at nominal shaft_from_end = 9.5 mm; CARBON-R16-2)
+PLATE_CORNER_R = 5.0
+DECK_CBORE_DEPTH = 1.5  # underside counterbore depth (leaves 1.5 mm >= MIN_WALL seat; keeps M2/M3 heads inside 3 mm foam)
+DECK_BRIDGE_LAYER = 0.2  # 0.2 mm print layer height for two-stage sequential bridges above deck's -Y counterbores
+M2_CBORE_D, M3_CBORE_D = 4.4, 6.0  # ISO 4762 M2 (3.8 mm) and M3 (5.5 mm) socket-head counterbore diameters
+PAD_T = 3.0  # self-adhesive foam under the plate
 STRAP_SLOT = (22.0, 3.0)  # 20 mm hook-and-loop strap
 WRIST_SLOTS = ((63.5, -66.0), (-63.5, -66.0))  # (x, z) centre of each wrist-strap slot, long side along Z
 PALM_SLOTS = ((38.0, -11.0), (-63.5, -18.0))  # palm strap: up through the thumb web, round the ulnar edge  # wrist strap, palm strap
@@ -256,6 +260,10 @@ THUMB_LINK1_X, THUMB_T2_FACE_X, THUMB_T3_FACE_X = 3.0, 4.25, 1.25  # link 1 plan
 THUMB_BED_T = 3.0
 THUMB_SHOULDER = (22.0, 14.0)  # shoulder axis: (forward of the swing axis, out along it from the horn face)
 THUMB_LINK1, THUMB_LINK2 = 66.0, 64.0
+THUMB_ELBOW_TIE_Z = (
+    THUMB_LINK1 - (XL330.h - XL330.shaft_from_end) + 3.0,
+    THUMB_LINK1 - (XL330.h - XL330.shaft_from_end) + 12.0,
+)  # planar XY cable-tie centres strictly inside servo_thumb_elbow's Z span ((44.5, 53.5) mm at nominal shaft_from_end = 9.5 mm; CARBON-R16-2)
 THUMB_COLLAR_LEN = 5.5  # axial length of thumb_link2's Axis 3 thrust collar (rides on 5.7 mm Ø3.0xØ2.2 mm stainless bearing sleeve for 0.2 mm axial play, NEON-R5-1/CARBON-R5-2)
 THUMB_RHO, THUMB_ETA_DEG = 20.0, 150.0  # saddle ball from the thumb MCP axis, in the proximal phalanx frame
 THUMB_BALL_BACK = 9.0  # and this far off the skin on the back of the thumb (-X), where the arm reaches it from above

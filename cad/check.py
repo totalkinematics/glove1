@@ -41,8 +41,8 @@ THUMB_JOINED = {
     ("thumb_ip_crank", "servo_thumb_ip"),
 }  # fmt: skip
 # Minimum clearance (mm) between any horn-bolted part and its own XL330 plastic case body across full P.JOINTS
-# firmware limits (>= 2 * SERVO_POCKET_CLEAR; live worst case 0.613 mm on index/ring carriage, 0.937 mm on middle
-# carriage, 3.000 mm on all 10 other horn-bolted parts; OPUS-R14-2).
+# firmware limits (>= 2 * SERVO_POCKET_CLEAR; at nominal shaft_from_end = 9.5 mm: 0.613 mm on index/ring
+# carriage, 0.937 mm on middle carriage, 3.000 mm on all 10 other horn-bolted parts; OPUS-R14-2).
 OWN_SERVO_CASE_MIN_CLEARANCE = 0.50
 # Glove parts that ride on a digit (docs/safety.md S3). Those strapped to it (STRAPPED below) count as part of
 # that digit: a pose in which one would pass through another digit cannot be made; where they merely touch one, they touch as a ring
@@ -1807,6 +1807,8 @@ def main() -> int:
     for size in P.SIZES:
         scene = Scene(size)
         hits, pinches, bores, self_hits = scene.clashes(), scene.pinch(), scene.bore_intrusions(), scene.self_digit_clashes()
+        intra_overlaps = scene.intra_link_overlaps()
+        max_intra_vol = max((vol for _, _, vol in intra_overlaps), default=0.0)
         stud_hits = scene.stud_shank_clashes()
         own_case_gaps = scene.own_servo_case_gaps()
         min_own_case = min(g for g, _ in own_case_gaps.values())
@@ -1831,17 +1833,19 @@ def main() -> int:
         swivel_bad = [*band["clashes"], *band["pinches"]]
         print(
             f"size {size} home: {len(hits)} clashes, {len(pinches)} pinch gaps under {P.PINCH_CLEARANCE} mm, "
-            f"{len(bores)} bore intrusions, {len(self_hits)} own-digit clashes, {len(stud_hits)} stud-shank clashes, "
+            f"{len(bores)} bore intrusions, {len(self_hits)} own-digit clashes, "
+            f"{len(intra_overlaps)} intra-link overlaps (max {max_intra_vol:.3f} mm^3), "
+            f"{len(stud_hits)} stud-shank clashes, "
             f"{len(bad_own_case)} own-servo-case violations across P.JOINTS (min {min_own_case:.3f} mm, floor {OWN_SERVO_CASE_MIN_CLEARANCE:.2f} mm), "
             f"{len(bad_hs)} crank/carriage horn-screw rod/barrel violations (min barrel {min_hs_bar:.2f} mm, rod {min_hs_rod:.2f} mm), "
             f"{len(bad_tilts)} ball-link tilt violations (max {max(tilts.values()):.1f} deg, thumb gimbal margin {margin:.1f} deg), "
             f"{len(swivel_bad)} thumb-swivel φ-band violations (±{band['phi_max_deg']:.1f} deg: "
             f"link2 {band['min_link2_gap']:.2f} mm, barrel {band['min_barrel_gap']:.2f} mm, hand {band['min_hand_gap']:.2f} mm)"
         )
-        for h in (*hits, *pinches, *bores, *self_hits, *stud_hits, *bad_own_case, *bad_hs, *bad_tilts, *swivel_bad):
+        for h in (*hits, *pinches, *bores, *self_hits, *intra_overlaps, *stud_hits, *bad_own_case, *bad_hs, *bad_tilts, *swivel_bad):
             print("  ", h)
         bad += (
-            len(hits) + len(pinches) + len(bores) + len(self_hits) + len(stud_hits)
+            len(hits) + len(pinches) + len(bores) + len(self_hits) + len(intra_overlaps) + len(stud_hits)
             + len(bad_own_case) + len(bad_hs) + len(bad_tilts) + len(swivel_bad)
         )
     return 1 if bad else 0

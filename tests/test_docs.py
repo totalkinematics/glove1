@@ -130,17 +130,42 @@ def test_horn_screws_stop_inside_the_horn():
 
 
 def test_k4_and_s3_document_horn_only_exemption_and_own_servo_case_sweep():
-    """OPUS-R15-2: docs/decisions.md K4 and docs/safety.md S3 accurately state that ONLY the servo horn is exempt
-    for a horn-bolted part, while its own XL330 plastic case body is swept across full P.JOINTS with a 0.50 mm floor."""
+    """OPUS-R15-2 / OPUS-R16-1: docs/decisions.md K4 and docs/safety.md S3 accurately state that ONLY the servo
+    horn is exempt for a horn-bolted part, while its own XL330 plastic case body is swept across full P.JOINTS
+    with a 0.50 mm floor, and pin the quoted live worst-case clearance, worst carriages, and worst angle directly
+    against Scene.own_servo_case_gaps()."""
     k4_line = next(line for line in DOCS["decisions"].splitlines() if line.startswith("| K4 |"))
     s3_clash = next(line for line in DOCS["safety"].splitlines() if line.startswith("- Clash:"))
     floor_str = f"{check.OWN_SERVO_CASE_MIN_CLEARANCE:.2f} mm"
+    gaps_by_size = {size: check.Scene(size).own_servo_case_gaps() for size in P.SIZES}
+    live_min = min(g for gaps in gaps_by_size.values() for g, _ in gaps.values())
+    live_min_str = f"{live_min:.3f}"
+    worst_entries = [
+        (part, ang)
+        for gaps in gaps_by_size.values()
+        for (part, _), (g, ang) in gaps.items()
+        if g <= live_min + 1e-4
+    ]
+    worst_parts = {part for part, _ in worst_entries}
+    worst_abs_angles = {round(abs(ang)) for _, ang in worst_entries}
+    assert len(worst_abs_angles) == 1, worst_entries
+    worst_deg = next(iter(worst_abs_angles))
+    assert any(ang > 0 for _, ang in worst_entries) and any(ang < 0 for _, ang in worst_entries), worst_entries
     for label, text in (("decisions.md K4", k4_line), ("safety.md S3", s3_clash)):
         assert "ONLY the servo horn is exempt" in text, label
         assert "own XL330 plastic case body" in text, label
         assert "own_servo_case_gaps" in text, label
         assert "P.JOINTS" in text, label
         assert floor_str in text and "OWN_SERVO_CASE_MIN_CLEARANCE" in text, label
+        assert f"{live_min_str} mm" in text, (label, live_min_str, text)
+        m = re.search(
+            r"live worst case `(\d+\.\d{3}) mm` on `([a-z]+)`/`([a-z]+)` carriage at `±(\d+) deg`",
+            text,
+        )
+        assert m is not None, (label, text)
+        assert m.group(1) == live_min_str, (label, m.group(1), live_min_str, live_min)
+        assert {f"{m.group(2)}_carriage", f"{m.group(3)}_carriage"} == worst_parts, (label, m.groups(), worst_parts)
+        assert int(m.group(4)) == worst_deg, (label, m.group(4), worst_deg)
         assert "unless a part bolts directly to a servo horn or seats on a ball stud" not in text, label
         assert "except where a part bolts directly to a servo horn or seats on a ball stud" not in text, label
 

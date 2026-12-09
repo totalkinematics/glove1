@@ -509,10 +509,10 @@ def thumb_link1() -> cq.Workplane:
     wall = box(x0 + T, bx0 + 7.5, -y_outer, y_outer, z0 - 2.5, z1 + 2.5)
     wall = wall.cut(box(x0, bx0 + 8.5, -S.w / 2 - 0.3, S.w / 2 + 0.3, z0 - 0.3, z1 + 0.3))
     out = out.union(wall)
-    # Two planar XY cable-tie paths strictly inside servo_thumb_elbow Z=[41.5, 75.5] and clear of the elbow horn cutout:
+    # Two planar XY cable-tie paths strictly inside servo_thumb_elbow Z=[z0, z1] (nominal [41.5, 75.5]) and clear of the elbow horn cutout:
     # 1.3 mm deep recessed -X channels (leaving 1.2 mm = MIN_WALL ceiling and >= 0.5 mm axial clearance to thumb_link2)
     # feeding full-height through-X slots inside the 1.5 mm +-Y outer retaining rails (0 deg off-end slip angle).
-    for zc in (44.5, 53.5):
+    for zc in P.THUMB_ELBOW_TIE_Z:
         out = out.cut(box(x0 - 0.1, x0 + 1.3, -y_slot_out, y_slot_out, zc - slot_z_half, zc + slot_z_half))
         for sy in (1, -1):
             ya, yb = sorted((sy * y_slot_in, sy * y_slot_out))
