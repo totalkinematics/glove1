@@ -29,8 +29,10 @@ from cad import kinematics as K  # noqa: E402
 from cad import parameters as P  # noqa: E402
 
 STL_DIR = ROOT / "stl"
-# Parts bolted directly onto a servo horn face: contact is the design. Non-touching pin-jointed arm plates
-# (0.50 mm running gaps) are NOT exempted here so Scene.clashes() catches stepped-elbow fold clashes directly (NEON-R11-2).
+# Parts bolted directly onto a servo horn face: horn contact is the design, so JOINED/THUMB_JOINED exempts
+# ONLY the horn cylinder (Scene.clashes() and Scene.own_servo_case_gaps() still check every horn-bolted part
+# against its own XL330 plastic case body, OPUS-R14-2). Non-touching pin-jointed arm plates (0.50 mm running
+# gaps) are NOT exempted here so Scene.clashes() catches stepped-elbow fold clashes directly (NEON-R11-2).
 JOINED = {
     ("carriage", "servo_abd"), ("crank_b", "servo_mcp"), ("crank_c", "servo_pip"),
 }  # fmt: skip
@@ -38,6 +40,10 @@ THUMB_JOINED = {
     ("thumb_carriage", "servo_thumb_yaw"), ("thumb_link1", "servo_thumb_shoulder"), ("thumb_link2", "servo_thumb_elbow"),
     ("thumb_ip_crank", "servo_thumb_ip"),
 }  # fmt: skip
+# Minimum clearance (mm) between any horn-bolted part and its own XL330 plastic case body across full P.JOINTS
+# firmware limits (>= 2 * SERVO_POCKET_CLEAR; live worst case 0.613 mm on index/ring carriage, 0.937 mm on middle
+# carriage, 3.000 mm on all 10 other horn-bolted parts; OPUS-R14-2).
+OWN_SERVO_CASE_MIN_CLEARANCE = 0.50
 # Glove parts that ride on a digit (docs/safety.md S3). Those strapped to it (STRAPPED below) count as part of
 # that digit: a pose in which one would pass through another digit cannot be made; where they merely touch one, they touch as a ring
 # would, with the operator's own force or at most the capped saddle force.
@@ -735,10 +741,22 @@ def _box(extents) -> trimesh.Trimesh:
     return m
 
 
-def _servo() -> trimesh.Trimesh:
+def _servo_case(
+    servo_box: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None = None,
+) -> trimesh.Trimesh:
+    """XL330 plastic case body alone (horn excluded), in the servo frame (OPUS-R14-2)."""
+    return _box(A.SERVO_BOX if servo_box is None else servo_box)
+
+
+def _servo_horn() -> trimesh.Trimesh:
+    """XL330 circular horn alone (Øhorn_d x horn_t on z in [-horn_t, 0]), in the servo frame."""
     horn = _circumscribed_cylinder(P.XL330.horn_d / 2, P.XL330.horn_t)
     horn.apply_translation((0, 0, -P.XL330.horn_t / 2))
-    return trimesh.util.concatenate([_box(A.SERVO_BOX), horn])
+    return horn
+
+
+def _servo() -> trimesh.Trimesh:
+    return trimesh.util.concatenate([_servo_case(), _servo_horn()])
 
 
 def _horn_screws_x(
@@ -879,6 +897,23 @@ class Scene:
         self.manager = trimesh.collision.CollisionManager()
         for i in self.instances:
             self.manager.add_object(i.name, self.meshes[i.name])
+        # All 13 horn-bolted (part, own_servo) pairs: exempt horn contact only, NEVER the XL330 case body (OPUS-R14-2)
+        self._horn_bolted_pairs: tuple[tuple[str, str], ...] = tuple(
+            (p.name, s.name)
+            for s in self.instances if s.shape == "servo"
+            for p in self.instances if p.shape != "servo" and joined(p.name, s.name)
+        )
+        self._horn_bolted_set: set[tuple[str, str]] = set(self._horn_bolted_pairs)
+        self._own_case_mesh = _servo_case()
+        self._own_case_mgr = trimesh.collision.CollisionManager()
+        self._horn_part_mgr = trimesh.collision.CollisionManager()
+        self._horn_part_single_mgrs: dict[str, trimesh.collision.CollisionManager] = {}
+        for part_name, servo_name in self._horn_bolted_pairs:
+            self._own_case_mgr.add_object(servo_name, self._own_case_mesh)
+            self._horn_part_mgr.add_object(part_name, self.meshes[part_name])
+            pmgr = trimesh.collision.CollisionManager()
+            pmgr.add_object(part_name, self.meshes[part_name])
+            self._horn_part_single_mgrs[part_name] = pmgr
         self.palm = _box(A.palm_box(size))
         self.ball = _circumscribed_ball(P.BALL_LINK_D / 2)
         self._ball_mgr = trimesh.collision.CollisionManager()
@@ -1023,9 +1058,18 @@ class Scene:
         return out
 
     def clashes(self, q: Mapping[str, float] | None = None) -> list[tuple[str, str]]:
-        self.pose(q)
+        poses = self.pose(q)
         _, names = self.manager.in_collision_internal(return_names=True)
         hits = {tuple(sorted(p)) for p in names if self.link[p[0]] != self.link[p[1]] and not joined(*p)}
+        # Narrow JOINED/THUMB_JOINED exemption to horn contact only: check every horn-bolted part against
+        # its own XL330 plastic case body (horn excluded; OPUS-R14-2).
+        for part_name, servo_name in self._horn_bolted_pairs:
+            self._horn_part_mgr.set_transform(part_name, poses[part_name])
+            self._own_case_mgr.set_transform(servo_name, poses[servo_name])
+        _, own_case_hits = self._horn_part_mgr.in_collision_other(self._own_case_mgr, return_names=True)
+        for part_name, servo_name in own_case_hits:
+            if (part_name, servo_name) in self._horn_bolted_set:
+                hits.add(tuple(sorted((part_name, f"{servo_name}_case"))))
         # Horn screw heads + washers on all 13 servos vs all non-parent glove parts & vs each other (NEON-R6-1)
         _, sc_parts = self.manager.in_collision_other(self._screw_mgr, return_names=True)
         for part, sname in sc_parts:
@@ -1187,10 +1231,71 @@ class Scene:
         out["crank-rod or link"] = crank_gap
         return out
 
+    def own_servo_case_gaps(
+        self,
+        *,
+        n_steps: int = 71,
+        servo_box: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None = None,
+        shaft_from_end: float | None = None,
+        part_meshes: Mapping[str, trimesh.Trimesh] | None = None,
+    ) -> dict[tuple[str, str], tuple[float, float]]:
+        """Minimum 3D clearance (mm) and worst firmware servo angle (deg) between each of the 13 horn-bolted
+        parts and its own XL330 plastic case body (horn excluded) across each servo's full P.JOINTS firmware
+        range [j.lo, j.hi] (OPUS-R14-2).
+
+        Uses exact servo-frame kinematics derived from A.link_frames(self.size, None) and K.servo_angles().
+        Optional `shaft_from_end` (mm) or `servo_box` overrides the nominal XL330 case box for Step-0 sensitivity
+        checks; `part_meshes` optionally overrides individual part meshes."""
+        if servo_box is None and shaft_from_end is not None:
+            s = P.XL330
+            servo_box = (
+                (-s.w / 2.0, s.w / 2.0),
+                (-(s.h - shaft_from_end), shaft_from_end),
+                (-s.horn_t - s.d, -s.horn_t),
+            )
+        case_mgr = trimesh.collision.CollisionManager()
+        case_mgr.add_object("servo_case", _servo_case(servo_box))
+        poses_ref = self.pose(None)
+        s_ref = K.servo_angles(P.HANDS[self.size], None)
+        joints = {j.name: j for j in P.JOINTS}
+        out: dict[tuple[str, str], tuple[float, float]] = {}
+        for part_name, servo_name in self._horn_bolted_pairs:
+            jname = servo_name.removeprefix("servo_")
+            j = joints[jname]
+            rel_ref = np.linalg.inv(poses_ref[servo_name]) @ poses_ref[part_name]
+            s0 = float(s_ref[jname])
+            if part_meshes is not None and part_name in part_meshes:
+                pmgr = trimesh.collision.CollisionManager()
+                pmgr.add_object(part_name, part_meshes[part_name])
+            else:
+                pmgr = self._horn_part_single_mgrs[part_name]
+
+            def _gap_at(s_deg: float, _j=j, _s0=s0, _rel=rel_ref, _pmgr=pmgr, _pname=part_name) -> float:
+                _pmgr.set_transform(_pname, K.rot("z", _j.sign * (float(s_deg) - _s0)) @ _rel)
+                if case_mgr.in_collision_other(_pmgr):
+                    return 0.0
+                return float(case_mgr.min_distance_other(_pmgr))
+
+            grid = [float(v) for v in np.linspace(j.lo, j.hi, n_steps)]
+            vals = [_gap_at(v) for v in grid]
+            best_i = int(np.argmin(vals))
+            min_gap, worst_s = vals[best_i], grid[best_i]
+            if min_gap > 0.0 and len(grid) >= 2:
+                step = (j.hi - j.lo) / (len(grid) - 1)
+                lo = max(j.lo, worst_s - step)
+                hi = min(j.hi, worst_s + step)
+                res = minimize_scalar(_gap_at, bounds=(lo, hi), method="bounded", options={"xatol": 1e-3})
+                cand = _gap_at(float(res.x))
+                if cand < min_gap:
+                    min_gap, worst_s = cand, float(res.x)
+            out[(part_name, f"{servo_name}_case")] = (min_gap, worst_s)
+        return out
+
     def horn_screw_barrel_gaps(self, q: Mapping[str, float] | None = None) -> dict[str, tuple[float, float]]:
         """For each of the 6 rack cranks AND each of the 3 finger carriages (against both pushrods B & C), return
-        (barrel_gap_mm, bare_rod_gap_mm) between the horn screw heads + DIN 125 washers and the pushrod's nominal
-        Ø5.0 mm stem barrels and bare Ø2.0 mm shaft (NEON-R6-2, OPUS-R12-5)."""
+        (barrel_gap_mm, bare_rod_gap_mm) between the horn screw heads + flat washers (DIN 125 Ø5.0 mm on rack cranks;
+        ISO 7092 (DIN 433) Ø4.5 mm narrow washers with a 2.0 mm head envelope on finger carriages) and the pushrod's
+        nominal Ø5.0 mm stem barrels and bare Ø2.0 mm shaft (NEON-R6-2, OPUS-R12-5, OPUS-R14-3)."""
         q = K.full(q)
         angles = K.arm_angles(P.HANDS[self.size], q)
         cranks = K.crank_angles(angles)
@@ -1703,6 +1808,13 @@ def main() -> int:
         scene = Scene(size)
         hits, pinches, bores, self_hits = scene.clashes(), scene.pinch(), scene.bore_intrusions(), scene.self_digit_clashes()
         stud_hits = scene.stud_shank_clashes()
+        own_case_gaps = scene.own_servo_case_gaps()
+        min_own_case = min(g for g, _ in own_case_gaps.values())
+        bad_own_case = [
+            (part, case_name, round(g, 3), round(ang, 2))
+            for (part, case_name), (g, ang) in own_case_gaps.items()
+            if g < OWN_SERVO_CASE_MIN_CLEARANCE
+        ]
         hs_gaps = scene.horn_screw_barrel_gaps()
         min_hs_bar = min(bg for bg, _ in hs_gaps.values())
         min_hs_rod = min(rg for _, rg in hs_gaps.values())
@@ -1720,14 +1832,18 @@ def main() -> int:
         print(
             f"size {size} home: {len(hits)} clashes, {len(pinches)} pinch gaps under {P.PINCH_CLEARANCE} mm, "
             f"{len(bores)} bore intrusions, {len(self_hits)} own-digit clashes, {len(stud_hits)} stud-shank clashes, "
+            f"{len(bad_own_case)} own-servo-case violations across P.JOINTS (min {min_own_case:.3f} mm, floor {OWN_SERVO_CASE_MIN_CLEARANCE:.2f} mm), "
             f"{len(bad_hs)} crank/carriage horn-screw rod/barrel violations (min barrel {min_hs_bar:.2f} mm, rod {min_hs_rod:.2f} mm), "
             f"{len(bad_tilts)} ball-link tilt violations (max {max(tilts.values()):.1f} deg, thumb gimbal margin {margin:.1f} deg), "
             f"{len(swivel_bad)} thumb-swivel φ-band violations (±{band['phi_max_deg']:.1f} deg: "
             f"link2 {band['min_link2_gap']:.2f} mm, barrel {band['min_barrel_gap']:.2f} mm, hand {band['min_hand_gap']:.2f} mm)"
         )
-        for h in (*hits, *pinches, *bores, *self_hits, *stud_hits, *bad_hs, *bad_tilts, *swivel_bad):
+        for h in (*hits, *pinches, *bores, *self_hits, *stud_hits, *bad_own_case, *bad_hs, *bad_tilts, *swivel_bad):
             print("  ", h)
-        bad += len(hits) + len(pinches) + len(bores) + len(self_hits) + len(stud_hits) + len(bad_hs) + len(bad_tilts) + len(swivel_bad)
+        bad += (
+            len(hits) + len(pinches) + len(bores) + len(self_hits) + len(stud_hits)
+            + len(bad_own_case) + len(bad_hs) + len(bad_tilts) + len(swivel_bad)
+        )
     return 1 if bad else 0
 
 

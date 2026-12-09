@@ -122,6 +122,11 @@ def test_horn_screws_stop_inside_the_horn():
     assert a.count("one M2 flat washer (0.3 mm) under each head") >= 1 and "washer as in step 4" in a
     assert "1.2 mm recessed seat" in a and "M2x4" in a and "pan-head self-tapping" in a and "ISO 7092" in a
     assert f"one washer under each head as in step 4: its bed is {P.THUMB_BED_T:g} mm thick" in a
+    # OPUS-R14-3: cad/check.py docstrings must not pair finger carriages with DIN 125 washers
+    from cad import check
+    hs_doc = check.Scene.horn_screw_barrel_gaps.__doc__ or ""
+    assert "horn screw heads + DIN 125 washers" not in hs_doc
+    assert "ISO 7092" in hs_doc and "DIN 433" in hs_doc and "4.5 mm" in hs_doc
 
 
 def test_assembly_and_calibration_dimensions_match_the_kinematics():

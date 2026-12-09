@@ -2416,17 +2416,42 @@ def test_carriage_zero_trapped_overhangs_bed_contact_and_washer_rib_clearance():
                     trapped_non_hole += float(mesh.area_faces[fi])
         assert trapped_non_hole < 1e-3, f"sign={sign}: {trapped_non_hole:.2f} mm^2 trapped part-on-part overhang on carriage"
 
-    # 5. Live FCL check: -Y bed rails clear a_clamp across full firmware abduction limits on all 3 fingers
-    sc_m = check.Scene("M")
-    clamp_mgr = trimesh.collision.CollisionManager()
-    clamp_mgr.add_object("a_clamp", sc_m.meshes["a_clamp"], sc_m.pose(None)["a_clamp"])
-    for f in P.FINGERS:
-        ja = next(j for j in P.JOINTS if j.name == f"{f}_abd")
-        min_cl = min(
-            float(clamp_mgr.min_distance_single(mesh, K.arm_frames(K.ARMS[f], float(yaw), 0.0, 0.0)["carriage"]))
-            for yaw in np.linspace(ja.lo, ja.hi, 39)
-        )
-        assert min_cl >= 0.40, (f, min_cl)
+    # 5. Live FCL check: -Y bed rails clear a_clamp across true reachable firmware abduction limits
+    #    (abs_yaw = HOME_ARM[f][0] + servo_angle) on all 3 fingers & both M/L, matching HAND_RANGE (OPUS-R14-1)
+    zero_servos = {j.name: 0.0 for j in P.JOINTS}
+    for size in P.SIZES:
+        sc = check.Scene(size)
+        clamp_mgr = trimesh.collision.CollisionManager()
+        clamp_mgr.add_object("a_clamp", sc.meshes["a_clamp"], sc.pose(None)["a_clamp"])
+        for f in P.FINGERS:
+            ja = next(j for j in P.JOINTS if j.name == f"{f}_abd")
+            home_yaw = K.HOME_ARM[f][0]
+            assert home_yaw == pytest.approx(K._arm_from_servos(f, zero_servos)[0], abs=1e-12)
+            assert home_yaw == pytest.approx(K.arm_angles(P.HANDS["M"], K.HAND_HOME)[f][0], abs=1e-12)
+            servo_sweep = np.linspace(ja.lo, ja.hi, 71)
+            abs_yaws = [home_yaw + float(s) for s in servo_sweep]
+            assert abs_yaws[0] == pytest.approx(home_yaw + ja.lo, abs=1e-12)
+            assert abs_yaws[-1] == pytest.approx(home_yaw + ja.hi, abs=1e-12)
+            min_cl = min(
+                float(clamp_mgr.min_distance_single(mesh, K.arm_frames(K.ARMS[f], yaw, 0.0, 0.0)["carriage"]))
+                for yaw in abs_yaws
+            )
+            assert min_cl >= 0.50, (size, f, min_cl)
+            if f == "ring":
+                # True reachable ring minimum is ~0.654 mm (fails at 0.478 mm if raw servo limits are misused as absolute yaw)
+                assert 0.60 <= min_cl <= 0.68, (size, f, min_cl)
+            # Every HAND_RANGE finger pose's true arm yaw must fall strictly within the swept firmware yaw band
+            # and keep carriage <-> a_clamp >= 0.50 mm (>= firmware sweep minimum)
+            hand = P.HANDS[size]
+            for mcp in (-10.0, 0.0, 20.0, 45.0, 70.0, 90.0):
+                lo_a, hi_a = K.abd_range(f, mcp)
+                for abd in sorted({lo_a, 0.0, hi_a}):
+                    for pip in (0.0, 50.0, 100.0):
+                        q = {f"{f}_abd": abd, f"{f}_mcp": mcp, f"{f}_pip": pip}
+                        yaw_hr = K.arm_angles(hand, q)[f][0]
+                        assert abs_yaws[0] - 1e-9 <= yaw_hr <= abs_yaws[-1] + 1e-9, (size, f, q, yaw_hr, abs_yaws[0], abs_yaws[-1])
+                        d_hr = float(clamp_mgr.min_distance_single(mesh, A.link_frames(size, q)[f"{f}_carriage"]))
+                        assert d_hr >= 0.50 and d_hr >= min_cl - 1e-5, (size, f, q, d_hr, min_cl)
 
 
 def test_decisions_m8_thumb_swivel_phi_band_bounds_match_dense_n_phi_61():
@@ -2903,6 +2928,91 @@ def test_m6_rack_clearances_pinned_in_parameters_and_decisions():
     assert min_intra - 0.02 <= float(m_p_c_intra.group(1)) <= min_intra + 1e-6, (m_p_c_intra.group(1), min_intra)
     assert min_adj_by_size["L"] - 0.02 <= float(m_p_c_adj.group(1)) <= min_adj_by_size["L"] + 1e-6, (m_p_c_adj.group(1), min_adj_by_size["L"])
     assert min_adj_by_size["M"] - 0.02 <= float(m_p_c_adj.group(2)) <= min_adj_by_size["M"] + 1e-6, (m_p_c_adj.group(2), min_adj_by_size["M"])
+
+
+def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regression(monkeypatch):
+    """OPUS-R14-2:
+    1) P.MAST_DEEP_Z tracks XL330.shaft_from_end + 1.5 (11.0 mm nominal) so Step-0 shaft_from_end corrections
+       carry the finger-carriage deep web forward 1:1 with the servo case end;
+    2) Scene.own_servo_case_gaps() sweeps ALL 13 horn-bolted parts against their own XL330 plastic case body
+       (horn excluded) across full P.JOINTS firmware limits on both M and L, verifying >= 0.50 mm clearance
+       (index/ring carriage ~0.613 mm, middle carriage ~0.937 mm, all 10 other horn-bolted parts ~3.000 mm);
+    3) Negative controls prove that shifting XL330.shaft_from_end to 10.15 mm (or building carriage with stale
+       MAST_DEEP_Z = 10.2 mm) fails Scene.own_servo_case_gaps(), Scene.clashes() at extreme abduction, and check.main()."""
+    import tempfile
+
+    import cadquery as cq
+    import trimesh
+
+    # 1. Parametric link: MAST_DEEP_Z derives from XL330.shaft_from_end + 1.5 (exact 11.0 mm at nominal 9.5 mm)
+    assert P.MAST_DEEP_Z == pytest.approx(P.XL330.shaft_from_end + 1.5, abs=1e-12)
+    assert P.MAST_DEEP_Z == 11.0
+
+    # 2. Live full-firmware sweep across all 13 horn-bolted pairs on both M and L
+    q_verify = {
+        "index_abd": 10.0, "index_mcp": 40.0, "index_pip": 50.0,
+        "middle_abd": -8.0, "middle_mcp": 30.0, "middle_pip": 60.0,
+        "ring_abd": -12.0, "ring_mcp": 20.0, "ring_pip": 40.0,
+        "thumb_opp": 50.0, "thumb_abd": 35.0, "thumb_mcp": 30.0, "thumb_ip": 45.0,
+    }
+    for size in P.SIZES:
+        sc = check.Scene(size)
+        gaps = sc.own_servo_case_gaps()
+        assert len(gaps) == len(P.JOINTS) == 13
+        for pair, (min_gap, worst_s) in gaps.items():
+            assert min_gap >= check.OWN_SERVO_CASE_MIN_CLEARANCE >= 2.0 * P.SERVO_POCKET_CLEAR, (size, pair, min_gap, worst_s)
+        for f, lo, hi in (("index", 0.60, 0.63), ("middle", 0.92, 0.96), ("ring", 0.60, 0.63)):
+            g, _ = gaps[(f"{f}_carriage", f"servo_{f}_abd_case")]
+            assert lo <= g <= hi, (size, f, g)
+        # All 10 non-carriage horn-bolted parts stay >= horn_t (3.000 mm) clear of their own case
+        for (part_name, case_name), (g, _) in gaps.items():
+            if not part_name.endswith("_carriage") or part_name == "thumb_carriage":
+                assert g >= P.XL330.horn_t - 1e-3, (size, part_name, case_name, g)
+        # Verify servo-frame 1-DoF rotation matches A.link_frames to machine precision on all 13 pairs
+        poses0, poses1 = sc.pose(None), sc.pose(q_verify)
+        s0, s1 = K.servo_angles(P.HANDS[size], None), K.servo_angles(P.HANDS[size], q_verify)
+        joints = {j.name: j for j in P.JOINTS}
+        for part_name, servo_name in sc._horn_bolted_pairs:
+            jname = servo_name.removeprefix("servo_")
+            rel0 = np.linalg.inv(poses0[servo_name]) @ poses0[part_name]
+            rel1 = np.linalg.inv(poses1[servo_name]) @ poses1[part_name]
+            pred = K.rot("z", joints[jname].sign * (s1[jname] - s0[jname])) @ rel0
+            assert float(np.max(np.abs(pred - rel1))) < 1e-11, (size, part_name, servo_name)
+
+    # 3a. Negative control: shifting shaft_from_end to 10.15 mm collides at firmware abduction extremes
+    sc_m = check.Scene("M")
+    bad_gaps = sc_m.own_servo_case_gaps(shaft_from_end=10.15)
+    for f in ("index", "ring"):
+        g, ang = bad_gaps[(f"{f}_carriage", f"servo_{f}_abd_case")]
+        assert g == 0.0 and g < check.OWN_SERVO_CASE_MIN_CLEARANCE, (f, g, ang)
+    g_mid, _ = bad_gaps[("middle_carriage", "servo_middle_abd_case")]
+    assert g_mid < check.OWN_SERVO_CASE_MIN_CLEARANCE, g_mid
+
+    # 3b. Negative control: monkeypatching A.SERVO_BOX to shaft_from_end=10.15 mm fails BOTH check.main() AND Scene.clashes()
+    s = P.XL330
+    shifted_box = ((-s.w / 2.0, s.w / 2.0), (-(s.h - 10.15), 10.15), (-s.horn_t - s.d, -s.horn_t))
+    with monkeypatch.context() as mp:
+        mp.setattr(A, "SERVO_BOX", shifted_box)
+        assert check.main() == 1, "cad/check.py main() must fail when XL330 shaft_from_end shifts to 10.15 mm"
+        sc_bad = check.Scene("M")
+        home_s = {j.name: 0.0 for j in P.JOINTS}
+        q_ext = K.hand_angles(P.HANDS["M"], {**home_s, "index_abd": 19.0, "ring_abd": -19.0})
+        clash_hits = sc_bad.clashes(q_ext)
+        assert ("index_carriage", "servo_index_abd_case") in clash_hits, clash_hits
+        assert ("ring_carriage", "servo_ring_abd_case") in clash_hits, clash_hits
+
+    # 3c. Negative control: stale carriage deep web (MAST_DEEP_Z = 10.2 mm) at nominal shaft_from_end = 9.5 mm collides
+    with monkeypatch.context() as mp:
+        mp.setattr(P, "MAST_DEEP_Z", 10.2)
+        bad_wp = parts.carriage()
+    with tempfile.NamedTemporaryFile(suffix=".stl") as tf:
+        cq.exporters.export(bad_wp, tf.name, tolerance=P.STL_TOLERANCE, angularTolerance=P.STL_ANGULAR_TOLERANCE)
+        bad_mesh = trimesh.load(tf.name, force="mesh")
+    stale_gaps = sc_m.own_servo_case_gaps(part_meshes={"index_carriage": bad_mesh, "ring_carriage": bad_mesh})
+    for f in ("index", "ring"):
+        g, ang = stale_gaps[(f"{f}_carriage", f"servo_{f}_abd_case")]
+        assert g == 0.0 and g < check.OWN_SERVO_CASE_MIN_CLEARANCE, (f, g, ang)
+
 
 
 
