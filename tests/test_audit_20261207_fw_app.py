@@ -15918,16 +15918,26 @@ def test_r39_io_utils_kernel_exact_preflight_relative_long_symlink_and_error_typ
         finally:
             monkeypatch.undo()
 
-    # --- (c) Writable live leaf symlinks whose realpath (or dest.parent) >= PATH_MAX -> ValueError, NOT PermissionError ---
-    # (c1) NEON-R38-1: deep_dir (< path_max) with writable newfile12.json & relative symlink lnk.json -> newfile12.json
-    deep_dir = _make_dir_of_byte_len(real_root, path_max - 10, "deep_sym")
-    monkeypatch.chdir(deep_dir)
+    # --- (c) Writable live leaf symlinks whose resolved dest (or dest.parent) >= PATH_MAX -> ValueError, NOT PermissionError ---
+    # (c1) NEON-R38-1: writable chained relative leaf symlink whose resolved relative dest >= path_max (while os.stat succeeds).
+    c1_base = real_root / "c1_leaf_over"
+    c1_base.mkdir()
+    rdir_c1 = _rel_dir_of_byte_len(path_max - 10)  # len(rdir_c1 / "h2.json") == path_max - 2 < path_max
+    monkeypatch.chdir(c1_base)
     try:
-        target_name = "newfile12.json"  # len(realpath) == path_max - 10 + 1 + 14 == path_max + 5 >= path_max
-        Path(target_name).write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
-        Path(target_name).chmod(0o644)
-        Path("lnk.json").symlink_to(target_name)
-        assert len(os.fsencode(os.path.realpath("lnk.json"))) >= path_max
+        rdir_c1.mkdir(parents=True)
+        target_name = "newfile12.json"  # len(rdir_c1 / target_name) == path_max + 5 >= path_max
+        old_cwd_c1 = Path.cwd()
+        os.chdir(rdir_c1)
+        try:
+            Path(target_name).write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+            Path(target_name).chmod(0o644)
+            Path("h2.json").symlink_to(target_name)
+        finally:
+            os.chdir(old_cwd_c1)
+        Path("lnk.json").symlink_to(rdir_c1 / "h2.json")
+        assert len(os.fsencode(str(rdir_c1 / "h2.json"))) < path_max
+        assert len(os.fsencode(str(rdir_c1 / target_name))) >= path_max
         assert os.stat("lnk.json").st_size > 0
 
         opens.clear()
@@ -15944,24 +15954,29 @@ def test_r39_io_utils_kernel_exact_preflight_relative_long_symlink_and_error_typ
         assert "path limit" in err_c1 and "not writable" not in err_c1
         assert opens == []
     finally:
+        shutil.rmtree(rdir_c1.parts[0], ignore_errors=True)
         monkeypatch.undo()
 
-    # (c2) CARBON-R38-2 + probe_dir >= path_max fallback: short relative symlink whose resolved dest.parent >= path_max.
+    # (c2) CARBON-R38-2 + probe_dir >= path_max fallback: writable chained leaf symlink whose resolved dest.parent >= path_max.
     c2_base = real_root / "c2_base"
     c2_base.mkdir()
-    c2_base_len = len(os.fsencode(str(c2_base)))
-    # Create a relative nested directory shorter than path_max, so relative mkdir/open/stat succeed,
-    # while realpath(dest.parent) = c2_base + "/" + rel_deep >= path_max + 10!
-    rel_deep = _rel_dir_of_byte_len(path_max - c2_base_len + 10)
-    assert len(os.fsencode(str(rel_deep / "target.json"))) < path_max
+    rdir_c2 = _rel_dir_of_byte_len(path_max - 30)
+    z_sub = "z" * 60
+    assert len(os.fsencode(str(rdir_c2 / "hop2.json"))) < path_max
+    assert len(os.fsencode(str(rdir_c2 / z_sub))) >= path_max + 10
     monkeypatch.chdir(c2_base)
     try:
-        rel_deep.mkdir(parents=True)
-        (rel_deep / "target.json").write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
-        (rel_deep / "target.json").chmod(0o644)
-        Path("short_sym.json").symlink_to(rel_deep / "target.json")
-        real_target = Path(os.path.realpath("short_sym.json"))
-        assert len(os.fsencode(str(real_target.parent))) >= path_max
+        rdir_c2.mkdir(parents=True)
+        old_cwd = Path.cwd()
+        os.chdir(rdir_c2)
+        try:
+            Path(z_sub).mkdir()
+            (Path(z_sub) / "target.json").write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+            (Path(z_sub) / "target.json").chmod(0o644)
+            Path("hop2.json").symlink_to(Path(z_sub) / "target.json")
+        finally:
+            os.chdir(old_cwd)
+        Path("short_sym.json").symlink_to(rdir_c2 / "hop2.json")
         assert os.stat("short_sym.json").st_size > 0
 
         opens.clear()
@@ -15993,7 +16008,7 @@ def test_r39_io_utils_kernel_exact_preflight_relative_long_symlink_and_error_typ
         with pytest.raises(ValueError, match=rf"path limit \({custom_cur_limit} bytes\)"):
             cli._validate_home_output_path("short_sym.json")
     finally:
-        shutil.rmtree(rel_deep.parts[0], ignore_errors=True)
+        shutil.rmtree(rdir_c2.parts[0], ignore_errors=True)
         monkeypatch.undo()
 
 
@@ -16215,6 +16230,37 @@ def test_r40_deep_cwd_relative_dotdot_and_ancestor_symlink_paths(tmp_path, monke
         assert Path("real/direct_lnk.json").read_bytes() == b"{}"
         io_utils.atomic_write("sub/../direct_dd.json", lambda fh: fh.write(b"{}"), label="home path")
         assert Path("direct_dd.json").read_bytes() == b"{}"
+
+        # CARBON-R46-3: live relative leaf symlinks (direct, chained, via ancestor symlink, and via ..) in deep cwd.
+        Path("h_sym.json").symlink_to("real/h3.json")
+        Path("h_sym2.json").symlink_to("h_sym.json")
+        Path("ep_sym.npz").symlink_to("real/ep.npz")
+        assert io_utils.resolve_output_path("h_sym.json", label="home path", temp_suffix=".tmp") == (
+            Path("h_sym.json"),
+            Path("real/h3.json"),
+        )
+        assert io_utils.resolve_output_path("h_sym2.json", label="home path", temp_suffix=".tmp") == (
+            Path("h_sym2.json"),
+            Path("real/h3.json"),
+        )
+        assert validate_episode_output_path("ep_sym.npz") == Path("ep_sym.npz")
+        assert cli.main(["home", "--sim", "--home", "h_sym.json"]) == 0
+        capsys.readouterr()
+        assert Path("h_sym.json").is_symlink() and Path("h_sym2.json").is_symlink()
+        seeded_sym = [HOME_COUNTS + 17 if not name.startswith("index") else HOME_COUNTS - 5 for name in P.JOINT_NAMES]
+        Path("real/h3.json").write_text(json.dumps(seeded_sym), encoding="utf-8")
+        assert cli.main(["home", "--sim", "--arm", "index", "--home", "h_sym2.json"]) == 0
+        capsys.readouterr()
+        assert Path("h_sym.json").is_symlink() and Path("h_sym2.json").is_symlink()
+        merged_sym = json.loads(Path("real/h3.json").read_text(encoding="utf-8"))
+        for idx, name in enumerate(P.JOINT_NAMES):
+            if not name.startswith("index"):
+                assert merged_sym[idx] == HOME_COUNTS + 17, (name, merged_sym[idx])
+        assert cli.main(["record", "ep_sym.npz", "--sim", "--seconds", "0.05"]) == 0
+        capsys.readouterr()
+        assert Path("ep_sym.npz").is_symlink() and len(ReplayPolicy(Path("real/ep.npz")).t) >= 1
+        io_utils.atomic_write("h_sym.json", lambda fh: fh.write(b"[1]"), label="home path")
+        assert Path("h_sym.json").is_symlink() and Path("real/h3.json").read_bytes() == b"[1]"
     finally:
         monkeypatch.undo()
 
@@ -17219,6 +17265,147 @@ def test_r44_teleop_start_in_over_model_tight_fist_pins_pip_ceiling_seed():
     assert goals_r0["ring_pip_flex"] == pytest.approx(100.0) and goals_r0["pinky_pip_flex"] == pytest.approx(100.0)
     b_r.stop()
     assert not sim_r.controller.enabled and not h1_r.enabled
+
+
+def test_r47_deep_cwd_relative_leaf_symlinks_succeed_and_kill_realpath_mutant(tmp_path, monkeypatch, capsys):
+    """CARBON-R46-3: In a deep working directory (len(cwd) == PATH_MAX - 15), live relative leaf symlinks
+    (single, chained, same-dir, via ancestor directory symlink, and via `..`) must resolve relative to their
+    parent without prepending os.getcwd() (never falsely raising 'path limit'), preserve symlink identity and
+    target file permissions, still reject broken/loop/overlong/read-only leaf symlinks pre-link, and kill the
+    old `Path(os.path.realpath(leaf))` regression."""
+    import os
+    import stat
+    from pathlib import Path
+
+    from app import io_utils
+    from app.link import HOME_COUNTS
+    from app.policy import ReplayPolicy
+    from app.recorder import validate_episode_output_path
+
+    real_root = Path(os.path.realpath(tmp_path))
+    path_max = io_utils._dir_path_max(real_root)
+
+    cur = real_root / "deep_r47_leaf"
+    cur.mkdir()
+    target_len = path_max - 15
+    while len(os.fsencode(str(cur))) + 52 < target_len:
+        cur = cur / ("d" * 49)
+        cur.mkdir()
+    rem = target_len - len(os.fsencode(str(cur))) - 1
+    assert 1 <= rem <= 200
+    deep_dir = cur / ("c" * rem)
+    deep_dir.mkdir()
+    assert len(os.fsencode(str(deep_dir))) == target_len
+
+    (deep_dir / "real").mkdir()
+    (deep_dir / "sub").mkdir()
+    (deep_dir / "lnk_dir").symlink_to("real")
+
+    monkeypatch.chdir(deep_dir)
+    _patch_cli_clock(monkeypatch)
+    try:
+        # Targets whose absolute realpath >= path_max while relative paths are tiny.
+        real_h = Path("real/h.json")
+        real_h.write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+        real_h.chmod(0o640)
+        real_ep = Path("real/ep.npz")
+        real_ep.write_bytes(b"placeholder")
+        real_ep.chmod(0o640)
+        same_dir = Path("newfile12.json")
+        same_dir.write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+
+        Path("h_sym.json").symlink_to("real/h.json")
+        Path("h_sym2.json").symlink_to("h_sym.json")
+        Path("via_dir.json").symlink_to("lnk_dir/h.json")
+        Path("via_up.json").symlink_to("sub/../real/h.json")
+        Path("same_sym.json").symlink_to("newfile12.json")
+        Path("ep_sym.npz").symlink_to("real/ep.npz")
+        Path("broken_sym.json").symlink_to("real/missing.json")
+        Path("loop_a.json").symlink_to("loop_b.json")
+        Path("loop_b.json").symlink_to("loop_a.json")
+
+        # Sanity: the old `os.path.realpath(leaf)` behavior WOULD exceed path_max here (mutant kill proof):
+        # realpath("h_sym.json")'s sibling temp is 1040 B >= 1024, and realpath("same_sym.json") itself is 1024 B >= 1024.
+        old_h_real = Path(os.path.realpath("h_sym.json"))
+        assert len(os.fsencode(str(old_h_real.parent / io_utils._sample_temp_name(".tmp")))) >= path_max
+        assert len(os.fsencode(os.path.realpath("same_sym.json"))) >= path_max
+        with pytest.raises(ValueError, match="path limit"):
+            io_utils._check_dest_and_temp_paths(
+                old_h_real, probe_dir=old_h_real.parent, temp_suffix=".tmp", label="home path", out=Path("h_sym.json")
+            )
+
+        # Positive resolution across all relative leaf symlink topologies.
+        assert io_utils.resolve_output_path("h_sym.json", label="home path", temp_suffix=".tmp") == (
+            Path("h_sym.json"),
+            Path("real/h.json"),
+        )
+        assert io_utils.resolve_output_path("h_sym2.json", label="home path", temp_suffix=".tmp") == (
+            Path("h_sym2.json"),
+            Path("real/h.json"),
+        )
+        assert io_utils.resolve_output_path("via_dir.json", label="home path", temp_suffix=".tmp") == (
+            Path("via_dir.json"),
+            Path("lnk_dir/h.json"),
+        )
+        assert io_utils.resolve_output_path("via_up.json", label="home path", temp_suffix=".tmp") == (
+            Path("via_up.json"),
+            Path("sub/../real/h.json"),
+        )
+        assert io_utils.resolve_output_path("same_sym.json", label="home path", temp_suffix=".tmp") == (
+            Path("same_sym.json"),
+            Path("newfile12.json"),
+        )
+        assert validate_episode_output_path("ep_sym") == Path("ep_sym.npz")
+
+        # End-to-end CLI home, home --arm, info, record, and direct atomic_write preserve symlinks & file mode.
+        for sym in ("h_sym.json", "h_sym2.json", "via_dir.json", "via_up.json", "same_sym.json"):
+            assert cli.main(["home", "--sim", "--home", sym]) == 0
+            capsys.readouterr()
+            assert Path(sym).is_symlink()
+        assert stat.S_IMODE(os.stat(real_h).st_mode) == 0o640
+
+        seeded = [HOME_COUNTS + 11 if not name.startswith("thumb") else HOME_COUNTS - 7 for name in P.JOINT_NAMES]
+        real_h.write_text(json.dumps(seeded), encoding="utf-8")
+        assert cli.main(["home", "--sim", "--arm", "thumb", "--home", "h_sym2.json"]) == 0
+        capsys.readouterr()
+        assert Path("h_sym.json").is_symlink() and Path("h_sym2.json").is_symlink()
+        merged = json.loads(real_h.read_text(encoding="utf-8"))
+        for idx, name in enumerate(P.JOINT_NAMES):
+            if not name.startswith("thumb"):
+                assert merged[idx] == HOME_COUNTS + 11
+        assert cli.main(["info", "--sim", "--home", "h_sym.json"]) == 0
+        capsys.readouterr()
+
+        assert cli.main(["record", "ep_sym", "--sim", "--seconds", "0.05"]) == 0
+        capsys.readouterr()
+        assert Path("ep_sym.npz").is_symlink()
+        assert stat.S_IMODE(os.stat(real_ep).st_mode) == 0o640
+        assert len(ReplayPolicy(real_ep).t) >= 1
+
+        io_utils.atomic_write("via_up.json", lambda fh: fh.write(b"[42]"), label="home path")
+        assert Path("via_up.json").is_symlink() and real_h.read_bytes() == b"[42]"
+        assert not any(p.name.startswith(".tmp-") for p in Path("real").iterdir())
+
+        # Negative guards still hold in deep cwd: broken symlink, loop, directory symlink, read-only target.
+        with pytest.raises(ValueError, match="broken symlink"):
+            io_utils.resolve_output_path("broken_sym.json", label="home path")
+        with pytest.raises(ValueError, match="symlink loop"):
+            io_utils.resolve_output_path("loop_a.json", label="home path")
+        with pytest.raises(ValueError, match="directory"):
+            io_utils.resolve_output_path("lnk_dir", label="home path")
+        if os.geteuid() != 0:
+            ro_file = Path("real/ro.json")
+            ro_file.write_text("[]", encoding="utf-8")
+            ro_file.chmod(0o444)
+            Path("ro_sym.json").symlink_to("real/ro.json")
+            try:
+                with pytest.raises(PermissionError, match="not writable"):
+                    io_utils.resolve_output_path("ro_sym.json", label="home path")
+            finally:
+                ro_file.chmod(0o644)
+    finally:
+        monkeypatch.undo()
+
 
 
 

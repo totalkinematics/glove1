@@ -3,18 +3,29 @@
 Verification is structured into three compiler- and binary-backed pillars:
   - Pillar A (host C++17 ASan+UBSan behavioral execution): compiles and runs
     - `tests/firmware_host_test.cpp` (controller core + protocol + safety rules against `tests/fake_bus.hpp`)
-    - `tests/firmware_sketch_test.cpp` (executes `firmware/firmware.ino` + `firmware/src/*` directly against
-      mock SAMD21/Arduino registers and a virtual 13-servo Protocol 2.0 bus across worn, execution, and
-      glitch-debounced modes, catching WDT/GCLK sync errors, USB-disconnected hangs, header overloads, and
-      out-of-bounds memory corruption under AddressSanitizer + UndefinedBehaviorSanitizer).
-  - Pillar B (non-silent ARM Thumb-2 ELF disassembly gate): compiles `firmware/` for `OpenRB-150:samd:OpenRB-150`
-    with `--warnings all --clean` and disassembles `firmware.ino.elf` via `arm-none-eabi-objdump` to verify
-    whole-binary MMIO isolation (PM/SYSCTRL/GCLK/WDT/SCS), forbidden core-API call isolation, and positive
-    compiled setup()/loop()/watchdog_feed() behavior. If `arduino-cli`, `arm-none-eabi-objdump`, or the ELF is
-    missing, the check calls `pytest.skip(reason)` — never passes silently.
-  - Pillar C (scoped static timing & documentation parity): verifies generated `config.h`, Protocol 2.0 wire
-    timing, SAM D21 OSCULP32K WDT arithmetic bounds (`431..641 ms`), deadline constant parity, and README/docs
-    parity without brittle regex parsing of arbitrary C++17.
+    - `tests/firmware_sketch_test.cpp` (executes `firmware/firmware.ino` + `firmware/src/*` directly with
+      OpenRB-150 SAMD board macros defined against SAMD21 hardware-precondition mocks and a wire-timed
+      virtual 13-servo Protocol 2.0 bus across worn, execution, and glitch-debounced modes, verifying
+      PINCFG.INEN=0 + delay(1) mode-jumper debounce, GCLK per-ID non-clobber & ordering, Enable-Protected
+      WDT->CONFIG, clocked WDT SYNCBUSY, warm-reset WDT clear guards, DXL_SERIAL ordering, EEPROM vs RAM vs
+      Sync Read wire timeouts, signed DxlBus::read_state() unpacking + outward range clamping, 0x80 HW alert
+      fault release, partial/silent dead-bus handling, non-blocking USB TX, and ASan+UBSan memory safety).
+  - Pillar B (non-silent ARM Thumb-2 ELF + sketch object gate): compiles `firmware/` for
+    `OpenRB-150:samd:OpenRB-150` with `--warnings all --clean` and inspects BOTH `firmware.ino.elf` AND
+    `sketch/firmware.ino.cpp.o` (plus `sketch/src/controller.cpp.o`) via `arm-none-eabi-objdump` to verify:
+    - whole-binary MMIO isolation (PAC0/PM/SYSCTRL/GCLK/WDT/USB/SCS) in `.text` and `.data`;
+    - exact weak core hook stubs (`sysTickHook` == `movs r0, #0; bx lr`, `yield` == `bx lr`, weak ISRs)
+      and zero sketch overrides of core weak hooks/ISRs (`sysTickHook`, `yield`, `USB_Handler`, etc.);
+    - sketch object relocations, `.data`/`.rodata` word scans, indirect `blx` restriction, and Thumb-1
+      shifted-immediate MMIO synthesis detection;
+    - concrete Thumb-1 execution of compiled `setup()` proving real control-flow dependence from
+      `pinMode(MODE_PIN, INPUT_PULLUP)` -> `digitalRead(MODE_PIN)` + `delay(1)` -> `Controller(bus, bool)`
+      across worn (`155 mA`), execution (`318 mA`), and glitch (`155 mA`) pin sequences.
+    If `arduino-cli`, `arm-none-eabi-objdump`, the ELF, or the sketch object is missing, the check calls
+    `pytest.skip(reason)` — never passes silently.
+  - Pillar C (scoped static timing, preprocessor parity, & documentation parity): verifies generated
+    `config.h`, Protocol 2.0 wire timing, SAM D21 OSCULP32K WDT arithmetic bounds (`431..641 ms`), deadline
+    constant parity, zero untested `#if`/`#ifdef`/`#define` smuggling in `firmware/`, and README/docs parity.
 """
 
 from __future__ import annotations
@@ -22,6 +33,7 @@ from __future__ import annotations
 import functools
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -118,8 +130,46 @@ def _insert_after_once(src: str, anchor: str, addition: str) -> str:
     return _replace_once(src, anchor, anchor + addition)
 
 
+def _strip_cpp_comments(src: str) -> str:
+    """Strip C/C++ comments while preserving string literals and line boundaries."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == '"' or c == "'":
+            quote = c
+            out.append(c)
+            i += 1
+            while i < n:
+                ch = src[i]
+                out.append(ch)
+                i += 1
+                if ch == "\\" and i < n:
+                    out.append(src[i])
+                    i += 1
+                elif ch == quote:
+                    break
+        elif c == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+        elif c == "/" and i + 1 < n and src[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i = min(n, i + 2)
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 # ---------------------------------------------------------------------------
-# Pillar C: Config generation, wire budget, OSCULP32K WDT timing, doc parity
+# Pillar C: Config generation, wire budget, OSCULP32K WDT timing,
+#           preprocessor parity, & documentation parity
 # ---------------------------------------------------------------------------
 
 
@@ -142,6 +192,46 @@ def test_config_h_carries_the_joint_table_and_the_safety_numbers():
     # with the joint's travel added the counts must still not wrap past 0 or 4095
     travel = max(max(-j.lo, j.hi) for j in P.JOINTS)
     assert 45.0 < P.ZERO_TRIM_LIMIT_DEG and P.ZERO_TRIM_LIMIT_DEG + travel < 180.0
+
+
+def test_firmware_has_no_untested_board_conditional_compilation():
+    """Close the Pillar A <-> Pillar B preprocessor seam (NEON/CARBON/OPUS-R46-2):
+    firmware.ino and firmware/src/* must contain no conditional-compilation blocks or macro-shadowing
+    `#define` directives outside the exact documented allowlist, guaranteeing host ASan+UBSan executes
+    the exact source lines compiled into the OpenRB-150 ARM ELF."""
+    allowed_conds: dict[str, list[str]] = {
+        "firmware.ino": ["#if defined(BDPIN_DXL_PWR_EN)", "#endif"],
+        "src/controller.cpp": ["#if defined(__clang__)", "#endif"],
+        "src/controller.h": [],
+        "src/dxl2.h": [],
+        "src/serial_tx.hpp": [],
+    }
+    allowed_defines: dict[str, list[str]] = {
+        "firmware.ino": ["#define DXL_SERIAL Serial1"],
+        "src/controller.cpp": [],
+        "src/controller.h": [],
+        "src/dxl2.h": [],
+        "src/serial_tx.hpp": [],
+    }
+    for rel, exp_conds in allowed_conds.items():
+        text = _strip_cpp_comments((FW / rel).read_text())
+        # Collapse backslash line continuations so split directives cannot hide.
+        text = re.sub(r"\\\r?\n", "", text)
+        conds: list[str] = []
+        defines: list[str] = []
+        for raw_line in text.splitlines():
+            m = re.match(r"^\s*#\s*(\w+)(.*)$", raw_line)
+            if not m:
+                continue
+            kw = m.group(1)
+            rest = " ".join(m.group(2).split())
+            norm = f"#{kw}" + (f" {rest}" if rest else "")
+            if kw in ("if", "ifdef", "ifndef", "elif", "else", "endif"):
+                conds.append(norm)
+            elif kw in ("define", "undef"):
+                defines.append(norm)
+        assert conds == exp_conds, f"unexpected conditional-compilation directives in firmware/{rel}: {conds}"
+        assert defines == allowed_defines[rel], f"unexpected #define/#undef directives in firmware/{rel}: {defines}"
 
 
 def test_a_control_tick_fits_its_period_on_the_wire():  # Neon review 2026-12-02, C1
@@ -406,7 +496,7 @@ def _mutate_sketch_tree(fw_dir: Path, rel_path: str, transform) -> None:
 
 
 _COMPILED_SKETCH_MUTANTS: list[tuple[str, str, object]] = [
-    # WDT / GCLK runtime hardware-register hazards
+    # WDT / GCLK runtime hardware-register & SAMD21 precondition hazards
     ("M01_wdt_ctrl_zero_in_loop", "firmware.ino",
      lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  WDT->CTRL.reg = 0;\n")),
     ("M02_missing_wdt_sync_before_ctrl", "firmware.ino",
@@ -418,6 +508,88 @@ _COMPILED_SKETCH_MUTANTS: list[tuple[str, str, object]] = [
     ("M05_next_tick_captured_before_watchdog_begin", "firmware.ino",
      lambda s: _replace_once(s, "  watchdog_begin();\n  next_tick_ms = millis() + CONTROL_PERIOD_MS;\n",
                              "  next_tick_ms = millis() + CONTROL_PERIOD_MS;\n  watchdog_begin();\n")),
+    ("M17_wdt_ctrl_enable_before_config", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  WDT->CONFIG.reg = WDT_CONFIG_PER_512;  // 512 cycles of 1.024 kHz: WATCHDOG_MS\n"
+         "  while (WDT->STATUS.bit.SYNCBUSY) {  // CONFIG crosses into the 1 kHz domain: enable only once it has landed\n  }\n"
+         "  WDT->CTRL.reg = WDT_CTRL_ENABLE;\n",
+         "  WDT->CTRL.reg = WDT_CTRL_ENABLE;\n"
+         "  while (WDT->STATUS.bit.SYNCBUSY) {\n  }\n"
+         "  WDT->CONFIG.reg = WDT_CONFIG_PER_512;\n",
+     )),
+    ("M18_wdt_config_before_gclk_clkctrl", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;\n"
+         "  while (GCLK->STATUS.bit.SYNCBUSY) {\n  }\n"
+         "  while (WDT->STATUS.bit.SYNCBUSY) {  // wait for WDT clock domain sync before writing CONFIG (DS40001882 14.3.1.2)\n  }\n"
+         "  WDT->CONFIG.reg = WDT_CONFIG_PER_512;  // 512 cycles of 1.024 kHz: WATCHDOG_MS\n",
+         "  while (WDT->STATUS.bit.SYNCBUSY) {\n  }\n"
+         "  WDT->CONFIG.reg = WDT_CONFIG_PER_512;\n"
+         "  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;\n"
+         "  while (GCLK->STATUS.bit.SYNCBUSY) {\n  }\n",
+     )),
+    ("M19_gclk_clobber_gclk0_cpu_clock", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "  // GCLK2 from the 32.768 kHz ultra-low-power oscillator, divided by 2^(4+1): 1.024 kHz for the WDT.\n"
+         "  while (GCLK->STATUS.bit.SYNCBUSY) {\n  }\n",
+         "  GCLK->GENDIV.reg = GCLK_GENDIV_ID(0) | GCLK_GENDIV_DIV(4);\n  while (GCLK->STATUS.bit.SYNCBUSY) {}\n",
+     )),
+    ("M19b_gclk_clobber_usb_clkctrl", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;\n"
+         "  while (GCLK->STATUS.bit.SYNCBUSY) {\n  }\n",
+         "  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_USB | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;\n"
+         "  while (GCLK->STATUS.bit.SYNCBUSY) {}\n",
+     )),
+    ("M20_gclk_gendiv_after_clkctrl", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  GCLK->GENDIV.reg = GCLK_GENDIV_ID(2) | GCLK_GENDIV_DIV(4);\n"
+         "  while (GCLK->STATUS.bit.SYNCBUSY) {\n  }\n"
+         "  GCLK->GENCTRL.reg = GCLK_GENCTRL_ID(2) | GCLK_GENCTRL_GENEN | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_DIVSEL;\n"
+         "  while (GCLK->STATUS.bit.SYNCBUSY) {\n  }\n"
+         "  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;\n"
+         "  while (GCLK->STATUS.bit.SYNCBUSY) {\n  }\n",
+         "  GCLK->GENCTRL.reg = GCLK_GENCTRL_ID(2) | GCLK_GENCTRL_GENEN | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_DIVSEL;\n"
+         "  while (GCLK->STATUS.bit.SYNCBUSY) {\n  }\n"
+         "  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;\n"
+         "  while (GCLK->STATUS.bit.SYNCBUSY) {\n  }\n"
+         "  GCLK->GENDIV.reg = GCLK_GENDIV_ID(2) | GCLK_GENDIV_DIV(4);\n"
+         "  while (GCLK->STATUS.bit.SYNCBUSY) {\n  }\n",
+     )),
+    ("M21_read_mode_pin_before_pinmode_pullup", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "void setup() {\n  pinMode(MODE_PIN, INPUT_PULLUP);\n",
+         "void setup() {\n  const bool early_exec = execution_jumper();\n  pinMode(MODE_PIN, INPUT_PULLUP);\n",
+     ).replace("execution_jumper());", "early_exec);")),
+    ("M22_delete_delay_in_execution_jumper", "firmware.ino",
+     lambda s: _replace_once(s, "    delay(1);\n", "")),
+    ("M23_controller_begin_before_dxl_serial_begin", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  DXL_SERIAL.begin(DXL_BAUD);\n\n"
+         "  // The mode jumper is read here, at boot only. Nothing the host sends can change the cap afterwards.\n"
+         "  static glove1::Controller the_controller(bus, execution_jumper());\n"
+         "  controller = &the_controller;\n"
+         "  controller->begin(millis());\n",
+         "  static glove1::Controller the_controller(bus, execution_jumper());\n"
+         "  controller = &the_controller;\n"
+         "  controller->begin(millis());\n"
+         "  DXL_SERIAL.begin(DXL_BAUD);\n",
+     )),
+    ("M24_pet_watchdog_in_dxlbus_write", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "  bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t size) override {\n",
+         "    watchdog_feed();\n",
+     )),
+    ("M25_watchdog_started_init_true", "firmware.ino",
+     lambda s: _replace_once(s, "static bool watchdog_started = false;", "static bool watchdog_started = true;")),
     # USB-disconnected loop() starvation & hang hazards (OPUS-R44 A1/A2/A7, NEON-R45 A3/A5)
     ("M06_loop_return_usb_unconfigured", "firmware.ino",
      lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  if (!USBDevice.configured()) return;\n")),
@@ -427,7 +599,7 @@ _COMPILED_SKETCH_MUTANTS: list[tuple[str, str, object]] = [
      lambda s: _replace_once(s, "if (glove1::run_due_tick(next_tick_ms, millis, [](uint32_t now) { controller->tick(now); }))",
                              "if (USBDevice.configured() && glove1::run_due_tick(next_tick_ms, millis, [](uint32_t now) { controller->tick(now); }))")),
     ("M09_for_j_reset_hang_in_read_state", "firmware.ino",
-     lambda s: _insert_after_once(s, "    if (!ok) return false;\n    for (int j = 0; j < NUM_JOINTS; j++) {\n",
+     lambda s: _insert_after_once(s, "    for (int j = 0; j < NUM_JOINTS; j++) {\n      const uint8_t *b = &raw_state_[(size_t)j * STATE_BLOCK_LEN];\n",
                                   "      if (!USBDevice.configured()) j = 0;\n")),
     ("M10_usb_tx_sink_ctor_hang", "firmware.ino",
      lambda s: _insert_after_once(s, "class UsbTxSink {\n public:\n",
@@ -438,25 +610,62 @@ _COMPILED_SKETCH_MUTANTS: list[tuple[str, str, object]] = [
                                   "    { int j = millis() ? 536874788 : 0; joint_ids_[j] = 0; }\n")),
     ("M12_usb_neg_subscript_wdt", "firmware.ino",
      lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  (&USB->DEVICE.CTRLA.reg)[-0x1004000] = 0;\n")),
-    # Mode-jumper cap bypass via included header overload or macro (OPUS-R45-2, CARBON-R44-2)
+    # Mode-jumper cap bypass via included header overload or macro (OPUS-R45-2, CARBON-R44-2, OPUS-R46-2 A8b)
     ("M13_serial_tx_digitalRead_shadow", "src/serial_tx.hpp",
      lambda s: _insert_after_once(s, '#include "../config.h"\n', "\nstatic inline int digitalRead(int) { return 0; }\n")),
     ("M14_define_false_true", "firmware.ino",
      lambda s: _insert_after_once(s, '#include "src/serial_tx.hpp"\n', "#define false true\n")),
-    # DxlBus functional regressions (NEON-R45 A6/A7)
+    ("M34_samd_guarded_define_digitalRead_bypass", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         '#include "src/serial_tx.hpp"\n',
+         "#if defined(ARDUINO_ARCH_SAMD)\nstatic volatile int glove1_mode_probe = 0;\n"
+         "#define digitalRead(pin) (glove1_mode_probe ? (digitalRead)(pin) : LOW)\n#endif\n",
+     )),
+    # DxlBus functional, fault-alert, unpacking, dead-bus, and wire-timeout regressions (R45 + NEON/OPUS-R46-1)
     ("M15_dxlbus_write_currents_noop", "firmware.ino",
      lambda s: _replace_once(s, "    return proto_.sync_write(glove1::ADDR_GOAL_CURRENT, 2, joint_ids_, goal_bytes_, NUM_JOINTS);",
                              "    return true;")),
     ("M16_dxlbus_now_ms_returns_zero", "firmware.ino",
      lambda s: _replace_once(s, "uint32_t now_ms(uint32_t) const override { return millis(); }",
                              "uint32_t now_ms(uint32_t) const override { return 0; }")),
+    ("M26_dxlbus_hw_alert_returns_false", "firmware.ino",
+     lambda s: _replace_once(s, "bool hw_alert() const override { return hw_alert_; }",
+                             "bool hw_alert() const override { return false; }")),
+    ("M27_dxlbus_sync_read_drops_hw_alert_ptr", "firmware.ino",
+     lambda s: _replace_once(s, "raw_state_, DXL_SYNC_READ_TIMEOUT_MS, &hw_alert_);",
+                             "raw_state_, DXL_SYNC_READ_TIMEOUT_MS, nullptr);")),
+    ("M28_dxlbus_read_state_corrupt_unpack", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "      const uint8_t *b = &raw_state_[(size_t)j * STATE_BLOCK_LEN];\n"
+         "      current_ma[j] = (int16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8));\n"
+         "      position[j] = (int32_t)((uint32_t)b[6] | ((uint32_t)b[7] << 8) | ((uint32_t)b[8] << 16) |\n"
+         "                              ((uint32_t)b[9] << 24));\n",
+         "      current_ma[j] = 0;\n      position[j] = glove1::HOME_COUNTS;\n",
+     )),
+    ("M29_dxlbus_read_state_ignores_sync_read_failure", "firmware.ino",
+     lambda s: _replace_once(s, "    if (!ok) return false;\n", "    (void)ok;\n")),
+    ("M30_dxlbus_swapped_eeprom_timeout", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "const uint32_t timeout = addr < DXL_EEPROM_END_ADDR ? DXL_EEPROM_TIMEOUT_MS : DXL_TIMEOUT_MS;",
+         "const uint32_t timeout = addr < DXL_EEPROM_END_ADDR ? DXL_TIMEOUT_MS : DXL_EEPROM_TIMEOUT_MS;",
+     )),
+    ("M31_dxlbus_eeprom_timeout_15ms", "firmware.ino",
+     lambda s: _replace_once(s, "const uint32_t DXL_EEPROM_TIMEOUT_MS = 50;", "const uint32_t DXL_EEPROM_TIMEOUT_MS = 15;")),
+    ("M32_dxlbus_read_uses_eeprom_timeout", "firmware.ino",
+     lambda s: _replace_once(s, "return proto_.read_reg(id, addr, size, value, DXL_TIMEOUT_MS);",
+                             "return proto_.read_reg(id, addr, size, value, DXL_EEPROM_TIMEOUT_MS);")),
+    ("M33_dxlbus_sync_read_timeout_50ms", "firmware.ino",
+     lambda s: _replace_once(s, "const uint32_t DXL_SYNC_READ_TIMEOUT_MS = 3;", "const uint32_t DXL_SYNC_READ_TIMEOUT_MS = 50;")),
 ]
 
 
 def test_sketch_behavioral_harness_kills_compiled_mutants(tmp_path: Path):
-    """Prove Pillar A kills real compiled C++17 ASan+UBSan mutants covering WDT/GCLK sync, USB hang/starvation,
-    OOB memory corruption (joint_ids_[536874788], USB[-0x1004000]), src/serial_tx.hpp digitalRead shadowing,
-    and DxlBus functional regressions."""
+    """Prove Pillar A kills real compiled C++17 ASan+UBSan mutants covering SAMD21 WDT/GCLK preconditions,
+    PINCFG.INEN + delay(1) mode-jumper debounce, DXL_SERIAL ordering, USB hang/starvation, OOB memory
+    corruption, board-macro digitalRead shadowing, and DxlBus hw_alert/unpack/dead-bus/wire-timeout bugs."""
     if not CXX:
         pytest.skip("no host C++ compiler")
     san = _sanitizer_flags()
@@ -486,7 +695,7 @@ def test_sketch_behavioral_harness_kills_compiled_mutants(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# Pillar B: Strict Non-Silent ARM Thumb-2 ELF Disassembly Gate (OpenRB-150)
+# Pillar B: Strict Non-Silent ARM Thumb-2 ELF + Sketch Object Disassembly Gate
 # ---------------------------------------------------------------------------
 
 
@@ -516,14 +725,27 @@ def _find_arm_objdump(cli: str) -> str | None:
     return shutil.which("arm-none-eabi-objdump")
 
 
+def _strip_clone_suffix(fn_name: str) -> str:
+    return re.sub(r"(?:\s+\[clone [^\]]+\])+$", "", fn_name)
+
+
 # Whole-binary SAMD21/ARM MMIO address isolation ranges and exact allowed core/sketch symbols.
 _ELF_MMIO_RULES: tuple[tuple[str, int, int, frozenset[str]], ...] = (
+    ("PAC0", 0x40000000, 0x400003FF, frozenset()),
     ("PM", 0x40000400, 0x400007FF, frozenset({"SystemInit", "init", "USBDeviceClass::init()"})),
     ("SYSCTRL", 0x40000800, 0x40000BFF, frozenset({"SystemInit"})),
     ("GCLK", 0x40000C00, 0x40000FFF, frozenset({
         "watchdog_begin()", "setup", "SystemInit", "init", "SERCOM::initClockNVIC()", "USBDeviceClass::init()",
     })),
     ("WDT/RTC/EIC", 0x40001000, 0x40001FFF, frozenset({"watchdog_feed()", "watchdog_begin()", "setup"})),
+    ("USB", 0x41005000, 0x41005FFF, frozenset({
+        "UsbTxSink::availableForWrite() const",
+        "USBDeviceClass::init()",
+        "USBDeviceClass::setAddress(unsigned long)",
+        "USBDeviceClass::ISRHandler()",
+        "_GLOBAL__sub_I_usbd",
+        "USB_Handler",
+    })),
     ("SCS/NVIC/SysTick", 0xE000E000, 0xE000EFFF, frozenset({
         "init", "micros", "SERCOM::initClockNVIC()", "USBDeviceClass::init()", "Uart::write(unsigned char)", "tickReset",
     })),
@@ -539,6 +761,7 @@ _ELF_ALLOWED_CALLERS: dict[str, frozenset[str]] = {
     "tickReset": frozenset({"SysTick_DefaultHandler"}),
     "delay": frozenset({"main", "setup", "execution_jumper()"}),
     "watchdog_feed()": frozenset({"loop", "DxlBus::pet_watchdog()"}),
+    "DxlBus::pet_watchdog()": frozenset(),
     "SysTick_Config": frozenset(),
     "NVIC_DisableIRQ": frozenset(),
     "NVIC_SystemReset": frozenset(),
@@ -557,62 +780,768 @@ _ELF_ALLOWED_IRQ_MASK_FNS = frozenset({
     "tickReset",
 })
 
+# Weak Arduino core hooks/ISRs that the sketch object must NEVER define or override.
+_FORBIDDEN_SKETCH_DEFINED_SYMBOLS = frozenset({
+    "sysTickHook",
+    "pendSVHook",
+    "svcHook",
+    "yield",
+    "USB_Handler",
+    "SysTick_Handler",
+    "SysTick_DefaultHandler",
+    "WDT_Handler",
+    "PM_Handler",
+    "SYSCTRL_Handler",
+    "RTC_Handler",
+    "EIC_Handler",
+    "DMAC_Handler",
+    "Reset_Handler",
+    "Dummy_Handler",
+    "SystemInit",
+    "init",
+    "digitalRead",
+    "delay",
+    "millis",
+    "micros",
+})
+
+# Core symbols that sketch/controller objects must never reference even via .data/.rodata function pointers.
+_FORBIDDEN_SKETCH_RELOC_TARGETS = frozenset({
+    "SystemInit",
+    "init",
+    "USB_SetHandler",
+    "initiateReset",
+    "cancelReset",
+    "tickReset",
+    "SysTick_Config",
+    "NVIC_DisableIRQ",
+    "NVIC_SystemReset",
+    "pulseIn",
+    "attachInterrupt",
+    "delayMicroseconds",
+    "Serial_::operator bool()",
+    "Serial_::find",
+    "arduino::Stream::find",
+    "SysTick_Handler",
+    "SysTick_DefaultHandler",
+    "USB_Handler",
+    "WDT_Handler",
+    "sysTickHook",
+    "yield",
+})
+
+# Sketch object functions allowed to emit indirect `blx rN` (virtual Stream/Print calls on Serial1 Uart).
+_SKETCH_ALLOWED_BLX_PREFIXES = (
+    "dxl2::Transport<Uart, ArduinoClock>::",
+    "DxlBus::read_state(",
+    "DxlBus::read(",
+    "DxlBus::write(",
+)
+
+# Sketch object functions allowed to reference/synthesize SAMD21 MMIO addresses.
+_SKETCH_ALLOWED_MMIO: dict[str, tuple[tuple[int, int], ...]] = {
+    "setup": ((0x40000C00, 0x40000FFF), (0x40001000, 0x400013FF)),
+    "watchdog_begin()": ((0x40000C00, 0x40000FFF), (0x40001000, 0x400013FF)),
+    "watchdog_feed()": ((0x40001000, 0x400013FF),),
+    "UsbTxSink::availableForWrite() const": ((0x41005000, 0x41005FFF),),
+}
+
 _ELF_BRANCH_RE = re.compile(r"\bb(?:lx?)?(?:\.n|\.w)?\s+[0-9a-fA-F]+\s+<([^>+]+)>")
+_ELF_IND_BLX_RE = re.compile(r"\bblx\s+(?:r\d+|ip|lr|sp)\b")
 _ELF_HEX_WORD_RE = re.compile(r"(?:\.word\s+0x|#0x|\b0x)([0-9a-fA-F]{8})\b")
 _ELF_IRQ_MASK_RE = re.compile(r"\b(?:cpsid|wfi|wfe)\b|\bmsr\s+primask\b", re.I)
+_OBJDUMP_INSN_RE = re.compile(
+    r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{4}(?:\s+[0-9a-fA-F]{4})?|[0-9a-fA-F]{8})\s+(\S+)(?:\s+(.*?))?\s*$"
+)
+_OBJDUMP_SYM_RE = re.compile(r"^([0-9a-fA-F]{8})\s+([lgu! ][w ][C ][W ][Ii ][dD ][FfO ])\s+(\S+)\s+([0-9a-fA-F]+)\s+(.+)$")
+_OBJDUMP_HEX_ROW_RE = re.compile(r"^\s*([0-9a-fA-F]+)\s+([0-9a-fA-F]{2,8}(?:\s[0-9a-fA-F]{2,8}){0,3})\s{2,}")
 
 
-def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path) -> None:
-    """Pillar B: Inspect complete ARM Thumb-2 ELF disassembly of firmware.ino.elf.
+def _is_mmio_addr(val: int) -> bool:
+    return (0x40000000 <= val <= 0x41FFFFFF) or (0xE0000000 <= val <= 0xE00FFFFF)
 
-    Skips explicitly (never returns silently) if arm-none-eabi-objdump or firmware.ino.elf is missing.
-    Verifies whole-binary MMIO isolation (PM/SYSCTRL/GCLK/WDT/SCS), forbidden core-API call isolation across
-    every function and static constructor, unmodified weak sysTickHook stub, and positive compiled setup()/loop()
-    calls (digitalRead, both worn/execution Controller::Controller paths, Controller::begin, watchdog_feed, tick).
+
+def _parse_objdump_disasm(stdout: str) -> dict[str, list[str]]:
+    fn_lines: dict[str, list[str]] = {}
+    cur_fn: str | None = None
+    for line in stdout.splitlines():
+        m_fn = re.match(r"^[0-9a-fA-F]+\s+<(.+)>:$", line)
+        if m_fn:
+            cur_fn = m_fn.group(1)
+            fn_lines[cur_fn] = []
+            continue
+        if cur_fn is not None and line.strip():
+            fn_lines[cur_fn].append(line)
+    return fn_lines
+
+
+def _extract_fn_insns(lines: list[str]) -> tuple[list[tuple[int, str, str, str]], dict[int, int]]:
+    insns: list[tuple[int, str, str, str]] = []
+    words: dict[int, int] = {}
+    for line in lines:
+        m = _OBJDUMP_INSN_RE.match(line)
+        if not m:
+            continue
+        addr = int(m.group(1), 16)
+        mnem = m.group(3).lower()
+        raw_ops = (m.group(4) or "").strip()
+        ops = raw_ops.split(";", 1)[0].strip()
+        if mnem == ".word":
+            m_w = re.match(r"0x([0-9a-fA-F]+)", ops)
+            if m_w:
+                words[addr] = int(m_w.group(1), 16)
+            continue
+        if mnem in (".short", ".byte", ".hword"):
+            continue
+        insns.append((addr, mnem, ops, line))
+    return insns, words
+
+
+def _norm_inst_seq(lines: list[str]) -> list[str]:
+    insns, _ = _extract_fn_insns(lines)
+    out: list[str] = []
+    for _, mnem, ops, _ in insns:
+        norm_ops = re.sub(r"\s+", " ", ops)
+        out.append(f"{mnem} {norm_ops}".strip())
+    return out
+
+
+def _parse_objdump_symtab(objdump: str, path: Path) -> list[tuple[int, str, str, int, str]]:
+    res = subprocess.run([objdump, "-t", "-C", str(path)], capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr[-2000:]
+    syms: list[tuple[int, str, str, int, str]] = []
+    for line in res.stdout.splitlines():
+        m = _OBJDUMP_SYM_RE.match(line)
+        if not m:
+            continue
+        addr = int(m.group(1), 16)
+        flags = m.group(2)
+        section = m.group(3)
+        size = int(m.group(4), 16)
+        name = m.group(5).strip()
+        # Strip optional visibility prefix (e.g. ".hidden ").
+        if name.startswith(".hidden "):
+            name = name[8:].strip()
+        syms.append((addr, flags, section, size, name))
+    return syms
+
+
+def _parse_objdump_sections(objdump: str, path: Path, section_args: list[str]) -> dict[str, tuple[int, bytearray]]:
+    res = subprocess.run([objdump, "-s", *section_args, str(path)], capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr[-2000:]
+    sections: dict[str, tuple[int, bytearray]] = {}
+    cur_sec: str | None = None
+    for line in res.stdout.splitlines():
+        m_sec = re.match(r"^Contents of section ([^:]+):$", line)
+        if m_sec:
+            cur_sec = m_sec.group(1)
+            continue
+        if cur_sec is None:
+            continue
+        m_row = _OBJDUMP_HEX_ROW_RE.match(line)
+        if not m_row:
+            continue
+        row_addr = int(m_row.group(1), 16)
+        hex_str = m_row.group(2).replace(" ", "")
+        chunk = bytes.fromhex(hex_str)
+        if cur_sec not in sections:
+            sections[cur_sec] = (row_addr, bytearray(chunk))
+        else:
+            base, buf = sections[cur_sec]
+            end_off = (row_addr - base) + len(chunk)
+            if end_off > len(buf):
+                buf.extend(b"\x00" * (end_off - len(buf)))
+            buf[row_addr - base : end_off] = chunk
+    return sections
+
+
+def _parse_imm(tok: str) -> int | None:
+    tok = tok.strip()
+    if tok.startswith("#"):
+        tok = tok[1:].strip()
+    try:
+        return int(tok, 0)
+    except ValueError:
+        return None
+
+
+def _check_sketch_shifted_mmio(fn_name: str, lines: list[str]) -> list[str]:
+    """Detect literal or Thumb-1 shifted-immediate / arithmetic MMIO synthesis in a sketch function."""
+    base_name = _strip_clone_suffix(fn_name)
+    allowed_ranges = _SKETCH_ALLOWED_MMIO.get(base_name, ())
+
+    def _allowed(val: int) -> bool:
+        return any(lo <= val <= hi for lo, hi in allowed_ranges)
+
+    insns, words = _extract_fn_insns(lines)
+    violations: list[str] = []
+
+    # Check literal-pool words directly first.
+    for addr, val in words.items():
+        if _is_mmio_addr(val) and not _allowed(val):
+            violations.append(f"{fn_name}@0x{addr:x}: unauthorized MMIO literal 0x{val:08x}")
+
+    # Constant propagation over r0..r7 and stack slots [sp, #off] to catch Thumb-1 shifted-immediate
+    # MMIO synthesis (e.g. `movs r3, #128; lsls r3, r3, #23` -> 0x40000000; or `x = 0x20000800; x << 1`).
+    regs: dict[str, int] = {}
+    stack: dict[int, int] = {}
+    for addr, mnem, ops, _ in insns:
+        base_m = mnem.split(".", 1)[0]
+        if base_name == "UsbTxSink::availableForWrite() const" and base_m in ("str", "strb", "strh", "stm", "stmia"):
+            violations.append(f"{fn_name}@0x{addr:x}: UsbTxSink::availableForWrite() must be read-only (found {mnem} {ops})")
+
+        if base_m in ("bl", "blx"):
+            for r in ("r0", "r1", "r2", "r3"):
+                regs.pop(r, None)
+            continue
+
+        parts = [p.strip() for p in ops.split(",")] if ops else []
+        dst: str | None = None
+        if base_m in ("movs", "mov") and len(parts) == 2:
+            rd, src = parts
+            imm = _parse_imm(src)
+            if imm is not None:
+                regs[rd] = imm & 0xFFFFFFFF
+                dst = rd
+            elif src in regs:
+                regs[rd] = regs[src]
+                dst = rd
+            else:
+                regs.pop(rd, None)
+        elif base_m == "ldr" and len(parts) >= 2:
+            rd = parts[0]
+            rhs = ",".join(parts[1:]).strip()
+            m_pc = re.match(r"^\[pc,\s*#(-?(?:0x)?[0-9a-fA-F]+)\]$", rhs)
+            m_sp = re.match(r"^\[sp(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", rhs)
+            if m_pc:
+                target = ((addr + 4) & ~3) + int(m_pc.group(1), 0)
+                if target in words:
+                    regs[rd] = words[target]
+                    dst = rd
+                else:
+                    regs.pop(rd, None)
+            elif m_sp:
+                off = int(m_sp.group(1), 0) if m_sp.group(1) else 0
+                if off in stack:
+                    regs[rd] = stack[off]
+                    dst = rd
+                else:
+                    regs.pop(rd, None)
+            else:
+                regs.pop(rd, None)
+        elif base_m == "str" and len(parts) >= 2:
+            rs = parts[0]
+            rhs = ",".join(parts[1:]).strip()
+            m_sp = re.match(r"^\[sp(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", rhs)
+            if m_sp:
+                off = int(m_sp.group(1), 0) if m_sp.group(1) else 0
+                if rs in regs:
+                    stack[off] = regs[rs]
+                else:
+                    stack.pop(off, None)
+        elif base_m in ("lsls", "lsl") and len(parts) == 3:
+            rd, rs, sh_s = parts
+            sh = _parse_imm(sh_s)
+            if sh is not None and rs in regs:
+                regs[rd] = (regs[rs] << sh) & 0xFFFFFFFF
+                dst = rd
+            else:
+                regs.pop(rd, None)
+        elif base_m in ("lsrs", "lsr") and len(parts) == 3:
+            rd, rs, sh_s = parts
+            sh = _parse_imm(sh_s)
+            if sh is not None and rs in regs:
+                regs[rd] = (regs[rs] >> sh) & 0xFFFFFFFF
+                dst = rd
+            else:
+                regs.pop(rd, None)
+        elif base_m in ("adds", "add", "subs", "sub") and len(parts) in (2, 3):
+            is_sub = base_m.startswith("sub")
+            if len(parts) == 2:
+                rd, op2 = parts
+                ra = rd
+            else:
+                rd, ra, op2 = parts
+            imm = _parse_imm(op2)
+            if ra in regs and imm is not None:
+                regs[rd] = ((regs[ra] - imm) if is_sub else (regs[ra] + imm)) & 0xFFFFFFFF
+                dst = rd
+            elif ra in regs and op2 in regs:
+                regs[rd] = ((regs[ra] - regs[op2]) if is_sub else (regs[ra] + regs[op2])) & 0xFFFFFFFF
+                dst = rd
+            else:
+                regs.pop(rd, None)
+        elif base_m in ("orrs", "orr", "ands", "and", "eors", "eor") and len(parts) == 2:
+            rd, rs = parts
+            if rd in regs and rs in regs:
+                if base_m.startswith("orr"):
+                    regs[rd] = (regs[rd] | regs[rs]) & 0xFFFFFFFF
+                elif base_m.startswith("and"):
+                    regs[rd] = (regs[rd] & regs[rs]) & 0xFFFFFFFF
+                else:
+                    regs[rd] = (regs[rd] ^ regs[rs]) & 0xFFFFFFFF
+                dst = rd
+            else:
+                regs.pop(rd, None)
+        elif parts and re.match(r"^r\d+$", parts[0]) and base_m not in ("cmp", "cmn", "tst", "str", "strb", "strh"):
+            regs.pop(parts[0], None)
+
+        if dst is not None and dst in regs:
+            val = regs[dst]
+            if _is_mmio_addr(val) and not _allowed(val):
+                violations.append(f"{fn_name}@0x{addr:x}: synthesized unauthorized MMIO 0x{val:08x} via `{mnem} {ops}`")
+
+    return violations
+
+
+def _simulate_setup_mode_jumper(
+    fn_lines: dict[str, list[str]],
+    data_mem: dict[int, int],
+    pin_seq: list[int],
+) -> dict[str, object]:
+    """Concretely execute compiled Thumb-1 machine instructions of setup() (and execution_jumper() if non-inlined)
+    from firmware.ino.elf with real .data + zeroed .bss SRAM until bl <Controller::Controller(Bus&, bool)>.
+
+    Proves genuine compiled control-flow & data-flow dependence from pinMode(MODE_PIN, INPUT_PULLUP) ->
+    digitalRead(MODE_PIN) + delay(1) -> Controller(bus, execution_mode) without relying on text scans."""
+    assert "setup" in fn_lines, "missing compiled setup() in ELF"
+
+    # Build unified instruction table & word-pool table across setup() and execution_jumper() (if present).
+    addr_to_insn: dict[int, tuple[int, str, str, str]] = {}
+    addr_to_next: dict[int, int] = {}
+    word_pool: dict[int, int] = {}
+    fn_entry: dict[str, int] = {}
+
+    for name in ("setup", "execution_jumper()"):
+        if name not in fn_lines:
+            continue
+        insns, words = _extract_fn_insns(fn_lines[name])
+        if not insns:
+            continue
+        fn_entry[name] = insns[0][0]
+        word_pool.update(words)
+        for idx, insn in enumerate(insns):
+            addr_to_insn[insn[0]] = insn
+            if idx + 1 < len(insns):
+                addr_to_next[insn[0]] = insns[idx + 1][0]
+
+    regs: dict[str, int] = {f"r{i}": 0 for i in range(13)}
+    regs["sp"] = 0x20007F00
+    regs["lr"] = 0xFFFFFFFE
+    flags = {"N": False, "Z": False, "C": False, "V": False}
+    mem = dict(data_mem)
+    call_stack: list[int] = []
+    events: list[tuple[object, ...]] = []
+    pin_iter = iter(pin_seq)
+
+    def _rreg(name: str) -> int:
+        if name == "ip":
+            name = "r12"
+        return regs[name]
+
+    def _wreg(name: str, val: int) -> None:
+        if name == "ip":
+            name = "r12"
+        regs[name] = val & 0xFFFFFFFF
+
+    def _read_u8(addr: int) -> int:
+        return mem.get(addr & 0xFFFFFFFF, 0)
+
+    def _read_u16(addr: int) -> int:
+        a = addr & 0xFFFFFFFF
+        return _read_u8(a) | (_read_u8(a + 1) << 8)
+
+    def _read_u32(addr: int) -> int:
+        a = addr & 0xFFFFFFFF
+        if a in word_pool:
+            return word_pool[a]
+        return _read_u8(a) | (_read_u8(a + 1) << 8) | (_read_u8(a + 2) << 16) | (_read_u8(a + 3) << 24)
+
+    def _write_u8(addr: int, val: int) -> None:
+        mem[addr & 0xFFFFFFFF] = val & 0xFF
+
+    def _write_u16(addr: int, val: int) -> None:
+        a = addr & 0xFFFFFFFF
+        mem[a] = val & 0xFF
+        mem[(a + 1) & 0xFFFFFFFF] = (val >> 8) & 0xFF
+
+    def _write_u32(addr: int, val: int) -> None:
+        a = addr & 0xFFFFFFFF
+        for k in range(4):
+            mem[(a + k) & 0xFFFFFFFF] = (val >> (8 * k)) & 0xFF
+
+    def _set_nz(val: int) -> None:
+        v = val & 0xFFFFFFFF
+        flags["N"] = bool(v & 0x80000000)
+        flags["Z"] = v == 0
+
+    def _set_add(a: int, b: int) -> int:
+        raw = (a & 0xFFFFFFFF) + (b & 0xFFFFFFFF)
+        res = raw & 0xFFFFFFFF
+        _set_nz(res)
+        flags["C"] = raw > 0xFFFFFFFF
+        flags["V"] = bool((~(a ^ b) & (a ^ res)) & 0x80000000)
+        return res
+
+    def _set_sub(a: int, b: int) -> int:
+        a &= 0xFFFFFFFF
+        b &= 0xFFFFFFFF
+        res = (a - b) & 0xFFFFFFFF
+        _set_nz(res)
+        flags["C"] = a >= b
+        flags["V"] = bool(((a ^ b) & (a ^ res)) & 0x80000000)
+        return res
+
+    def _cond_holds(cc: str) -> bool:
+        n, z, c, v = flags["N"], flags["Z"], flags["C"], flags["V"]
+        return {
+            "eq": z,
+            "ne": not z,
+            "cs": c,
+            "hs": c,
+            "cc": not c,
+            "lo": not c,
+            "mi": n,
+            "pl": not n,
+            "vs": v,
+            "vc": not v,
+            "hi": c and not z,
+            "ls": (not c) or z,
+            "ge": n == v,
+            "lt": n != v,
+            "gt": (not z) and (n == v),
+            "le": z or (n != v),
+        }[cc]
+
+    def _eval_ea(pc: int, rhs: str) -> int:
+        m_pc = re.match(r"^\[pc,\s*#(-?(?:0x)?[0-9a-fA-F]+)\]$", rhs)
+        if m_pc:
+            return ((pc + 4) & ~3) + int(m_pc.group(1), 0)
+        m_imm = re.match(r"^\[(r\d+|sp|ip)(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", rhs)
+        if m_imm:
+            off = int(m_imm.group(2), 0) if m_imm.group(2) else 0
+            return (_rreg(m_imm.group(1)) + off) & 0xFFFFFFFF
+        m_reg = re.match(r"^\[(r\d+|sp|ip),\s*(r\d+|ip)\]$", rhs)
+        if m_reg:
+            return (_rreg(m_reg.group(1)) + _rreg(m_reg.group(2))) & 0xFFFFFFFF
+        raise AssertionError(f"unsupported Thumb-1 addressing mode at 0x{pc:x}: {rhs!r}")
+
+    def _parse_reglist(ops: str) -> list[str]:
+        inner = ops.strip().lstrip("{").rstrip("}")
+        out: list[str] = []
+        for tok in inner.split(","):
+            tok = tok.strip()
+            if "-" in tok:
+                lo_s, hi_s = tok.split("-", 1)
+                for idx in range(int(lo_s[1:]), int(hi_s[1:]) + 1):
+                    out.append(f"r{idx}")
+            elif tok:
+                out.append(tok)
+        return out
+
+    pc = fn_entry["setup"]
+    for _ in range(1500):
+        assert pc in addr_to_insn, f"setup() Thumb-1 simulator jumped to unmapped address 0x{pc:x}"
+        addr, mnem, ops, raw = addr_to_insn[pc]
+        base_m = mnem.split(".", 1)[0]
+        next_pc = addr_to_next.get(pc, -1)
+
+        if base_m == "nop":
+            pc = next_pc
+            continue
+
+        if base_m == "push":
+            rlist = _parse_reglist(ops)
+            regs["sp"] = (regs["sp"] - 4 * len(rlist)) & 0xFFFFFFFF
+            for idx, r in enumerate(rlist):
+                _write_u32(regs["sp"] + 4 * idx, _rreg(r))
+            pc = next_pc
+            continue
+
+        if base_m == "pop":
+            rlist = _parse_reglist(ops)
+            jumped = False
+            for idx, r in enumerate(rlist):
+                val = _read_u32(regs["sp"] + 4 * idx)
+                if r == "pc":
+                    jumped = True
+                else:
+                    _wreg(r, val)
+            regs["sp"] = (regs["sp"] + 4 * len(rlist)) & 0xFFFFFFFF
+            if jumped:
+                if call_stack:
+                    pc = call_stack.pop()
+                    continue
+                break
+            pc = next_pc
+            continue
+
+        if base_m == "bx":
+            if ops.strip() == "lr" and call_stack:
+                pc = call_stack.pop()
+                continue
+            break
+
+        if base_m == "bl":
+            m_tgt = re.match(r"^[0-9a-fA-F]+\s+<([^>+]+)>$", ops)
+            assert m_tgt, f"unexpected bl syntax in setup() at 0x{addr:x}: {raw}"
+            tgt = m_tgt.group(1)
+            if tgt == "glove1::Controller::Controller(glove1::Bus&, bool)":
+                return {"execution_mode": regs["r2"] & 0xFF, "events": events}
+            if tgt in fn_entry and tgt != "setup":
+                call_stack.append(next_pc)
+                pc = fn_entry[tgt]
+                continue
+            if tgt == "pinMode":
+                events.append(("pinMode", regs["r0"], regs["r1"]))
+                regs["r0"] = 0
+            elif tgt == "digitalWrite":
+                events.append(("digitalWrite", regs["r0"], regs["r1"]))
+                regs["r0"] = 0
+            elif tgt == "digitalRead":
+                events.append(("digitalRead", regs["r0"]))
+                regs["r0"] = next(pin_iter, 1)
+            elif tgt == "delay":
+                events.append(("delay", regs["r0"]))
+                regs["r0"] = 0
+            elif tgt == "Uart::begin(unsigned long)":
+                events.append(("Uart::begin", regs["r1"]))
+                regs["r0"] = 0
+            elif tgt == "Serial_::begin(unsigned long)":
+                events.append(("Serial_::begin", regs["r1"]))
+                regs["r0"] = 0
+            elif tgt == "millis":
+                events.append(("millis",))
+                regs["r0"] = 100
+            else:
+                events.append(("call", tgt))
+                regs["r0"] = 0
+            regs["r1"] = regs["r2"] = regs["r3"] = 0
+            pc = next_pc
+            continue
+
+        if base_m == "b" or (base_m.startswith("b") and len(base_m) == 3 and base_m[1:] in (
+            "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"
+        )):
+            m_b = re.match(r"^([0-9a-fA-F]+)\b", ops)
+            assert m_b, f"unexpected branch syntax at 0x{addr:x}: {raw}"
+            target_pc = int(m_b.group(1), 16)
+            if base_m == "b" or _cond_holds(base_m[1:]):
+                pc = target_pc
+            else:
+                pc = next_pc
+            continue
+
+        if base_m in ("cbz", "cbnz"):
+            parts = [p.strip() for p in ops.split(",")]
+            val = _rreg(parts[0])
+            target_pc = int(parts[1].split()[0], 16)
+            taken = (val == 0) if base_m == "cbz" else (val != 0)
+            pc = target_pc if taken else next_pc
+            continue
+
+        parts = [p.strip() for p in ops.split(",")]
+        if base_m in ("movs", "mov"):
+            rd, src = parts
+            imm = _parse_imm(src)
+            val = (imm & 0xFFFFFFFF) if imm is not None else _rreg(src)
+            _wreg(rd, val)
+            if base_m == "movs":
+                _set_nz(val)
+        elif base_m in ("adds", "add"):
+            if len(parts) == 2:
+                rd, op2 = parts
+                ra = rd
+            else:
+                rd, ra, op2 = parts
+            imm = _parse_imm(op2)
+            rhs = imm if imm is not None else _rreg(op2)
+            if base_m == "adds":
+                _wreg(rd, _set_add(_rreg(ra), rhs))
+            else:
+                _wreg(rd, _rreg(ra) + rhs)
+        elif base_m in ("subs", "sub"):
+            if len(parts) == 2:
+                rd, op2 = parts
+                ra = rd
+            else:
+                rd, ra, op2 = parts
+            imm = _parse_imm(op2)
+            rhs = imm if imm is not None else _rreg(op2)
+            if base_m == "subs":
+                _wreg(rd, _set_sub(_rreg(ra), rhs))
+            else:
+                _wreg(rd, _rreg(ra) - rhs)
+        elif base_m == "cmp":
+            ra, op2 = parts
+            imm = _parse_imm(op2)
+            _set_sub(_rreg(ra), imm if imm is not None else _rreg(op2))
+        elif base_m == "tst":
+            ra, rb = parts
+            _set_nz(_rreg(ra) & _rreg(rb))
+        elif base_m in ("lsls", "lsl"):
+            rd, rs, sh_s = parts
+            imm = _parse_imm(sh_s)
+            sh = imm if imm is not None else (_rreg(sh_s) & 0xFF)
+            val = (_rreg(rs) << sh) & 0xFFFFFFFF if sh < 32 else 0
+            if base_m == "lsls" and sh > 0:
+                flags["C"] = bool((_rreg(rs) >> (32 - sh)) & 1) if sh <= 32 else False
+                _set_nz(val)
+            _wreg(rd, val)
+        elif base_m in ("lsrs", "lsr"):
+            rd, rs, sh_s = parts
+            imm = _parse_imm(sh_s)
+            sh = imm if imm is not None else (_rreg(sh_s) & 0xFF)
+            val = (_rreg(rs) >> sh) & 0xFFFFFFFF if sh < 32 else 0
+            if base_m == "lsrs" and sh > 0:
+                flags["C"] = bool((_rreg(rs) >> (sh - 1)) & 1) if sh <= 32 else False
+                _set_nz(val)
+            _wreg(rd, val)
+        elif base_m in ("asrs", "asr"):
+            rd, rs, sh_s = parts
+            imm = _parse_imm(sh_s)
+            sh = imm if imm is not None else (_rreg(sh_s) & 0xFF)
+            sval = _rreg(rs)
+            if sval & 0x80000000:
+                sval -= 0x100000000
+            val = (sval >> min(sh, 31)) & 0xFFFFFFFF
+            _wreg(rd, val)
+            if base_m == "asrs":
+                _set_nz(val)
+        elif base_m in ("ands", "and", "orrs", "orr", "eors", "eor", "bics", "bic"):
+            rd, rs = parts
+            a, b = _rreg(rd), _rreg(rs)
+            if base_m.startswith("and"):
+                val = a & b
+            elif base_m.startswith("orr"):
+                val = a | b
+            elif base_m.startswith("eor"):
+                val = a ^ b
+            else:
+                val = a & (~b & 0xFFFFFFFF)
+            _wreg(rd, val)
+            if base_m.endswith("s"):
+                _set_nz(val)
+        elif base_m in ("negs", "rsbs"):
+            rd, rs = parts[0], parts[1]
+            _wreg(rd, _set_sub(0, _rreg(rs)))
+        elif base_m == "uxtb":
+            _wreg(parts[0], _rreg(parts[1]) & 0xFF)
+        elif base_m == "uxth":
+            _wreg(parts[0], _rreg(parts[1]) & 0xFFFF)
+        elif base_m == "sxtb":
+            v = _rreg(parts[1]) & 0xFF
+            _wreg(parts[0], (v - 0x100) if v >= 0x80 else v)
+        elif base_m == "sxth":
+            v = _rreg(parts[1]) & 0xFFFF
+            _wreg(parts[0], (v - 0x10000) if v >= 0x8000 else v)
+        elif base_m in ("ldr", "ldrb", "ldrh", "ldrsb", "ldrsh"):
+            rd = parts[0]
+            ea = _eval_ea(pc, ",".join(parts[1:]).strip())
+            if base_m == "ldr":
+                _wreg(rd, _read_u32(ea))
+            elif base_m == "ldrb":
+                _wreg(rd, _read_u8(ea))
+            elif base_m == "ldrh":
+                _wreg(rd, _read_u16(ea))
+            elif base_m == "ldrsb":
+                v = _read_u8(ea)
+                _wreg(rd, (v - 0x100) if v >= 0x80 else v)
+            else:
+                v = _read_u16(ea)
+                _wreg(rd, (v - 0x10000) if v >= 0x8000 else v)
+        elif base_m in ("str", "strb", "strh"):
+            rs = parts[0]
+            ea = _eval_ea(pc, ",".join(parts[1:]).strip())
+            if base_m == "str":
+                _write_u32(ea, _rreg(rs))
+            elif base_m == "strb":
+                _write_u8(ea, _rreg(rs))
+            else:
+                _write_u16(ea, _rreg(rs))
+        else:
+            raise AssertionError(f"unsupported instruction in setup() before Controller ctor at 0x{addr:x}: {raw}")
+
+        pc = next_pc
+
+    raise AssertionError("setup() did not reach Controller::Controller(glove1::Bus&, bool) within step budget")
+
+
+def _resolve_sketch_obj(elf_path: Path, sketch_obj: Path | None) -> Path | None:
+    if sketch_obj is not None:
+        return sketch_obj if sketch_obj.is_file() else None
+    sketch_dir = elf_path.parent / "sketch"
+    if elf_path.name.endswith(".elf"):
+        cand = sketch_dir / f"{elf_path.name[:-4]}.cpp.o"
+        if cand.is_file():
+            return cand
+    if sketch_dir.is_dir():
+        matches = sorted(sketch_dir.glob("*.ino.cpp.o"))
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path | None = None) -> None:
+    """Pillar B: Inspect BOTH the linked ARM Thumb-2 ELF (`firmware.ino.elf`) AND the compiled sketch object
+    (`sketch/firmware.ino.cpp.o`, plus `sketch/src/controller.cpp.o` when present).
+
+    Skips explicitly (never returns silently) if `arm-none-eabi-objdump`, `elf_path`, or `sketch_obj` is missing.
+    Verifies:
+      1. Whole-binary MMIO isolation (PAC0/PM/SYSCTRL/GCLK/WDT/USB/SCS) in `.text` and `.data`;
+      2. Forbidden core-API call isolation across all functions, static constructors, and `.data` pointers;
+      3. Exact unmodified weak core hooks (`sysTickHook` == `movs r0, #0; bx lr`, `yield` == `bx lr`, weak
+         `USB_Handler` / SAMD21 handlers at `Dummy_Handler`) and ZERO definitions in `sketch_obj`;
+      4. Sketch object relocations, `.data`/`.rodata` word scans, indirect `blx` restriction, and Thumb-1
+         shifted-immediate MMIO synthesis detection;
+      5. Concrete Thumb-1 execution of compiled `setup()` proving `pinMode(MODE_PIN, INPUT_PULLUP)` ->
+         `digitalRead(MODE_PIN)` + `delay(1)` -> `Controller(bus, bool)` across worn/exec/glitch pin sequences.
     """
     objdump = _find_arm_objdump(cli)
     if not objdump:
         pytest.skip("arm-none-eabi-objdump not found next to compiler.path or on PATH: OpenRB-150 ELF unchecked")
     if not elf_path.is_file():
         pytest.skip(f"OpenRB-150 ELF not found at {elf_path}: ELF isolation unchecked")
+    resolved_obj = _resolve_sketch_obj(elf_path, sketch_obj)
+    if resolved_obj is None:
+        pytest.skip(f"OpenRB-150 sketch object not found alongside {elf_path}: sketch object isolation unchecked")
 
+    # 1. Linked ELF disassembly, symbol table, and .data section scan.
     res = subprocess.run([objdump, "-d", "-C", str(elf_path)], capture_output=True, text=True, timeout=120)
     assert res.returncode == 0, res.stderr[-2000:]
+    fn_lines = _parse_objdump_disasm(res.stdout)
+    elf_syms = _parse_objdump_symtab(objdump, elf_path)
+    elf_sym_map: dict[str, tuple[int, str, str]] = {}
+    for addr, flags, sec, _size, name in elf_syms:
+        if flags[5] == "d":
+            continue
+        elf_sym_map[name] = (addr, flags, sec)
 
-    fn_lines: dict[str, list[str]] = {}
     mmio_refs: dict[str, dict[str, set[int]]] = {name: {} for name, *_ in _ELF_MMIO_RULES}
     bad_calls: list[str] = []
     bad_irq_fns: set[str] = set()
 
-    cur_fn: str | None = None
-    for line in res.stdout.splitlines():
-        m_fn = re.match(r"^[0-9a-fA-F]+\s+<(.+)>:$", line)
-        if m_fn:
-            cur_fn = m_fn.group(1)
-            fn_lines[cur_fn] = []
-            continue
-        if cur_fn is None:
-            continue
-        fn_lines[cur_fn].append(line)
-        body = line.split(":", 1)[1] if ":" in line else line
+    for cur_fn, lines in fn_lines.items():
+        base_fn = _strip_clone_suffix(cur_fn)
+        for line in lines:
+            body = line.split(":", 1)[1] if ":" in line else line
+            for m_hex in _ELF_HEX_WORD_RE.finditer(body):
+                val = int(m_hex.group(1), 16)
+                for name, lo, hi, _ in _ELF_MMIO_RULES:
+                    if lo <= val <= hi:
+                        mmio_refs[name].setdefault(base_fn, set()).add(val)
 
-        for m_hex in _ELF_HEX_WORD_RE.finditer(body):
-            val = int(m_hex.group(1), 16)
-            for name, lo, hi, _ in _ELF_MMIO_RULES:
-                if lo <= val <= hi:
-                    mmio_refs[name].setdefault(cur_fn, set()).add(val)
+            for m_br in _ELF_BRANCH_RE.finditer(body):
+                tgt = m_br.group(1)
+                if tgt == cur_fn:
+                    continue
+                for forbidden_tgt, allowed_callers in _ELF_ALLOWED_CALLERS.items():
+                    if tgt == forbidden_tgt or tgt.startswith(forbidden_tgt + "("):
+                        if cur_fn not in allowed_callers and base_fn not in allowed_callers:
+                            bad_calls.append(f"{cur_fn} -> {tgt}")
 
-        for m_br in _ELF_BRANCH_RE.finditer(body):
-            tgt = m_br.group(1)
-            if tgt == cur_fn:
-                continue
-            for forbidden_tgt, allowed_callers in _ELF_ALLOWED_CALLERS.items():
-                if tgt == forbidden_tgt or tgt.startswith(forbidden_tgt + "("):
-                    if cur_fn not in allowed_callers:
-                        bad_calls.append(f"{cur_fn} -> {tgt}")
-
-        if _ELF_IRQ_MASK_RE.search(body) and cur_fn not in _ELF_ALLOWED_IRQ_MASK_FNS:
-            bad_irq_fns.add(cur_fn)
+            if _ELF_IRQ_MASK_RE.search(body) and cur_fn not in _ELF_ALLOWED_IRQ_MASK_FNS:
+                bad_irq_fns.add(cur_fn)
 
     for name, _, _, allowed_fns in _ELF_MMIO_RULES:
         bad = {fn: sorted(hex(v) for v in vals) for fn, vals in mmio_refs[name].items() if fn not in allowed_fns}
@@ -621,12 +1550,148 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path) -> None:
     assert not bad_calls, f"forbidden core/watchdog/clock calls in compiled OpenRB-150 ELF: {sorted(set(bad_calls))}"
     assert not bad_irq_fns, f"unexpected IRQ-masking/sleep instructions in compiled ELF: {sorted(bad_irq_fns)}"
 
-    # Weak sysTickHook must remain the default core stub (no calls / no WDT feeding from SysTick ISR).
-    if "sysTickHook" in fn_lines:
-        hook_asm = "\n".join(fn_lines["sysTickHook"])
-        assert not _ELF_BRANCH_RE.search(hook_asm), f"sysTickHook overridden with call/branch:\n{hook_asm}"
+    # Scan ELF .data for forbidden MMIO pointers and forbidden core function pointers.
+    elf_data_secs = _parse_objdump_sections(objdump, elf_path, ["-j", ".data"])
+    data_mem: dict[int, int] = {}
+    forbidden_fn_addrs: dict[int, str] = {}
+    for sym_name in _ELF_ALLOWED_CALLERS:
+        if sym_name in elf_sym_map:
+            forbidden_fn_addrs[elf_sym_map[sym_name][0] & ~1] = sym_name
+    for sec_name, (base_addr, raw_bytes) in elf_data_secs.items():
+        for i, b in enumerate(raw_bytes):
+            data_mem[base_addr + i] = b
+        for off in range(0, len(raw_bytes) - 3, 4):
+            word = struct.unpack_from("<I", raw_bytes, off)[0]
+            for name, lo, hi, _ in _ELF_MMIO_RULES:
+                assert not (lo <= word <= hi), (
+                    f"forbidden {name} MMIO address 0x{word:08x} found in ELF {sec_name}+0x{off:x}"
+                )
+            aligned = word & ~1
+            if aligned in forbidden_fn_addrs:
+                raise AssertionError(
+                    f"forbidden function pointer {forbidden_fn_addrs[aligned]} (0x{word:08x}) found in ELF {sec_name}+0x{off:x}"
+                )
 
-    # Positive checks proving real compiled WDT, mode-jumper, setup(), and loop() code is present and live.
+    # Exact weak core hook & ISR verification in linked ELF.
+    assert "sysTickHook" in elf_sym_map and "sysTickHook" in fn_lines, "missing sysTickHook in ELF"
+    st_addr, st_flags, _ = elf_sym_map["sysTickHook"]
+    assert st_flags[1] == "w", f"sysTickHook must remain weak (W), got flags {st_flags!r}"
+    if "__false" in elf_sym_map:
+        assert st_addr == elf_sym_map["__false"][0], f"sysTickHook (0x{st_addr:x}) != __false (0x{elf_sym_map['__false'][0]:x})"
+    assert _norm_inst_seq(fn_lines["sysTickHook"]) == ["movs r0, #0", "bx lr"], (
+        f"sysTickHook overridden (must be exact core stub `movs r0, #0; bx lr`):\n" + "\n".join(fn_lines["sysTickHook"])
+    )
+
+    systick_asm = "\n".join(fn_lines.get("SysTick_Handler", ()))
+    assert "<sysTickHook>" in systick_asm and "<SysTick_DefaultHandler>" in systick_asm, (
+        f"SysTick_Handler missing core hook/default calls:\n{systick_asm}"
+    )
+
+    for hook in ("pendSVHook", "svcHook"):
+        if hook in elf_sym_map:
+            assert elf_sym_map[hook][1][1] == "w", f"{hook} must remain weak"
+            if hook in fn_lines:
+                assert _norm_inst_seq(fn_lines[hook]) == ["movs r0, #0", "bx lr"], f"{hook} overridden"
+
+    assert "yield" in elf_sym_map and "yield" in fn_lines, "missing yield in ELF"
+    assert elf_sym_map["yield"][1][1] == "w", f"yield must remain weak, got {elf_sym_map['yield']}"
+    assert _norm_inst_seq(fn_lines["yield"]) == ["bx lr"], (
+        "yield overridden (must be exact core stub `bx lr`):\n" + "\n".join(fn_lines["yield"])
+    )
+
+    assert "USB_Handler" in elf_sym_map and elf_sym_map["USB_Handler"][1][1] == "w", (
+        f"USB_Handler must remain weak core handler, got {elf_sym_map.get('USB_Handler')}"
+    )
+    assert "Dummy_Handler" in elf_sym_map, "missing Dummy_Handler in ELF"
+    dummy_addr = elf_sym_map["Dummy_Handler"][0]
+    for isr in ("WDT_Handler", "PM_Handler", "SYSCTRL_Handler", "RTC_Handler", "EIC_Handler", "DMAC_Handler"):
+        if isr in elf_sym_map:
+            isr_addr, isr_flags, _ = elf_sym_map[isr]
+            assert isr_flags[1] == "w" and isr_addr == dummy_addr, (
+                f"{isr} overridden (addr=0x{isr_addr:x}, flags={isr_flags!r}, Dummy_Handler=0x{dummy_addr:x})"
+            )
+
+    # 2. Compiled sketch object (`firmware.ino.cpp.o`, plus `src/controller.cpp.o` if present) verification.
+    obj_paths = [resolved_obj]
+    ctrl_obj = resolved_obj.parent / "src" / "controller.cpp.o"
+    if ctrl_obj.is_file():
+        obj_paths.append(ctrl_obj)
+
+    for obj_path in obj_paths:
+        obj_syms = _parse_objdump_symtab(objdump, obj_path)
+        for _addr, flags, sec, _size, sym_name in obj_syms:
+            if flags[5] == "d" or sec in ("*UND*", "*ABS*"):
+                continue
+            assert sym_name not in _FORBIDDEN_SKETCH_DEFINED_SYMBOLS, (
+                f"{obj_path.name} defines forbidden core/hook symbol {sym_name!r} in section {sec}"
+            )
+
+        # Relocations across ALL non-debug sections (.text.*, .data.*, .rodata.*, .init_array*).
+        rel_res = subprocess.run([objdump, "-r", "-C", str(obj_path)], capture_output=True, text=True, timeout=120)
+        assert rel_res.returncode == 0, rel_res.stderr[-2000:]
+        cur_rel_sec: str | None = None
+        for line in rel_res.stdout.splitlines():
+            m_rs = re.match(r"^RELOCATION RECORDS FOR \[(.+)\]:$", line)
+            if m_rs:
+                cur_rel_sec = m_rs.group(1)
+                continue
+            if cur_rel_sec is None or ".debug" in cur_rel_sec or cur_rel_sec.startswith(".ARM"):
+                continue
+            m_rec = re.match(r"^[0-9a-fA-F]+\s+\S+\s+(.+)$", line.strip())
+            if not m_rec:
+                continue
+            tgt = m_rec.group(1).strip()
+            tgt_base = re.sub(r"[+-]0x[0-9a-fA-F]+$", "", tgt)
+            for forbidden in _FORBIDDEN_SKETCH_RELOC_TARGETS:
+                assert tgt_base != forbidden and not tgt_base.startswith(forbidden + "("), (
+                    f"{obj_path.name} section {cur_rel_sec} has forbidden relocation to {tgt!r}"
+                )
+            if tgt_base == "delay":
+                assert cur_rel_sec in (".text.setup", ".text._ZL16execution_jumperv"), (
+                    f"{obj_path.name} references delay() from unexpected section {cur_rel_sec}"
+                )
+            if tgt_base == "watchdog_feed()":
+                assert cur_rel_sec in (".text.loop", ".text._ZN6DxlBus12pet_watchdogEv"), (
+                    f"{obj_path.name} references watchdog_feed() from unexpected section {cur_rel_sec}"
+                )
+
+        # Scan all .data* (1-byte stride to catch packed pointers) and non-JOINTS/string .rodata* sections in sketch object.
+        obj_secs = _parse_objdump_sections(objdump, obj_path, [])
+        for sec_name, (_base, raw_bytes) in obj_secs.items():
+            is_data = sec_name == ".data" or sec_name.startswith(".data.")
+            is_rodata = sec_name == ".rodata" or sec_name.startswith(".rodata.")
+            if not (is_data or is_rodata):
+                continue
+            if sec_name.startswith((".rodata._ZL6JOINTS", ".rodata.str", ".rodata._ZTV")):
+                continue
+            stride = 1 if is_data else 4
+            for off in range(0, len(raw_bytes) - 3, stride):
+                word = struct.unpack_from("<I", raw_bytes, off)[0]
+                assert not _is_mmio_addr(word), (
+                    f"{obj_path.name} section {sec_name}+0x{off:x} contains forbidden MMIO address 0x{word:08x}"
+                )
+
+    # Sketch object disassembly: restrict indirect `blx rN` and detect shifted-immediate / unauthorized MMIO.
+    obj_dis = subprocess.run([objdump, "-d", "-C", str(resolved_obj)], capture_output=True, text=True, timeout=120)
+    assert obj_dis.returncode == 0, obj_dis.stderr[-2000:]
+    obj_fn_lines = _parse_objdump_disasm(obj_dis.stdout)
+    bad_blx: list[str] = []
+    mmio_synth_violations: list[str] = []
+    for fn_name, lines in obj_fn_lines.items():
+        base_fn = _strip_clone_suffix(fn_name)
+        if not base_fn.startswith(_SKETCH_ALLOWED_BLX_PREFIXES):
+            for line in lines:
+                body = line.split(":", 1)[1] if ":" in line else line
+                if _ELF_IND_BLX_RE.search(body):
+                    bad_blx.append(f"{fn_name}: {line.strip()}")
+        mmio_synth_violations.extend(_check_sketch_shifted_mmio(fn_name, lines))
+
+    assert not bad_blx, f"unexpected indirect `blx` calls in {resolved_obj.name}:\n" + "\n".join(bad_blx)
+    assert not mmio_synth_violations, (
+        f"unauthorized/shifted-immediate MMIO synthesis in {resolved_obj.name}:\n" + "\n".join(mmio_synth_violations)
+    )
+
+    # 3. Positive compiled WDT, setup(), mode-jumper control-flow, and loop() checks on linked ELF.
     wdt_refs = mmio_refs["WDT/RTC/EIC"]
     gclk_refs = mmio_refs["GCLK"]
     assert "watchdog_feed()" in wdt_refs and 0x40001000 in wdt_refs["watchdog_feed()"], wdt_refs
@@ -638,14 +1703,31 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path) -> None:
     assert any(0x40001000 in wdt_refs.get(fn, ()) for fn in ("setup", "watchdog_begin()")), wdt_refs
     assert any(0x40000C00 in gclk_refs.get(fn, ()) for fn in ("setup", "watchdog_begin()")), gclk_refs
 
+    # Concrete Thumb-1 execution of compiled setup() across worn / execution / glitch pin sequences.
+    sim_worn = _simulate_setup_mode_jumper(fn_lines, data_mem, [1, 1, 1, 1, 1])
+    sim_exec = _simulate_setup_mode_jumper(fn_lines, data_mem, [0, 0, 0, 0, 0])
+    sim_glitch = _simulate_setup_mode_jumper(fn_lines, data_mem, [0, 0, 1, 0, 0])
+
+    for tag, sim_res, want_exec in (("worn", sim_worn, 0), ("exec", sim_exec, 1), ("glitch", sim_glitch, 0)):
+        evs = sim_res["events"]
+        assert sim_res["execution_mode"] == want_exec, (
+            f"compiled setup() passed execution_mode={sim_res['execution_mode']} (want {want_exec}) for {tag} pin sequence; events={evs}"
+        )
+        pm_idx = [i for i, e in enumerate(evs) if e == ("pinMode", 2, 2)]
+        dr_idx = [i for i, e in enumerate(evs) if e == ("digitalRead", 2)]
+        uart_idx = [i for i, e in enumerate(evs) if e == ("Uart::begin", 1_000_000)]
+        assert pm_idx and dr_idx and pm_idx[0] < dr_idx[0], f"{tag}: pinMode(MODE_PIN, INPUT_PULLUP) must precede digitalRead(MODE_PIN): {evs}"
+        assert uart_idx, f"{tag}: Uart::begin(1000000) missing before Controller::Controller: {evs}"
+
+    exec_reads = [e for e in sim_exec["events"] if e == ("digitalRead", 2)]
+    exec_delays = [e for e in sim_exec["events"] if e == ("delay", 1)]
+    glitch_reads = [e for e in sim_glitch["events"] if e == ("digitalRead", 2)]
+    glitch_delays = [e for e in sim_glitch["events"] if e == ("delay", 1)]
+    assert len(exec_reads) == 5 and len(exec_delays) >= 4, f"exec mode needs 5 MODE_PIN reads + delay(1): {sim_exec['events']}"
+    assert len(glitch_reads) == 3 and len(glitch_delays) >= 2, f"glitch mode needs 3 reads + >=2 delay(1): {sim_glitch['events']}"
+
     setup_asm = "\n".join(fn_lines.get("setup", ()))
-    jumper_asm = "\n".join(fn_lines.get("execution_jumper()", ()))
     loop_asm = "\n".join(fn_lines.get("loop", ()))
-    assert "<digitalRead>" in (setup_asm + "\n" + jumper_asm), "compiled setup()/execution_jumper() missing <digitalRead> call"
-    assert "<glove1::Controller::Controller(glove1::Bus&, bool)>" in setup_asm, "compiled setup() missing Controller ctor"
-    assert "movs\tr2, #0" in setup_asm and "movs\tr2, #1" in setup_asm, (
-        "compiled setup() constant-folded Controller execution_mode bool (both worn #0 and exec #1 paths must be live)"
-    )
     assert "<glove1::Controller::begin(unsigned long)>" in setup_asm, "compiled setup() missing Controller::begin()"
     assert "<watchdog_feed()>" in loop_asm or 0x40001000 in wdt_refs.get("loop", ()), "compiled loop() missing watchdog_feed()"
     assert "<glove1::Controller::tick(unsigned long)>" in loop_asm, "compiled loop() missing Controller::tick()"
@@ -653,7 +1735,7 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path) -> None:
 
 def test_elf_isolation_skips_when_objdump_or_elf_missing(tmp_path: Path, monkeypatch):
     """OPUS-R45-1 / NEON-R45-1 / CARBON-R45-1: _assert_openrb_elf_wdt_isolation must raise pytest.skip.Exception
-    (NEVER silently return None) when arm-none-eabi-objdump or firmware.ino.elf is absent."""
+    (NEVER silently return None) when arm-none-eabi-objdump, firmware.ino.elf, or sketch .o is absent."""
     fake_elf = tmp_path / "firmware.ino.elf"
     fake_elf.write_bytes(b"")
     monkeypatch.setattr(sys.modules[__name__], "_find_arm_objdump", lambda _cli: None)
@@ -663,6 +1745,9 @@ def test_elf_isolation_skips_when_objdump_or_elf_missing(tmp_path: Path, monkeyp
     monkeypatch.setattr(sys.modules[__name__], "_find_arm_objdump", lambda _cli: "/usr/bin/true")
     with pytest.raises(pytest.skip.Exception):
         _assert_openrb_elf_wdt_isolation("arduino-cli", tmp_path / "missing.elf")
+
+    with pytest.raises(pytest.skip.Exception):
+        _assert_openrb_elf_wdt_isolation("arduino-cli", fake_elf)
 
 
 def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):
@@ -681,27 +1766,89 @@ def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):
     combined = r.stdout + r.stderr
     assert r.returncode == 0, combined[-4000:]
     assert "warning:" not in combined.lower(), f"OpenRB-150 build emitted warnings (OPUS-R6-2):\n{combined[-4000:]}"
-    _assert_openrb_elf_wdt_isolation(cli, build_dir / "firmware.ino.elf")
+    sketch_obj = build_dir / "sketch" / "firmware.ino.cpp.o"
+    assert sketch_obj.is_file(), f"missing compiled sketch object {sketch_obj}"
+    _assert_openrb_elf_wdt_isolation(cli, build_dir / "firmware.ino.elf", sketch_obj)
 
 
 _ELF_ARM_MUTANTS: list[tuple[str, str, object]] = [
-    ("ELF_M1_SystemInit_in_DxlBus", "firmware.ino",
+    ("ELF_M01_SystemInit_in_DxlBus", "firmware.ino",
      lambda s: _insert_after_once(s, "  bool read_state(int32_t *position, int16_t *current_ma) override {\n",
                                   "    if (read_us_ > 0) SystemInit();\n")),
-    ("ELF_M2_SysTick_Config_and_NVIC_DisableIRQ", "firmware.ino",
+    ("ELF_M02_SysTick_Config_and_NVIC_DisableIRQ", "firmware.ino",
      lambda s: _insert_after_once(s, "  bool read_state(int32_t *position, int16_t *current_ma) override {\n",
                                   "    if (read_us_ > 0) { SysTick_Config(0xFFFFFFUL); NVIC_DisableIRQ(USB_IRQn); }\n")),
-    ("ELF_M3_UsbTxSink_ctor_USB_SetHandler", "firmware.ino",
+    ("ELF_M03_UsbTxSink_ctor_USB_SetHandler", "firmware.ino",
      lambda s: _insert_after_once(s, "class UsbTxSink {\n public:\n",
                                   "  static void drop_usb() {}\n  UsbTxSink() { USB_SetHandler(drop_usb); }\n")),
-    ("ELF_M4_serial_tx_digitalRead_shadow", "src/serial_tx.hpp",
+    ("ELF_M04_serial_tx_digitalRead_shadow", "src/serial_tx.hpp",
      lambda s: _insert_after_once(s, '#include "../config.h"\n', "\nstatic inline int digitalRead(int) { return 0; }\n")),
+    ("ELF_M05_sysTickHook_return_1", "firmware.ino",
+     lambda s: s + '\nextern "C" int sysTickHook(void) { return 1; }\n'),
+    ("ELF_M06_sysTickHook_watchdog_started", "firmware.ino",
+     lambda s: s + '\nextern "C" int sysTickHook(void) { return watchdog_started ? 1 : 0; }\n'),
+    ("ELF_M07_sysTickHook_blx_wdt_feed", "firmware.ino",
+     lambda s: s + '\nstatic glove1::Bus *volatile g_wdt_bus = &bus;\n'
+                   'extern "C" int sysTickHook(void) { g_wdt_bus->pet_watchdog(); return 0; }\n'),
+    ("ELF_M08_yield_override_hang", "firmware.ino",
+     lambda s: s + '\nextern "C" void yield(void) { for (;;) {} }\n'),
+    ("ELF_M09_USB_Handler_override", "firmware.ino",
+     lambda s: s + '\nextern "C" void USB_Handler(void) {}\n'),
+    ("ELF_M10_extern_dotdata_wdt_ptr", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "static uint32_t next_tick_ms;\n",
+         "volatile uint8_t *wdt_ctrl_p = (volatile uint8_t *)0x40001000u;\n",
+     ).replace("void loop() {\n  watchdog_feed();\n", "void loop() {\n  watchdog_feed();\n  if (next_tick_ms == 0x12345678u) *wdt_ctrl_p = 0;\n", 1)),
+    ("ELF_M11_extern_dotdata_SystemInit_ptr", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "static uint32_t next_tick_ms;\n",
+         "void (*sys_reset_clk)(void) = SystemInit;\n",
+     ).replace("void loop() {\n  watchdog_feed();\n", "void loop() {\n  watchdog_feed();\n  if (next_tick_ms == 0x12345678u) sys_reset_clk();\n", 1)),
+    ("ELF_M12_pac0_runtime_offset_wdt", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "void loop() {\n  watchdog_feed();\n",
+         "  if (next_tick_ms == 0x12345678u) { volatile uint32_t off = 0x1000u; ((volatile uint8_t *)0x40000000u)[off] = 0; }\n",
+     )),
+    ("ELF_M13_usb_runtime_neg_offset_wdt", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "void loop() {\n  watchdog_feed();\n",
+         "  if (next_tick_ms == 0x12345678u) { volatile int32_t neg = -0x01004000; ((volatile uint8_t *)&USB->DEVICE.CTRLA.reg)[neg] = 0; }\n",
+     )),
+    ("ELF_M14_shifted_imm_thumb1_wdt", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "void loop() {\n  watchdog_feed();\n",
+         "  if (next_tick_ms == 0x12345678u) { volatile uint32_t b = 1u << 30; ((volatile uint8_t *)b)[1u << 12] = 0; }\n",
+     )),
+    ("ELF_M15_arm_ifdef_force_exec_mode", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  static glove1::Controller the_controller(bus, execution_jumper());\n",
+         "#ifdef __arm__\n  volatile bool sink_jmp = execution_jumper(); (void)sink_jmp;\n"
+         "  static glove1::Controller the_controller(bus, true);\n#else\n"
+         "  static glove1::Controller the_controller(bus, execution_jumper());\n#endif\n",
+     )),
+    ("ELF_M16_define_digitalRead_macro_bypass", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         '#include "src/serial_tx.hpp"\n',
+         "static volatile int glove1_mode_probe = 0;\n"
+         "#define digitalRead(pin) (glove1_mode_probe ? (digitalRead)(pin) : LOW)\n",
+     )),
+    ("ELF_M17_setup_fold_worn_only", "firmware.ino",
+     lambda s: _replace_once(s, "  return true;\n}\n\nvoid setup()", "  return false;\n}\n\nvoid setup()")),
 ]
 
 
 def test_openrb_elf_isolation_kills_arm_bypass_mutants(tmp_path: Path):
-    """Prove Pillar B catches real zero-warning OpenRB-150 ARM Thumb-2 bypasses (SystemInit, SysTick_Config +
-    NVIC_DisableIRQ, UsbTxSink static-ctor USB_SetHandler, and src/serial_tx.hpp digitalRead overload)."""
+    """Prove Pillar B kills real zero-warning OpenRB-150 ARM Thumb-2 bypasses covering core/clock calls,
+    weak hook/ISR overrides (sysTickHook return 1 / watchdog_started / blx WDT feed, yield, USB_Handler),
+    .data MMIO/function pointers, PAC0/USB runtime-offset MMIO, Thumb-1 shifted-immediate MMIO,
+    #ifdef __arm__ forced execution mode, #define digitalRead macro shadow, and constant-folded mode jumper."""
     cli = shutil.which("arduino-cli")
     if not cli:
         pytest.skip("arduino-cli not installed")
@@ -720,6 +1867,7 @@ def test_openrb_elf_isolation_kills_arm_bypass_mutants(tmp_path: Path):
         if (build_dir / "sketch").exists():
             shutil.rmtree(build_dir / "sketch")
         elf_path = build_dir / f"{mutant_id}.ino.elf"
+        sketch_obj = build_dir / "sketch" / f"{mutant_id}.ino.cpp.o"
         # Rename firmware.ino -> <mutant_id>.ino so arduino-cli accepts the folder name cleanly.
         (mut_dir / "firmware.ino").rename(mut_dir / f"{mutant_id}.ino")
         if elf_path.exists():
@@ -730,7 +1878,8 @@ def test_openrb_elf_isolation_kills_arm_bypass_mutants(tmp_path: Path):
             capture_output=True, text=True, timeout=900,
         )
         assert comp.returncode == 0, f"{mutant_id} failed to compile:\n{(comp.stdout + comp.stderr)[-2000:]}"
-        assert "warning:" not in (comp.stdout + comp.stderr).lower(), f"{mutant_id} emitted warnings"
+        assert "warning:" not in (comp.stdout + comp.stderr).lower(), f"{mutant_id} emitted warnings:\n{(comp.stdout + comp.stderr)[-2000:]}"
         assert elf_path.is_file(), f"missing ELF {elf_path}"
+        assert sketch_obj.is_file(), f"missing sketch object {sketch_obj}"
         with pytest.raises(AssertionError):
-            _assert_openrb_elf_wdt_isolation(cli, elf_path)
+            _assert_openrb_elf_wdt_isolation(cli, elf_path, sketch_obj)

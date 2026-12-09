@@ -17,6 +17,7 @@ _DEFAULT_PATH_MAX = 4096 if sys.platform.startswith("linux") else 1024
 _TEMP_PREFIX = ".tmp-"
 _TEMP_TOKEN_BYTES = 8
 _TEMP_CREATE_ATTEMPTS = 64
+_MAX_SYMLINK_HOPS = 40
 
 
 def _dir_pathconf(directory: Path, name: str, default: int, *, fallback: Path | None = None) -> int:
@@ -92,6 +93,44 @@ def _check_dest_and_temp_paths(
                 raise ValueError(f"{label} {out}: path exceeds filesystem path limit ({path_max} bytes)") from exc
 
 
+def _resolve_leaf_symlink(leaf: Path, *, path_max: int, label: str, out: Path) -> tuple[Path, os.stat_result]:
+    """Resolve a live leaf symlink chain via bounded iterative `os.readlink` without prepending `os.getcwd()`.
+
+    Absolute symlink targets switch directly to the target; relative targets resolve relative to the symlink's
+    parent directory without collapsing `..`, preserving valid relative paths in deep working directories.
+    """
+    cur_leaf = leaf
+    for _ in range(_MAX_SYMLINK_HOPS + 1):
+        try:
+            lst = os.lstat(cur_leaf)
+        except FileNotFoundError:
+            raise ValueError(f"{label} {out} is a broken symlink") from None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"{label} {out} is a broken symlink (symlink loop)") from exc
+            if exc.errno == errno.ENOTDIR:
+                raise ValueError(f"{label} {out} is a broken symlink") from exc
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                raise PermissionError(f"{label} {out} is not accessible") from exc
+            if exc.errno == errno.ENAMETOOLONG:
+                raise ValueError(f"{label} {out}: path exceeds filesystem path limit ({path_max} bytes)") from exc
+            raise
+        if not stat.S_ISLNK(lst.st_mode):
+            return cur_leaf, lst
+        try:
+            raw_target = Path(os.readlink(cur_leaf))
+        except FileNotFoundError:
+            raise ValueError(f"{label} {out} is a broken symlink") from None
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                raise PermissionError(f"{label} {out} is not accessible") from exc
+            if exc.errno == errno.ENAMETOOLONG:
+                raise ValueError(f"{label} {out}: path exceeds filesystem path limit ({path_max} bytes)") from exc
+            raise
+        cur_leaf = raw_target if raw_target.is_absolute() else cur_leaf.parent / raw_target
+    raise ValueError(f"{label} {out} is a broken symlink (symlink loop)")
+
+
 def _validate_and_resolve(
     path: str | Path,
     *,
@@ -103,10 +142,10 @@ def _validate_and_resolve(
 
     Returns `(normalized_out, resolved_dest, existing_mode)` where `normalized_out` preserves the caller's
     path (with `suffix` appended if requested), `resolved_dest` is the validated target path for atomic
-    replacement (preserving relative paths — including `..` and ancestor directory symlinks — in deep
-    working directories, while resolving live leaf symlinks via `os.path.realpath` to update the canonical
-    target without replacing the symlink), and `existing_mode` is `stat.S_IMODE` when the target already
-    exists or `None` for a new file.
+    replacement (preserving relative paths — including `..`, ancestor directory symlinks, and live relative
+    leaf symlinks resolved iteratively via `os.readlink` without prepending `os.getcwd()` — in deep working
+    directories, so atomic replacement updates the target without replacing the symlink), and `existing_mode`
+    is `stat.S_IMODE` when the target already exists or `None` for a new file.
     """
     raw = str(path)
     if "\x00" in raw:
@@ -268,7 +307,11 @@ def _validate_and_resolve(
             if exc.errno == errno.ENAMETOOLONG:
                 raise ValueError(f"{label} {out}: symlink target exceeds filesystem path/name limit") from exc
             raise
-        dest = Path(os.path.realpath(leaf))
+        if stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"{label} {out} is a directory")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} {out} is not a regular file")
+        dest, st = _resolve_leaf_symlink(leaf, path_max=path_max, label=label, out=out)
     else:
         st = lst_leaf
         dest = leaf
@@ -317,9 +360,10 @@ def resolve_output_path(
     """Validate an output file path and return `(normalized_out, resolved_dest)` before opening any hardware link.
 
     `normalized_out` preserves the caller's path (with `suffix` appended if requested), while `resolved_dest`
-    is the validated target path used by `atomic_write` (preserving relative paths — including `..` traversals
-    and ancestor directory symlinks — in deep working directories, while resolving live leaf symlinks to their
-    canonical `os.path.realpath` target so atomic replacement never clobbers the symlink)."""
+    is the validated target path used by `atomic_write` (preserving relative paths — including `..` traversals,
+    ancestor directory symlinks, and live relative leaf symlinks resolved iteratively via `os.readlink`
+    without prepending `os.getcwd()` — in deep working directories so atomic replacement never clobbers the
+    symlink)."""
     out, dest, _ = _validate_and_resolve(path, label=label, suffix=suffix, temp_suffix=temp_suffix)
     return out, dest
 
