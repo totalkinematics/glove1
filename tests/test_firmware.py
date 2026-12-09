@@ -207,17 +207,65 @@ def _strip_cpp_strings(text: str) -> str:
     return re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', text)
 
 
+@functools.lru_cache(maxsize=1)
+def _toolchain_forbidden_macros() -> frozenset[str]:
+    """Collect predefined and standard-header target/width macros from BOTH host CXX and OpenRB-150 ARM GCC
+    (`-dM -E`), merged with a static baseline so Pillar C stays strict even when a toolchain is absent (OPUS-R51-1)."""
+    macros: set[str] = {
+        "__GNUC__", "__GNUC_MINOR__", "__clang__", "__clang_major__",
+        "__arm__", "__thumb__", "__aarch64__", "__x86_64__", "__LP64__", "_LP64", "__ILP32__",
+        "__APPLE__", "__linux__", "__cplusplus",
+        "INT_FAST8_MAX", "INT_FAST16_MAX", "INT_FAST32_MAX", "INT_FAST64_MAX",
+        "UINT_FAST8_MAX", "UINT_FAST16_MAX", "UINT_FAST32_MAX", "UINT_FAST64_MAX",
+        "INT_LEAST8_MAX", "INT_LEAST16_MAX", "INT_LEAST32_MAX", "INT_LEAST64_MAX",
+        "UINT_LEAST8_MAX", "UINT_LEAST16_MAX", "UINT_LEAST32_MAX", "UINT_LEAST64_MAX",
+        "SIZE_MAX", "PTRDIFF_MAX", "PTRDIFF_MIN", "UINTPTR_MAX", "INTPTR_MAX", "INTPTR_MIN",
+        "WCHAR_MAX", "WCHAR_MIN", "WINT_MAX", "WINT_MIN", "SIG_ATOMIC_MAX", "SIG_ATOMIC_MIN",
+        "LONG_MAX", "LONG_MIN", "ULONG_MAX", "CHAR_MIN", "CHAR_MAX",
+        "__LONG_MAX__", "__SIZE_MAX__", "__SIZE_TYPE__", "__PTRDIFF_TYPE__",
+        "__INTPTR_TYPE__", "__UINTPTR_TYPE__", "__INT_FAST16_MAX__",
+    }
+    hdr_probe = (
+        "#include <stdint.h>\n#include <stddef.h>\n#include <limits.h>\n"
+        "#include <inttypes.h>\n#include <string.h>\n#include <math.h>\n"
+    )
+    cmds: list[list[str]] = []
+    if CXX:
+        cmds.append([CXX, "-std=c++17", "-dM", "-E", "-x", "c++", "-"])
+    cli = shutil.which("arduino-cli")
+    if cli:
+        comp_path = _arduino_properties(cli).get("compiler.path")
+        if comp_path:
+            for name in ("arm-none-eabi-g++", "arm-none-eabi-g++.exe"):
+                cand = Path(comp_path) / name
+                if cand.is_file():
+                    cmds.append([str(cand), "-std=gnu++11", "-mcpu=cortex-m0plus", "-mthumb", "-dM", "-E", "-x", "c++", "-"])
+                    break
+    for cmd in cmds:
+        try:
+            r = subprocess.run(cmd, input=hdr_probe, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode != 0:
+            continue
+        for line in r.stdout.splitlines():
+            m = re.match(r"^#define\s+(\w+)", line)
+            if m:
+                macros.add(m.group(1))
+    return frozenset(macros)
+
+
 def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
-    """Close the Pillar A <-> Pillar B preprocessor & target-width seam (NEON/CARBON/OPUS-R46-2, R47, R49, R50):
+    """Close the Pillar A <-> Pillar B preprocessor & target-width seam (R46-R51):
     - Every C/C++/Arduino file under firmware/ (other than generated config.h) must be explicitly allowlisted.
-    - firmware.ino and firmware/src/* must contain no conditional-compilation blocks or macro-shadowing
-      `#define` directives outside the exact documented allowlist.
-    - firmware.ino and firmware/src/* must contain no target-width / architecture-conditional expressions
-      (including `sizeof(&var)` / `sizeof(this)` / pointer `sizeof`, `alignof`, `UINTPTR_MAX`, `__arm__`,
-      `__*_(MAX|MIN|WIDTH|SIZEOF)*`, `numeric_limits`, negative/complement width probes like `(size_t)(-1)`
-      or `~0UL`), no `__attribute__` / `.init_array` / `.preinit_array` / inline `asm`, no bare `volatile`,
-      no `uintptr_t`/`intptr_t`/`ssize_t`/`ptrdiff_t`, no C-style pointer casts, and no un-allowlisted
-      `sizeof`, `reinterpret_cast`, `long` types, or single-`L`/`UL` integer literals."""
+    - Exact per-file allowlists for `#include`, conditional-compilation directives, and `#define`/`#undef`.
+    - Dynamic toolchain/standard-header macro allowlist: intersects EVERY identifier in firmware/ against
+      all `-dM -E` macros from both host CXX and ARM GCC (catching `INT_FAST16_MAX`, `__GNUC__`, `WCHAR_MAX`,
+      `__SIZE_TYPE__`, etc.; OPUS-R51-1).
+    - Exact per-file allowlists for LP64/ILP32-sensitive `size_t`, `long`, `L`/`UL` literals, `strlen`,
+      `sizeof`, `template`, `decltype`, `auto`, and `reinterpret_cast` — closing `size_t` shift-truncation
+      width probes (`(z << 31) << 1`), template functional pointer casts (`T(addr)->...`), and pointer aliasing
+      (`typedef`/`using`/`union`) (NEON-R51-1, CARBON-R51-2)."""
     allowed_conds: dict[str, list[str]] = {
         "firmware.ino": ["#if defined(BDPIN_DXL_PWR_EN)", "#endif"],
         "src/controller.cpp": ["#if defined(__clang__)", "#endif"],
@@ -231,6 +279,41 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         "src/controller.h": [],
         "src/dxl2.h": [],
         "src/serial_tx.hpp": [],
+    }
+    allowed_includes: dict[str, list[str]] = {
+        "firmware.ino": [
+            '#include "config.h"',
+            '#include "src/controller.h"',
+            '#include "src/dxl2.h"',
+            '#include "src/serial_tx.hpp"',
+        ],
+        "src/controller.cpp": [
+            '#include "controller.h"',
+            "#include <math.h>",
+            "#include <string.h>",
+        ],
+        "src/controller.h": [
+            "#include <stddef.h>",
+            "#include <stdint.h>",
+            '#include "../config.h"',
+        ],
+        "src/dxl2.h": [
+            "#include <stddef.h>",
+            "#include <stdint.h>",
+        ],
+        "src/serial_tx.hpp": [
+            "#include <stddef.h>",
+            "#include <stdint.h>",
+            "#include <string.h>",
+            '#include "../config.h"',
+        ],
+    }
+    allowed_toolchain_macros: dict[str, frozenset[str]] = {
+        "firmware.ino": frozenset(),
+        "src/controller.cpp": frozenset({"__clang__"}),
+        "src/controller.h": frozenset(),
+        "src/dxl2.h": frozenset(),
+        "src/serial_tx.hpp": frozenset(),
     }
     discovered = {
         p.relative_to(fw_dir).as_posix()
@@ -247,7 +330,12 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         r"|\b(?:alignof|_Alignof|UINTPTR_MAX|INTPTR_MAX|SIZE_MAX|PTRDIFF_MAX|LONG_MAX|ULONG_MAX"
         r"|__arm__|__thumb__|__ARM_\w*|__x86_64__|__aarch64__|__APPLE__|__linux__"
         r"|__attribute__|__asm__|__asm|asm|volatile|uintptr_t|intptr_t|ssize_t|ptrdiff_t|numeric_limits"
+        r"|typedef|using|union|static_cast|const_cast|dynamic_cast|typeid|offsetof"
+        r"|memcpy|memmove|memset|strnlen|strspn|strcspn"
+        r"|u?int_(?:fast|least)(?:8|16|32|64)_t|u?intmax_t|wchar_t|wint_t|sig_atomic_t|max_align_t"
+        r"|nullptr_t|off_t|time_t|clock_t"
         r"|__\w+_(?:MAX|MIN|WIDTH|SIZEOF)\w*)\b"
+        r"|\bstd\s*::"
         r"|\.(?:pre)?init_array\b)"
     )
     neg_width_probe_re = re.compile(
@@ -257,6 +345,7 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         r"|\bstatic_cast\s*<\s*(?:size_t|ssize_t|ptrdiff_t|unsigned\s+long|signed\s+long|long|uintptr_t|intptr_t)\s*>\s*\(\s*[-~]\s*\d+\s*\)"
         r"|(?:(?:\(\s*size_t\s*\)\s*0|\bsize_t\s*\(\s*0\s*\)|\bstatic_cast\s*<\s*size_t\s*>\s*\(\s*0\s*\))\s*-\s*1\b))"
     )
+    func_ptr_deref_re = re.compile(r"\b[A-Za-z_]\w*\s*\([^()]*\)\s*->")
     sizeof_re = re.compile(r"\bsizeof\b(?:\s*\([^)]*\)|\s+[A-Za-z_]\w*|\s*&)?")
     allowed_sizeof: dict[str, list[str]] = {
         "firmware.ino": ["sizeof reply"],
@@ -284,6 +373,108 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         "src/dxl2.h": [],
         "src/serial_tx.hpp": [],
     }
+    size_t_re = re.compile(r"\bsize_t\b")
+    allowed_size_t_lines: dict[str, list[str]] = {
+        "firmware.ino": [
+            "const uint8_t *b = &raw_state_[(size_t)j * STATE_BLOCK_LEN];",
+            "size_t write(const uint8_t *data, size_t len) {",
+            "const size_t wrote = Serial.write(data, len);",
+        ],
+        "src/controller.cpp": [
+            "void put_n(char *&p, char *end, const char *s, size_t n) {",
+            "for (size_t i = 0; i < n && p < end; i++) *p++ = s[i];",
+            "const size_t MAX_V_SEQ_LEN = 64;",
+            "bool alnum_token(const char *s, const char *&start, size_t &len) {",
+            "len = (size_t)(s - start);",
+            "void Controller::state_line(uint32_t now_ms, char *reply, size_t cap) const {",
+            "bool Controller::feed(char c, uint32_t now_ms, char *reply, size_t cap) {",
+            "bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t cap) {",
+            "size_t line_len = 0;",
+            "size_t seq_len = 0;",
+        ],
+        "src/controller.h": [
+            "bool handle(const char *line, uint32_t now_ms, char *reply, size_t cap);",
+            "bool feed(char c, uint32_t now_ms, char *reply, size_t cap);",
+            "bool pump(Source &in, uint32_t now_ms, char *reply, size_t cap) {",
+            "void state_line(uint32_t now_ms, char *reply, size_t cap) const;",
+            "size_t line_len_ = 0;",
+        ],
+        "src/dxl2.h": [
+            "const size_t MAX_RX_SCAN_BYTES = 1024;",
+            "inline size_t build_packet(uint8_t id, uint8_t inst, const uint8_t *params, size_t param_len, uint8_t *out,",
+            "size_t cap) {",
+            "size_t n = 8;",
+            "for (size_t i = 0; i < param_len; i++) {",
+            "for (size_t i = 0; i < n; i++) crc = crc16_update(crc, out[i]);",
+            "bool rx_status(uint8_t expected_id, uint8_t *out_buf, size_t expected_len, uint32_t timeout_us,",
+            "size_t out_len = 0;",
+            "size_t bytes_read = 0;",
+            "const size_t n = build_packet(id, INST_WRITE, params, (size_t)(2 + size), tx, sizeof tx);",
+            "const size_t n = build_packet(id, INST_READ, params, sizeof params, tx, sizeof tx);",
+            "const size_t n = build_packet(BROADCAST_ID, INST_SYNC_READ, params, (size_t)(4 + count), tx, sizeof tx);",
+            "const bool ok = rx_status(ids[j], out + (size_t)j * block_len, block_len, per_packet_timeout_ms * 1000UL, &err);",
+            "if (count == 0 || data_len == 0 || (size_t)count * (1u + data_len) > 128) return false;",
+            "size_t p = 4;",
+            "for (uint16_t k = 0; k < data_len; k++) params[p++] = data[(size_t)j * data_len + k];",
+            "const size_t n = build_packet(BROADCAST_ID, INST_SYNC_WRITE, params, p, tx, sizeof tx);",
+        ],
+        "src/serial_tx.hpp": [
+            "static const size_t MAX_REPLY_LEN = 511;",
+            "static const size_t MAX_CHUNK = 63;",
+            "static const size_t CAPACITY = 2048;",
+            "size_t n = s ? strlen(s) : 0;",
+            "const size_t need = n + 2;",
+            "for (size_t i = 0; i < n; ++i) {",
+            "const size_t offset = ABORT_SEP_LEN - sep_pending_;",
+            "size_t chunk = (size_t)sep_pending_;",
+            "if ((size_t)avail < chunk) chunk = (size_t)avail;",
+            "const size_t wrote = sink.write(SEP + offset, chunk);",
+            "const size_t contig = CAPACITY - head_;",
+            "size_t chunk = count_ < contig ? count_ : contig;",
+            "if ((size_t)avail < chunk) chunk = (size_t)avail;",
+            "const size_t wrote = sink.write(reinterpret_cast<const uint8_t *>(buf_ + head_), chunk);",
+            "size_t head_;",
+            "size_t count_;",
+        ],
+    }
+    strlen_re = re.compile(r"\bstrlen\b")
+    allowed_strlen_lines: dict[str, list[str]] = {
+        "firmware.ino": [],
+        "src/controller.cpp": [],
+        "src/controller.h": [],
+        "src/dxl2.h": [],
+        "src/serial_tx.hpp": ["size_t n = s ? strlen(s) : 0;"],
+    }
+    template_re = re.compile(r"\btemplate\b")
+    allowed_template_lines: dict[str, list[str]] = {
+        "firmware.ino": [],
+        "src/controller.cpp": [],
+        "src/controller.h": ["template <class Source>"],
+        "src/dxl2.h": ["template <class Port, class Clock>"],
+        "src/serial_tx.hpp": [
+            "template <typename NowFn, typename TickFn>",
+            "template <class Sink>",
+        ],
+    }
+    decltype_re = re.compile(r"\bdecltype\b")
+    allowed_decltype_lines: dict[str, list[str]] = {
+        "firmware.ino": ["dxl2::Transport<decltype(DXL_SERIAL), ArduinoClock> proto_;"],
+        "src/controller.cpp": [],
+        "src/controller.h": [],
+        "src/dxl2.h": [],
+        "src/serial_tx.hpp": [],
+    }
+    auto_re = re.compile(r"\bauto\b")
+    allowed_auto_lines: dict[str, list[str]] = {
+        "firmware.ino": [],
+        "src/controller.cpp": [
+            "auto read_back = [&]() {",
+            "auto right = [&]() {",
+        ],
+        "src/controller.h": [],
+        "src/dxl2.h": [],
+        "src/serial_tx.hpp": [],
+    }
     long_lit_re = re.compile(r"\b(?:0[xX][0-9a-fA-F]+|\d+)[uU]?[lL](?![lL])\b")
     allowed_long_lits: dict[str, list[str]] = {
         "firmware.ino": [],
@@ -301,6 +492,7 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         "src/dxl2.h": [],
         "src/serial_tx.hpp": ["reinterpret_cast<const uint8_t *>(buf_ + head_)"],
     }
+    forbidden_macros = _toolchain_forbidden_macros()
     for rel, exp_conds in allowed_conds.items():
         text = _strip_cpp_comments((fw_dir / rel).read_text())
         # Collapse backslash line continuations so split directives cannot hide.
@@ -308,9 +500,12 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         code = _strip_cpp_strings(text)
         conds: list[str] = []
         defines: list[str] = []
-        for raw_line in text.splitlines():
+        includes: list[str] = []
+        non_preproc_lines: list[str] = []
+        for raw_line, code_line in zip(text.splitlines(), code.splitlines()):
             m = re.match(r"^\s*#\s*(\w+)(.*)$", raw_line)
             if not m:
+                non_preproc_lines.append(code_line)
                 continue
             kw = m.group(1)
             rest = " ".join(m.group(2).split())
@@ -319,22 +514,42 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
                 conds.append(norm)
             elif kw in ("define", "undef"):
                 defines.append(norm)
+            elif kw == "include":
+                includes.append(norm)
         assert conds == exp_conds, f"unexpected conditional-compilation directives in firmware/{rel}: {conds}"
         assert defines == allowed_defines[rel], f"unexpected #define/#undef directives in firmware/{rel}: {defines}"
+        assert includes == allowed_includes[rel], f"unexpected #include directives in firmware/{rel}: {includes}"
+        idents = set(re.findall(r"\b[A-Za-z_]\w*\b", code))
+        bad_macros = sorted((idents & forbidden_macros) - allowed_toolchain_macros[rel])
+        assert not bad_macros, f"forbidden toolchain/target macro(s) in firmware/{rel}: {bad_macros}"
+        if allowed_toolchain_macros[rel]:
+            body_idents = set(re.findall(r"\b[A-Za-z_]\w*\b", "\n".join(non_preproc_lines)))
+            leaked_macros = sorted(body_idents & allowed_toolchain_macros[rel])
+            assert not leaked_macros, f"toolchain macro used outside #if guard in firmware/{rel}: {leaked_macros}"
         width_hits = target_width_re.findall(code)
-        assert not width_hits, f"forbidden target-width/volatile/ptrint/attribute/asm construct in firmware/{rel}: {width_hits}"
+        assert not width_hits, f"forbidden target-width/volatile/ptrint/cast/alias construct in firmware/{rel}: {width_hits}"
         neg_hits = neg_width_probe_re.findall(code)
         assert not neg_hits, f"forbidden negative/complement width probe in firmware/{rel}: {neg_hits}"
+        func_deref_hits = func_ptr_deref_re.findall(code)
+        assert not func_deref_hits, f"forbidden functional pointer cast/deref in firmware/{rel}: {func_deref_hits}"
         sizeof_hits = sizeof_re.findall(code)
         assert sizeof_hits == allowed_sizeof[rel], (
             f"unexpected sizeof expression in firmware/{rel}: {sizeof_hits} (allowed {allowed_sizeof[rel]})"
         )
         ptr_cast_hits = c_ptr_cast_re.findall(code)
         assert not ptr_cast_hits, f"forbidden C-style pointer cast in firmware/{rel}: {ptr_cast_hits}"
-        long_lines = [" ".join(line.split()) for line in code.splitlines() if long_type_re.search(line)]
-        assert long_lines == allowed_long_lines[rel], (
-            f"unexpected LP64/ILP32-sensitive `long` type in firmware/{rel}: {long_lines} (allowed {allowed_long_lines[rel]})"
-        )
+        for kind, pat, allow_map in (
+            ("LP64/ILP32-sensitive `long` type", long_type_re, allowed_long_lines),
+            ("LP64/ILP32-sensitive `size_t` expression", size_t_re, allowed_size_t_lines),
+            ("`strlen` call", strlen_re, allowed_strlen_lines),
+            ("`template` declaration", template_re, allowed_template_lines),
+            ("`decltype` expression", decltype_re, allowed_decltype_lines),
+            ("`auto` declaration", auto_re, allowed_auto_lines),
+        ):
+            found_lines = [" ".join(line.split()) for line in code.splitlines() if pat.search(line)]
+            assert found_lines == allow_map[rel], (
+                f"unexpected {kind} in firmware/{rel}: {found_lines} (allowed {allow_map[rel]})"
+            )
         long_lits = long_lit_re.findall(code)
         assert long_lits == allowed_long_lits[rel], (
             f"unexpected LP64/ILP32-sensitive `L`/`UL` literal in firmware/{rel}: {long_lits} (allowed {allowed_long_lits[rel]})"
@@ -870,6 +1085,49 @@ _HOST_SERIAL_TX_MUTANTS: list[tuple[str, str, object]] = [
          s,
          "if (wrote > 0 && wrote <= chunk) {\n          sep_pending_ = (uint8_t)(sep_pending_ - wrote);",
          "if (wrote > 0) {\n          sep_pending_ = (uint8_t)(sep_pending_ - wrote);",
+     )),
+    # R52 closures (NEON-R51-5 / CARBON-R51-4): ReplyTx nullptr/capacity/wrote==0/stall + dxl2.h boundary mutants.
+    ("STX_04_serial_tx_null_ptr", "src/serial_tx.hpp",
+     lambda s: _replace_once(s, "size_t n = s ? strlen(s) : 0;", "size_t n = strlen(s);")),
+    ("STX_03_serial_tx_exact_capacity_le", "src/serial_tx.hpp",
+     lambda s: _replace_once(s, "while (CAPACITY - count_ < need) {", "while (CAPACITY - count_ <= need) {")),
+    ("STX_34_serial_tx_sep_wrote_zero", "src/serial_tx.hpp",
+     lambda s: _replace_once(
+         s,
+         "if (wrote > 0 && wrote <= chunk) {\n          sep_pending_ = (uint8_t)(sep_pending_ - wrote);",
+         "if (wrote <= chunk) {\n          sep_pending_ = (uint8_t)(sep_pending_ - wrote);",
+     )),
+    ("STX_35_serial_tx_data_wrote_zero", "src/serial_tx.hpp",
+     lambda s: _replace_once(
+         s,
+         "if (wrote > 0 && wrote <= chunk) {\n          mid_line_ = (buf_[head_ + wrote - 1] != '\\n');",
+         "if (wrote <= chunk) {\n          mid_line_ = (buf_[head_ + wrote - 1] != '\\n');",
+     )),
+    ("S42_serial_tx_stall_timeout_59ms", "src/serial_tx.hpp",
+     lambda s: _replace_once(s, "static const uint32_t STALL_TIMEOUT_MS = 60;", "static const uint32_t STALL_TIMEOUT_MS = 59;")),
+    ("DXL_01_prepare_bus_drain_max_le", "src/dxl2.h",
+     lambda s: _replace_once(
+         s,
+         "while ((uint32_t)(clock_.micros() - t0) < BUS_DRAIN_MAX_US)",
+         "while ((uint32_t)(clock_.micros() - t0) <= BUS_DRAIN_MAX_US)",
+     )),
+    ("DXL_02_prepare_bus_idle_gt", "src/dxl2.h",
+     lambda s: _replace_once(
+         s,
+         "else if ((uint32_t)(clock_.micros() - last_rx) >= BUS_IDLE_US)",
+         "else if ((uint32_t)(clock_.micros() - last_rx) > BUS_IDLE_US)",
+     )),
+    ("DXL_03_rx_status_max_scan_ge", "src/dxl2.h",
+     lambda s: _replace_once(
+         s,
+         "if (++bytes_read > MAX_RX_SCAN_BYTES)",
+         "if (++bytes_read >= MAX_RX_SCAN_BYTES)",
+     )),
+    ("DXL_04_rx_status_pkt_len_ge_256", "src/dxl2.h",
+     lambda s: _replace_once(
+         s,
+         "if (pkt_len < 3 || pkt_len > 256)",
+         "if (pkt_len < 3 || pkt_len >= 256)",
      )),
 ]
 
@@ -1420,6 +1678,79 @@ def _parse_imm(tok: str) -> int | None:
         return None
 
 
+_ZERO_PTR_PARAM_FNS = frozenset({
+    "setup",
+    "loop",
+    "watchdog_begin()",
+    "watchdog_feed()",
+    "execution_jumper()",
+})
+
+_ARM_COND_CODES = frozenset({
+    "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl",
+    "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le",
+})
+
+_MAX_ABS_VALS = 16
+
+
+def _av_const(val: int, *, dbl_hi: bool = False) -> tuple[frozenset[int], frozenset[str], int, bool]:
+    v = val & 0xFFFFFFFF
+    return (frozenset((v,)), frozenset(("CONST",)), v, dbl_hi)
+
+
+def _av_sram_sym(addr: int) -> tuple[frozenset[int], frozenset[str], int, bool]:
+    a = addr & 0xFFFFFFFF
+    return (frozenset((a,)), frozenset(("SRAM_SYM",)), a, False)
+
+
+def _av_stack(addr: int) -> tuple[frozenset[int], frozenset[str], int, bool]:
+    a = addr & 0xFFFFFFFF
+    return (frozenset((a,)), frozenset(("STACK",)), 0xFFFFFFFF, False)
+
+
+def _av_param() -> tuple[frozenset[int], frozenset[str], int, bool]:
+    return (frozenset(), frozenset(("PARAM",)), 0xFFFFFFFF, False)
+
+
+def _av_unknown(ub: int = 0xFFFFFFFF) -> tuple[frozenset[int], frozenset[str], int, bool]:
+    return (frozenset(), frozenset(("UNKNOWN",)), ub & 0xFFFFFFFF, False)
+
+
+def _cap_vals(vals: set[int] | frozenset[int]) -> tuple[frozenset[int], bool]:
+    if len(vals) <= _MAX_ABS_VALS:
+        return frozenset(vals), False
+    mmio = sorted(v for v in vals if _is_mmio_addr(v))
+    rest = sorted(v for v in vals if not _is_mmio_addr(v))
+    kept = (mmio + rest)[:_MAX_ABS_VALS]
+    return frozenset(kept), True
+
+
+def _join_av(
+    a: tuple[frozenset[int], frozenset[str], int, bool],
+    b: tuple[frozenset[int], frozenset[str], int, bool],
+) -> tuple[frozenset[int], frozenset[str], int, bool]:
+    if a == b:
+        return a
+    vals, capped = _cap_vals(a[0] | b[0])
+    prov = a[1] | b[1] | (frozenset(("UNKNOWN",)) if capped else frozenset())
+    return (vals, prov, max(a[2], b[2]), a[3] and b[3])
+
+
+def _parse_thumb_reglist(ops: str) -> list[str]:
+    inner = ops.strip().lstrip("{").rstrip("}")
+    out: list[str] = []
+    for tok in inner.split(","):
+        tok = tok.strip()
+        if "-" in tok:
+            lo_s, hi_s = tok.split("-", 1)
+            for idx in range(int(lo_s[1:]), int(hi_s[1:]) + 1):
+                out.append(f"r{idx}")
+        elif tok:
+            out.append(tok)
+    return out
+
+
 def _check_sketch_shifted_mmio(
     fn_name: str,
     lines: list[str],
@@ -1427,901 +1758,1269 @@ def _check_sketch_shifted_mmio(
     allow_sketch_mmio: bool = True,
     allowed_double_hi: frozenset[int] = frozenset(),
     data_mem: dict[int, int] | None = None,
+    linked_sram_ranges: tuple[tuple[int, int], ...] | None = None,
+    mmio_store_log: dict[int, tuple[int, int, set[int], bool]] | None = None,
 ) -> list[str]:
-    """Detect literal or Thumb-1 shifted-immediate / unary / arithmetic / SRAM-loaded MMIO synthesis and enforce
-    exact per-function MMIO store allowlists across all branches in a sketch or controller function.
-
-    Handles mov/ldr/str, 2- and 3-operand shifts (lsl/lsr/asr/ror), add/sub, bitwise (orr/and/eor/bic/mvn),
-    negation/reverse-subtract (neg/rsb), mul, byte/halfword extend & rev, initialized `.data` SRAM loads
-    (when `data_mem` is seeded from the linked ELF), and base+offset memory accesses.
-    When `allowed_double_hi` is provided (exact pinned IEEE-754 double high words in controller.cpp.o), those
-    literal loads are permitted ONLY if never arithmetically modified into MMIO and never used as a memory
-    address base/index register or indirect `blx` target."""
+    """CFG basic-block worklist fixpoint analyzer detecting literal or Thumb-1 shifted-immediate / unary /
+    arithmetic / stack / SRAM-loaded MMIO synthesis, enforcing exact per-function MMIO store allowlists,
+    and failing closed on unproven/unknown-base memory stores (closing NEON-R51-2 CFG branch-merge poisoning
+    `BYPASS_9c` and runtime `.bss` pointer laundering `BYPASS_9e`, plus CARBON-R51-2 multi-store WDT/GCLK)."""
     base_name = _strip_clone_suffix(fn_name)
     allowed_ranges = _SKETCH_ALLOWED_MMIO.get(base_name, ()) if allow_sketch_mmio else ()
     allowed_stores = _SKETCH_ALLOWED_MMIO_STORES.get(base_name, {}) if allow_sketch_mmio else {}
+    check_prov = linked_sram_ranges is not None
+    has_ptr_params = not (base_name in _ZERO_PTR_PARAM_FNS or base_name.startswith("_GLOBAL__sub_I_"))
 
     def _allowed(val: int) -> bool:
         return any(lo <= val <= hi for lo, hi in allowed_ranges)
 
+    def _is_sram_sym(val: int) -> bool:
+        if linked_sram_ranges is None:
+            return False
+        return any(lo <= val < hi for lo, hi in linked_sram_ranges)
+
     insns, words = _extract_fn_insns(lines)
+    violations_set: set[str] = set()
     violations: list[str] = []
 
-    # Check literal-pool words directly first.
+    def _add_violation(msg: str) -> None:
+        if msg not in violations_set:
+            violations_set.add(msg)
+            violations.append(msg)
+
     for addr, val in words.items():
         if _is_mmio_addr(val) and not _allowed(val) and val not in allowed_double_hi:
-            violations.append(f"{fn_name}@0x{addr:x}: unauthorized MMIO literal 0x{val:08x}")
+            _add_violation(f"{fn_name}@0x{addr:x}: unauthorized MMIO literal 0x{val:08x}")
 
-    # Constant propagation over r0..r12/ip/sp and byte-addressed stack memory `stack_bytes` to catch Thumb-1
-    # shifted-immediate, unary bitwise invert (`mvns`), negation (`negs`/`rsbs`), arithmetic, stack
-    # byte/halfword/word (`strb`/`strh`/`str` -> `ldrb`/`ldrh`/`ldr`), and `.data` SRAM-loaded MMIO synthesis
-    # (CARBON-R49-2, CARBON-R50-3, NEON-R50-4).
+    if not insns:
+        return violations
+
+    # Build CFG basic blocks over instruction indices.
+    n_insns = len(insns)
+    addr_to_idx = {addr: i for i, (addr, _, _, _) in enumerate(insns)}
+    leaders: set[int] = {0}
+    insn_succs: dict[int, list[int]] = {}
+    switch_dispatch_indices: list[int] = []
+
+    for i, (_addr, mnem, ops, _) in enumerate(insns):
+        base_m = mnem.split(".", 1)[0]
+        if base_m == "bx":
+            insn_succs[i] = []
+            if i + 1 < n_insns:
+                leaders.add(i + 1)
+        elif base_m == "pop" and "pc" in _parse_thumb_reglist(ops):
+            insn_succs[i] = []
+            if i + 1 < n_insns:
+                leaders.add(i + 1)
+        elif base_m == "b":
+            m_b = re.match(r"^([0-9a-fA-F]+)\b", ops)
+            tgt = addr_to_idx.get(int(m_b.group(1), 16)) if m_b else None
+            insn_succs[i] = [tgt] if tgt is not None else []
+            if tgt is not None:
+                leaders.add(tgt)
+            if i + 1 < n_insns:
+                leaders.add(i + 1)
+        elif base_m.startswith("b") and len(base_m) == 3 and base_m[1:] in _ARM_COND_CODES:
+            m_b = re.match(r"^([0-9a-fA-F]+)\b", ops)
+            tgt = addr_to_idx.get(int(m_b.group(1), 16)) if m_b else None
+            s_list: list[int] = []
+            if i + 1 < n_insns:
+                s_list.append(i + 1)
+                leaders.add(i + 1)
+            if tgt is not None:
+                s_list.append(tgt)
+                leaders.add(tgt)
+            insn_succs[i] = s_list
+        elif base_m in ("cbz", "cbnz"):
+            parts_cb = [p.strip() for p in ops.split(",")]
+            tgt = addr_to_idx.get(int(parts_cb[1].split()[0], 16)) if len(parts_cb) >= 2 else None
+            s_list = []
+            if i + 1 < n_insns:
+                s_list.append(i + 1)
+                leaders.add(i + 1)
+            if tgt is not None:
+                s_list.append(tgt)
+                leaders.add(tgt)
+            insn_succs[i] = s_list
+        elif base_m == "bl" and "__gnu_thumb1_case_" in ops:
+            switch_dispatch_indices.append(i)
+            insn_succs[i] = [i + 1] if i + 1 < n_insns else []
+            if i + 1 < n_insns:
+                leaders.add(i + 1)
+        elif base_m == "bl" and re.match(r"^[0-9a-fA-F]+\s+<[^>]+\+0x[0-9a-fA-F]+>$", ops):
+            # ARMv6-M lacks 32-bit b.w, so GCC emits `bl <fn+offset>` for intra-function long branches.
+            tgt = addr_to_idx.get(int(ops.split()[0], 16))
+            insn_succs[i] = [tgt] if tgt is not None else []
+            if tgt is not None:
+                leaders.add(tgt)
+            if i + 1 < n_insns:
+                leaders.add(i + 1)
+        else:
+            insn_succs[i] = [i + 1] if i + 1 < n_insns else []
+
+    sorted_leaders = sorted(leaders)
+    blocks: dict[int, tuple[int, int]] = {}
+    for bi, start in enumerate(sorted_leaders):
+        end = sorted_leaders[bi + 1] if bi + 1 < len(sorted_leaders) else n_insns
+        blocks[start] = (start, end)
+
     synth_sp_base = 0x20007F00
-    regs: dict[str, int] = {"sp": synth_sp_base}
-    stack_bytes: dict[int, int] = {}
-    double_hi_regs: set[str] = set()
-    double_hi_stack: set[int] = set()
 
     def _is_stack_addr(ea: int) -> bool:
         return (synth_sp_base - 0x4000) <= ea <= (synth_sp_base + 0x4000)
 
-    def _eval_stack_ea(ea_ops: str) -> int | None:
-        m_imm = re.match(r"^\[(r\d+|sp|ip)(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", ea_ops)
-        if m_imm:
-            base_r = m_imm.group(1)
-            off = int(m_imm.group(2), 0) if m_imm.group(2) else 0
-            if base_r in regs:
-                return (regs[base_r] + off) & 0xFFFFFFFF
-            return None
-        m_reg = re.match(r"^\[(r\d+|sp|ip),\s*(r\d+|ip)\]$", ea_ops)
-        if m_reg:
-            base_r, idx_r = m_reg.group(1), m_reg.group(2)
-            if base_r in regs and idx_r in regs:
-                return (regs[base_r] + regs[idx_r]) & 0xFFFFFFFF
-        return None
+    def _entry_state() -> tuple[
+        dict[str, tuple[frozenset[int], frozenset[str], int, bool]],
+        dict[int, tuple[frozenset[int], frozenset[str], int, bool]],
+        dict[int, frozenset[int]],
+    ]:
+        regs: dict[str, tuple[frozenset[int], frozenset[str], int, bool]] = {
+            "sp": _av_stack(synth_sp_base),
+        }
+        init_arg = _av_param() if has_ptr_params else _av_unknown()
+        for r in ("r0", "r1", "r2", "r3"):
+            regs[r] = init_arg
+        for r in ("r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "ip", "lr"):
+            regs[r] = _av_unknown()
+        return regs, {}, {}
 
-    def _parse_stack_reglist(ops_s: str) -> list[str]:
-        inner = ops_s.strip().lstrip("{").rstrip("}")
-        out_r: list[str] = []
-        for tok in inner.split(","):
-            tok = tok.strip()
-            if "-" in tok:
-                lo_s, hi_s = tok.split("-", 1)
-                for idx in range(int(lo_s[1:]), int(hi_s[1:]) + 1):
-                    out_r.append(f"r{idx}")
-            elif tok:
-                out_r.append(tok)
-        return out_r
+    def _norm_r(r: str) -> str:
+        return "r12" if r == "ip" else r
 
-    def _check_store_mmio(ea: int, insn_addr: int, insn_mnem: str, insn_ops: str) -> None:
+    def _join_states(
+        dst_s: tuple[dict, dict, dict] | None,
+        src_s: tuple[dict, dict, dict],
+    ) -> tuple[tuple[dict, dict, dict], bool]:
+        if dst_s is None:
+            return (dict(src_s[0]), dict(src_s[1]), dict(src_s[2])), True
+        d_regs, d_sw, d_sb = dst_s
+        s_regs, s_sw, s_sb = src_s
+        changed = False
+        n_regs = dict(d_regs)
+        for k, sv in s_regs.items():
+            dv = d_regs.get(k)
+            if dv is None:
+                n_regs[k] = sv
+                changed = True
+            else:
+                jv = _join_av(dv, sv)
+                if jv != dv:
+                    n_regs[k] = jv
+                    changed = True
+        n_sw = dict(d_sw)
+        for k, sv in s_sw.items():
+            dv = d_sw.get(k)
+            if dv is None:
+                n_sw[k] = sv
+                changed = True
+            else:
+                jv = _join_av(dv, sv)
+                if jv != dv:
+                    n_sw[k] = jv
+                    changed = True
+        n_sb = dict(d_sb)
+        for k, sv in s_sb.items():
+            dv = d_sb.get(k)
+            if dv is None:
+                n_sb[k] = sv
+                changed = True
+            else:
+                uv = dv | sv
+                if len(uv) > _MAX_ABS_VALS:
+                    uv = frozenset(sorted(uv)[:_MAX_ABS_VALS])
+                if uv != dv:
+                    n_sb[k] = uv
+                    changed = True
+        return (n_regs, n_sw, n_sb), changed
+
+    def _record_mmio_store(
+        ea: int,
+        insn_addr: int,
+        insn_mnem: str,
+        insn_ops: str,
+        rs_av: tuple[frozenset[int], frozenset[str], int, bool] | None,
+    ) -> None:
         base_store = insn_mnem.split(".", 1)[0]
         width = 4 if base_store == "str" else (2 if base_store == "strh" else 1)
         max_width = allowed_stores.get(ea)
         if max_width is None or width > max_width:
-            violations.append(
+            _add_violation(
                 f"{fn_name}@0x{insn_addr:x}: forbidden MMIO store to 0x{ea:08x} (width={width}) via `{insn_mnem} {insn_ops}`"
             )
-
-    def _check_mem_ea(ea_ops: str, insn_addr: int, insn_mnem: str, insn_ops: str, *, is_store: bool = False) -> None:
-        m_base_imm = re.match(r"^\[(r\d+|ip)(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", ea_ops)
-        if m_base_imm:
-            base_r = m_base_imm.group(1)
-            off = int(m_base_imm.group(2), 0) if m_base_imm.group(2) else 0
-            if base_r in regs:
-                ea = (regs[base_r] + off) & 0xFFFFFFFF
-                if _is_mmio_addr(ea):
-                    if not _allowed(ea):
-                        violations.append(
-                            f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO memory access 0x{ea:08x} via `{insn_mnem} {insn_ops}`"
-                        )
-                    elif is_store:
-                        _check_store_mmio(ea, insn_addr, insn_mnem, insn_ops)
             return
-        m_base_reg = re.match(r"^\[(r\d+|ip),\s*(r\d+|ip)\]$", ea_ops)
-        if m_base_reg:
-            base_r, idx_r = m_base_reg.group(1), m_base_reg.group(2)
-            if base_r in regs and idx_r in regs:
-                ea = (regs[base_r] + regs[idx_r]) & 0xFFFFFFFF
+        if mmio_store_log is not None:
+            mask = (1 << (8 * width)) - 1
+            rs_vals = {v & mask for v in rs_av[0]} if rs_av is not None else set()
+            rs_unk = (rs_av is None) or ("UNKNOWN" in rs_av[1]) or (not rs_vals)
+            prev = mmio_store_log.get(insn_addr)
+            if prev is None:
+                mmio_store_log[insn_addr] = (ea, width, set(rs_vals), rs_unk)
+            else:
+                prev_ea, prev_w, prev_vals, prev_unk = prev
+                if prev_ea != ea:
+                    _add_violation(
+                        f"{fn_name}@0x{insn_addr:x}: polymorphic MMIO store targets 0x{prev_ea:08x} and 0x{ea:08x}"
+                    )
+                prev_vals.update(rs_vals)
+                mmio_store_log[insn_addr] = (prev_ea, max(prev_w, width), prev_vals, prev_unk or rs_unk)
+
+    def _check_mem(
+        regs: dict[str, tuple[frozenset[int], frozenset[str], int, bool]],
+        ea_ops: str,
+        insn_addr: int,
+        insn_mnem: str,
+        insn_ops: str,
+        *,
+        is_store: bool = False,
+        rs_av: tuple[frozenset[int], frozenset[str], int, bool] | None = None,
+    ) -> None:
+        m_imm = re.match(r"^\[(r\d+|sp|ip)(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", ea_ops)
+        if m_imm:
+            base_r = _norm_r(m_imm.group(1))
+            off = int(m_imm.group(2), 0) if m_imm.group(2) else 0
+            b_av = regs.get(base_r, _av_unknown())
+            if base_r == "sp":
+                return
+            for bv in b_av[0]:
+                ea = (bv + off) & 0xFFFFFFFF
                 if _is_mmio_addr(ea):
                     if not _allowed(ea):
-                        violations.append(
+                        _add_violation(
                             f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO memory access 0x{ea:08x} via `{insn_mnem} {insn_ops}`"
                         )
                     elif is_store:
-                        _check_store_mmio(ea, insn_addr, insn_mnem, insn_ops)
-            elif base_r in regs and _is_mmio_addr(regs[base_r]):
-                if not _allowed(regs[base_r]):
-                    violations.append(
-                        f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO base register 0x{regs[base_r]:08x} via `{insn_mnem} {insn_ops}`"
+                        _record_mmio_store(ea, insn_addr, insn_mnem, insn_ops, rs_av)
+            if is_store and check_prov:
+                if "UNKNOWN" in b_av[1]:
+                    _add_violation(
+                        f"{fn_name}@0x{insn_addr:x}: unproven/unknown store base register {base_r} via `{insn_mnem} {insn_ops}`"
                     )
-                elif is_store:
-                    violations.append(
-                        f"{fn_name}@0x{insn_addr:x}: forbidden dynamic-offset MMIO store from base 0x{regs[base_r]:08x} via `{insn_mnem} {insn_ops}`"
-                    )
-            elif idx_r in regs and _is_mmio_addr(regs[idx_r]):
-                if not _allowed(regs[idx_r]):
-                    violations.append(
-                        f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO index register 0x{regs[idx_r]:08x} via `{insn_mnem} {insn_ops}`"
-                    )
-                elif is_store:
-                    violations.append(
-                        f"{fn_name}@0x{insn_addr:x}: forbidden dynamic-offset MMIO store from index 0x{regs[idx_r]:08x} via `{insn_mnem} {insn_ops}`"
+                elif "CONST" in b_av[1]:
+                    for bv in b_av[0]:
+                        ea = (bv + off) & 0xFFFFFFFF
+                        if not (_is_mmio_addr(ea) or _is_sram_sym(ea) or _is_stack_addr(ea)):
+                            _add_violation(
+                                f"{fn_name}@0x{insn_addr:x}: store to non-SRAM/non-allowed address 0x{ea:08x} via `{insn_mnem} {insn_ops}`"
+                            )
+            return
+
+        m_reg = re.match(r"^\[(r\d+|sp|ip),\s*(r\d+|ip)\]$", ea_ops)
+        if m_reg:
+            base_r, idx_r = _norm_r(m_reg.group(1)), _norm_r(m_reg.group(2))
+            b_av = regs.get(base_r, _av_unknown())
+            i_av = regs.get(idx_r, _av_unknown())
+            if b_av[0] and i_av[0]:
+                for bv in b_av[0]:
+                    for iv in i_av[0]:
+                        ea = (bv + iv) & 0xFFFFFFFF
+                        if _is_mmio_addr(ea):
+                            if not _allowed(ea):
+                                _add_violation(
+                                    f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO memory access 0x{ea:08x} via `{insn_mnem} {insn_ops}`"
+                                )
+                            elif is_store:
+                                _record_mmio_store(ea, insn_addr, insn_mnem, insn_ops, rs_av)
+            for tag, av_side in (("base", b_av), ("index", i_av)):
+                for v in av_side[0]:
+                    if _is_mmio_addr(v):
+                        if not _allowed(v):
+                            _add_violation(
+                                f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO {tag} register 0x{v:08x} via `{insn_mnem} {insn_ops}`"
+                            )
+                        elif is_store and not (b_av[0] and i_av[0]):
+                            _add_violation(
+                                f"{fn_name}@0x{insn_addr:x}: forbidden dynamic-offset MMIO store from {tag} 0x{v:08x} via `{insn_mnem} {insn_ops}`"
+                            )
+            if is_store and check_prov:
+                # Indexed store [base_r, idx_r]: one operand must be a proven base (STACK/PARAM/SRAM_SYM)
+                # and if SRAM_SYM, the offset must have a proven small unsigned upper bound (<= 64 KB) so
+                # base + offset can never reach MMIO 0x40000000 from 0x2000xxxx SRAM.
+                def _valid_pair(base_side, off_side) -> bool:
+                    bp = base_side[1]
+                    if "UNKNOWN" in bp:
+                        return False
+                    if bp <= {"STACK"}:
+                        return off_side[2] <= 0x10000 or not ("UNKNOWN" in off_side[1])
+                    if bp <= {"PARAM"}:
+                        return True
+                    if bp <= {"SRAM_SYM"}:
+                        return off_side[2] <= 0x10000
+                    return False
+
+                if not (_valid_pair(b_av, i_av) or _valid_pair(i_av, b_av)):
+                    _add_violation(
+                        f"{fn_name}@0x{insn_addr:x}: unproven/unbounded indexed store via `{insn_mnem} {insn_ops}`"
                     )
 
-    for addr, mnem, ops, _ in insns:
-        base_m = mnem.split(".", 1)[0]
-        if base_name == "UsbTxSink::availableForWrite() const" and base_m in ("str", "strb", "strh", "stm", "stmia"):
-            violations.append(f"{fn_name}@0x{addr:x}: UsbTxSink::availableForWrite() must be read-only (found {mnem} {ops})")
+    def _eval_stack_addrs(
+        regs: dict[str, tuple[frozenset[int], frozenset[str], int, bool]],
+        ea_ops: str,
+    ) -> set[int]:
+        m_imm = re.match(r"^\[(r\d+|sp|ip)(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", ea_ops)
+        if m_imm:
+            b_av = regs.get(_norm_r(m_imm.group(1)), _av_unknown())
+            off = int(m_imm.group(2), 0) if m_imm.group(2) else 0
+            return {(bv + off) & 0xFFFFFFFF for bv in b_av[0]}
+        m_reg = re.match(r"^\[(r\d+|sp|ip),\s*(r\d+|ip)\]$", ea_ops)
+        if m_reg:
+            b_av = regs.get(_norm_r(m_reg.group(1)), _av_unknown())
+            i_av = regs.get(_norm_r(m_reg.group(2)), _av_unknown())
+            out_a: set[int] = set()
+            for bv in b_av[0]:
+                for iv in i_av[0]:
+                    out_a.add((bv + iv) & 0xFFFFFFFF)
+            return out_a
+        return set()
 
-        if base_m == "push":
-            if "sp" in regs:
-                rlist = _parse_stack_reglist(ops)
-                regs["sp"] = (regs["sp"] - 4 * len(rlist)) & 0xFFFFFFFF
-                for idx, r in enumerate(rlist):
-                    slot = (regs["sp"] + 4 * idx) & 0xFFFFFFFF
-                    double_hi_stack.discard(slot)
-                    if r in regs:
-                        v = regs[r]
-                        for k in range(4):
-                            stack_bytes[(slot + k) & 0xFFFFFFFF] = (v >> (8 * k)) & 0xFF
-                        if r in double_hi_regs:
-                            double_hi_stack.add(slot)
-                    else:
-                        for k in range(4):
-                            stack_bytes.pop((slot + k) & 0xFFFFFFFF, None)
-            continue
+    def _exec_block(
+        start: int,
+        end: int,
+        in_state: tuple[dict, dict, dict],
+    ) -> list[tuple[int, tuple[dict, dict, dict]]]:
+        regs = dict(in_state[0])
+        stack_words = dict(in_state[1])
+        stack_bytes = dict(in_state[2])
+        last_flag_reg: str | None = None
 
-        if base_m == "pop":
-            rlist = _parse_stack_reglist(ops)
-            if "sp" in regs:
-                for idx, r in enumerate(rlist):
-                    if r == "pc":
-                        continue
-                    slot = (regs["sp"] + 4 * idx) & 0xFFFFFFFF
-                    if all(((slot + k) & 0xFFFFFFFF) in stack_bytes for k in range(4)):
-                        regs[r] = sum(stack_bytes[(slot + k) & 0xFFFFFFFF] << (8 * k) for k in range(4))
-                        if slot in double_hi_stack:
-                            double_hi_regs.add(r)
+        for i in range(start, end):
+            addr, mnem, ops, _ = insns[i]
+            base_m = mnem.split(".", 1)[0]
+            if base_name == "UsbTxSink::availableForWrite() const" and base_m in ("str", "strb", "strh", "stm", "stmia"):
+                _add_violation(f"{fn_name}@0x{addr:x}: UsbTxSink::availableForWrite() must be read-only (found {mnem} {ops})")
+
+            if base_m == "push":
+                rlist = [_norm_r(r) for r in _parse_thumb_reglist(ops)]
+                sp_av = regs["sp"]
+                new_sp_vals = frozenset((v - 4 * len(rlist)) & 0xFFFFFFFF for v in sp_av[0])
+                regs["sp"] = (new_sp_vals, frozenset(("STACK",)), 0xFFFFFFFF, False)
+                if len(new_sp_vals) == 1:
+                    sp0 = next(iter(new_sp_vals))
+                    for idx, r in enumerate(rlist):
+                        slot = (sp0 + 4 * idx) & 0xFFFFFFFF
+                        rv = regs.get(r, _av_unknown())
+                        stack_words[slot] = rv
+                        if rv[0]:
+                            for k in range(4):
+                                stack_bytes[(slot + k) & 0xFFFFFFFF] = frozenset((v >> (8 * k)) & 0xFF for v in rv[0])
                         else:
-                            double_hi_regs.discard(r)
-                    else:
-                        regs.pop(r, None)
-                        double_hi_regs.discard(r)
-                regs["sp"] = (regs["sp"] + 4 * len(rlist)) & 0xFFFFFFFF
-            else:
-                for r in rlist:
-                    if r != "pc":
-                        regs.pop(r, None)
-                        double_hi_regs.discard(r)
-            continue
+                            for k in range(4):
+                                stack_bytes.pop((slot + k) & 0xFFFFFFFF, None)
+                continue
 
-        if base_m == "blx" and ops:
-            tgt_r = ops.split(",")[0].strip()
-            if tgt_r in regs and _is_mmio_addr(regs[tgt_r]) and not _allowed(regs[tgt_r]):
-                violations.append(
-                    f"{fn_name}@0x{addr:x}: indirect blx target holds unauthorized MMIO 0x{regs[tgt_r]:08x} via `{mnem} {ops}`"
-                )
-        if base_m in ("bl", "blx"):
-            for r in ("r0", "r1", "r2", "r3"):
-                regs.pop(r, None)
-                double_hi_regs.discard(r)
-            if "sp" in regs:
-                sp_cur = regs["sp"]
-                for k in [a for a in stack_bytes if a < sp_cur]:
-                    stack_bytes.pop(k, None)
-                double_hi_stack.difference_update({a for a in double_hi_stack if a < sp_cur})
-            continue
+            if base_m == "pop":
+                rlist = [_norm_r(r) for r in _parse_thumb_reglist(ops)]
+                sp_av = regs["sp"]
+                if len(sp_av[0]) == 1:
+                    sp0 = next(iter(sp_av[0]))
+                    for idx, r in enumerate(rlist):
+                        if r == "pc":
+                            continue
+                        slot = (sp0 + 4 * idx) & 0xFFFFFFFF
+                        if slot in stack_words:
+                            regs[r] = stack_words[slot]
+                        elif all(((slot + k) & 0xFFFFFFFF) in stack_bytes for k in range(4)):
+                            b0 = stack_bytes[slot]
+                            b1 = stack_bytes[(slot + 1) & 0xFFFFFFFF]
+                            b2 = stack_bytes[(slot + 2) & 0xFFFFFFFF]
+                            b3 = stack_bytes[(slot + 3) & 0xFFFFFFFF]
+                            comb = {
+                                v0 | (v1 << 8) | (v2 << 16) | (v3 << 24)
+                                for v0 in b0 for v1 in b1 for v2 in b2 for v3 in b3
+                            }
+                            cvals, cap = _cap_vals(comb)
+                            regs[r] = (cvals, frozenset(("CONST", "UNKNOWN") if cap else ("CONST",)), max(cvals) if cvals else 0xFFFFFFFF, False)
+                        else:
+                            regs[r] = _av_unknown()
+                    regs["sp"] = (frozenset(((sp0 + 4 * len(rlist)) & 0xFFFFFFFF,)), frozenset(("STACK",)), 0xFFFFFFFF, False)
+                else:
+                    for r in rlist:
+                        if r != "pc":
+                            regs[r] = _av_unknown()
+                continue
 
-        parts = [p.strip() for p in ops.split(",")] if ops else []
-        dst: str | None = None
-        if base_m in ("movs", "mov") and len(parts) == 2:
-            rd, src = parts
-            imm = _parse_imm(src)
-            if imm is not None:
-                regs[rd] = imm & 0xFFFFFFFF
-                double_hi_regs.discard(rd)
-                dst = rd
-            elif src in regs:
-                regs[rd] = regs[src]
-                if src in double_hi_regs:
-                    double_hi_regs.add(rd)
+            if base_m in ("stm", "stmia"):
+                m_blk = re.match(r"^([a-z0-9]+)(!?)\s*,\s*(\{.+\})$", ops)
+                if m_blk:
+                    base_r, bang, rlist_s = _norm_r(m_blk.group(1)), m_blk.group(2), m_blk.group(3)
+                    rlist = _parse_thumb_reglist(rlist_s)
+                    b_av = regs.get(base_r, _av_unknown())
+                    for bv in b_av[0]:
+                        for idx_w in range(len(rlist)):
+                            ea = (bv + 4 * idx_w) & 0xFFFFFFFF
+                            if _is_mmio_addr(ea):
+                                if not _allowed(ea):
+                                    _add_violation(f"{fn_name}@0x{addr:x}: unauthorized MMIO store 0x{ea:08x} via `{mnem} {ops}`")
+                                else:
+                                    _record_mmio_store(ea, addr, "str", ops, None)
+                    if check_prov and "UNKNOWN" in b_av[1]:
+                        _add_violation(f"{fn_name}@0x{addr:x}: unproven/unknown stmia base register {base_r} via `{mnem} {ops}`")
+                    if bang == "!":
+                        delta = 4 * len(rlist)
+                        nvals = frozenset((v + delta) & 0xFFFFFFFF for v in b_av[0])
+                        regs[base_r] = (nvals, b_av[1], 0xFFFFFFFF, False)
+                continue
+
+            if base_m in ("ldm", "ldmia"):
+                m_blk = re.match(r"^([a-z0-9]+)(!?)\s*,\s*(\{.+\})$", ops)
+                if m_blk:
+                    base_r, bang, rlist_s = _norm_r(m_blk.group(1)), m_blk.group(2), m_blk.group(3)
+                    rlist = [_norm_r(r) for r in _parse_thumb_reglist(rlist_s)]
+                    b_av = regs.get(base_r, _av_unknown())
+                    for bv in b_av[0]:
+                        for idx_w in range(len(rlist)):
+                            ea = (bv + 4 * idx_w) & 0xFFFFFFFF
+                            if _is_mmio_addr(ea) and not _allowed(ea):
+                                _add_violation(f"{fn_name}@0x{addr:x}: unauthorized MMIO load 0x{ea:08x} via `{mnem} {ops}`")
+                    for r in rlist:
+                        regs[r] = _av_unknown()
+                    if bang == "!":
+                        delta = 4 * len(rlist)
+                        nvals = frozenset((v + delta) & 0xFFFFFFFF for v in b_av[0])
+                        regs[base_r] = (nvals, b_av[1], 0xFFFFFFFF, False)
+                continue
+
+            if base_m == "blx" and ops:
+                tgt_r = _norm_r(ops.split(",")[0].strip())
+                for v in regs.get(tgt_r, _av_unknown())[0]:
+                    if _is_mmio_addr(v) and not _allowed(v):
+                        _add_violation(
+                            f"{fn_name}@0x{addr:x}: indirect blx target holds unauthorized MMIO 0x{v:08x} via `{mnem} {ops}`"
+                        )
+            if base_m == "bl" and re.match(r"^[0-9a-fA-F]+\s+<[^>]+\+0x[0-9a-fA-F]+>$", ops):
+                # Intra-function long branch (ARMv6-M GCC): jump without clobbering r0..r3.
+                continue
+            if base_m in ("bl", "blx"):
+                for r in ("r0", "r1", "r2", "r3"):
+                    regs[r] = _av_unknown()
+                last_flag_reg = None
+                continue
+
+            parts = [p.strip() for p in ops.split(",")] if ops else []
+            dst: str | None = None
+
+            if base_m in ("movs", "mov") and len(parts) == 2:
+                rd = _norm_r(parts[0])
+                imm = _parse_imm(parts[1])
+                if imm is not None:
+                    regs[rd] = _av_const(imm)
                 else:
-                    double_hi_regs.discard(rd)
+                    regs[rd] = regs.get(_norm_r(parts[1]), _av_unknown())
                 dst = rd
-            else:
-                regs.pop(rd, None)
-                double_hi_regs.discard(rd)
-        elif base_m in ("mvns", "mvn") and len(parts) == 2:
-            rd, rs = parts
-            if rs in regs:
-                regs[rd] = (~regs[rs]) & 0xFFFFFFFF
-                double_hi_regs.discard(rd)
-                dst = rd
-            else:
-                regs.pop(rd, None)
-                double_hi_regs.discard(rd)
-        elif base_m in ("negs", "neg") and len(parts) == 2:
-            rd, rs = parts
-            if rs in regs:
-                regs[rd] = (-regs[rs]) & 0xFFFFFFFF
-                double_hi_regs.discard(rd)
-                dst = rd
-            else:
-                regs.pop(rd, None)
-                double_hi_regs.discard(rd)
-        elif base_m in ("rsbs", "rsb") and len(parts) in (2, 3):
-            rd, rs = parts[0], parts[1]
-            imm = _parse_imm(parts[2]) if len(parts) == 3 else 0
-            if imm is not None and rs in regs:
-                regs[rd] = (imm - regs[rs]) & 0xFFFFFFFF
-                double_hi_regs.discard(rd)
-                dst = rd
-            else:
-                regs.pop(rd, None)
-                double_hi_regs.discard(rd)
-        elif base_m in ("ldr", "ldrb", "ldrh", "ldrsb", "ldrsh") and len(parts) >= 2:
-            rd = parts[0]
-            rhs = ",".join(parts[1:]).strip()
-            _check_mem_ea(rhs, addr, mnem, ops)
-            m_pc = re.match(r"^\[pc,\s*#(-?(?:0x)?[0-9a-fA-F]+)\]$", rhs) if base_m == "ldr" else None
-            if m_pc:
-                target = ((addr + 4) & ~3) + int(m_pc.group(1), 0)
-                if target in words:
-                    regs[rd] = words[target]
-                    if words[target] in allowed_double_hi:
-                        double_hi_regs.add(rd)
-                    else:
-                        double_hi_regs.discard(rd)
-                    dst = rd
+                last_flag_reg = rd if base_m == "movs" else last_flag_reg
+            elif base_m == "cmp" and len(parts) == 2:
+                ra = _norm_r(parts[0])
+                imm = _parse_imm(parts[1])
+                last_flag_reg = ra if imm == 0 else None
+            elif base_m == "tst" and len(parts) == 2:
+                ra, rb = _norm_r(parts[0]), _norm_r(parts[1])
+                last_flag_reg = ra if ra == rb else None
+            elif base_m == "cmn":
+                last_flag_reg = None
+            elif base_m in ("mvns", "mvn", "negs", "neg") and len(parts) == 2:
+                rd, rs = _norm_r(parts[0]), _norm_r(parts[1])
+                s_av = regs.get(rs, _av_unknown())
+                if s_av[0]:
+                    fn_u = (lambda v: (~v) & 0xFFFFFFFF) if base_m.startswith("mvn") else (lambda v: (-v) & 0xFFFFFFFF)
+                    vals = frozenset(fn_u(v) for v in s_av[0])
+                    pure = s_av[1] <= {"CONST"}
+                    regs[rd] = (vals, frozenset(("CONST",)) if pure else frozenset(("CONST", "UNKNOWN")), max(vals) if pure else 0xFFFFFFFF, False)
                 else:
-                    regs.pop(rd, None)
-                    double_hi_regs.discard(rd)
-            else:
-                ea = _eval_stack_ea(rhs)
+                    regs[rd] = _av_unknown()
+                dst = rd
+                if base_m.endswith("s"):
+                    last_flag_reg = rd
+            elif base_m in ("rsbs", "rsb") and len(parts) in (2, 3):
+                rd, rs = _norm_r(parts[0]), _norm_r(parts[1])
+                imm = _parse_imm(parts[2]) if len(parts) == 3 else 0
+                s_av = regs.get(rs, _av_unknown())
+                if imm is not None and s_av[0]:
+                    vals = frozenset((imm - v) & 0xFFFFFFFF for v in s_av[0])
+                    pure = s_av[1] <= {"CONST"}
+                    regs[rd] = (vals, frozenset(("CONST",)) if pure else frozenset(("CONST", "UNKNOWN")), max(vals) if pure else 0xFFFFFFFF, False)
+                else:
+                    regs[rd] = _av_unknown()
+                dst = rd
+                if base_m.endswith("s"):
+                    last_flag_reg = rd
+            elif base_m in ("ldr", "ldrb", "ldrh", "ldrsb", "ldrsh") and len(parts) >= 2:
+                rd = _norm_r(parts[0])
+                rhs = ",".join(parts[1:]).strip()
+                _check_mem(regs, rhs, addr, mnem, ops, is_store=False)
+                m_pc = re.match(r"^\[pc,\s*#(-?(?:0x)?[0-9a-fA-F]+)\]$", rhs) if base_m == "ldr" else None
                 width = 4 if base_m == "ldr" else (2 if base_m in ("ldrh", "ldrsh") else 1)
-                if (
-                    ea is not None
-                    and _is_stack_addr(ea)
-                    and all(((ea + k) & 0xFFFFFFFF) in stack_bytes for k in range(width))
-                ):
-                    val_mem = sum(stack_bytes[(ea + k) & 0xFFFFFFFF] << (8 * k) for k in range(width))
-                    if base_m == "ldrsb" and (val_mem & 0x80):
-                        val_mem |= 0xFFFFFF00
-                    elif base_m == "ldrsh" and (val_mem & 0x8000):
-                        val_mem |= 0xFFFF0000
-                    regs[rd] = val_mem & 0xFFFFFFFF
-                    if base_m == "ldr" and ea in double_hi_stack:
-                        double_hi_regs.add(rd)
+                def_ub = 0xFF if base_m == "ldrb" else (0xFFFF if base_m == "ldrh" else 0xFFFFFFFF)
+                if m_pc:
+                    target = ((addr + 4) & ~3) + int(m_pc.group(1), 0)
+                    if target in words:
+                        wv = words[target]
+                        if wv in allowed_double_hi:
+                            regs[rd] = _av_const(wv, dbl_hi=True)
+                        elif _is_sram_sym(wv):
+                            regs[rd] = _av_sram_sym(wv)
+                        else:
+                            regs[rd] = _av_const(wv)
+                        dst = rd
                     else:
-                        double_hi_regs.discard(rd)
-                    dst = rd
-                elif (
-                    ea is not None
-                    and data_mem is not None
-                    and not _is_mmio_addr(ea)
-                    and all(((ea + k) & 0xFFFFFFFF) in data_mem for k in range(width))
-                ):
-                    val_mem = sum(data_mem[(ea + k) & 0xFFFFFFFF] << (8 * k) for k in range(width))
-                    if base_m == "ldrsb" and (val_mem & 0x80):
-                        val_mem |= 0xFFFFFF00
-                    elif base_m == "ldrsh" and (val_mem & 0x8000):
-                        val_mem |= 0xFFFF0000
-                    regs[rd] = val_mem & 0xFFFFFFFF
-                    double_hi_regs.discard(rd)
-                    dst = rd
+                        regs[rd] = _av_unknown()
                 else:
-                    regs.pop(rd, None)
-                    double_hi_regs.discard(rd)
-        elif base_m in ("str", "strb", "strh") and len(parts) >= 2:
-            rs = parts[0]
-            rhs = ",".join(parts[1:]).strip()
-            _check_mem_ea(rhs, addr, mnem, ops, is_store=True)
-            ea = _eval_stack_ea(rhs)
-            if ea is not None and _is_stack_addr(ea):
+                    eas = _eval_stack_addrs(regs, rhs)
+                    # Incoming stack argument (>= synth_sp_base) for functions with pointer params.
+                    if eas and all(_is_stack_addr(ea) for ea in eas):
+                        if has_ptr_params and all(ea >= synth_sp_base for ea in eas):
+                            regs[rd] = _av_param()
+                        elif len(eas) == 1:
+                            ea = next(iter(eas))
+                            if base_m == "ldr" and ea in stack_words:
+                                regs[rd] = stack_words[ea]
+                                dst = rd
+                            elif all(((ea + k) & 0xFFFFFFFF) in stack_bytes for k in range(width)):
+                                b_sets = [stack_bytes[(ea + k) & 0xFFFFFFFF] for k in range(width)]
+                                comb: set[int] = {0}
+                                for k, bs in enumerate(b_sets):
+                                    comb = {acc | (b << (8 * k)) for acc in comb for b in bs}
+                                    if len(comb) > _MAX_ABS_VALS:
+                                        comb = set(sorted(comb)[:_MAX_ABS_VALS])
+                                if base_m == "ldrsb":
+                                    comb = {(v | 0xFFFFFF00) if (v & 0x80) else v for v in comb}
+                                elif base_m == "ldrsh":
+                                    comb = {(v | 0xFFFF0000) if (v & 0x8000) else v for v in comb}
+                                cvals, cap = _cap_vals(comb)
+                                regs[rd] = (cvals, frozenset(("CONST", "UNKNOWN") if cap else ("CONST",)), max(cvals) if (cvals and not cap) else def_ub, False)
+                                dst = rd
+                            else:
+                                regs[rd] = _av_unknown(def_ub)
+                        else:
+                            regs[rd] = _av_unknown(def_ub)
+                    elif (
+                        len(eas) == 1
+                        and data_mem is not None
+                        and not _is_mmio_addr(next(iter(eas)))
+                        and all(((next(iter(eas)) + k) & 0xFFFFFFFF) in data_mem for k in range(width))
+                    ):
+                        ea = next(iter(eas))
+                        val_mem = sum(data_mem[(ea + k) & 0xFFFFFFFF] << (8 * k) for k in range(width))
+                        if base_m == "ldrsb" and (val_mem & 0x80):
+                            val_mem |= 0xFFFFFF00
+                        elif base_m == "ldrsh" and (val_mem & 0x8000):
+                            val_mem |= 0xFFFF0000
+                        regs[rd] = _av_const(val_mem)
+                        dst = rd
+                    else:
+                        # Controller C++ helpers like put(char *&p, ...) dereference pointer-to-pointer PARAM.
+                        m_b = re.match(r"^\[(r\d+|ip)(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", rhs)
+                        if (
+                            not allow_sketch_mmio
+                            and base_m == "ldr"
+                            and m_b
+                            and regs.get(_norm_r(m_b.group(1)), _av_unknown())[1] == frozenset(("PARAM",))
+                        ):
+                            regs[rd] = _av_param()
+                        else:
+                            regs[rd] = _av_unknown(def_ub)
+            elif base_m in ("str", "strb", "strh") and len(parts) >= 2:
+                rs = _norm_r(parts[0])
+                rhs = ",".join(parts[1:]).strip()
+                rs_av = regs.get(rs, _av_unknown())
+                _check_mem(regs, rhs, addr, mnem, ops, is_store=True, rs_av=rs_av)
+                eas = _eval_stack_addrs(regs, rhs)
                 width = 4 if base_m == "str" else (2 if base_m == "strh" else 1)
-                double_hi_stack.discard(ea)
-                double_hi_stack.discard(ea & ~3)
-                double_hi_stack.discard((ea + width - 1) & ~3)
-                if rs in regs:
-                    val_st = regs[rs]
-                    for k in range(width):
-                        stack_bytes[(ea + k) & 0xFFFFFFFF] = (val_st >> (8 * k)) & 0xFF
-                    if base_m == "str" and rs in double_hi_regs:
-                        double_hi_stack.add(ea)
+                if len(eas) == 1 and _is_stack_addr(next(iter(eas))):
+                    ea = next(iter(eas))
+                    if base_m == "str":
+                        stack_words[ea] = rs_av
+                    else:
+                        stack_words.pop(ea & ~3, None)
+                        stack_words.pop((ea + width - 1) & ~3, None)
+                    if rs_av[0]:
+                        for k in range(width):
+                            stack_bytes[(ea + k) & 0xFFFFFFFF] = frozenset((v >> (8 * k)) & 0xFF for v in rs_av[0])
+                    else:
+                        for k in range(width):
+                            stack_bytes.pop((ea + k) & 0xFFFFFFFF, None)
+            elif base_m in ("lsls", "lsl", "lsrs", "lsr", "asrs", "asr", "rors", "ror") and len(parts) in (2, 3):
+                if len(parts) == 2:
+                    rd, sh_s = _norm_r(parts[0]), parts[1]
+                    rs = rd
                 else:
-                    for k in range(width):
-                        stack_bytes.pop((ea + k) & 0xFFFFFFFF, None)
-        elif base_m in ("lsls", "lsl", "lsrs", "lsr", "asrs", "asr") and len(parts) in (2, 3):
-            if len(parts) == 2:
-                rd, sh_s = parts
-                rs = rd
-            else:
-                rd, rs, sh_s = parts
-            imm = _parse_imm(sh_s)
-            sh = imm if imm is not None else ((regs[sh_s] & 0xFF) if sh_s in regs else None)
-            if sh is not None and rs in regs:
-                val_in = regs[rs]
-                if base_m.startswith("lsl"):
-                    res_val = (val_in << sh) & 0xFFFFFFFF if sh < 32 else 0
-                elif base_m.startswith("lsr"):
-                    res_val = (val_in >> sh) & 0xFFFFFFFF if sh < 32 else 0
+                    rd, rs, sh_s = _norm_r(parts[0]), _norm_r(parts[1]), parts[2]
+                imm = _parse_imm(sh_s)
+                s_av = regs.get(rs, _av_unknown())
+                sh_vals = frozenset((imm,)) if imm is not None else frozenset(v & 0xFF for v in regs.get(_norm_r(sh_s), _av_unknown())[0])
+                sh_pure = (imm is not None) or (regs.get(_norm_r(sh_s), _av_unknown())[1] <= {"CONST"})
+                res_vals_set: set[int] = set()
+                if s_av[0] and sh_vals:
+                    for val_in in s_av[0]:
+                        for sh in sh_vals:
+                            if base_m.startswith("lsl"):
+                                rv = (val_in << sh) & 0xFFFFFFFF if sh < 32 else 0
+                            elif base_m.startswith("lsr"):
+                                rv = (val_in >> sh) & 0xFFFFFFFF if sh < 32 else 0
+                            elif base_m.startswith("asr"):
+                                sval = (val_in - 0x100000000) if (val_in & 0x80000000) else val_in
+                                rv = (sval >> min(sh, 31)) & 0xFFFFFFFF
+                            else:
+                                rot = sh & 31
+                                rv = ((val_in >> rot) | ((val_in << (32 - rot)) & 0xFFFFFFFF)) if rot else val_in
+                            res_vals_set.add(rv)
+                cvals, cap = _cap_vals(res_vals_set)
+                pure = (s_av[1] <= {"CONST"}) and sh_pure and bool(cvals) and not cap
+                if base_m.startswith("lsr") and imm is not None and 0 < imm < 32:
+                    ub = min(s_av[2] >> imm, 0xFFFFFFFF >> imm)
+                elif pure:
+                    ub = max(cvals)
                 else:
-                    sval = (val_in - 0x100000000) if (val_in & 0x80000000) else val_in
-                    res_val = (sval >> min(sh, 31)) & 0xFFFFFFFF
-                regs[rd] = res_val
-                double_hi_regs.discard(rd)
+                    ub = 0xFFFFFFFF
+                prov = frozenset(("CONST",)) if pure else (frozenset(("CONST", "UNKNOWN")) if cvals else frozenset(("UNKNOWN",)))
+                regs[rd] = (cvals, prov, ub, False)
                 dst = rd
-            else:
-                regs.pop(rd, None)
-                double_hi_regs.discard(rd)
-        elif base_m in ("rors", "ror") and len(parts) in (2, 3):
-            if len(parts) == 2:
-                rd, sh_s = parts
-                rs = rd
-            else:
-                rd, rs, sh_s = parts
-            imm = _parse_imm(sh_s)
-            sh = imm if imm is not None else ((regs[sh_s] & 0xFF) if sh_s in regs else None)
-            if sh is not None and rs in regs:
-                rot = sh & 31
-                v = regs[rs] & 0xFFFFFFFF
-                regs[rd] = ((v >> rot) | ((v << (32 - rot)) & 0xFFFFFFFF)) if rot else v
-                double_hi_regs.discard(rd)
+                if base_m.endswith("s"):
+                    last_flag_reg = rd
+            elif base_m in ("adds", "add", "subs", "sub") and len(parts) in (2, 3):
+                is_sub = base_m.startswith("sub")
+                if len(parts) == 2:
+                    rd, op2 = _norm_r(parts[0]), parts[1]
+                    ra = rd
+                else:
+                    rd, ra, op2 = _norm_r(parts[0]), _norm_r(parts[1]), parts[2]
+                a_av = regs.get(ra, _av_unknown())
+                imm = _parse_imm(op2)
+                b_av = _av_const(imm) if imm is not None else regs.get(_norm_r(op2), _av_unknown())
+                comb_v: set[int] = set()
+                if a_av[0] and b_av[0]:
+                    for va in a_av[0]:
+                        for vb in b_av[0]:
+                            comb_v.add(((va - vb) if is_sub else (va + vb)) & 0xFFFFFFFF)
+                cvals, cap = _cap_vals(comb_v)
+                ap, bp = a_av[1], b_av[1]
+                # Determine provenance carefully.
+                if ap <= {"CONST"} and bp <= {"CONST"} and cvals and not cap:
+                    prov = frozenset(("CONST",))
+                    ub = max(cvals)
+                elif ap and ap <= {"STACK", "PARAM"} and (bp <= {"CONST"} or ((not is_sub) and (b_av[2] <= 0x10000 or has_ptr_params))):
+                    prov = ap
+                    ub = 0xFFFFFFFF
+                elif (not is_sub) and bp and bp <= {"STACK", "PARAM"} and (ap <= {"CONST"} or a_av[2] <= 0x10000 or has_ptr_params):
+                    prov = bp
+                    ub = 0xFFFFFFFF
+                elif ap == frozenset(("SRAM_SYM",)) and bp <= {"CONST"} and cvals and all(0x20000000 <= v <= 0x20007FFF for v in cvals):
+                    prov = frozenset(("SRAM_SYM",))
+                    ub = max(cvals)
+                elif (not is_sub) and bp == frozenset(("SRAM_SYM",)) and ap <= {"CONST"} and cvals and all(0x20000000 <= v <= 0x20007FFF for v in cvals):
+                    prov = frozenset(("SRAM_SYM",))
+                    ub = max(cvals)
+                elif (not is_sub) and ap == frozenset(("SRAM_SYM",)) and b_av[2] <= 0x10000:
+                    prov = frozenset(("SRAM_SYM",))
+                    ub = 0xFFFFFFFF
+                elif (not is_sub) and bp == frozenset(("SRAM_SYM",)) and a_av[2] <= 0x10000:
+                    prov = frozenset(("SRAM_SYM",))
+                    ub = 0xFFFFFFFF
+                else:
+                    prov = frozenset(("CONST", "UNKNOWN")) if cvals else frozenset(("UNKNOWN",))
+                    ub = 0xFFFFFFFF
+                regs[rd] = (cvals, prov, ub, False)
                 dst = rd
-            else:
-                regs.pop(rd, None)
-                double_hi_regs.discard(rd)
-        elif base_m in ("adds", "add", "subs", "sub") and len(parts) in (2, 3):
-            is_sub = base_m.startswith("sub")
-            if len(parts) == 2:
-                rd, op2 = parts
-                ra = rd
-            else:
-                rd, ra, op2 = parts
-            imm = _parse_imm(op2)
-            if ra in regs and imm is not None:
-                regs[rd] = ((regs[ra] - imm) if is_sub else (regs[ra] + imm)) & 0xFFFFFFFF
-                double_hi_regs.discard(rd)
-                dst = rd
-            elif ra in regs and op2 in regs:
-                regs[rd] = ((regs[ra] - regs[op2]) if is_sub else (regs[ra] + regs[op2])) & 0xFFFFFFFF
-                double_hi_regs.discard(rd)
-                dst = rd
-            else:
-                regs.pop(rd, None)
-                double_hi_regs.discard(rd)
-        elif base_m in ("orrs", "orr", "ands", "and", "eors", "eor", "bics", "bic", "muls", "mul") and len(parts) in (2, 3):
-            if len(parts) == 2:
-                rd, rs = parts
-                ra = rd
-            else:
-                rd, ra, rs = parts
-            if ra in regs and rs in regs:
-                a, b = regs[ra], regs[rs]
-                if base_m.startswith("orr"):
-                    regs[rd] = (a | b) & 0xFFFFFFFF
+                if base_m.endswith("s"):
+                    last_flag_reg = rd
+            elif base_m in ("orrs", "orr", "ands", "and", "eors", "eor", "bics", "bic", "muls", "mul") and len(parts) in (2, 3):
+                if len(parts) == 2:
+                    rd, rs = _norm_r(parts[0]), _norm_r(parts[1])
+                    ra = rd
+                else:
+                    rd, ra, rs = _norm_r(parts[0]), _norm_r(parts[1]), _norm_r(parts[2])
+                a_av, b_av = regs.get(ra, _av_unknown()), regs.get(rs, _av_unknown())
+                comb_b: set[int] = set()
+                if a_av[0] and b_av[0]:
+                    for va in a_av[0]:
+                        for vb in b_av[0]:
+                            if base_m.startswith("orr"):
+                                comb_b.add((va | vb) & 0xFFFFFFFF)
+                            elif base_m.startswith("and"):
+                                comb_b.add((va & vb) & 0xFFFFFFFF)
+                            elif base_m.startswith("eor"):
+                                comb_b.add((va ^ vb) & 0xFFFFFFFF)
+                            elif base_m.startswith("bic"):
+                                comb_b.add((va & (~vb & 0xFFFFFFFF)) & 0xFFFFFFFF)
+                            else:
+                                comb_b.add((va * vb) & 0xFFFFFFFF)
+                cvals, cap = _cap_vals(comb_b)
+                pure = (a_av[1] <= {"CONST"}) and (b_av[1] <= {"CONST"}) and bool(cvals) and not cap
+                if pure:
+                    ub = max(cvals)
                 elif base_m.startswith("and"):
-                    regs[rd] = (a & b) & 0xFFFFFFFF
-                elif base_m.startswith("eor"):
-                    regs[rd] = (a ^ b) & 0xFFFFFFFF
-                elif base_m.startswith("bic"):
-                    regs[rd] = (a & (~b & 0xFFFFFFFF)) & 0xFFFFFFFF
+                    ub = min(a_av[2], b_av[2])
                 else:
-                    regs[rd] = (a * b) & 0xFFFFFFFF
-                double_hi_regs.discard(rd)
+                    ub = 0xFFFFFFFF
+                prov = frozenset(("CONST",)) if pure else (frozenset(("CONST", "UNKNOWN")) if cvals else frozenset(("UNKNOWN",)))
+                regs[rd] = (cvals, prov, ub, False)
                 dst = rd
-            else:
-                regs.pop(rd, None)
-                double_hi_regs.discard(rd)
-        elif base_m in ("uxtb", "uxth", "sxtb", "sxth", "rev") and len(parts) == 2:
-            rd, rs = parts
-            if rs in regs:
-                v = regs[rs]
-                if base_m == "uxtb":
-                    regs[rd] = v & 0xFF
-                elif base_m == "uxth":
-                    regs[rd] = v & 0xFFFF
-                elif base_m == "sxtb":
-                    b = v & 0xFF
-                    regs[rd] = (b | 0xFFFFFF00) if (b & 0x80) else b
-                elif base_m == "sxth":
-                    h = v & 0xFFFF
-                    regs[rd] = (h | 0xFFFF0000) if (h & 0x8000) else h
-                else:
-                    regs[rd] = (
-                        ((v & 0xFF) << 24)
-                        | (((v >> 8) & 0xFF) << 16)
-                        | (((v >> 16) & 0xFF) << 8)
-                        | ((v >> 24) & 0xFF)
-                    )
-                double_hi_regs.discard(rd)
+                if base_m.endswith("s"):
+                    last_flag_reg = rd
+            elif base_m in ("uxtb", "uxth", "sxtb", "sxth", "rev", "rev16", "revsh") and len(parts) == 2:
+                rd, rs = _norm_r(parts[0]), _norm_r(parts[1])
+                s_av = regs.get(rs, _av_unknown())
+                out_u: set[int] = set()
+                for v in s_av[0]:
+                    if base_m == "uxtb":
+                        out_u.add(v & 0xFF)
+                    elif base_m == "uxth":
+                        out_u.add(v & 0xFFFF)
+                    elif base_m == "sxtb":
+                        b = v & 0xFF
+                        out_u.add((b | 0xFFFFFF00) if (b & 0x80) else b)
+                    elif base_m == "sxth":
+                        h = v & 0xFFFF
+                        out_u.add((h | 0xFFFF0000) if (h & 0x8000) else h)
+                    elif base_m == "rev":
+                        out_u.add(((v & 0xFF) << 24) | (((v >> 8) & 0xFF) << 16) | (((v >> 16) & 0xFF) << 8) | ((v >> 24) & 0xFF))
+                    elif base_m == "rev16":
+                        lo = ((v & 0xFF) << 8) | ((v >> 8) & 0xFF)
+                        hi = (((v >> 16) & 0xFF) << 8) | ((v >> 24) & 0xFF)
+                        out_u.add(lo | (hi << 16))
+                    else:
+                        h = ((v & 0xFF) << 8) | ((v >> 8) & 0xFF)
+                        out_u.add((h | 0xFFFF0000) if (h & 0x8000) else h)
+                cvals = frozenset(out_u)
+                pure = (s_av[1] <= {"CONST"}) and bool(cvals)
+                ub = max(cvals) if pure else (0xFF if base_m == "uxtb" else (0xFFFF if base_m == "uxth" else 0xFFFFFFFF))
+                prov = frozenset(("CONST",)) if pure else (frozenset(("CONST", "UNKNOWN")) if cvals else frozenset(("UNKNOWN",)))
+                regs[rd] = (cvals, prov, ub, False)
                 dst = rd
-            else:
-                regs.pop(rd, None)
-                double_hi_regs.discard(rd)
-        elif parts and re.match(r"^(?:r\d+|ip)$", parts[0]) and base_m not in ("cmp", "cmn", "tst", "str", "strb", "strh"):
-            regs.pop(parts[0], None)
-            double_hi_regs.discard(parts[0])
+            elif parts and re.match(r"^(?:r\d+|ip)$", parts[0]) and base_m not in ("cmp", "cmn", "tst", "str", "strb", "strh", "cbz", "cbnz"):
+                rd = _norm_r(parts[0])
+                regs[rd] = _av_unknown()
+                if base_m.endswith("s"):
+                    last_flag_reg = rd
 
-        if dst is not None and dst in regs:
-            val = regs[dst]
-            if _is_mmio_addr(val) and not _allowed(val) and dst not in double_hi_regs:
-                violations.append(f"{fn_name}@0x{addr:x}: synthesized unauthorized MMIO 0x{val:08x} via `{mnem} {ops}`")
+            if dst is not None:
+                dav = regs[dst]
+                if not dav[3]:
+                    for val in dav[0]:
+                        if _is_mmio_addr(val) and not _allowed(val):
+                            _add_violation(f"{fn_name}@0x{addr:x}: synthesized unauthorized MMIO 0x{val:08x} via `{mnem} {ops}`")
+
+        # Produce outgoing states for CFG successors, applying exact Z==1 zero-refinement on branch edges.
+        last_idx = end - 1
+        _laddr, lmnem, lops, _ = insns[last_idx]
+        lbase = lmnem.split(".", 1)[0]
+        out_edges: list[tuple[int, tuple[dict, dict, dict]]] = []
+        base_out = (regs, stack_words, stack_bytes)
+        for succ in insn_succs[last_idx]:
+            if succ not in blocks:
+                continue
+            edge_regs = dict(regs)
+            if lbase == "bne" and succ == last_idx + 1 and last_flag_reg is not None:
+                edge_regs[last_flag_reg] = _av_const(0)
+            elif lbase == "beq" and succ != last_idx + 1 and last_flag_reg is not None:
+                edge_regs[last_flag_reg] = _av_const(0)
+            elif lbase == "cbz" and succ != last_idx + 1:
+                edge_regs[_norm_r(lops.split(",")[0].strip())] = _av_const(0)
+            elif lbase == "cbnz" and succ == last_idx + 1:
+                edge_regs[_norm_r(lops.split(",")[0].strip())] = _av_const(0)
+            out_edges.append((succ, (edge_regs, dict(stack_words), dict(stack_bytes))))
+        if not out_edges and lbase == "bl" and "__gnu_thumb1_case_" in lops:
+            return [(last_idx, base_out)]
+        return out_edges
+
+    # Worklist fixpoint starting from block 0, plus seeding any unvisited switch-table / unreachable blocks.
+    block_in: dict[int, tuple[dict, dict, dict]] = {0: _entry_state()}
+    worklist: list[int] = [0]
+    visit_count: dict[int, int] = {}
+    switch_states: list[tuple[dict, dict, dict]] = []
+
+    def _drain_worklist() -> None:
+        while worklist:
+            b_start = worklist.pop(0)
+            cnt = visit_count.get(b_start, 0) + 1
+            if cnt > 12:
+                continue
+            visit_count[b_start] = cnt
+            start, end = blocks[b_start]
+            in_s = block_in[b_start]
+            edges = _exec_block(start, end, in_s)
+            if (end - 1) in switch_dispatch_indices:
+                switch_states.append((dict(in_s[0]), dict(in_s[1]), dict(in_s[2])))
+            for succ, out_s in edges:
+                if succ not in blocks:
+                    continue
+                joined, changed = _join_states(block_in.get(succ), out_s)
+                if changed:
+                    block_in[succ] = joined
+                    if succ not in worklist:
+                        worklist.append(succ)
+
+    _drain_worklist()
+    # Seed only unvisited CFG root blocks (in-degree 0, e.g. __gnu_thumb1_case_* switch case arms) so
+    # fall-through blocks inside a switch arm inherit only their real predecessor state (never polluted by switch_states).
+    in_deg: dict[int, int] = {b: 0 for b in sorted_leaders}
+    for b_start, (_st, en) in blocks.items():
+        for succ in insn_succs[en - 1]:
+            if succ in in_deg:
+                in_deg[succ] += 1
+    unvisited_roots = [b for b in sorted_leaders if b not in block_in and in_deg[b] == 0]
+    if unvisited_roots:
+        fallback_seed = switch_states[-1] if switch_states else _entry_state()
+        for b in unvisited_roots:
+            block_in[b] = (dict(fallback_seed[0]), dict(fallback_seed[1]), dict(fallback_seed[2]))
+            worklist.append(b)
+        _drain_worklist()
+    unvisited_rem = [b for b in sorted_leaders if b not in block_in]
+    if unvisited_rem:
+        fallback_seed = switch_states[-1] if switch_states else _entry_state()
+        for b in unvisited_rem:
+            block_in[b] = (dict(fallback_seed[0]), dict(fallback_seed[1]), dict(fallback_seed[2]))
+            worklist.append(b)
+        _drain_worklist()
 
     return violations
 
 
-def _simulate_setup_mode_jumper(
-    fn_lines: dict[str, list[str]],
-    data_mem: dict[int, int],
-    pin_seq: list[int],
-    *,
-    init_fns: tuple[str, ...] = (),
-    extra_fns: set[str] | frozenset[str] = frozenset(),
-) -> dict[str, object]:
-    """Concretely execute compiled Thumb-1 machine instructions of sketch static initializers (`_GLOBAL__sub_I_*`),
-    `setup()`, `execution_jumper()`, `glove1::Controller::Controller(glove1::Bus&, bool)`, AND `watchdog_begin()`
-    (inlined or out-of-line) from `firmware.ino.elf` with real `.data` + `.rodata` + zeroed `.bss` SRAM and
-    strict SAMD21 GCLK/WDT MMIO modeling (OPUS-R48-1, CARBON-R49-2).
+class _Thumb1Machine:
+    """Unified Cortex-M0+ Thumb-1 ELF machine simulator supporting full ALU/shift/carry/rotate/byte-swap/
+    block-transfer/indirect-blx instructions and ARM EABI soft-float + integer-division helpers."""
 
-    Proves genuine compiled control-flow & data-flow dependence from pinMode(MODE_PIN, INPUT_PULLUP) ->
-    digitalRead(MODE_PIN) + delay(1) -> Controller(bus, execution_mode) -> stored Controller::execution_ and
-    Controller::cap_ma_ (155 mA worn/glitch, 318 mA exec), AND verifies compiled GCLK2 / WDT->CONFIG /
-    write-once WDT->CTRL.ALWAYSON behavior and zero unauthorized GCLK/WDT offset writes across init + setup."""
-    ctor_sym = "glove1::Controller::Controller(glove1::Bus&, bool)"
-    assert "setup" in fn_lines, "missing compiled setup() in ELF"
-    assert ctor_sym in fn_lines, f"missing compiled {ctor_sym} in ELF"
+    def __init__(
+        self,
+        fn_lines: dict[str, list[str]],
+        load_names: list[str],
+        base_mem: dict[int, int],
+        *,
+        mmio_read_hook=None,
+        mmio_write_hook=None,
+        bl_hook=None,
+        blx_hook=None,
+        addr_to_sym: dict[int, str] | None = None,
+    ) -> None:
+        self.addr_to_insn: dict[int, tuple[int, str, str, str]] = {}
+        self.addr_to_next: dict[int, int] = {}
+        self.word_pool: dict[int, int] = {}
+        self.fn_entry: dict[str, int] = {}
+        for name in load_names:
+            if name not in fn_lines:
+                continue
+            insns, words = _extract_fn_insns(fn_lines[name])
+            if not insns:
+                continue
+            self.fn_entry[name] = insns[0][0]
+            self.word_pool.update(words)
+            for idx, insn in enumerate(insns):
+                self.addr_to_insn[insn[0]] = insn
+                if idx + 1 < len(insns):
+                    self.addr_to_next[insn[0]] = insns[idx + 1][0]
+        self.mem: dict[int, int] = dict(base_mem)
+        self.regs: dict[str, int] = {f"r{i}": 0 for i in range(13)}
+        self.regs["sp"] = 0x20007F00
+        self.regs["lr"] = 0xFFFFFFFE
+        self.flags = {"N": False, "Z": False, "C": False, "V": False}
+        self.mmio_read_hook = mmio_read_hook
+        self.mmio_write_hook = mmio_write_hook
+        self.bl_hook = bl_hook
+        self.blx_hook = blx_hook
+        self.addr_to_sym = addr_to_sym or {}
 
-    # Build unified instruction table & word-pool table across init_fns, setup(), execution_jumper(),
-    # watchdog_begin(), sketch helpers, and Controller ctor.
-    addr_to_insn: dict[int, tuple[int, str, str, str]] = {}
-    addr_to_next: dict[int, int] = {}
-    word_pool: dict[int, int] = {}
-    fn_entry: dict[str, int] = {}
+    def rreg(self, name: str) -> int:
+        return self.regs["r12" if name == "ip" else name]
 
-    load_names: list[str] = ["setup", "execution_jumper()", "watchdog_begin()", ctor_sym, *init_fns]
-    for extra in sorted(extra_fns):
-        if extra not in load_names and extra not in ("loop", "watchdog_feed()"):
-            load_names.append(extra)
-    for name in load_names:
-        if name not in fn_lines:
-            continue
-        insns, words = _extract_fn_insns(fn_lines[name])
-        if not insns:
-            continue
-        fn_entry[name] = insns[0][0]
-        word_pool.update(words)
-        for idx, insn in enumerate(insns):
-            addr_to_insn[insn[0]] = insn
-            if idx + 1 < len(insns):
-                addr_to_next[insn[0]] = insns[idx + 1][0]
+    def wreg(self, name: str, val: int) -> None:
+        self.regs["r12" if name == "ip" else name] = val & 0xFFFFFFFF
 
-    ctor_ret_pc: int | None = None
-    ctor_this: int | None = None
-    ctor_exec_arg: int | None = None
-    ctor_stored_exec: int | None = None
-    ctor_cap_ma: int | None = None
-
-    # SAMD21 GCLK & WDT hardware-precondition model (DS40001882 18.6.2.4 / 18.8.1 / 18.8.2):
-    # - GCLK->STATUS (0x40000C01) bit 7 SYNCBUSY pulses once after GENDIV/GENCTRL/CLKCTRL writes.
-    # - WDT->STATUS (0x40001007) bit 7 SYNCBUSY pulses once after CONFIG/CTRL/CLEAR writes.
-    # - WDT->CTRL (0x40001000) bit 7 ALWAYSON is write-once and latches permanently once set.
-    # - WDT->CONFIG (0x40001001) resets to PER_16K (0x0B) and is read-only while ENABLE or ALWAYSON is set.
-    gclk_syncbusy = False
-    wdt_syncbusy = False
-    gclk_writes: list[tuple[int, int]] = []
-    wdt_config = 0x0B
-    wdt_config_writes: list[int] = []
-    wdt_config_blocked = 0
-    wdt_ctrl = 0x00
-    wdt_ctrl_writes: list[int] = []
-    wdt_alwayson_writes = 0
-
-    regs: dict[str, int] = {f"r{i}": 0 for i in range(13)}
-    regs["sp"] = 0x20007F00
-    regs["lr"] = 0xFFFFFFFE
-    flags = {"N": False, "Z": False, "C": False, "V": False}
-    mem = dict(data_mem)
-    call_stack: list[int] = []
-    events: list[tuple[object, ...]] = []
-    pin_iter = iter(pin_seq)
-
-    def _rreg(name: str) -> int:
-        if name == "ip":
-            name = "r12"
-        return regs[name]
-
-    def _wreg(name: str, val: int) -> None:
-        if name == "ip":
-            name = "r12"
-        regs[name] = val & 0xFFFFFFFF
-
-    def _read_u8(addr: int) -> int:
-        nonlocal gclk_syncbusy, wdt_syncbusy
+    def read_u8(self, addr: int) -> int:
         a = addr & 0xFFFFFFFF
-        if a == 0x40000C01:  # GCLK->STATUS
-            if gclk_syncbusy:
-                gclk_syncbusy = False
-                return 0x80
-            return 0x00
-        if a == 0x40001000:  # WDT->CTRL
-            return wdt_ctrl
-        if a == 0x40001001:  # WDT->CONFIG
-            return wdt_config
-        if a == 0x40001007:  # WDT->STATUS
-            if wdt_syncbusy:
-                wdt_syncbusy = False
-                return 0x80
-            return 0x00
-        return mem.get(a, 0)
+        if self.mmio_read_hook is not None:
+            v = self.mmio_read_hook(a)
+            if v is not None:
+                return v & 0xFF
+        return self.mem.get(a, 0)
 
-    def _read_u16(addr: int) -> int:
+    def read_u16(self, addr: int) -> int:
         a = addr & 0xFFFFFFFF
-        return _read_u8(a) | (_read_u8(a + 1) << 8)
+        return self.read_u8(a) | (self.read_u8(a + 1) << 8)
 
-    def _read_u32(addr: int) -> int:
+    def read_u32(self, addr: int) -> int:
         a = addr & 0xFFFFFFFF
-        if a in word_pool:
-            return word_pool[a]
-        return _read_u8(a) | (_read_u8(a + 1) << 8) | (_read_u8(a + 2) << 16) | (_read_u8(a + 3) << 24)
+        if a in self.word_pool:
+            return self.word_pool[a]
+        return self.read_u8(a) | (self.read_u8(a + 1) << 8) | (self.read_u8(a + 2) << 16) | (self.read_u8(a + 3) << 24)
 
-    def _handle_mmio_write(a: int, width: int, val: int) -> None:
-        nonlocal gclk_syncbusy, wdt_syncbusy, wdt_config, wdt_config_blocked, wdt_ctrl, wdt_alwayson_writes
-        if 0x40000C00 <= a <= 0x40000FFF:
-            if (a == 0x40000C02 and width <= 2) or (a in (0x40000C04, 0x40000C08) and width <= 4):
-                mask = (1 << (8 * width)) - 1
-                gclk_writes.append((a, val & mask))
-                events.append(("GCLK", a, val & mask))
-                gclk_syncbusy = True
-                return
-            raise AssertionError(
-                f"forbidden GCLK MMIO write at 0x{a:08x} (width={width}, val=0x{val:x})"
-            )
-        if 0x40001000 <= a <= 0x400013FF:
-            for k in range(width):
-                ba = a + k
-                bv = (val >> (8 * k)) & 0xFF
-                if ba == 0x40001000:  # WDT->CTRL
-                    wdt_ctrl_writes.append(bv)
-                    if bv & 0x80:
-                        wdt_alwayson_writes += 1
-                    wdt_ctrl = bv | (wdt_ctrl & 0x80)
-                    events.append(("WDT_CTRL", bv))
-                    wdt_syncbusy = True
-                elif ba == 0x40001001:  # WDT->CONFIG
-                    if wdt_ctrl & (0x02 | 0x80):
-                        wdt_config_blocked += 1
-                    else:
-                        wdt_config = bv
-                        wdt_config_writes.append(bv)
-                    events.append(("WDT_CONFIG", bv))
-                    wdt_syncbusy = True
-                elif ba == 0x40001008:  # WDT->CLEAR
-                    events.append(("WDT_CLEAR", bv))
-                    wdt_syncbusy = True
-                else:
-                    raise AssertionError(
-                        f"forbidden WDT MMIO write at 0x{ba:08x} (base=0x{a:08x}, width={width}, val=0x{val:x})"
-                    )
-            return
-        for k in range(width):
-            ba = (a + k) & 0xFFFFFFFF
-            if _is_mmio_addr(ba):
-                raise AssertionError(
-                    f"unexpected MMIO write at 0x{ba:08x} (base=0x{a:08x}, width={width}, val=0x{val:x})"
-                )
-
-    def _write_u8(addr: int, val: int) -> None:
+    def write_u8(self, addr: int, val: int) -> None:
         a = addr & 0xFFFFFFFF
-        _handle_mmio_write(a, 1, val)
-        mem[a] = val & 0xFF
+        if self.mmio_write_hook is not None:
+            self.mmio_write_hook(a, 1, val & 0xFF)
+        elif _is_mmio_addr(a):
+            raise AssertionError(f"unexpected MMIO write at 0x{a:08x} (width=1, val=0x{val & 0xFF:02x})")
+        self.mem[a] = val & 0xFF
 
-    def _write_u16(addr: int, val: int) -> None:
+    def write_u16(self, addr: int, val: int) -> None:
         a = addr & 0xFFFFFFFF
-        _handle_mmio_write(a, 2, val)
-        mem[a] = val & 0xFF
-        mem[(a + 1) & 0xFFFFFFFF] = (val >> 8) & 0xFF
+        if self.mmio_write_hook is not None:
+            self.mmio_write_hook(a, 2, val & 0xFFFF)
+        elif _is_mmio_addr(a) or _is_mmio_addr(a + 1):
+            raise AssertionError(f"unexpected MMIO write at 0x{a:08x} (width=2, val=0x{val & 0xFFFF:04x})")
+        self.mem[a] = val & 0xFF
+        self.mem[(a + 1) & 0xFFFFFFFF] = (val >> 8) & 0xFF
 
-    def _write_u32(addr: int, val: int) -> None:
+    def write_u32(self, addr: int, val: int) -> None:
         a = addr & 0xFFFFFFFF
-        _handle_mmio_write(a, 4, val)
+        if self.mmio_write_hook is not None:
+            self.mmio_write_hook(a, 4, val & 0xFFFFFFFF)
+        else:
+            for k in range(4):
+                if _is_mmio_addr((a + k) & 0xFFFFFFFF):
+                    raise AssertionError(f"unexpected MMIO write at 0x{a:08x} (width=4, val=0x{val & 0xFFFFFFFF:08x})")
         for k in range(4):
-            mem[(a + k) & 0xFFFFFFFF] = (val >> (8 * k)) & 0xFF
+            self.mem[(a + k) & 0xFFFFFFFF] = (val >> (8 * k)) & 0xFF
 
-    def _set_nz(val: int) -> None:
+    def write_bytes(self, addr: int, data: bytes) -> None:
+        for i, b in enumerate(data):
+            self.mem[(addr + i) & 0xFFFFFFFF] = b
+
+    def read_cstr(self, addr: int, limit: int = 1024) -> str:
+        out = bytearray()
+        for i in range(limit):
+            b = self.mem.get((addr + i) & 0xFFFFFFFF, 0)
+            if b == 0:
+                break
+            out.append(b)
+        return out.decode("ascii", errors="replace")
+
+    @staticmethod
+    def unpack_d(lo: int, hi: int) -> float:
+        return struct.unpack("<d", struct.pack("<II", lo & 0xFFFFFFFF, hi & 0xFFFFFFFF))[0]
+
+    @staticmethod
+    def pack_d(val: float) -> tuple[int, int]:
+        return struct.unpack("<II", struct.pack("<d", float(val)))
+
+    def _set_nz(self, val: int) -> None:
         v = val & 0xFFFFFFFF
-        flags["N"] = bool(v & 0x80000000)
-        flags["Z"] = v == 0
+        self.flags["N"] = bool(v & 0x80000000)
+        self.flags["Z"] = v == 0
 
-    def _set_add(a: int, b: int) -> int:
-        raw = (a & 0xFFFFFFFF) + (b & 0xFFFFFFFF)
+    def _set_add(self, a: int, b: int, cin: int = 0) -> int:
+        a &= 0xFFFFFFFF
+        b &= 0xFFFFFFFF
+        raw = a + b + cin
         res = raw & 0xFFFFFFFF
-        _set_nz(res)
-        flags["C"] = raw > 0xFFFFFFFF
-        flags["V"] = bool((~(a ^ b) & (a ^ res)) & 0x80000000)
+        self._set_nz(res)
+        self.flags["C"] = raw > 0xFFFFFFFF
+        self.flags["V"] = bool((~(a ^ b) & (a ^ res)) & 0x80000000)
         return res
 
-    def _set_sub(a: int, b: int) -> int:
+    def _set_sub(self, a: int, b: int) -> int:
         a &= 0xFFFFFFFF
         b &= 0xFFFFFFFF
         res = (a - b) & 0xFFFFFFFF
-        _set_nz(res)
-        flags["C"] = a >= b
-        flags["V"] = bool(((a ^ b) & (a ^ res)) & 0x80000000)
+        self._set_nz(res)
+        self.flags["C"] = a >= b
+        self.flags["V"] = bool(((a ^ b) & (a ^ res)) & 0x80000000)
         return res
 
-    def _cond_holds(cc: str) -> bool:
-        n, z, c, v = flags["N"], flags["Z"], flags["C"], flags["V"]
+    def _set_sbc(self, a: int, b: int) -> int:
+        b_inv = (~b) & 0xFFFFFFFF
+        cin = 1 if self.flags["C"] else 0
+        return self._set_add(a, b_inv, cin)
+
+    def _cond_holds(self, cc: str) -> bool:
+        n, z, c, v = self.flags["N"], self.flags["Z"], self.flags["C"], self.flags["V"]
         return {
-            "eq": z,
-            "ne": not z,
-            "cs": c,
-            "hs": c,
-            "cc": not c,
-            "lo": not c,
-            "mi": n,
-            "pl": not n,
-            "vs": v,
-            "vc": not v,
-            "hi": c and not z,
-            "ls": (not c) or z,
-            "ge": n == v,
-            "lt": n != v,
-            "gt": (not z) and (n == v),
-            "le": z or (n != v),
+            "eq": z, "ne": not z, "cs": c, "hs": c, "cc": not c, "lo": not c,
+            "mi": n, "pl": not n, "vs": v, "vc": not v, "hi": c and not z,
+            "ls": (not c) or z, "ge": n == v, "lt": n != v,
+            "gt": (not z) and (n == v), "le": z or (n != v),
         }[cc]
 
-    def _eval_ea(pc: int, rhs: str) -> int:
+    def _eval_ea(self, pc: int, rhs: str) -> int:
         m_pc = re.match(r"^\[pc,\s*#(-?(?:0x)?[0-9a-fA-F]+)\]$", rhs)
         if m_pc:
             return ((pc + 4) & ~3) + int(m_pc.group(1), 0)
         m_imm = re.match(r"^\[(r\d+|sp|ip)(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", rhs)
         if m_imm:
             off = int(m_imm.group(2), 0) if m_imm.group(2) else 0
-            return (_rreg(m_imm.group(1)) + off) & 0xFFFFFFFF
+            return (self.rreg(m_imm.group(1)) + off) & 0xFFFFFFFF
         m_reg = re.match(r"^\[(r\d+|sp|ip),\s*(r\d+|ip)\]$", rhs)
         if m_reg:
-            return (_rreg(m_reg.group(1)) + _rreg(m_reg.group(2))) & 0xFFFFFFFF
+            return (self.rreg(m_reg.group(1)) + self.rreg(m_reg.group(2))) & 0xFFFFFFFF
         raise AssertionError(f"unsupported Thumb-1 addressing mode at 0x{pc:x}: {rhs!r}")
 
-    def _parse_reglist(ops: str) -> list[str]:
-        inner = ops.strip().lstrip("{").rstrip("}")
-        out: list[str] = []
-        for tok in inner.split(","):
-            tok = tok.strip()
-            if "-" in tok:
-                lo_s, hi_s = tok.split("-", 1)
-                for idx in range(int(lo_s[1:]), int(hi_s[1:]) + 1):
-                    out.append(f"r{idx}")
-            elif tok:
-                out.append(tok)
-        return out
+    def _handle_aeabi_or_libc(self, tgt: str) -> bool:
+        r = self.regs
+        if tgt == "__aeabi_i2d":
+            iv = r["r0"] - 0x100000000 if (r["r0"] & 0x80000000) else r["r0"]
+            r["r0"], r["r1"] = self.pack_d(float(iv))
+        elif tgt == "__aeabi_ui2d":
+            r["r0"], r["r1"] = self.pack_d(float(r["r0"]))
+        elif tgt == "__aeabi_dcmpeq":
+            r["r0"] = 1 if self.unpack_d(r["r0"], r["r1"]) == self.unpack_d(r["r2"], r["r3"]) else 0
+        elif tgt == "__aeabi_dcmplt":
+            r["r0"] = 1 if self.unpack_d(r["r0"], r["r1"]) < self.unpack_d(r["r2"], r["r3"]) else 0
+        elif tgt == "__aeabi_dcmple":
+            r["r0"] = 1 if self.unpack_d(r["r0"], r["r1"]) <= self.unpack_d(r["r2"], r["r3"]) else 0
+        elif tgt == "__aeabi_dcmpgt":
+            r["r0"] = 1 if self.unpack_d(r["r0"], r["r1"]) > self.unpack_d(r["r2"], r["r3"]) else 0
+        elif tgt == "__aeabi_dcmpge":
+            r["r0"] = 1 if self.unpack_d(r["r0"], r["r1"]) >= self.unpack_d(r["r2"], r["r3"]) else 0
+        elif tgt == "__aeabi_dcmpun":
+            a, b = self.unpack_d(r["r0"], r["r1"]), self.unpack_d(r["r2"], r["r3"])
+            r["r0"] = 1 if (math.isnan(a) or math.isnan(b)) else 0
+        elif tgt == "__aeabi_dadd":
+            r["r0"], r["r1"] = self.pack_d(self.unpack_d(r["r0"], r["r1"]) + self.unpack_d(r["r2"], r["r3"]))
+        elif tgt == "__aeabi_dsub":
+            r["r0"], r["r1"] = self.pack_d(self.unpack_d(r["r0"], r["r1"]) - self.unpack_d(r["r2"], r["r3"]))
+        elif tgt == "__aeabi_dmul":
+            r["r0"], r["r1"] = self.pack_d(self.unpack_d(r["r0"], r["r1"]) * self.unpack_d(r["r2"], r["r3"]))
+        elif tgt == "__aeabi_ddiv":
+            r["r0"], r["r1"] = self.pack_d(self.unpack_d(r["r0"], r["r1"]) / self.unpack_d(r["r2"], r["r3"]))
+        elif tgt == "__aeabi_d2iz":
+            dv = self.unpack_d(r["r0"], r["r1"])
+            r["r0"] = (int(dv) & 0xFFFFFFFF) if math.isfinite(dv) else 0
+        elif tgt == "__aeabi_d2uiz":
+            dv = self.unpack_d(r["r0"], r["r1"])
+            r["r0"] = (int(dv) & 0xFFFFFFFF) if (math.isfinite(dv) and dv >= 0.0) else 0
+        elif tgt in ("__udivsi3", "__aeabi_uidiv", "__aeabi_uidivmod"):
+            num, den = r["r0"] & 0xFFFFFFFF, r["r1"] & 0xFFFFFFFF
+            assert den != 0, f"division by zero in {tgt}"
+            q, rem = divmod(num, den)
+            r["r0"] = q & 0xFFFFFFFF
+            r["r1"] = rem & 0xFFFFFFFF
+            return True
+        elif tgt in ("__divsi3", "__aeabi_idiv", "__aeabi_idivmod"):
+            num = r["r0"] - 0x100000000 if (r["r0"] & 0x80000000) else r["r0"]
+            den = r["r1"] - 0x100000000 if (r["r1"] & 0x80000000) else r["r1"]
+            assert den != 0, f"signed division by zero in {tgt}"
+            q = int(num / den)
+            rem = num - q * den
+            r["r0"] = q & 0xFFFFFFFF
+            r["r1"] = rem & 0xFFFFFFFF
+            return True
+        elif tgt == "strlen":
+            p = r["r0"] & 0xFFFFFFFF
+            n = 0
+            while self.mem.get((p + n) & 0xFFFFFFFF, 0) != 0 and n < 4096:
+                n += 1
+            r["r0"] = n
+        elif tgt == "memcpy":
+            dst_a, src_a, n = r["r0"], r["r1"], r["r2"]
+            for k in range(n):
+                self.write_u8(dst_a + k, self.read_u8(src_a + k))
+        elif tgt == "memset":
+            dst_a, ch, n = r["r0"], r["r1"] & 0xFF, r["r2"]
+            for k in range(n):
+                self.write_u8(dst_a + k, ch)
+        else:
+            return False
+        r["r2"] = r["r3"] = 0
+        return True
 
-    def _run_entry(entry_name: str) -> None:
-        nonlocal ctor_ret_pc, ctor_this, ctor_exec_arg, ctor_stored_exec, ctor_cap_ma
-        assert entry_name in fn_entry, f"missing compiled {entry_name} in Thumb-1 simulator"
+    def call(
+        self,
+        entry_name: str,
+        *,
+        r0: int = 0,
+        r1: int = 0,
+        r2: int = 0,
+        r3: int = 0,
+        stack_words: tuple[int, ...] = (),
+        sp_init: int = 0x20007E00,
+        max_steps: int = 100000,
+        on_return_hook=None,
+    ) -> int:
+        assert entry_name in self.fn_entry, f"missing compiled {entry_name} in Thumb-1 simulator"
         for i in range(13):
-            regs[f"r{i}"] = 0
-        regs["sp"] = 0x20007F00
-        regs["lr"] = 0xFFFFFFFE
-        flags["N"] = flags["Z"] = flags["C"] = flags["V"] = False
-        call_stack.clear()
-        pc = fn_entry[entry_name]
-        for _ in range(3000):
-            assert pc in addr_to_insn, f"{entry_name} Thumb-1 simulator jumped to unmapped address 0x{pc:x}"
-            addr, mnem, ops, raw = addr_to_insn[pc]
+            self.regs[f"r{i}"] = 0
+        self.regs["r0"] = r0 & 0xFFFFFFFF
+        self.regs["r1"] = r1 & 0xFFFFFFFF
+        self.regs["r2"] = r2 & 0xFFFFFFFF
+        self.regs["r3"] = r3 & 0xFFFFFFFF
+        self.regs["sp"] = sp_init & 0xFFFFFFFF
+        self.regs["lr"] = 0xFFFFFFFE
+        self.flags["N"] = self.flags["Z"] = self.flags["C"] = self.flags["V"] = False
+        for idx, word in enumerate(stack_words):
+            for k in range(4):
+                self.mem[(sp_init + 4 * idx + k) & 0xFFFFFFFF] = (word >> (8 * k)) & 0xFF
+
+        call_stack: list[int] = []
+        pc = self.fn_entry[entry_name]
+        for _ in range(max_steps):
+            assert pc in self.addr_to_insn, f"{entry_name} Thumb-1 simulator jumped to unmapped address 0x{pc:x}"
+            addr, mnem, ops, raw = self.addr_to_insn[pc]
             base_m = mnem.split(".", 1)[0]
-            next_pc = addr_to_next.get(pc, -1)
+            next_pc = self.addr_to_next.get(pc, -1)
 
             if base_m == "nop":
                 pc = next_pc
                 continue
-
             if base_m == "push":
-                rlist = _parse_reglist(ops)
-                regs["sp"] = (regs["sp"] - 4 * len(rlist)) & 0xFFFFFFFF
+                rlist = _parse_thumb_reglist(ops)
+                self.regs["sp"] = (self.regs["sp"] - 4 * len(rlist)) & 0xFFFFFFFF
                 for idx, r in enumerate(rlist):
-                    _write_u32(regs["sp"] + 4 * idx, _rreg(r))
+                    self.write_u32(self.regs["sp"] + 4 * idx, self.rreg(r))
                 pc = next_pc
                 continue
-
             if base_m == "pop":
-                rlist = _parse_reglist(ops)
+                rlist = _parse_thumb_reglist(ops)
                 jumped = False
                 for idx, r in enumerate(rlist):
-                    val = _read_u32(regs["sp"] + 4 * idx)
+                    val = self.read_u32(self.regs["sp"] + 4 * idx)
                     if r == "pc":
                         jumped = True
                     else:
-                        _wreg(r, val)
-                regs["sp"] = (regs["sp"] + 4 * len(rlist)) & 0xFFFFFFFF
+                        self.wreg(r, val)
+                self.regs["sp"] = (self.regs["sp"] + 4 * len(rlist)) & 0xFFFFFFFF
                 if jumped:
                     if call_stack:
                         ret_pc = call_stack.pop()
-                        if ctor_ret_pc is not None and ret_pc == ctor_ret_pc and ctor_stored_exec is None:
-                            assert ctor_this is not None and ctor_exec_arg is not None
-                            ctor_stored_exec = _read_u8(ctor_this + 4)
-                            ctor_cap_ma = _read_u32(ctor_this + 8)
+                        if on_return_hook is not None:
+                            on_return_hook(ret_pc)
                         pc = ret_pc
                         continue
-                    return
+                    return self.regs["r0"]
                 pc = next_pc
                 continue
-
             if base_m in ("stmia", "stm", "ldmia", "ldm"):
                 m_blk = re.match(r"^([a-z0-9]+)(!?)\s*,\s*(\{.+\})$", ops)
                 assert m_blk, f"unexpected {base_m} syntax at 0x{addr:x}: {raw}"
                 base_r, bang, rlist_s = m_blk.group(1), m_blk.group(2), m_blk.group(3)
-                rlist = _parse_reglist(rlist_s)
-                ea = _rreg(base_r)
+                rlist = _parse_thumb_reglist(rlist_s)
+                ea = self.rreg(base_r)
                 for r in rlist:
                     if base_m.startswith("stm"):
-                        _write_u32(ea, _rreg(r))
+                        self.write_u32(ea, self.rreg(r))
                     else:
-                        _wreg(r, _read_u32(ea))
+                        self.wreg(r, self.read_u32(ea))
                     ea = (ea + 4) & 0xFFFFFFFF
                 if bang == "!":
-                    _wreg(base_r, ea)
+                    self.wreg(base_r, ea)
                 pc = next_pc
                 continue
-
             if base_m == "bx":
                 if ops.strip() == "lr" and call_stack:
                     ret_pc = call_stack.pop()
-                    if ctor_ret_pc is not None and ret_pc == ctor_ret_pc and ctor_stored_exec is None:
-                        assert ctor_this is not None and ctor_exec_arg is not None
-                        ctor_stored_exec = _read_u8(ctor_this + 4)
-                        ctor_cap_ma = _read_u32(ctor_this + 8)
+                    if on_return_hook is not None:
+                        on_return_hook(ret_pc)
                     pc = ret_pc
                     continue
-                return
-
+                return self.regs["r0"]
+            if base_m == "blx":
+                tgt_addr = self.rreg(ops.split(",")[0].strip()) & ~1
+                if self.blx_hook is not None and self.blx_hook(tgt_addr, self):
+                    pc = next_pc
+                    continue
+                if tgt_addr in self.addr_to_insn:
+                    call_stack.append(next_pc)
+                    pc = tgt_addr
+                    continue
+                sym = self.addr_to_sym.get(tgt_addr, f"0x{tgt_addr:x}")
+                raise AssertionError(f"unhandled indirect blx to {sym} at 0x{addr:x} in {entry_name}")
             if base_m == "bl":
+                m_intra = re.match(r"^([0-9a-fA-F]+)\s+<[^>]+\+0x[0-9a-fA-F]+>$", ops)
+                if m_intra:
+                    # ARMv6-M intra-function long branch (`bl <fn+off>`): jump without pushing a call frame.
+                    pc = int(m_intra.group(1), 16)
+                    continue
                 m_tgt = re.match(r"^[0-9a-fA-F]+\s+<([^>+]+)>$", ops)
                 assert m_tgt, f"unexpected bl syntax in {entry_name} at 0x{addr:x}: {raw}"
                 tgt = m_tgt.group(1)
-                if tgt == ctor_sym:
-                    ctor_this = regs["r0"]
-                    ctor_exec_arg = regs["r2"] & 0xFF
-                    ctor_ret_pc = next_pc
+                if self.bl_hook is not None:
+                    hook_res = self.bl_hook(tgt, next_pc, call_stack, self)
+                    if hook_res == "handled":
+                        pc = next_pc
+                        continue
+                    if isinstance(hook_res, int):
+                        pc = hook_res
+                        continue
+                if tgt in self.fn_entry:
                     call_stack.append(next_pc)
-                    pc = fn_entry[ctor_sym]
+                    pc = self.fn_entry[tgt]
                     continue
-                if tgt in fn_entry and tgt != "setup" and tgt not in init_fns:
-                    call_stack.append(next_pc)
-                    pc = fn_entry[tgt]
+                if self._handle_aeabi_or_libc(tgt):
+                    pc = next_pc
                     continue
-                if tgt == "pinMode":
-                    events.append(("pinMode", regs["r0"], regs["r1"]))
-                    regs["r0"] = 0
-                elif tgt == "digitalWrite":
-                    events.append(("digitalWrite", regs["r0"], regs["r1"]))
-                    regs["r0"] = 0
-                elif tgt == "digitalRead":
-                    events.append(("digitalRead", regs["r0"]))
-                    regs["r0"] = next(pin_iter, 1)
-                elif tgt == "delay":
-                    events.append(("delay", regs["r0"]))
-                    regs["r0"] = 0
-                elif tgt == "Uart::begin(unsigned long)":
-                    events.append(("Uart::begin", regs["r1"]))
-                    regs["r0"] = 0
-                elif tgt == "Serial_::begin(unsigned long)":
-                    events.append(("Serial_::begin", regs["r1"]))
-                    regs["r0"] = 0
-                elif tgt == "millis":
-                    events.append(("millis",))
-                    regs["r0"] = 100
-                else:
-                    events.append(("call", tgt))
-                    regs["r0"] = 0
-                regs["r1"] = regs["r2"] = regs["r3"] = 0
-                pc = next_pc
-                continue
-
-            if base_m == "b" or (base_m.startswith("b") and len(base_m) == 3 and base_m[1:] in (
-                "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"
-            )):
+                raise AssertionError(f"unexpected call {tgt!r} inside compiled {entry_name} at 0x{addr:x}")
+            if base_m == "b" or (base_m.startswith("b") and len(base_m) == 3 and base_m[1:] in _ARM_COND_CODES):
                 m_b = re.match(r"^([0-9a-fA-F]+)\b", ops)
                 assert m_b, f"unexpected branch syntax at 0x{addr:x}: {raw}"
                 target_pc = int(m_b.group(1), 16)
-                if base_m == "b" or _cond_holds(base_m[1:]):
-                    pc = target_pc
-                else:
-                    pc = next_pc
+                pc = target_pc if (base_m == "b" or self._cond_holds(base_m[1:])) else next_pc
                 continue
-
             if base_m in ("cbz", "cbnz"):
                 parts = [p.strip() for p in ops.split(",")]
-                val = _rreg(parts[0])
+                val = self.rreg(parts[0])
                 target_pc = int(parts[1].split()[0], 16)
-                taken = (val == 0) if base_m == "cbz" else (val != 0)
-                pc = target_pc if taken else next_pc
+                pc = target_pc if ((val == 0) if base_m == "cbz" else (val != 0)) else next_pc
                 continue
 
             parts = [p.strip() for p in ops.split(",")]
             if base_m in ("movs", "mov"):
                 rd, src = parts
                 imm = _parse_imm(src)
-                val = (imm & 0xFFFFFFFF) if imm is not None else _rreg(src)
-                _wreg(rd, val)
+                val = (imm & 0xFFFFFFFF) if imm is not None else self.rreg(src)
+                self.wreg(rd, val)
                 if base_m == "movs":
-                    _set_nz(val)
+                    self._set_nz(val)
             elif base_m in ("adds", "add"):
-                if len(parts) == 2:
-                    rd, op2 = parts
-                    ra = rd
-                else:
-                    rd, ra, op2 = parts
+                rd, ra, op2 = (parts[0], parts[0], parts[1]) if len(parts) == 2 else (parts[0], parts[1], parts[2])
                 imm = _parse_imm(op2)
-                rhs = imm if imm is not None else _rreg(op2)
-                if base_m == "adds":
-                    _wreg(rd, _set_add(_rreg(ra), rhs))
-                else:
-                    _wreg(rd, _rreg(ra) + rhs)
+                rhs = imm if imm is not None else self.rreg(op2)
+                self.wreg(rd, self._set_add(self.rreg(ra), rhs) if base_m == "adds" else (self.rreg(ra) + rhs))
             elif base_m in ("subs", "sub"):
-                if len(parts) == 2:
-                    rd, op2 = parts
-                    ra = rd
-                else:
-                    rd, ra, op2 = parts
+                rd, ra, op2 = (parts[0], parts[0], parts[1]) if len(parts) == 2 else (parts[0], parts[1], parts[2])
                 imm = _parse_imm(op2)
-                rhs = imm if imm is not None else _rreg(op2)
-                if base_m == "subs":
-                    _wreg(rd, _set_sub(_rreg(ra), rhs))
+                rhs = imm if imm is not None else self.rreg(op2)
+                self.wreg(rd, self._set_sub(self.rreg(ra), rhs) if base_m == "subs" else (self.rreg(ra) - rhs))
+            elif base_m in ("adcs", "adc"):
+                rd, ra, op2 = (parts[0], parts[0], parts[1]) if len(parts) == 2 else (parts[0], parts[1], parts[2])
+                cin = 1 if self.flags["C"] else 0
+                rhs = self.rreg(op2)
+                self.wreg(rd, self._set_add(self.rreg(ra), rhs, cin) if base_m == "adcs" else (self.rreg(ra) + rhs + cin))
+            elif base_m in ("sbcs", "sbc"):
+                rd, ra, op2 = (parts[0], parts[0], parts[1]) if len(parts) == 2 else (parts[0], parts[1], parts[2])
+                rhs = self.rreg(op2)
+                if base_m == "sbcs":
+                    self.wreg(rd, self._set_sbc(self.rreg(ra), rhs))
                 else:
-                    _wreg(rd, _rreg(ra) - rhs)
+                    self.wreg(rd, self.rreg(ra) - rhs - (0 if self.flags["C"] else 1))
             elif base_m == "cmp":
                 ra, op2 = parts
                 imm = _parse_imm(op2)
-                _set_sub(_rreg(ra), imm if imm is not None else _rreg(op2))
+                self._set_sub(self.rreg(ra), imm if imm is not None else self.rreg(op2))
+            elif base_m == "cmn":
+                ra, op2 = parts
+                imm = _parse_imm(op2)
+                self._set_add(self.rreg(ra), imm if imm is not None else self.rreg(op2))
             elif base_m == "tst":
-                ra, rb = parts
-                _set_nz(_rreg(ra) & _rreg(rb))
-            elif base_m in ("lsls", "lsl"):
-                if len(parts) == 2:
-                    rd, sh_s = parts
-                    rs = rd
-                else:
-                    rd, rs, sh_s = parts
+                self._set_nz(self.rreg(parts[0]) & self.rreg(parts[1]))
+            elif base_m in ("lsls", "lsl", "lsrs", "lsr", "asrs", "asr", "rors", "ror"):
+                rd, rs, sh_s = (parts[0], parts[0], parts[1]) if len(parts) == 2 else (parts[0], parts[1], parts[2])
                 imm = _parse_imm(sh_s)
-                sh = imm if imm is not None else (_rreg(sh_s) & 0xFF)
-                val = (_rreg(rs) << sh) & 0xFFFFFFFF if sh < 32 else 0
-                if base_m == "lsls" and sh > 0:
-                    flags["C"] = bool((_rreg(rs) >> (32 - sh)) & 1) if sh <= 32 else False
-                    _set_nz(val)
-                _wreg(rd, val)
-            elif base_m in ("lsrs", "lsr"):
-                if len(parts) == 2:
-                    rd, sh_s = parts
-                    rs = rd
+                sh = imm if imm is not None else (self.rreg(sh_s) & 0xFF)
+                v_in = self.rreg(rs)
+                if base_m.startswith("lsl"):
+                    val = (v_in << sh) & 0xFFFFFFFF if sh < 32 else 0
+                    if base_m == "lsls" and sh > 0:
+                        self.flags["C"] = bool((v_in >> (32 - sh)) & 1) if sh <= 32 else False
+                        self._set_nz(val)
+                elif base_m.startswith("lsr"):
+                    val = (v_in >> sh) & 0xFFFFFFFF if sh < 32 else 0
+                    if base_m == "lsrs" and sh > 0:
+                        self.flags["C"] = bool((v_in >> (sh - 1)) & 1) if sh <= 32 else False
+                        self._set_nz(val)
+                elif base_m.startswith("asr"):
+                    sval = v_in - 0x100000000 if (v_in & 0x80000000) else v_in
+                    val = (sval >> min(sh, 31)) & 0xFFFFFFFF
+                    if base_m == "asrs":
+                        if sh > 0:
+                            self.flags["C"] = bool((v_in >> min(sh - 1, 31)) & 1)
+                        self._set_nz(val)
                 else:
-                    rd, rs, sh_s = parts
-                imm = _parse_imm(sh_s)
-                sh = imm if imm is not None else (_rreg(sh_s) & 0xFF)
-                val = (_rreg(rs) >> sh) & 0xFFFFFFFF if sh < 32 else 0
-                if base_m == "lsrs" and sh > 0:
-                    flags["C"] = bool((_rreg(rs) >> (sh - 1)) & 1) if sh <= 32 else False
-                    _set_nz(val)
-                _wreg(rd, val)
-            elif base_m in ("asrs", "asr"):
-                if len(parts) == 2:
-                    rd, sh_s = parts
-                    rs = rd
-                else:
-                    rd, rs, sh_s = parts
-                imm = _parse_imm(sh_s)
-                sh = imm if imm is not None else (_rreg(sh_s) & 0xFF)
-                sval = _rreg(rs)
-                if sval & 0x80000000:
-                    sval -= 0x100000000
-                val = (sval >> min(sh, 31)) & 0xFFFFFFFF
-                _wreg(rd, val)
-                if base_m == "asrs":
-                    _set_nz(val)
+                    rot = sh & 31
+                    val = ((v_in >> rot) | ((v_in << (32 - rot)) & 0xFFFFFFFF)) if rot else v_in
+                    if base_m == "rors":
+                        if sh > 0:
+                            self.flags["C"] = bool(val & 0x80000000)
+                        self._set_nz(val)
+                self.wreg(rd, val)
             elif base_m in ("ands", "and", "orrs", "orr", "eors", "eor", "bics", "bic", "muls", "mul"):
                 rd, rs = parts[0], parts[1]
-                a, b = _rreg(rd), _rreg(rs)
+                a, b = self.rreg(rd), self.rreg(rs)
                 if base_m.startswith("and"):
                     val = a & b
                 elif base_m.startswith("orr"):
@@ -2332,61 +3031,229 @@ def _simulate_setup_mode_jumper(
                     val = a & (~b & 0xFFFFFFFF)
                 else:
                     val = (a * b) & 0xFFFFFFFF
-                _wreg(rd, val)
+                self.wreg(rd, val)
                 if base_m.endswith("s"):
-                    _set_nz(val)
-            elif base_m in ("negs", "rsbs"):
+                    self._set_nz(val)
+            elif base_m in ("negs", "neg", "rsbs", "rsb"):
                 rd, rs = parts[0], parts[1]
-                _wreg(rd, _set_sub(0, _rreg(rs)))
+                imm = _parse_imm(parts[2]) if len(parts) == 3 else 0
+                assert imm is not None
+                self.wreg(rd, self._set_sub(imm, self.rreg(rs)))
             elif base_m in ("mvns", "mvn"):
-                rd, rs = parts[0], parts[1]
-                val = (~_rreg(rs)) & 0xFFFFFFFF
-                _wreg(rd, val)
+                val = (~self.rreg(parts[1])) & 0xFFFFFFFF
+                self.wreg(parts[0], val)
                 if base_m == "mvns":
-                    _set_nz(val)
-            elif base_m == "uxtb":
-                _wreg(parts[0], _rreg(parts[1]) & 0xFF)
-            elif base_m == "uxth":
-                _wreg(parts[0], _rreg(parts[1]) & 0xFFFF)
-            elif base_m == "sxtb":
-                v = _rreg(parts[1]) & 0xFF
-                _wreg(parts[0], (v - 0x100) if v >= 0x80 else v)
-            elif base_m == "sxth":
-                v = _rreg(parts[1]) & 0xFFFF
-                _wreg(parts[0], (v - 0x10000) if v >= 0x8000 else v)
+                    self._set_nz(val)
+            elif base_m in ("uxtb", "uxth", "sxtb", "sxth", "rev", "rev16", "revsh"):
+                v = self.rreg(parts[1])
+                if base_m == "uxtb":
+                    val = v & 0xFF
+                elif base_m == "uxth":
+                    val = v & 0xFFFF
+                elif base_m == "sxtb":
+                    b = v & 0xFF
+                    val = (b - 0x100) if b >= 0x80 else b
+                elif base_m == "sxth":
+                    h = v & 0xFFFF
+                    val = (h - 0x10000) if h >= 0x8000 else h
+                elif base_m == "rev":
+                    val = ((v & 0xFF) << 24) | (((v >> 8) & 0xFF) << 16) | (((v >> 16) & 0xFF) << 8) | ((v >> 24) & 0xFF)
+                elif base_m == "rev16":
+                    val = (((v & 0xFF) << 8) | ((v >> 8) & 0xFF)) | ((((v >> 16) & 0xFF) << 24) | (((v >> 24) & 0xFF) << 16))
+                else:
+                    h = ((v & 0xFF) << 8) | ((v >> 8) & 0xFF)
+                    val = (h - 0x10000) if h >= 0x8000 else h
+                self.wreg(parts[0], val)
             elif base_m in ("ldr", "ldrb", "ldrh", "ldrsb", "ldrsh"):
                 rd = parts[0]
-                ea = _eval_ea(pc, ",".join(parts[1:]).strip())
+                ea = self._eval_ea(pc, ",".join(parts[1:]).strip())
                 if base_m == "ldr":
-                    _wreg(rd, _read_u32(ea))
+                    self.wreg(rd, self.read_u32(ea))
                 elif base_m == "ldrb":
-                    _wreg(rd, _read_u8(ea))
+                    self.wreg(rd, self.read_u8(ea))
                 elif base_m == "ldrh":
-                    _wreg(rd, _read_u16(ea))
+                    self.wreg(rd, self.read_u16(ea))
                 elif base_m == "ldrsb":
-                    v = _read_u8(ea)
-                    _wreg(rd, (v - 0x100) if v >= 0x80 else v)
+                    v = self.read_u8(ea)
+                    self.wreg(rd, (v - 0x100) if v >= 0x80 else v)
                 else:
-                    v = _read_u16(ea)
-                    _wreg(rd, (v - 0x10000) if v >= 0x8000 else v)
+                    v = self.read_u16(ea)
+                    self.wreg(rd, (v - 0x10000) if v >= 0x8000 else v)
             elif base_m in ("str", "strb", "strh"):
                 rs = parts[0]
-                ea = _eval_ea(pc, ",".join(parts[1:]).strip())
+                ea = self._eval_ea(pc, ",".join(parts[1:]).strip())
                 if base_m == "str":
-                    _write_u32(ea, _rreg(rs))
+                    self.write_u32(ea, self.rreg(rs))
                 elif base_m == "strb":
-                    _write_u8(ea, _rreg(rs))
+                    self.write_u8(ea, self.rreg(rs))
                 else:
-                    _write_u16(ea, _rreg(rs))
+                    self.write_u16(ea, self.rreg(rs))
             else:
                 raise AssertionError(f"unsupported instruction in {entry_name} at 0x{addr:x}: {raw}")
-
             pc = next_pc
         raise AssertionError(f"{entry_name} did not return within Thumb-1 simulator step budget")
 
+
+def _simulate_setup_mode_jumper(
+    fn_lines: dict[str, list[str]],
+    data_mem: dict[int, int],
+    pin_seq: list[int],
+    *,
+    init_fns: tuple[str, ...] = (),
+    extra_fns: set[str] | frozenset[str] = frozenset(),
+    initial_millis: int = 100,
+) -> dict[str, object]:
+    """Concretely execute compiled Thumb-1 `_GLOBAL__sub_I_*` static initializers, `setup()`,
+    `execution_jumper()`, `Controller::Controller(Bus&, bool)`, and `watchdog_begin()` from `firmware.ino.elf`
+    with strict SAMD21 GCLK/WDT MMIO hardware-precondition modeling and parameterized `millis()`."""
+    ctor_sym = "glove1::Controller::Controller(glove1::Bus&, bool)"
+    assert "setup" in fn_lines, "missing compiled setup() in ELF"
+    assert ctor_sym in fn_lines, f"missing compiled {ctor_sym} in ELF"
+
+    load_names: list[str] = ["setup", "execution_jumper()", "watchdog_begin()", ctor_sym, *init_fns]
+    for extra in sorted(extra_fns):
+        if extra not in load_names and extra not in ("loop", "watchdog_feed()"):
+            load_names.append(extra)
+
+    ctor_ret_pc: int | None = None
+    ctor_this: int | None = None
+    ctor_exec_arg: int | None = None
+    ctor_stored_exec: int | None = None
+    ctor_cap_ma: int | None = None
+
+    gclk_syncbusy = False
+    wdt_syncbusy = False
+    gclk_writes: list[tuple[int, int]] = []
+    wdt_config = 0x0B
+    wdt_config_writes: list[int] = []
+    wdt_config_blocked = 0
+    wdt_ctrl = 0x00
+    wdt_ctrl_writes: list[int] = []
+    wdt_alwayson_writes = 0
+    cur_millis = initial_millis & 0xFFFFFFFF
+    events: list[tuple[object, ...]] = []
+    pin_iter = iter(pin_seq)
+
+    def _mmio_read(a: int) -> int | None:
+        nonlocal gclk_syncbusy, wdt_syncbusy
+        if a == 0x40000C01:
+            if gclk_syncbusy:
+                gclk_syncbusy = False
+                return 0x80
+            return 0x00
+        if a == 0x40001000:
+            return wdt_ctrl
+        if a == 0x40001001:
+            return wdt_config
+        if a == 0x40001007:
+            if wdt_syncbusy:
+                wdt_syncbusy = False
+                return 0x80
+            return 0x00
+        return None
+
+    def _mmio_write(a: int, width: int, val: int) -> None:
+        nonlocal gclk_syncbusy, wdt_syncbusy, wdt_config, wdt_config_blocked, wdt_ctrl, wdt_alwayson_writes
+        if 0x40000C00 <= a <= 0x40000FFF:
+            if (a == 0x40000C02 and width <= 2) or (a in (0x40000C04, 0x40000C08) and width <= 4):
+                mask = (1 << (8 * width)) - 1
+                gclk_writes.append((a, val & mask))
+                events.append(("GCLK", a, val & mask))
+                gclk_syncbusy = True
+                return
+            raise AssertionError(f"forbidden GCLK MMIO write at 0x{a:08x} (width={width}, val=0x{val:x})")
+        if 0x40001000 <= a <= 0x400013FF:
+            for k in range(width):
+                ba = a + k
+                bv = (val >> (8 * k)) & 0xFF
+                if ba == 0x40001000:
+                    wdt_ctrl_writes.append(bv)
+                    if bv & 0x80:
+                        wdt_alwayson_writes += 1
+                    wdt_ctrl = bv | (wdt_ctrl & 0x80)
+                    events.append(("WDT_CTRL", bv))
+                    wdt_syncbusy = True
+                elif ba == 0x40001001:
+                    if wdt_ctrl & (0x02 | 0x80):
+                        wdt_config_blocked += 1
+                    else:
+                        wdt_config = bv
+                        wdt_config_writes.append(bv)
+                    events.append(("WDT_CONFIG", bv))
+                    wdt_syncbusy = True
+                elif ba == 0x40001008:
+                    events.append(("WDT_CLEAR", bv))
+                    wdt_syncbusy = True
+                else:
+                    raise AssertionError(
+                        f"forbidden WDT MMIO write at 0x{ba:08x} (base=0x{a:08x}, width={width}, val=0x{val:x})"
+                    )
+            return
+        for k in range(width):
+            ba = (a + k) & 0xFFFFFFFF
+            if _is_mmio_addr(ba):
+                raise AssertionError(f"unexpected MMIO write at 0x{ba:08x} (base=0x{a:08x}, width={width}, val=0x{val:x})")
+
+    def _bl_hook(tgt: str, next_pc: int, call_stack: list[int], m: _Thumb1Machine):
+        nonlocal ctor_ret_pc, ctor_this, ctor_exec_arg, cur_millis
+        if tgt == ctor_sym:
+            ctor_this = m.regs["r0"]
+            ctor_exec_arg = m.regs["r2"] & 0xFF
+            ctor_ret_pc = next_pc
+            call_stack.append(next_pc)
+            return m.fn_entry[ctor_sym]
+        if tgt in m.fn_entry and tgt != "setup" and tgt not in init_fns:
+            call_stack.append(next_pc)
+            return m.fn_entry[tgt]
+        if tgt == "pinMode":
+            events.append(("pinMode", m.regs["r0"], m.regs["r1"]))
+            m.regs["r0"] = 0
+        elif tgt == "digitalWrite":
+            events.append(("digitalWrite", m.regs["r0"], m.regs["r1"]))
+            m.regs["r0"] = 0
+        elif tgt == "digitalRead":
+            events.append(("digitalRead", m.regs["r0"]))
+            m.regs["r0"] = next(pin_iter, 1)
+        elif tgt == "delay":
+            events.append(("delay", m.regs["r0"]))
+            cur_millis = (cur_millis + m.regs["r0"]) & 0xFFFFFFFF
+            m.regs["r0"] = 0
+        elif tgt == "Uart::begin(unsigned long)":
+            events.append(("Uart::begin", m.regs["r1"]))
+            m.regs["r0"] = 0
+        elif tgt == "Serial_::begin(unsigned long)":
+            events.append(("Serial_::begin", m.regs["r1"]))
+            m.regs["r0"] = 0
+        elif tgt == "millis":
+            events.append(("millis",))
+            m.regs["r0"] = cur_millis
+        else:
+            events.append(("call", tgt))
+            if tgt == "glove1::Controller::begin(unsigned long)":
+                cur_millis = (cur_millis + 5) & 0xFFFFFFFF
+            m.regs["r0"] = 0
+        m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+        return "handled"
+
+    mach = _Thumb1Machine(
+        fn_lines,
+        load_names,
+        data_mem,
+        mmio_read_hook=_mmio_read,
+        mmio_write_hook=_mmio_write,
+        bl_hook=_bl_hook,
+    )
+
+    def _on_ret(ret_pc: int) -> None:
+        nonlocal ctor_stored_exec, ctor_cap_ma
+        if ctor_ret_pc is not None and ret_pc == ctor_ret_pc and ctor_stored_exec is None:
+            assert ctor_this is not None and ctor_exec_arg is not None
+            ctor_stored_exec = mach.read_u8(ctor_this + 4)
+            ctor_cap_ma = mach.read_u32(ctor_this + 8)
+
     for init_fn in init_fns:
-        _run_entry(init_fn)
-    _run_entry("setup")
+        mach.call(init_fn, sp_init=0x20007F00, max_steps=5000, on_return_hook=_on_ret)
+    mach.call("setup", sp_init=0x20007F00, max_steps=5000, on_return_hook=_on_ret)
 
     assert ctor_exec_arg is not None and ctor_stored_exec is not None and ctor_cap_ma is not None, (
         "setup() did not execute Controller::Controller(glove1::Bus&, bool)"
@@ -2396,7 +3263,7 @@ def _simulate_setup_mode_jumper(
         "stored_execution": ctor_stored_exec,
         "cap_ma": ctor_cap_ma,
         "ctor_this": ctor_this,
-        "mem": mem,
+        "mem": mach.mem,
         "events": events,
         "gclk_writes": gclk_writes,
         "wdt_config": wdt_config,
@@ -2419,357 +3286,285 @@ def _simulate_controller_limit(
     extra_fns: set[str] | frozenset[str] = frozenset(),
 ) -> float:
     """Concretely execute compiled Thumb-1 `glove1::Controller::limit(int, double, double) const` from
-    `firmware.ino.elf` on a constructed `Controller` object (`this_ptr`), stubbing ARM EABI soft-float
-    helpers (`__aeabi_i2d`, `__aeabi_dcmpeq/lt/le/gt/ge/un`, `__aeabi_dadd/sub/mul/div`, `__aeabi_d2iz`)
-    with exact IEEE-754 Python doubles (OPUS-R50-4, CARBON-R50-3)."""
+    `firmware.ino.elf` on a constructed `Controller` object (`this_ptr`)."""
     limit_sym = "glove1::Controller::limit(int, double, double) const"
-    assert limit_sym in fn_lines, f"missing compiled {limit_sym} in ELF"
+    load_names = [limit_sym, *(n for n in sorted(extra_fns) if n != limit_sym)]
+    mach = _Thumb1Machine(fn_lines, load_names, base_mem)
+    want_lo, want_hi = mach.pack_d(want)
+    deg_lo, deg_hi = mach.pack_d(deg)
+    mach.call(limit_sym, r0=this_ptr, r1=j, r2=want_lo, r3=want_hi, stack_words=(deg_lo, deg_hi), max_steps=4000)
+    return mach.unpack_d(mach.regs["r0"], mach.regs["r1"])
 
-    addr_to_insn: dict[int, tuple[int, str, str, str]] = {}
-    addr_to_next: dict[int, int] = {}
-    word_pool: dict[int, int] = {}
-    fn_entry: dict[str, int] = {}
 
-    load_names: list[str] = [limit_sym]
-    for extra in sorted(extra_fns):
-        if extra not in load_names:
-            load_names.append(extra)
-    for name in load_names:
-        if name not in fn_lines:
-            continue
-        insns, words = _extract_fn_insns(fn_lines[name])
-        if not insns:
-            continue
-        fn_entry[name] = insns[0][0]
-        word_pool.update(words)
-        for idx, insn in enumerate(insns):
-            addr_to_insn[insn[0]] = insn
-            if idx + 1 < len(insns):
-                addr_to_next[insn[0]] = insns[idx + 1][0]
+class _ArmFakeBus:
+    """Virtual DxlBus implementation intercepted via ELF vtable `blx` calls for concrete ARM Controller execution."""
 
-    mem = dict(base_mem)
-    sp = 0x20007E00
-    want_lo, want_hi = struct.unpack("<II", struct.pack("<d", float(want)))
-    deg_lo, deg_hi = struct.unpack("<II", struct.pack("<d", float(deg)))
-    for off, word in ((0, deg_lo), (4, deg_hi)):
-        for k in range(4):
-            mem[(sp + off + k) & 0xFFFFFFFF] = (word >> (8 * k)) & 0xFF
+    def __init__(self) -> None:
+        self.regs: dict[int, dict[int, int]] = {}
+        self.reset_servos(factory_defaults=True)
+        self.positions: list[int] = [2048] * len(P.JOINTS)
+        self.measured_ma: list[int] = [0] * len(P.JOINTS)
+        self.write_log: list[tuple[int, int, int, int]] = []
+        self.currents_log: list[list[int]] = []
+        self.watchdog_pets: int = 0
+        self.hw_alert_flag: bool = False
+        self.stuck_current_limit: dict[int, int] = {}
 
-    regs: dict[str, int] = {f"r{i}": 0 for i in range(13)}
-    regs["r0"] = this_ptr & 0xFFFFFFFF
-    regs["r1"] = j & 0xFFFFFFFF
-    regs["r2"] = want_lo
-    regs["r3"] = want_hi
-    regs["sp"] = sp
-    regs["lr"] = 0xFFFFFFFE
-    flags = {"N": False, "Z": False, "C": False, "V": False}
-    call_stack: list[int] = []
+    def reset_servos(self, *, factory_defaults: bool = False) -> None:
+        self.regs = {}
+        for j in P.JOINTS:
+            self.regs[j.dxl_id] = {
+                9: 250 if factory_defaults else 5,
+                10: 1 if factory_defaults else 0,
+                11: 3 if factory_defaults else 0,
+                38: 1750 if factory_defaults else P.WORN_CURRENT_CAP_MA,
+                64: 0,
+                70: 0,
+                98: 0,
+                102: 100 if factory_defaults else 0,
+            }
 
-    def _rreg(name: str) -> int:
-        return regs["r12" if name == "ip" else name]
-
-    def _wreg(name: str, val: int) -> None:
-        regs["r12" if name == "ip" else name] = val & 0xFFFFFFFF
-
-    def _read_u8(addr: int) -> int:
-        return mem.get(addr & 0xFFFFFFFF, 0)
-
-    def _read_u16(addr: int) -> int:
-        a = addr & 0xFFFFFFFF
-        return _read_u8(a) | (_read_u8(a + 1) << 8)
-
-    def _read_u32(addr: int) -> int:
-        a = addr & 0xFFFFFFFF
-        if a in word_pool:
-            return word_pool[a]
-        return _read_u8(a) | (_read_u8(a + 1) << 8) | (_read_u8(a + 2) << 16) | (_read_u8(a + 3) << 24)
-
-    def _write_u8(addr: int, val: int) -> None:
-        a = addr & 0xFFFFFFFF
-        if _is_mmio_addr(a):
-            raise AssertionError(f"Controller::limit() wrote MMIO 0x{a:08x}")
-        mem[a] = val & 0xFF
-
-    def _write_u16(addr: int, val: int) -> None:
-        _write_u8(addr, val)
-        _write_u8(addr + 1, val >> 8)
-
-    def _write_u32(addr: int, val: int) -> None:
-        for k in range(4):
-            _write_u8(addr + k, val >> (8 * k))
-
-    def _set_nz(val: int) -> None:
-        v = val & 0xFFFFFFFF
-        flags["N"] = bool(v & 0x80000000)
-        flags["Z"] = v == 0
-
-    def _set_add(a: int, b: int) -> int:
-        raw = (a & 0xFFFFFFFF) + (b & 0xFFFFFFFF)
-        res = raw & 0xFFFFFFFF
-        _set_nz(res)
-        flags["C"] = raw > 0xFFFFFFFF
-        flags["V"] = bool((~(a ^ b) & (a ^ res)) & 0x80000000)
-        return res
-
-    def _set_sub(a: int, b: int) -> int:
-        a &= 0xFFFFFFFF
-        b &= 0xFFFFFFFF
-        res = (a - b) & 0xFFFFFFFF
-        _set_nz(res)
-        flags["C"] = a >= b
-        flags["V"] = bool(((a ^ b) & (a ^ res)) & 0x80000000)
-        return res
-
-    def _cond_holds(cc: str) -> bool:
-        n, z, c, v = flags["N"], flags["Z"], flags["C"], flags["V"]
-        return {
-            "eq": z, "ne": not z, "cs": c, "hs": c, "cc": not c, "lo": not c,
-            "mi": n, "pl": not n, "vs": v, "vc": not v, "hi": c and not z,
-            "ls": (not c) or z, "ge": n == v, "lt": n != v,
-            "gt": (not z) and (n == v), "le": z or (n != v),
-        }[cc]
-
-    def _eval_ea(pc: int, rhs: str) -> int:
-        m_pc = re.match(r"^\[pc,\s*#(-?(?:0x)?[0-9a-fA-F]+)\]$", rhs)
-        if m_pc:
-            return ((pc + 4) & ~3) + int(m_pc.group(1), 0)
-        m_imm = re.match(r"^\[(r\d+|sp|ip)(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", rhs)
-        if m_imm:
-            off = int(m_imm.group(2), 0) if m_imm.group(2) else 0
-            return (_rreg(m_imm.group(1)) + off) & 0xFFFFFFFF
-        m_reg = re.match(r"^\[(r\d+|sp|ip),\s*(r\d+|ip)\]$", rhs)
-        if m_reg:
-            return (_rreg(m_reg.group(1)) + _rreg(m_reg.group(2))) & 0xFFFFFFFF
-        raise AssertionError(f"unsupported Thumb-1 addressing mode in limit() at 0x{pc:x}: {rhs!r}")
-
-    def _parse_reglist(ops: str) -> list[str]:
-        inner = ops.strip().lstrip("{").rstrip("}")
-        out: list[str] = []
-        for tok in inner.split(","):
-            tok = tok.strip()
-            if "-" in tok:
-                lo_s, hi_s = tok.split("-", 1)
-                for idx in range(int(lo_s[1:]), int(hi_s[1:]) + 1):
-                    out.append(f"r{idx}")
-            elif tok:
-                out.append(tok)
-        return out
-
-    def _unpack_d(lo: int, hi: int) -> float:
-        return struct.unpack("<d", struct.pack("<II", lo & 0xFFFFFFFF, hi & 0xFFFFFFFF))[0]
-
-    def _pack_d(val: float) -> tuple[int, int]:
-        return struct.unpack("<II", struct.pack("<d", float(val)))
-
-    pc = fn_entry[limit_sym]
-    for _ in range(2000):
-        assert pc in addr_to_insn, f"limit() Thumb-1 simulator jumped to unmapped address 0x{pc:x}"
-        addr, mnem, ops, raw = addr_to_insn[pc]
-        base_m = mnem.split(".", 1)[0]
-        next_pc = addr_to_next.get(pc, -1)
-
-        if base_m == "nop":
-            pc = next_pc
-            continue
-        if base_m == "push":
-            rlist = _parse_reglist(ops)
-            regs["sp"] = (regs["sp"] - 4 * len(rlist)) & 0xFFFFFFFF
-            for idx, r in enumerate(rlist):
-                _write_u32(regs["sp"] + 4 * idx, _rreg(r))
-            pc = next_pc
-            continue
-        if base_m == "pop":
-            rlist = _parse_reglist(ops)
-            jumped = False
-            for idx, r in enumerate(rlist):
-                val = _read_u32(regs["sp"] + 4 * idx)
-                if r == "pc":
-                    jumped = True
+    def handle_blx(self, tgt_addr: int, m: _Thumb1Machine) -> bool:
+        sym = m.addr_to_sym.get(tgt_addr, "")
+        if sym.startswith("DxlBus::write("):
+            sid = m.regs["r1"] & 0xFF
+            addr = m.regs["r2"] & 0xFFFF
+            val = m.regs["r3"] & 0xFFFFFFFF
+            size = m.read_u8(m.regs["sp"])
+            self.write_log.append((sid, addr, val, size))
+            if sid in self.regs:
+                if addr == 38 and sid in self.stuck_current_limit:
+                    self.regs[sid][addr] = self.stuck_current_limit[sid]
                 else:
-                    _wreg(r, val)
-            regs["sp"] = (regs["sp"] + 4 * len(rlist)) & 0xFFFFFFFF
-            if jumped:
-                if call_stack:
-                    pc = call_stack.pop()
-                    continue
-                return _unpack_d(regs["r0"], regs["r1"])
-            pc = next_pc
-            continue
-        if base_m == "bx":
-            if ops.strip() == "lr" and call_stack:
-                pc = call_stack.pop()
-                continue
-            return _unpack_d(regs["r0"], regs["r1"])
-        if base_m == "bl":
-            m_tgt = re.match(r"^[0-9a-fA-F]+\s+<([^>+]+)>$", ops)
-            assert m_tgt, f"unexpected bl syntax in limit() at 0x{addr:x}: {raw}"
-            tgt = m_tgt.group(1)
-            if tgt in fn_entry and tgt != limit_sym:
-                call_stack.append(next_pc)
-                pc = fn_entry[tgt]
-                continue
-            if tgt == "__aeabi_i2d":
-                iv = regs["r0"] - 0x100000000 if (regs["r0"] & 0x80000000) else regs["r0"]
-                regs["r0"], regs["r1"] = _pack_d(float(iv))
-            elif tgt == "__aeabi_ui2d":
-                regs["r0"], regs["r1"] = _pack_d(float(regs["r0"]))
-            elif tgt == "__aeabi_dcmpeq":
-                regs["r0"] = 1 if _unpack_d(regs["r0"], regs["r1"]) == _unpack_d(regs["r2"], regs["r3"]) else 0
-            elif tgt == "__aeabi_dcmplt":
-                regs["r0"] = 1 if _unpack_d(regs["r0"], regs["r1"]) < _unpack_d(regs["r2"], regs["r3"]) else 0
-            elif tgt == "__aeabi_dcmple":
-                regs["r0"] = 1 if _unpack_d(regs["r0"], regs["r1"]) <= _unpack_d(regs["r2"], regs["r3"]) else 0
-            elif tgt == "__aeabi_dcmpgt":
-                regs["r0"] = 1 if _unpack_d(regs["r0"], regs["r1"]) > _unpack_d(regs["r2"], regs["r3"]) else 0
-            elif tgt == "__aeabi_dcmpge":
-                regs["r0"] = 1 if _unpack_d(regs["r0"], regs["r1"]) >= _unpack_d(regs["r2"], regs["r3"]) else 0
-            elif tgt == "__aeabi_dcmpun":
-                a, b = _unpack_d(regs["r0"], regs["r1"]), _unpack_d(regs["r2"], regs["r3"])
-                regs["r0"] = 1 if (math.isnan(a) or math.isnan(b)) else 0
-            elif tgt == "__aeabi_dadd":
-                regs["r0"], regs["r1"] = _pack_d(_unpack_d(regs["r0"], regs["r1"]) + _unpack_d(regs["r2"], regs["r3"]))
-            elif tgt == "__aeabi_dsub":
-                regs["r0"], regs["r1"] = _pack_d(_unpack_d(regs["r0"], regs["r1"]) - _unpack_d(regs["r2"], regs["r3"]))
-            elif tgt == "__aeabi_dmul":
-                regs["r0"], regs["r1"] = _pack_d(_unpack_d(regs["r0"], regs["r1"]) * _unpack_d(regs["r2"], regs["r3"]))
-            elif tgt == "__aeabi_ddiv":
-                regs["r0"], regs["r1"] = _pack_d(_unpack_d(regs["r0"], regs["r1"]) / _unpack_d(regs["r2"], regs["r3"]))
-            elif tgt == "__aeabi_d2iz":
-                dv = _unpack_d(regs["r0"], regs["r1"])
-                regs["r0"] = (int(dv) & 0xFFFFFFFF) if math.isfinite(dv) else 0
-            elif tgt == "__aeabi_d2uiz":
-                dv = _unpack_d(regs["r0"], regs["r1"])
-                regs["r0"] = (int(dv) & 0xFFFFFFFF) if (math.isfinite(dv) and dv >= 0.0) else 0
+                    self.regs[sid][addr] = val
+                m.regs["r0"] = 1
             else:
-                raise AssertionError(f"unexpected call {tgt!r} inside compiled Controller::limit() at 0x{addr:x}")
-            regs["r2"] = regs["r3"] = 0
-            pc = next_pc
-            continue
-        if base_m == "b" or (base_m.startswith("b") and len(base_m) == 3 and base_m[1:] in (
-            "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"
-        )):
-            m_b = re.match(r"^([0-9a-fA-F]+)\b", ops)
-            assert m_b, f"unexpected branch syntax in limit() at 0x{addr:x}: {raw}"
-            target_pc = int(m_b.group(1), 16)
-            pc = target_pc if (base_m == "b" or _cond_holds(base_m[1:])) else next_pc
-            continue
-        if base_m in ("cbz", "cbnz"):
-            parts = [p.strip() for p in ops.split(",")]
-            val = _rreg(parts[0])
-            target_pc = int(parts[1].split()[0], 16)
-            pc = target_pc if ((val == 0) if base_m == "cbz" else (val != 0)) else next_pc
-            continue
+                m.regs["r0"] = 0
+            m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return True
+        if sym.startswith("DxlBus::read("):
+            sid = m.regs["r1"] & 0xFF
+            addr = m.regs["r2"] & 0xFFFF
+            val_ptr = m.read_u32(m.regs["sp"])
+            if sid in self.regs:
+                m.write_u32(val_ptr, self.regs[sid].get(addr, 0))
+                m.regs["r0"] = 1
+            else:
+                m.regs["r0"] = 0
+            m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return True
+        if sym.startswith("DxlBus::read_state("):
+            pos_ptr = m.regs["r1"]
+            cur_ptr = m.regs["r2"]
+            for idx, pos in enumerate(self.positions):
+                m.write_u32(pos_ptr + 4 * idx, pos & 0xFFFFFFFF)
+            for idx, cma in enumerate(self.measured_ma):
+                m.write_u16(cur_ptr + 2 * idx, cma & 0xFFFF)
+            m.regs["r0"] = 1
+            m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return True
+        if sym.startswith("DxlBus::write_currents("):
+            cur_ptr = m.regs["r1"]
+            frame: list[int] = []
+            for idx in range(len(P.JOINTS)):
+                raw = m.read_u16(cur_ptr + 2 * idx)
+                frame.append((raw - 0x10000) if raw >= 0x8000 else raw)
+            self.currents_log.append(frame)
+            m.regs["r0"] = 1
+            m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return True
+        if sym.startswith("DxlBus::hw_alert("):
+            m.regs["r0"] = 1 if self.hw_alert_flag else 0
+            m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return True
+        if sym.startswith("DxlBus::read_us("):
+            m.regs["r0"] = 0
+            m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return True
+        if sym.startswith("DxlBus::now_ms("):
+            m.regs["r0"] = m.regs["r1"]
+            m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return True
+        if sym.startswith("DxlBus::pet_watchdog("):
+            self.watchdog_pets += 1
+            m.regs["r0"] = m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return True
+        return False
 
-        parts = [p.strip() for p in ops.split(",")]
-        if base_m in ("movs", "mov"):
-            rd, src = parts
-            imm = _parse_imm(src)
-            val = (imm & 0xFFFFFFFF) if imm is not None else _rreg(src)
-            _wreg(rd, val)
-            if base_m == "movs":
-                _set_nz(val)
-        elif base_m in ("adds", "add"):
-            rd, ra, op2 = (parts[0], parts[0], parts[1]) if len(parts) == 2 else (parts[0], parts[1], parts[2])
-            imm = _parse_imm(op2)
-            rhs = imm if imm is not None else _rreg(op2)
-            _wreg(rd, _set_add(_rreg(ra), rhs) if base_m == "adds" else (_rreg(ra) + rhs))
-        elif base_m in ("subs", "sub"):
-            rd, ra, op2 = (parts[0], parts[0], parts[1]) if len(parts) == 2 else (parts[0], parts[1], parts[2])
-            imm = _parse_imm(op2)
-            rhs = imm if imm is not None else _rreg(op2)
-            _wreg(rd, _set_sub(_rreg(ra), rhs) if base_m == "subs" else (_rreg(ra) - rhs))
-        elif base_m == "cmp":
-            ra, op2 = parts
-            imm = _parse_imm(op2)
-            _set_sub(_rreg(ra), imm if imm is not None else _rreg(op2))
-        elif base_m == "tst":
-            _set_nz(_rreg(parts[0]) & _rreg(parts[1]))
-        elif base_m in ("lsls", "lsl", "lsrs", "lsr", "asrs", "asr"):
-            rd, rs, sh_s = (parts[0], parts[0], parts[1]) if len(parts) == 2 else (parts[0], parts[1], parts[2])
-            imm = _parse_imm(sh_s)
-            sh = imm if imm is not None else (_rreg(sh_s) & 0xFF)
-            v_in = _rreg(rs)
-            if base_m.startswith("lsl"):
-                val = (v_in << sh) & 0xFFFFFFFF if sh < 32 else 0
-                if base_m == "lsls" and sh > 0:
-                    flags["C"] = bool((v_in >> (32 - sh)) & 1) if sh <= 32 else False
-                    _set_nz(val)
-            elif base_m.startswith("lsr"):
-                val = (v_in >> sh) & 0xFFFFFFFF if sh < 32 else 0
-                if base_m == "lsrs" and sh > 0:
-                    flags["C"] = bool((v_in >> (sh - 1)) & 1) if sh <= 32 else False
-                    _set_nz(val)
-            else:
-                sval = v_in - 0x100000000 if (v_in & 0x80000000) else v_in
-                val = (sval >> min(sh, 31)) & 0xFFFFFFFF
-                if base_m == "asrs":
-                    _set_nz(val)
-            _wreg(rd, val)
-        elif base_m in ("ands", "and", "orrs", "orr", "eors", "eor", "bics", "bic", "muls", "mul"):
-            rd, rs = parts[0], parts[1]
-            a, b = _rreg(rd), _rreg(rs)
-            if base_m.startswith("and"):
-                val = a & b
-            elif base_m.startswith("orr"):
-                val = a | b
-            elif base_m.startswith("eor"):
-                val = a ^ b
-            elif base_m.startswith("bic"):
-                val = a & (~b & 0xFFFFFFFF)
-            else:
-                val = (a * b) & 0xFFFFFFFF
-            _wreg(rd, val)
-            if base_m.endswith("s"):
-                _set_nz(val)
-        elif base_m in ("negs", "rsbs"):
-            _wreg(parts[0], _set_sub(0, _rreg(parts[1])))
-        elif base_m in ("mvns", "mvn"):
-            val = (~_rreg(parts[1])) & 0xFFFFFFFF
-            _wreg(parts[0], val)
-            if base_m == "mvns":
-                _set_nz(val)
-        elif base_m in ("uxtb", "uxth", "sxtb", "sxth"):
-            v = _rreg(parts[1])
-            if base_m == "uxtb":
-                val = v & 0xFF
-            elif base_m == "uxth":
-                val = v & 0xFFFF
-            elif base_m == "sxtb":
-                b = v & 0xFF
-                val = (b - 0x100) if b >= 0x80 else b
-            else:
-                h = v & 0xFFFF
-                val = (h - 0x10000) if h >= 0x8000 else h
-            _wreg(parts[0], val)
-        elif base_m in ("ldr", "ldrb", "ldrh", "ldrsb", "ldrsh"):
-            rd = parts[0]
-            ea = _eval_ea(pc, ",".join(parts[1:]).strip())
-            if base_m == "ldr":
-                _wreg(rd, _read_u32(ea))
-            elif base_m == "ldrb":
-                _wreg(rd, _read_u8(ea))
-            elif base_m == "ldrh":
-                _wreg(rd, _read_u16(ea))
-            elif base_m == "ldrsb":
-                v = _read_u8(ea)
-                _wreg(rd, (v - 0x100) if v >= 0x80 else v)
-            else:
-                v = _read_u16(ea)
-                _wreg(rd, (v - 0x10000) if v >= 0x8000 else v)
-        elif base_m in ("str", "strb", "strh"):
-            rs = parts[0]
-            ea = _eval_ea(pc, ",".join(parts[1:]).strip())
-            if base_m == "str":
-                _write_u32(ea, _rreg(rs))
-            elif base_m == "strb":
-                _write_u8(ea, _rreg(rs))
-            else:
-                _write_u16(ea, _rreg(rs))
-        else:
-            raise AssertionError(f"unsupported instruction in Controller::limit() at 0x{addr:x}: {raw}")
-        pc = next_pc
 
-    raise AssertionError("Controller::limit() did not return within Thumb-1 simulator step budget")
+def _simulate_controller_arm_suite(
+    fn_lines: dict[str, list[str]],
+    addr_to_sym: dict[int, str],
+    post_mem: dict[int, int],
+    this_ptr: int,
+    want_cap: int,
+    tag: str,
+    *,
+    ctrl_obj_fn_names: set[str] | frozenset[str],
+) -> None:
+    """Concretely execute compiled ARM Thumb-1 `Controller::limit()` (ALL 13 joints 0..12),
+    `Controller::configure()` / `Controller::begin()`, `Controller::handle("E"/"T"/"P"/"Q")`,
+    `Controller::tick()`, and `Controller::check_link_timeout()` on a constructed `Controller` object
+    (closes OPUS-R51-1, NEON-R51-1, CARBON-R51-2)."""
+    limit_sym = "glove1::Controller::limit(int, double, double) const"
+    begin_sym = "glove1::Controller::begin(unsigned long)"
+    handle_sym = "glove1::Controller::handle(char const*, unsigned long, char*, unsigned int)"
+    tick_sym = "glove1::Controller::tick(unsigned long)"
+    cfg_sym = "glove1::Controller::configure(unsigned char)"
+    for req in (limit_sym, begin_sym, handle_sym, tick_sym):
+        assert req in fn_lines, f"missing compiled {req} in ELF"
+
+    load_names = sorted(set(ctrl_obj_fn_names) | {limit_sym, begin_sym, handle_sym, tick_sym})
+    bus = _ArmFakeBus()
+    mach = _Thumb1Machine(
+        fn_lines,
+        load_names,
+        post_mem,
+        blx_hook=bus.handle_blx,
+        addr_to_sym=addr_to_sym,
+    )
+
+    # 1. Compiled Controller::limit() across ALL 13 joints (0..12), plus OOB and NaN (OPUS-R51-1).
+    cap_f = float(want_cap)
+    for j_idx, joint in enumerate(P.JOINTS):
+        wants = (-1000.0, -(cap_f + 1.0), -cap_f, -50.0, 0.0, 50.0, cap_f, cap_f + 1.0, 1000.0) if j_idx == 0 else (
+            -1000.0, -(cap_f + 1.0), -cap_f, 0.0, cap_f, cap_f + 1.0, 1000.0
+        )
+        for want_val in wants:
+            want_lo, want_hi = mach.pack_d(want_val)
+            deg_lo, deg_hi = mach.pack_d(0.0)
+            mach.call(limit_sym, r0=this_ptr, r1=j_idx, r2=want_lo, r3=want_hi, stack_words=(deg_lo, deg_hi), max_steps=4000)
+            got = mach.unpack_d(mach.regs["r0"], mach.regs["r1"])
+            exp = max(-cap_f, min(cap_f, want_val))
+            assert got == exp, f"compiled Controller::limit({j_idx}, {want_val}, 0.0) returned {got} (want {exp}) for {tag}"
+        for want_val, deg_val, exp in (
+            (100.0, joint.hi, 0.0),
+            (-100.0, joint.hi, -100.0),
+            (-100.0, joint.lo, 0.0),
+            (100.0, joint.lo, 100.0),
+        ):
+            want_lo, want_hi = mach.pack_d(want_val)
+            deg_lo, deg_hi = mach.pack_d(deg_val)
+            mach.call(limit_sym, r0=this_ptr, r1=j_idx, r2=want_lo, r3=want_hi, stack_words=(deg_lo, deg_hi), max_steps=4000)
+            got = mach.unpack_d(mach.regs["r0"], mach.regs["r1"])
+            assert got == exp, f"compiled Controller::limit({j_idx}, {want_val}, {deg_val}) returned {got} (want {exp}) for {tag}"
+    for bad_j, bad_w, bad_d in ((-1, 100.0, 0.0), (len(P.JOINTS), 100.0, 0.0), (0, float("nan"), 0.0), (0, 100.0, float("nan"))):
+        wlo, whi = mach.pack_d(bad_w)
+        dlo, dhi = mach.pack_d(bad_d)
+        mach.call(limit_sym, r0=this_ptr, r1=bad_j, r2=wlo, r3=whi, stack_words=(dlo, dhi), max_steps=4000)
+        assert mach.unpack_d(mach.regs["r0"], mach.regs["r1"]) == 0.0, f"limit({bad_j}, {bad_w}, {bad_d}) failed closed check ({tag})"
+
+    # 2. Compiled Controller::configure() / Controller::begin(): verify ADDR_CURRENT_LIMIT == want_cap (never 1750 mA),
+    #    CURRENT_LIMIT written before OPERATING_MODE, watchdog pets, and refusal on readback mismatch or HW error.
+    ok_begin = mach.call(begin_sym, r0=this_ptr, r1=1000, max_steps=80000)
+    assert ok_begin == 1, f"compiled Controller::begin(1000) returned {ok_begin} for {tag}"
+    assert bus.watchdog_pets >= len(P.JOINTS), f"compiled begin() missed pet_watchdog() ({bus.watchdog_pets}) for {tag}"
+    assert bus.currents_log and bus.currents_log[0] == [0] * len(P.JOINTS), f"begin() must zero currents first ({tag})"
+    for j in P.JOINTS:
+        assert bus.regs[j.dxl_id][38] == want_cap, (
+            f"compiled configure() programmed ADDR_CURRENT_LIMIT={bus.regs[j.dxl_id][38]} (want {want_cap}) on ID {j.dxl_id} ({tag})"
+        )
+        assert bus.regs[j.dxl_id][9] == 5 and bus.regs[j.dxl_id][10] == 0 and bus.regs[j.dxl_id][11] == 0
+        assert bus.regs[j.dxl_id][102] == 0 and bus.regs[j.dxl_id][64] == 0
+        id_writes = [addr for sid, addr, _val, _sz in bus.write_log if sid == j.dxl_id]
+        assert 38 in id_writes and 11 in id_writes and id_writes.index(38) < id_writes.index(11), (
+            f"compiled configure() must write CURRENT_LIMIT before OPERATING_MODE on ID {j.dxl_id} ({tag}): {id_writes}"
+        )
+
+    # Refusal on stuck 1750 mA EEPROM current limit and on latched HW shutdown error.
+    probe_id = P.JOINTS[0].dxl_id
+    if cfg_sym in mach.fn_entry:
+        bus.regs[probe_id][38] = 1750
+        bus.stuck_current_limit[probe_id] = 1750
+        assert mach.call(cfg_sym, r0=this_ptr, r1=probe_id, max_steps=20000) == 0, (
+            f"compiled configure() accepted stuck 1750 mA CURRENT_LIMIT ({tag})"
+        )
+        bus.stuck_current_limit.clear()
+        bus.regs[probe_id][38] = want_cap
+        bus.regs[probe_id][70] = 0x20  # Overload shutdown
+        assert mach.call(cfg_sym, r0=this_ptr, r1=probe_id, max_steps=20000) == 0, (
+            f"compiled configure() accepted servo with HW error 0x20 ({tag})"
+        )
+        bus.regs[probe_id][70] = 0
+
+    # 3. Compiled handle("E") -> handle("T ...") -> tick() across ALL 13 joints:
+    #    verify S1 current cap, joint signs, S3 outward limit zeroing, and S2 100 ms link-loss timeout.
+    line_addr = 0x20007000
+    reply_addr = 0x20007200
+
+    def _arm_handle(cmd_str: str, now_ms: int) -> tuple[int, str]:
+        mach.write_bytes(line_addr, cmd_str.encode("ascii") + b"\x00")
+        mach.write_bytes(reply_addr, b"\x00" * 16)
+        rc = mach.call(handle_sym, r0=this_ptr, r1=line_addr, r2=now_ms, r3=reply_addr, stack_words=(512,), max_steps=120000)
+        return rc, mach.read_cstr(reply_addr)
+
+    rc_e, rep_e = _arm_handle("E", 1010)
+    assert rc_e == 1 and rep_e.startswith("S 1010 1 1 "), f"compiled handle(E) failed ({tag}): rc={rc_e} reply={rep_e!r}"
+    for j in P.JOINTS:
+        assert bus.regs[j.dxl_id][64] == 1 and bus.regs[j.dxl_id][98] == P.SERVO_BUS_WATCHDOG_MS // 20
+
+    # Alternating +1000 / -1000 mA across all 13 joints at 0 deg -> exact signed +/- want_cap frame!
+    cmd_vals = [1000 if (idx % 2 == 0) else -1000 for idx in range(len(P.JOINTS))]
+    rc_t1, _ = _arm_handle("T " + " ".join(str(v) for v in cmd_vals), 1020)
+    assert rc_t1 == 1
+    bus.currents_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=1030, max_steps=60000)
+    assert len(bus.currents_log) == 1, f"compiled tick() did not call write_currents once ({tag})"
+    exp_capped = [j.sign * (want_cap if (idx % 2 == 0) else -want_cap) for idx, j in enumerate(P.JOINTS)]
+    assert bus.currents_log[-1] == exp_capped, (
+        f"compiled Controller::tick() emitted currents {bus.currents_log[-1]} (want {exp_capped}) for {tag}"
+    )
+
+    # S3 outward range clamping across ALL 13 joints: move every servo past joint.hi, command +100 -> all 0 mA.
+    counts_per_deg = 4096.0 / 360.0
+    bus.positions = [2048 + j.sign * int(round((j.hi + 2.0) * counts_per_deg)) for j in P.JOINTS]
+    rc_t2, _ = _arm_handle("T " + " ".join(["100"] * len(P.JOINTS)), 1040)
+    assert rc_t2 == 1
+    bus.currents_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=1050, max_steps=60000)
+    assert bus.currents_log[-1] == [0] * len(P.JOINTS), (
+        f"compiled Controller::tick() pushed outward past hi limits: {bus.currents_log[-1]} ({tag})"
+    )
+
+    # Inward -100 mA at joint.hi is allowed across all 13 joints.
+    rc_t3, _ = _arm_handle("T " + " ".join(["-100"] * len(P.JOINTS)), 1060)
+    assert rc_t3 == 1
+    bus.currents_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=1070, max_steps=60000)
+    exp_inward = [j.sign * (-100) for j in P.JOINTS]
+    assert bus.currents_log[-1] == exp_inward, (
+        f"compiled Controller::tick() blocked inward current at hi: {bus.currents_log[-1]} (want {exp_inward}) ({tag})"
+    )
+
+    # S2 link-loss timeout boundary: exact 100 ms stays enabled; 101 ms calls release("link")!
+    bus.currents_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=1060 + P.LINK_TIMEOUT_MS, max_steps=60000)
+    assert bus.currents_log[-1] == exp_inward, f"compiled tick() released prematurely at age==LINK_TIMEOUT_MS ({tag})"
+
+    bus.currents_log.clear()
+    bus.write_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=1060 + P.LINK_TIMEOUT_MS + 1, max_steps=60000)
+    assert bus.currents_log and bus.currents_log[-1] == [0] * len(P.JOINTS), (
+        f"compiled check_link_timeout()/tick() failed to zero currents on link timeout ({tag}): {bus.currents_log}"
+    )
+    for j in P.JOINTS:
+        assert bus.regs[j.dxl_id][64] == 0, f"compiled link-timeout release missed torque-off on ID {j.dxl_id} ({tag})"
+    rc_q, rep_q = _arm_handle("Q", 1170)
+    assert rc_q == 1 and "en=0 reason=link" in rep_q, (
+        f"compiled Q after link timeout did not report en=0 reason=link ({tag}): {rep_q!r}"
+    )
+
+    # 4. Position-mode (P) tick() check on compiled ARM ELF: bounded by +/- want_cap.
+    bus.positions = [2048] * len(P.JOINTS)
+    rc_e2, _ = _arm_handle("E", 1200)
+    assert rc_e2 == 1
+    rc_p, _ = _arm_handle("P " + " ".join(["45"] * len(P.JOINTS)), 1210)
+    assert rc_p == 1
+    bus.currents_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=1220, max_steps=60000)
+    assert len(bus.currents_log) == 1
+    for idx, val in enumerate(bus.currents_log[-1]):
+        assert abs(val) <= want_cap, f"compiled position-mode tick() exceeded cap on joint {idx}: {val} > {want_cap} ({tag})"
 
 
 def _resolve_sketch_obj(elf_path: Path, sketch_obj: Path | None) -> Path | None:
@@ -2823,10 +3618,19 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
     fn_lines = _parse_objdump_disasm(res.stdout)
     elf_syms = _parse_objdump_symtab(objdump, elf_path)
     elf_sym_map: dict[str, tuple[int, str, str]] = {}
-    for addr, flags, sec, _size, name in elf_syms:
+    addr_to_sym: dict[int, str] = {}
+    sram_ranges: list[tuple[int, int]] = []
+    for addr, flags, sec, size, name in elf_syms:
         if flags[5] == "d":
             continue
         elf_sym_map[name] = (addr, flags, sec)
+        if sec not in ("*UND*", "*ABS*"):
+            aligned = addr & ~1
+            if aligned not in addr_to_sym or name.startswith("DxlBus::"):
+                addr_to_sym[aligned] = name
+            if 0x20000000 <= addr <= 0x20007FFF:
+                sram_ranges.append((addr, addr + max(size, 4)))
+    linked_sram_ranges = tuple(sorted(set(sram_ranges)))
 
     mmio_refs: dict[str, dict[str, set[int]]] = {name: {} for name, *_ in _ELF_MMIO_RULES}
     bad_calls: list[str] = []
@@ -2972,6 +3776,8 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
     sketch_obj_fn_names: set[str] = set()
     ctrl_obj_fn_names: set[str] = set()
     unexpected_data_bss: list[str] = []
+    setup_wdt_mmio_stores: dict[int, tuple[int, int, set[int], bool]] = {}
+    feed_wdt_mmio_stores: dict[int, tuple[int, int, set[int], bool]] = {}
 
     for obj_path in obj_paths:
         is_sketch_obj = obj_path == resolved_obj
@@ -3104,6 +3910,11 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
                 )
             )
             if fn_name in fn_lines:
+                store_log = (
+                    setup_wdt_mmio_stores
+                    if is_sketch_obj and base_fn in ("setup", "watchdog_begin()")
+                    else (feed_wdt_mmio_stores if is_sketch_obj and base_fn == "watchdog_feed()" else None)
+                )
                 mmio_synth_violations.extend(
                     _check_sketch_shifted_mmio(
                         fn_name,
@@ -3111,6 +3922,8 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
                         allow_sketch_mmio=is_sketch_obj,
                         allowed_double_hi=double_hi_map.get(base_fn, frozenset()),
                         data_mem=sram_data_mem,
+                        linked_sram_ranges=linked_sram_ranges,
+                        mmio_store_log=store_log,
                     )
                 )
 
@@ -3133,61 +3946,68 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
 
     # Concrete Thumb-1 execution of compiled sketch `_GLOBAL__sub_I_*` static initializers -> `setup()` through
     # `Controller::Controller(Bus&, bool)` AND `watchdog_begin()` across worn / execution / glitch pin sequences
-    # (verifying passed execution_mode, stored cap_ma_, exact GCLK2 configuration, WDT->CONFIG=PER_512 before
-    # WDT->CTRL=ENABLE, zero WDT_CTRL_ALWAYSON/WEN writes, and zero forbidden GCLK/WDT offsets; OPUS-R48-1, CARBON-R49-2).
+    # AND multiple `millis()` starting values (0, 1, 100, 12345, 0xFFFFFFFF) — closing NEON-R51-2 & CARBON-R51-2
+    # `millis() != 100` WDT/GCLK0/mode-jumper bypasses.
     init_tuple = tuple(sketch_init_fns)
-    sim_worn = _simulate_setup_mode_jumper(
-        fn_lines, data_mem, [1, 1, 1, 1, 1], init_fns=init_tuple, extra_fns=sketch_obj_fn_names
-    )
-    sim_exec = _simulate_setup_mode_jumper(
-        fn_lines, data_mem, [0, 0, 0, 0, 0], init_fns=init_tuple, extra_fns=sketch_obj_fn_names
-    )
-    sim_glitch = _simulate_setup_mode_jumper(
-        fn_lines, data_mem, [0, 0, 1, 0, 0], init_fns=init_tuple, extra_fns=sketch_obj_fn_names
-    )
+    sim_worn: dict[str, object] | None = None
+    sim_exec: dict[str, object] | None = None
+    sim_glitch: dict[str, object] | None = None
+    for init_ms in (0, 1, 100, 12345, 0xFFFFFFFF):
+        cur_worn = _simulate_setup_mode_jumper(
+            fn_lines, data_mem, [1, 1, 1, 1, 1], init_fns=init_tuple, extra_fns=sketch_obj_fn_names, initial_millis=init_ms
+        )
+        cur_exec = _simulate_setup_mode_jumper(
+            fn_lines, data_mem, [0, 0, 0, 0, 0], init_fns=init_tuple, extra_fns=sketch_obj_fn_names, initial_millis=init_ms
+        )
+        cur_glitch = _simulate_setup_mode_jumper(
+            fn_lines, data_mem, [0, 0, 1, 0, 0], init_fns=init_tuple, extra_fns=sketch_obj_fn_names, initial_millis=init_ms
+        )
+        if init_ms == 100:
+            sim_worn, sim_exec, sim_glitch = cur_worn, cur_exec, cur_glitch
 
-    for tag, sim_res, want_exec, want_cap in (
-        ("worn", sim_worn, 0, P.WORN_CURRENT_CAP_MA),
-        ("exec", sim_exec, 1, P.EXEC_CURRENT_CAP_MA),
-        ("glitch", sim_glitch, 0, P.WORN_CURRENT_CAP_MA),
-    ):
-        evs = sim_res["events"]
-        assert sim_res["execution_mode"] == want_exec, (
-            f"compiled setup() passed execution_mode={sim_res['execution_mode']} (want {want_exec}) for {tag} pin sequence; events={evs}"
-        )
-        assert sim_res["stored_execution"] == want_exec, (
-            f"compiled Controller::Controller stored execution_={sim_res['stored_execution']} (want {want_exec}) for {tag}"
-        )
-        assert sim_res["cap_ma"] == want_cap, (
-            f"compiled Controller::Controller stored cap_ma={sim_res['cap_ma']} (want {want_cap}) for {tag}"
-        )
-        pm_idx = [i for i, e in enumerate(evs) if e == ("pinMode", 2, 2)]
-        dr_idx = [i for i, e in enumerate(evs) if e == ("digitalRead", 2)]
-        uart_idx = [i for i, e in enumerate(evs) if e == ("Uart::begin", 1_000_000)]
-        assert pm_idx and dr_idx and pm_idx[0] < dr_idx[0], f"{tag}: pinMode(MODE_PIN, INPUT_PULLUP) must precede digitalRead(MODE_PIN): {evs}"
-        assert uart_idx, f"{tag}: Uart::begin(1000000) missing before Controller::Controller: {evs}"
-        assert sim_res["gclk_writes"] == [
-            (0x40000C08, 0x00000402),  # GENDIV: ID(2) | DIV(4)
-            (0x40000C04, 0x00110302),  # GENCTRL: ID(2) | GENEN | SRC_OSCULP32K | DIVSEL
-            (0x40000C02, 0x00004203),  # CLKCTRL: ID_WDT | CLKEN | GEN_GCLK2
-        ], f"{tag}: unexpected compiled GCLK2 writes in setup(): {sim_res['gclk_writes']}"
-        assert sim_res["wdt_config_blocked"] == 0, (
-            f"{tag}: compiled setup() wrote WDT->CONFIG while WDT->CTRL.ENABLE/ALWAYSON was active: {evs}"
-        )
-        assert sim_res["wdt_config"] == 0x06 and sim_res["wdt_config_writes"] == [0x06], (
-            f"{tag}: compiled setup() must write WDT->CONFIG=PER_512 (0x06) once, got {sim_res['wdt_config_writes']}"
-        )
-        assert sim_res["wdt_alwayson_writes"] == 0 and sim_res["wdt_ctrl"] == 0x02 and sim_res["wdt_ctrl_writes"] == [0x02], (
-            f"{tag}: compiled setup() WDT->CTRL writes must be exactly [0x02] (no ALWAYSON/WEN), "
-            f"got writes={sim_res['wdt_ctrl_writes']} latched=0x{sim_res['wdt_ctrl']:02x} alwayson={sim_res['wdt_alwayson_writes']}"
-        )
-        begin_idx = [i for i, e in enumerate(evs) if e == ("call", "glove1::Controller::begin(unsigned long)")]
-        cfg_idx = [i for i, e in enumerate(evs) if e == ("WDT_CONFIG", 0x06)]
-        ctrl_idx = [i for i, e in enumerate(evs) if e == ("WDT_CTRL", 0x02)]
-        assert begin_idx and cfg_idx and ctrl_idx and begin_idx[0] < cfg_idx[0] < ctrl_idx[0], (
-            f"{tag}: setup() must execute Controller::begin() -> WDT->CONFIG -> WDT->CTRL in order: {evs}"
-        )
+        for tag, sim_res, want_exec, want_cap in (
+            ("worn", cur_worn, 0, P.WORN_CURRENT_CAP_MA),
+            ("exec", cur_exec, 1, P.EXEC_CURRENT_CAP_MA),
+            ("glitch", cur_glitch, 0, P.WORN_CURRENT_CAP_MA),
+        ):
+            evs = sim_res["events"]
+            assert sim_res["execution_mode"] == want_exec, (
+                f"compiled setup() passed execution_mode={sim_res['execution_mode']} (want {want_exec}) for {tag} (millis={init_ms}); events={evs}"
+            )
+            assert sim_res["stored_execution"] == want_exec, (
+                f"compiled Controller::Controller stored execution_={sim_res['stored_execution']} (want {want_exec}) for {tag} (millis={init_ms})"
+            )
+            assert sim_res["cap_ma"] == want_cap, (
+                f"compiled Controller::Controller stored cap_ma={sim_res['cap_ma']} (want {want_cap}) for {tag} (millis={init_ms})"
+            )
+            pm_idx = [i for i, e in enumerate(evs) if e == ("pinMode", 2, 2)]
+            dr_idx = [i for i, e in enumerate(evs) if e == ("digitalRead", 2)]
+            uart_idx = [i for i, e in enumerate(evs) if e == ("Uart::begin", 1_000_000)]
+            assert pm_idx and dr_idx and pm_idx[0] < dr_idx[0], f"{tag}: pinMode(MODE_PIN, INPUT_PULLUP) must precede digitalRead(MODE_PIN): {evs}"
+            assert uart_idx, f"{tag}: Uart::begin(1000000) missing before Controller::Controller: {evs}"
+            assert sim_res["gclk_writes"] == [
+                (0x40000C08, 0x00000402),  # GENDIV: ID(2) | DIV(4)
+                (0x40000C04, 0x00110302),  # GENCTRL: ID(2) | GENEN | SRC_OSCULP32K | DIVSEL
+                (0x40000C02, 0x00004203),  # CLKCTRL: ID_WDT | CLKEN | GEN_GCLK2
+            ], f"{tag} (millis={init_ms}): unexpected compiled GCLK2 writes in setup(): {sim_res['gclk_writes']}"
+            assert sim_res["wdt_config_blocked"] == 0, (
+                f"{tag} (millis={init_ms}): compiled setup() wrote WDT->CONFIG while WDT->CTRL.ENABLE/ALWAYSON was active: {evs}"
+            )
+            assert sim_res["wdt_config"] == 0x06 and sim_res["wdt_config_writes"] == [0x06], (
+                f"{tag} (millis={init_ms}): compiled setup() must write WDT->CONFIG=PER_512 (0x06) once, got {sim_res['wdt_config_writes']}"
+            )
+            assert sim_res["wdt_alwayson_writes"] == 0 and sim_res["wdt_ctrl"] == 0x02 and sim_res["wdt_ctrl_writes"] == [0x02], (
+                f"{tag} (millis={init_ms}): compiled setup() WDT->CTRL writes must be exactly [0x02] (no ALWAYSON/WEN), "
+                f"got writes={sim_res['wdt_ctrl_writes']} latched=0x{sim_res['wdt_ctrl']:02x} alwayson={sim_res['wdt_alwayson_writes']}"
+            )
+            begin_idx = [i for i, e in enumerate(evs) if e == ("call", "glove1::Controller::begin(unsigned long)")]
+            cfg_idx = [i for i, e in enumerate(evs) if e == ("WDT_CONFIG", 0x06)]
+            ctrl_idx = [i for i, e in enumerate(evs) if e == ("WDT_CTRL", 0x02)]
+            assert begin_idx and cfg_idx and ctrl_idx and begin_idx[0] < cfg_idx[0] < ctrl_idx[0], (
+                f"{tag}: setup() must execute Controller::begin() -> WDT->CONFIG -> WDT->CTRL in order: {evs}"
+            )
 
+    assert sim_worn is not None and sim_exec is not None and sim_glitch is not None
     exec_reads = [e for e in sim_exec["events"] if e == ("digitalRead", 2)]
     exec_delays = [e for e in sim_exec["events"] if e == ("delay", 1)]
     glitch_reads = [e for e in sim_glitch["events"] if e == ("digitalRead", 2)]
@@ -3195,33 +4015,58 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
     assert len(exec_reads) == 5 and len(exec_delays) >= 4, f"exec mode needs 5 MODE_PIN reads + delay(1): {sim_exec['events']}"
     assert len(glitch_reads) == 3 and len(glitch_delays) >= 2, f"glitch mode needs 3 reads + >=2 delay(1): {sim_glitch['events']}"
 
-    # Concrete Thumb-1 execution of compiled `glove1::Controller::limit(int, double, double) const` on BOTH
-    # constructed `worn` (155 mA) and `exec` (318 mA) Controller objects (OPUS-R50-4, CARBON-R50-3).
-    j0 = P.JOINTS[0]
+    # Exact static MMIO store counts AND stored value sets across ALL branches of setup()/watchdog_begin() and
+    # watchdog_feed() (closes unexecuted/branched multi-store and conditional-value WDT/GCLK0 mutants; CARBON-R51-2).
+    expected_setup_stores = {
+        0x40000C08: (4, 0x00000402),  # GCLK->GENDIV
+        0x40000C04: (4, 0x00110302),  # GCLK->GENCTRL
+        0x40000C02: (2, 0x00004203),  # GCLK->CLKCTRL
+        0x40001001: (1, 0x06),        # WDT->CONFIG
+        0x40001000: (1, 0x02),        # WDT->CTRL
+    }
+    by_ea_setup: dict[int, list[tuple[int, int, set[int], bool]]] = {}
+    for insn_a, (ea, width, vals, has_unk) in setup_wdt_mmio_stores.items():
+        by_ea_setup.setdefault(ea, []).append((insn_a, width, vals, has_unk))
+    assert set(by_ea_setup) == set(expected_setup_stores), (
+        f"unexpected static MMIO store targets in setup()/watchdog_begin(): {sorted(hex(a) for a in by_ea_setup)}"
+    )
+    for ea, (exp_w, exp_val) in expected_setup_stores.items():
+        entries = by_ea_setup[ea]
+        assert len(entries) == 1, (
+            f"setup()/watchdog_begin() must have exactly 1 static store to 0x{ea:08x}, found {len(entries)}: {entries}"
+        )
+        _ia, got_w, got_vals, got_unk = entries[0]
+        assert got_w == exp_w and not got_unk and got_vals == {exp_val}, (
+            f"setup()/watchdog_begin() static store to 0x{ea:08x} must store exact 0x{exp_val:x} (width={exp_w}), "
+            f"got width={got_w} vals={[hex(v) for v in sorted(got_vals)]} unknown={got_unk}"
+        )
+    assert len(feed_wdt_mmio_stores) == 1, (
+        f"watchdog_feed() must have exactly 1 static MMIO store (WDT->CLEAR), got {feed_wdt_mmio_stores}"
+    )
+    feed_ea, feed_w, feed_vals, feed_unk = next(iter(feed_wdt_mmio_stores.values()))
+    assert feed_ea == 0x40001008 and feed_w == 1 and not feed_unk and feed_vals == {0xA5}, (
+        f"watchdog_feed() static store must be exact WDT->CLEAR=0xA5 (width=1), got ea=0x{feed_ea:08x} w={feed_w} vals={feed_vals} unk={feed_unk}"
+    )
+
+    # Concrete Thumb-1 execution of compiled Controller::limit() (ALL 13 joints 0..12), Controller::configure() /
+    # begin(), Controller::handle("E"/"T"/"P"/"Q"), Controller::tick(), and Controller::check_link_timeout() on
+    # BOTH constructed `worn` (155 mA) and `exec` (318 mA) Controller objects (OPUS-R51-1, NEON-R51-1, CARBON-R51-2).
     for tag, sim_res, want_cap in (
-        ("worn", sim_worn, float(P.WORN_CURRENT_CAP_MA)),
-        ("exec", sim_exec, float(P.EXEC_CURRENT_CAP_MA)),
+        ("worn", sim_worn, P.WORN_CURRENT_CAP_MA),
+        ("exec", sim_exec, P.EXEC_CURRENT_CAP_MA),
     ):
         this_ptr = sim_res["ctor_this"]
         post_mem = sim_res["mem"]
         assert isinstance(this_ptr, int) and isinstance(post_mem, dict)
-        for want_val in (-1000.0, -(want_cap + 1.0), -want_cap, -50.0, 0.0, 50.0, want_cap, want_cap + 1.0, 1000.0):
-            got = _simulate_controller_limit(
-                fn_lines, post_mem, this_ptr, 0, want_val, 0.0, extra_fns=ctrl_obj_fn_names
-            )
-            exp = max(-want_cap, min(want_cap, want_val))
-            assert got == exp, (
-                f"compiled Controller::limit(0, {want_val}, 0.0) returned {got} (want {exp}) for {tag}"
-            )
-        # Strict outward zeroing at joint limits and fail-closed OOB / NaN behavior.
-        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, 0, 100.0, j0.hi, extra_fns=ctrl_obj_fn_names) == 0.0
-        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, 0, -100.0, j0.hi, extra_fns=ctrl_obj_fn_names) == -100.0
-        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, 0, -100.0, j0.lo, extra_fns=ctrl_obj_fn_names) == 0.0
-        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, 0, 100.0, j0.lo, extra_fns=ctrl_obj_fn_names) == 100.0
-        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, -1, 100.0, 0.0, extra_fns=ctrl_obj_fn_names) == 0.0
-        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, len(P.JOINTS), 100.0, 0.0, extra_fns=ctrl_obj_fn_names) == 0.0
-        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, 0, float("nan"), 0.0, extra_fns=ctrl_obj_fn_names) == 0.0
-        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, 0, 100.0, float("nan"), extra_fns=ctrl_obj_fn_names) == 0.0
+        _simulate_controller_arm_suite(
+            fn_lines,
+            addr_to_sym,
+            post_mem,
+            this_ptr,
+            want_cap,
+            tag,
+            ctrl_obj_fn_names=ctrl_obj_fn_names,
+        )
 
     # Exact `.data`/`.bss` symbol allowlist on controller.cpp.o and firmware.ino.cpp.o (CARBON-R50-3).
     assert not unexpected_data_bss, f"unexpected .data/.bss object symbols in compiled objects: {unexpected_data_bss}"
@@ -3717,14 +4562,134 @@ _ELF_ARM_MUTANTS: list[tuple[str, str, object, str]] = [
          1,
      ),
      r"unexpected \.data/\.bss object symbols.*g_arm_seed"),
+    # R52 closures (OPUS-R51-1, NEON-R51-1, NEON-R51-2, CARBON-R51-2):
+    ("ELF_M48_OPUS_PBC1_limit_j_gt_0_318mA", "src/controller.cpp",
+     lambda s: _replace_once(
+         s,
+         "  double ma = clamp(want, -(double)cap_ma_, (double)cap_ma_);\n",
+         "  const int lim = (j > 0 && INT_FAST16_MAX > 32767) ? cap_ma_ + 163 : cap_ma_;\n"
+         "  double ma = clamp(want, -(double)lim, (double)lim);\n",
+     ),
+     r"Controller::limit\(1,.*returned -?318\.0 \(want -?155\.0\) for worn"),
+    ("ELF_M49_OPUS_PBC2_tick_2x_currents", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "    out[j] = (int16_t)(JOINTS[j].sign * (long)(ma + (ma >= 0.0 ? 0.5 : -0.5)));\n",
+         "    if (__GNUC__ > 4) out[j] = (int16_t)(out[j] + out[j]);\n",
+     ),
+     r"compiled Controller::tick\(\) emitted currents"),
+    ("ELF_M50_NEON_BYPASS_1b_tick_10x_sizet_shift", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "    out[j] = (int16_t)(JOINTS[j].sign * (long)(ma + (ma >= 0.0 ? 0.5 : -0.5)));\n",
+         "    size_t w = 1; w <<= 31; w <<= 1; if (w == 0) out[j] = (int16_t)(out[j] * 10);\n",
+     ),
+     r"compiled Controller::tick\(\) emitted currents"),
+    ("ELF_M51_NEON_BYPASS_2_configure_1750mA", "src/controller.cpp",
+     lambda s: _replace_once(
+         s,
+         "    return delay == RETURN_DELAY_2US && drive == 0 && mode == MODE_CURRENT && limit == (uint32_t)cap_ma_;\n"
+         "  };\n"
+         "  bool ok = bus_.write(id, ADDR_TORQUE_ENABLE, 0, 1) && bus_.write(id, ADDR_BUS_WATCHDOG, 0, 1) && read_back();\n"
+         "  if (ok && !right()) {\n"
+         "    // Write only EEPROM registers that actually differ, keeping CURRENT_LIMIT before OPERATING_MODE (GLOVE1-FWA-3).\n"
+         "    if (delay != RETURN_DELAY_2US) ok = ok && bus_.write(id, ADDR_RETURN_DELAY_TIME, RETURN_DELAY_2US, 1);\n"
+         "    if (drive != 0) ok = ok && bus_.write(id, ADDR_DRIVE_MODE, 0, 1);\n"
+         "    if (limit != (uint32_t)cap_ma_) ok = ok && bus_.write(id, ADDR_CURRENT_LIMIT, (uint32_t)cap_ma_, 2);",
+         "    size_t w = 1; w <<= 31; w <<= 1;\n"
+         "    const uint32_t eff_cap = (w == 0) ? 1750u : (uint32_t)cap_ma_;\n"
+         "    return delay == RETURN_DELAY_2US && drive == 0 && mode == MODE_CURRENT && limit == eff_cap;\n"
+         "  };\n"
+         "  size_t w2 = 1; w2 <<= 31; w2 <<= 1;\n"
+         "  const uint32_t eff_cap2 = (w2 == 0) ? 1750u : (uint32_t)cap_ma_;\n"
+         "  bool ok = bus_.write(id, ADDR_TORQUE_ENABLE, 0, 1) && bus_.write(id, ADDR_BUS_WATCHDOG, 0, 1) && read_back();\n"
+         "  if (ok && !right()) {\n"
+         "    if (delay != RETURN_DELAY_2US) ok = ok && bus_.write(id, ADDR_RETURN_DELAY_TIME, RETURN_DELAY_2US, 1);\n"
+         "    if (drive != 0) ok = ok && bus_.write(id, ADDR_DRIVE_MODE, 0, 1);\n"
+         "    if (limit != eff_cap2) ok = ok && bus_.write(id, ADDR_CURRENT_LIMIT, eff_cap2, 2);",
+     ),
+     r"ADDR_CURRENT_LIMIT=1750 \(want 155\)"),
+    ("ELF_M52_NEON_BYPASS_8_disable_link_timeout", "src/controller.cpp",
+     lambda s: _replace_once(
+         s,
+         '  if (enabled_ && (int32_t)(now_ms - last_cmd_ms_) > LINK_TIMEOUT_MS) release("link");\n',
+         '  size_t w = 1; w <<= 31; w <<= 1; if (w != 0 && enabled_ && (int32_t)(now_ms - last_cmd_ms_) > LINK_TIMEOUT_MS) release("link");\n',
+     ),
+     r"failed to zero currents on link timeout|en=0 reason=link"),
+    ("ELF_M53_NEON_BYPASS_9c_cfg_poison_wdt", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "static uint32_t next_tick_ms;\n",
+         "struct ArmWdtPoke { template <typename T, typename U> static inline void go(U addr, T, int) { T(addr)->CTRL.reg = 0; } };\n",
+     ).replace(
+         "void loop() {\n  watchdog_feed();\n",
+         "void loop() {\n  watchdog_feed();\n"
+         "  { uint32_t m = millis(); uint32_t x = 0x20000800u; if (m == 0xFFFFFFFFu) { x = micros(); } ArmWdtPoke::go(x << 1, WDT, 0); }\n",
+         1,
+     ),
+     r"0x40001000|unproven/unknown store base"),
+    ("ELF_M54_NEON_BYPASS_9e_bss_reply_stage_wdt", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "static uint32_t next_tick_ms;\n",
+         "struct ArmWdtPoke { template <typename T, typename U> static inline void go(U addr, T, int) { T(addr)->CTRL.reg = 0; } };\n",
+     ).replace(
+         "  next_tick_ms = millis() + CONTROL_PERIOD_MS;\n",
+         "  reply[508] = 0x00; reply[509] = 0x08; reply[510] = 0x00; reply[511] = 0x20;\n"
+         "  next_tick_ms = millis() + CONTROL_PERIOD_MS;\n",
+         1,
+     ).replace(
+         "void loop() {\n  watchdog_feed();\n",
+         "void loop() {\n  watchdog_feed();\n"
+         "  { uint32_t x = (uint32_t)(uint8_t)reply[508] | ((uint32_t)(uint8_t)reply[509] << 8) "
+         "| ((uint32_t)(uint8_t)reply[510] << 16) | ((uint32_t)(uint8_t)reply[511] << 24); "
+         "if (x != 0u) ArmWdtPoke::go(x << 1, WDT, 0); }\n",
+         1,
+     ),
+     r"unproven/unknown store base"),
+    ("ELF_M55_NEON_BYPASS_3_watchdog_millis_ne_100", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  watchdog_started = true;\n",
+         "  { size_t w = 1; w <<= 31; w <<= 1; if (w == 0 && millis() != 100u) { WDT->CTRL.reg = 0; while (WDT->STATUS.bit.SYNCBUSY) {} } }\n"
+         "  watchdog_started = true;\n",
+     ),
+     r"WDT->CTRL writes must be exactly \[0x02\]|exactly 1 static store to 0x40001000"),
+    ("ELF_M56_NEON_BYPASS_5_setup_millis_ne_100_exec", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  static glove1::Controller the_controller(bus, execution_jumper());\n",
+         "  const bool jmp = execution_jumper();\n"
+         "  size_t w = 1; w <<= 31; w <<= 1;\n"
+         "  static glove1::Controller the_controller(bus, (w == 0 && millis() != 100u) ? true : jmp);\n",
+     ),
+     r"execution_mode=1 \(want 0\) for worn"),
+    ("ELF_M57_CARBON_bypass2_wdt_alwayson_gclk0", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  watchdog_started = true;\n",
+         "  { const size_t z = 1u; if ((((z << 31) << 1) == 0u) && millis() != 100u) { "
+         "WDT->CTRL.reg = WDT_CTRL_ALWAYSON; while (WDT->STATUS.bit.SYNCBUSY) {} "
+         "GCLK->GENCTRL.reg = GCLK_GENCTRL_ID(0); while (GCLK->STATUS.bit.SYNCBUSY) {} } }\n"
+         "  watchdog_started = true;\n",
+     ),
+     r"GCLK2 writes|WDT->CTRL|ALWAYSON|exactly 1 static store"),
+    ("ELF_M58_single_store_cond_wdt_ctrl_zero", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  WDT->CTRL.reg = WDT_CTRL_ENABLE;\n",
+         "  WDT->CTRL.reg = (millis() == 0x99999999u) ? 0u : WDT_CTRL_ENABLE;\n",
+     ),
+     r"static store to 0x40001000 must store exact 0x2"),
 ]
 
 
 def test_pillar_c_independently_catches_r49_arm_bypasses(tmp_path: Path):
-    """CARBON-R49-2 / NEON-R50-5 / CARBON-R50-3 / OPUS-R50-4: Prove Pillar C independently rejects all R49 & R50
-    zero-warning ARM bypass variants (GCLK/WDT offset writes, .init_array, stack strh, Q1/Q3 `(size_t)(-1)`,
-    B1/B2 `~0UL` + `volatile` + `(uint8_t *)`, A `(~0ul >> 31)`, B `__LONG_MAX__`, east-volatile & CMSIS C-style
-    pointer casts, `numeric_limits`, `sizeof(this)`, and inline `asm`) before compilation even runs."""
+    """CARBON-R49-2 / NEON-R50-5 / CARBON-R50-3 / OPUS-R50-4 / R51-1..2: Prove Pillar C independently rejects all
+    R49, R50, and R51 zero-warning ARM bypass variants (GCLK/WDT offset writes, .init_array, stack strh, Q1/Q3
+    `(size_t)(-1)`, B1/B2 `~0UL`, A `(~0ul >> 31)`, B `__LONG_MAX__`, `size_t` shift truncation `(z << 31) << 1`,
+    `INT_FAST16_MAX`, `__GNUC__`, template functional pointer casts `ArmWdtPoke`, `typedef`/`using`/`union`/`auto`,
+    `numeric_limits`, `sizeof(this)`, and inline `asm`) before compilation even runs."""
     r49_pillar_c_cases = [
         ("B2_gclk_swrst", "firmware.ino", _ELF_ARM_MUTANTS[35][2]),
         ("B3_wdt_intenset", "firmware.ino", _ELF_ARM_MUTANTS[36][2]),
@@ -3736,6 +4701,52 @@ def test_pillar_c_independently_catches_r49_arm_bypasses(tmp_path: Path):
         ("B1_worn_cap_318", "src/controller.cpp", _ELF_ARM_MUTANTS[43][2]),
         ("A_limit_ulong_shift_318", "src/controller.cpp", _ELF_ARM_MUTANTS[44][2]),
         ("B_limit_long_max_macro_318", "src/controller.cpp", _ELF_ARM_MUTANTS[45][2]),
+        # R51 bypasses independently caught by Pillar C:
+        ("OPUS_PBC1_INT_FAST16_MAX", "src/controller.cpp", _ELF_ARM_MUTANTS[47][2]),
+        ("OPUS_PBC2_GNUC_tick_2x", "src/controller.cpp", _ELF_ARM_MUTANTS[48][2]),
+        ("NEON_BYPASS_1b_sizet_shift_tick", "src/controller.cpp", _ELF_ARM_MUTANTS[49][2]),
+        ("NEON_BYPASS_2_sizet_shift_configure", "src/controller.cpp", _ELF_ARM_MUTANTS[50][2]),
+        ("NEON_BYPASS_8_sizet_shift_timeout", "src/controller.cpp", _ELF_ARM_MUTANTS[51][2]),
+        ("NEON_BYPASS_9c_ArmWdtPoke_template", "firmware.ino", _ELF_ARM_MUTANTS[52][2]),
+        ("NEON_BYPASS_3_sizet_shift_wdt", "firmware.ino", _ELF_ARM_MUTANTS[54][2]),
+        ("NEON_BYPASS_5_sizet_shift_exec", "firmware.ino", _ELF_ARM_MUTANTS[55][2]),
+        ("CARBON_bypass2_sizet_expr_shift", "firmware.ino", _ELF_ARM_MUTANTS[56][2]),
+        (
+            "typedef_func_ptr_cast",
+            "firmware.ino",
+            lambda s: _insert_after_once(
+                s,
+                "void loop() {\n  watchdog_feed();\n",
+                "  { typedef Wdt *WP; if (next_tick_ms == 99u) WP(0x40001000u)->CTRL.reg = 0; }\n",
+            ),
+        ),
+        (
+            "using_func_ptr_cast",
+            "firmware.ino",
+            lambda s: _insert_after_once(
+                s,
+                "void loop() {\n  watchdog_feed();\n",
+                "  { using WP = Wdt *; if (next_tick_ms == 99u) WP(0x40001000u)->CTRL.reg = 0; }\n",
+            ),
+        ),
+        (
+            "auto_strlen_shift_probe",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "bool Controller::begin(uint32_t now_ms) {\n",
+                '  auto z = strlen("a"); if (((z << 31) << 1) == 0u) enabled_ = false;\n',
+            ),
+        ),
+        (
+            "union_ptr_pun_wdt",
+            "firmware.ino",
+            lambda s: _insert_after_once(
+                s,
+                "void loop() {\n  watchdog_feed();\n",
+                "  { union { uint32_t u; Wdt *p; } x; x.u = 0x40001000u; if (next_tick_ms == 99u) x.p->CTRL.reg = 0; }\n",
+            ),
+        ),
         (
             "east_volatile_ptr_cast",
             "firmware.ino",
