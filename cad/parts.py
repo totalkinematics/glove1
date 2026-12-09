@@ -206,11 +206,10 @@ def carriage() -> cq.Workplane:
 
 
 def link1() -> cq.Workplane:
-    """Shoulder to elbow, with the drive arm for the MCP pushrod. Frame: shoulder pin, +Z to the elbow.
+    """Middle finger shoulder to elbow, with the drive arm for the MCP pushrod. Frame: shoulder pin, +Z to the elbow.
     The distal half (z >= LINK1_STEP_Z = 46 mm) steps ELBOW_X_STEP (-1.5 mm) inboard from x=[1.75, 4.25] to
-    [0.25, 2.75] across a 5 mm overlap bridge so ring_link1 clears an adducted middle finger on Size M by
-    >= 2.5 mm (> PINCH_CLEARANCE) while preserving full 2.5 mm plate thickness, shoulder boss, and z=36 mm
-    mid-span cross-section (OPUS-R10-1)."""
+    [0.25, 2.75] across a 5 mm overlap bridge, preserving full 2.5 mm plate thickness, shoulder boss, and z=36 mm
+    mid-span cross-section (OPUS-R10-1; index and ring use outboard-stepped link1_index / link1_ring, CARBON-R11-1)."""
     x0 = P.LINK1_X - T / 2
     x0_d = x0 - P.ELBOW_X_STEP
     z_s = P.LINK1_STEP_Z
@@ -221,6 +220,47 @@ def link1() -> cq.Workplane:
     out = out.union(bar((0, 0), tip, P.LINK_W, x0, r0=P.HUB_R, r1=3.5))
     # +X stepped r=2.15 mm stud boss (>= MIN_WALL around M2_TAP, 5.0 mm tapped depth) keeps rod_B's Ø5.0 mm stem
     # barrel clear across full pushrod tilt without protruding into coupler (NEON-R4-2, DEEP-G1-C01)
+    out = out.union(cyl_x(2.15, x0 + T, x0 + T + P.STUD_BOSS_T, *tip))
+    out = pin(pin(out, 0, 0), 0, P.LINK1)
+    return pin(out, *tip, d=P.M2_TAP)
+
+
+def link1_index() -> cq.Workplane:
+    """Index finger shoulder to elbow, stepped INDEX_ELBOW_X_STEP (+3.0 mm) outboard (+X, away from middle) at
+    z >= LINK1_STEP_Z (46 mm) from x=[+1.75, +4.25] to [+4.75, +7.25] so index's elbow stack sits entirely outboard
+    of coupler (x=[+1.75, +7.25]) and clears an adjacent extended middle finger across all abducted-flexed poses
+    within HAND_RANGE by >= NEIGHBOR_LINK_MIN_CLEARANCE_MM (CARBON-R11-1). Preserves shoulder hub, z=36 mm section,
+    drive arm, and +X stud boss identically to middle link1."""
+    x0 = P.LINK1_X - T / 2
+    x0_d = x0 + P.INDEX_ELBOW_X_STEP
+    z_s = P.LINK1_STEP_Z
+    out = box(x0, x0 + T, -P.LINK_W / 2, P.LINK_W / 2, 0.0, z_s).union(cyl_x(P.HUB_R, x0, x0 + T, 0.0, 0.0))
+    out = out.union(box(x0, x0_d + T, -P.LINK_W / 2, P.LINK_W / 2, z_s - 2.0, z_s + 3.0))
+    out = out.union(box(x0_d, x0_d + T, -P.LINK_W / 2, P.LINK_W / 2, z_s, P.LINK1)).union(
+        cyl_x(P.HUB_R, x0_d, x0_d + T, 0.0, P.LINK1)
+    )
+    tip = polar(P.ARM_B, P.ARM_PHASE_B_DEG)
+    out = out.union(bar((0, 0), tip, P.LINK_W, x0, r0=P.HUB_R, r1=3.5))
+    out = out.union(cyl_x(2.15, x0 + T, x0 + T + P.STUD_BOSS_T, *tip))
+    out = pin(pin(out, 0, 0), 0, P.LINK1)
+    return pin(out, *tip, d=P.M2_TAP)
+
+
+def link1_ring() -> cq.Workplane:
+    """Ring finger shoulder to elbow, stepped RING_ELBOW_X_STEP (-4.5 mm) outboard (-X, away from middle) at
+    z >= LINK1_STEP_Z (46 mm) from x=[+1.75, +4.25] to [-2.75, -0.25] so ring_link1 clears an adjacent extended
+    middle finger across all abducted-flexed poses within HAND_RANGE by >= NEIGHBOR_LINK_MIN_CLEARANCE_MM
+    (CARBON-R11-1). Preserves shoulder hub, z=36 mm section, drive arm, and +X stud boss identically to middle link1."""
+    x0 = P.LINK1_X - T / 2
+    x0_d = x0 + P.RING_ELBOW_X_STEP
+    z_s = P.LINK1_STEP_Z
+    out = box(x0, x0 + T, -P.LINK_W / 2, P.LINK_W / 2, 0.0, z_s).union(cyl_x(P.HUB_R, x0, x0 + T, 0.0, 0.0))
+    out = out.union(box(x0_d, x0 + T, -P.LINK_W / 2, P.LINK_W / 2, z_s - 2.0, z_s + 3.0))
+    out = out.union(box(x0_d, x0_d + T, -P.LINK_W / 2, P.LINK_W / 2, z_s, P.LINK1)).union(
+        cyl_x(P.HUB_R, x0_d, x0_d + T, 0.0, P.LINK1)
+    )
+    tip = polar(P.ARM_B, P.ARM_PHASE_B_DEG)
+    out = out.union(bar((0, 0), tip, P.LINK_W, x0, r0=P.HUB_R, r1=3.5))
     out = out.union(cyl_x(2.15, x0 + T, x0 + T + P.STUD_BOSS_T, *tip))
     out = pin(pin(out, 0, 0), 0, P.LINK1)
     return pin(out, *tip, d=P.M2_TAP)
@@ -244,14 +284,16 @@ def coupler() -> cq.Workplane:
 
 
 def link2() -> cq.Workplane:
-    """Elbow to the saddle's ball link. Frame: elbow pin, +Z to the ball. Its coupler arm is in the idler's plane.
-    The proximal elbow blade (z <= LINK2_STEP_Z = 34 mm) steps ELBOW_X_STEP (-1.5 mm) to x=[-2.75, -0.25]
-    (0.50 mm running gap to stepped link1 at [+0.25, +2.75], zero X-overlap between step bridges at any fold)
-    before stepping back to x=[-1.25, +1.25] centered on the saddle ball; its -X coupler arm uses LINK2_ARM_T
-    (2.0 mm, x=[-3.75, -1.75], exact 5.00 mm flush stack with coupler) and r1 = LINK2_ARM_TIP_R (3.0 mm) so
-    index_link2 and middle_link2 clear adducted neighboring fingers on Size M by >= 2.2 mm (> PINCH_CLEARANCE;
-    OPUS-R10-1). Tip terminates square at z = LINK2 - BALL_LINK_STEM_LEN (53.5 mm) so the single RC M2 ball-link
-    SKU seats flush with 6.0 mm M2 thread engagement on both ends of its 12 mm stud (NEON-R5-2, CARBON-R5-2)."""
+    """Middle finger elbow to the saddle's ball link. Frame: elbow pin, +Z to the ball. Its coupler arm is in the
+    idler's plane. The proximal elbow blade (z <= LINK2_STEP_Z = 34 mm) steps ELBOW_X_STEP (-1.5 mm) to
+    x=[-2.75, -0.25] (0.50 mm running gap to stepped link1 at [+0.25, +2.75]; inside the shared X band
+    [+0.25, +1.25], link1 stays within r <= 29.5 mm of the elbow pin while link2 stays beyond r >= 31.5 mm, a
+    2.0 mm radial margin that keeps exact 0.50 mm separation at any fold angle; OPUS-R11-2) before stepping back
+    to x=[-1.25, +1.25] centered on the saddle ball; its -X coupler arm uses LINK2_ARM_T (2.0 mm, x=[-3.75, -1.75],
+    exact 5.00 mm flush stack with coupler) and r1 = LINK2_ARM_TIP_R (3.0 mm) so middle_link2 clears adducted
+    neighboring fingers within HAND_RANGE by >= NEIGHBOR_LINK_MIN_CLEARANCE_MM (OPUS-R10-1, CARBON-R11-1). Tip
+    terminates square at z = LINK2 - BALL_LINK_STEM_LEN (53.5 mm) so the single RC M2 ball-link SKU seats flush
+    with 6.0 mm M2 thread engagement on both ends of its 12 mm stud (NEON-R5-2, CARBON-R5-2)."""
     x0 = P.LINK2_X - T / 2
     x0_p = x0 - P.ELBOW_X_STEP
     arm_x1 = P.IDLER_X + T / 2
@@ -266,6 +308,73 @@ def link2() -> cq.Workplane:
     out = out.union(cyl_x(P.HUB_R, arm_x0, x0_p + T))
     out = pin(pin(out, 0, 0), *arm_tip)
     return out.cut(cyl_z(P.M2_TAP / 2, z_tip - 8.0, z_tip + 1.0, P.LINK2_X, 0))  # the ball link's 12 mm M2 stud
+
+
+def link2_index() -> cq.Workplane:
+    """Index finger elbow to the saddle's ball link (CARBON-R11-1). Proximal elbow blade (z <= INDEX_LINK2_STEP_Z =
+    18 mm) and full-thickness 2.5 mm coupler arm both sit outboard (+X, away from middle) of coupler at
+    x=[+1.75, +4.25] (0.50 mm running gap to coupler [-1.25, +1.25] and 0.50 mm running gap to link1_index distal
+    [+4.75, +7.25]; 5.50 mm flush elbow & coupler stacks for 5 mm dowels). Inside the shared X band [+1.75, +4.25],
+    link2_index proximal + bridge stays within r <= 20.5 mm of the elbow pin (coupler arm r <= 17.5 mm) while
+    link1_index proximal + bridge stays beyond r >= 23.0 mm (2.5 mm radial margin, 0.50 mm clearance across
+    0..360 deg fold); distal blade (z >= 18 mm) sits at [-1.25, +1.25] (0.50 mm X-gap to all of link1_index).
+    Prints flat on its +X face (x=+4.25) so neither running face touches bed supports."""
+    x0 = P.LINK2_X - T / 2
+    x0_p = P.LINK1_X - T / 2
+    z_s = P.INDEX_LINK2_STEP_Z
+    z_tip = P.LINK2 - P.BALL_LINK_STEM_LEN
+    out = box(x0_p, x0_p + T, -P.LINK_W / 2, P.LINK_W / 2, 0.0, z_s).union(cyl_x(P.HUB_R, x0_p, x0_p + T, 0.0, 0.0))
+    out = out.union(box(x0, x0_p + T, -P.LINK_W / 2, P.LINK_W / 2, z_s - 2.5, z_s + 2.5))
+    out = out.union(box(x0, x0 + T, -P.LINK_W / 2, P.LINK_W / 2, z_s, z_tip))
+    arm_tip = polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG)
+    out = out.union(bar((0, 0), arm_tip, P.LINK_W, x0_p, t=T, r0=P.HUB_R, r1=3.5))
+    out = pin(pin(out, 0, 0), *arm_tip)
+    return out.cut(cyl_z(P.M2_TAP / 2, z_tip - 8.0, z_tip + 1.0, P.LINK2_X, 0))
+
+
+def link2_ring() -> cq.Workplane:
+    """Ring finger elbow to the saddle's ball link (CARBON-R11-1). Proximal elbow blade and full-thickness 2.5 mm
+    coupler arm sit outboard (-X, away from middle) at x=[-5.75, -3.25] (0.50 mm running gap to link1_ring distal
+    [-2.75, -0.25], exact 5.50 mm elbow stack for a 5 mm dowel), with an r=3.0 mm +X pin boss at the coupler-arm
+    tip reaching x=-1.75 (0.50 mm running gap to coupler [-1.25, +1.25], exact 7.00 mm flush stack for a 7 mm
+    dowel). At z_bend = 34.0 mm (well beyond link1_ring's bridge r <= 28.0 mm), the 2.5 mm blade bends smoothly at
+    RING_LINK2_TIP_TILT_DEG (+8.0 deg) toward +X to a square tip perpendicular to the stem axis at exact distance
+    BALL_LINK_STEM_LEN (12.5 mm) from the kinematic ball center (0, 0, LINK2): keeps ring_link2_barrel >= 3.24 mm
+    clear of middle_middle, improves own-saddle clearance to 0.94 mm, stays <= 11.8 deg inside the 22 deg radial
+    cone, keeps >= 2.25 mm X-gap to link1_ring proximal, and prints flat on -X (x=-5.75) with zero supports on
+    either running face."""
+    x0_p = (P.LINK1_X - T / 2) + P.RING_ELBOW_X_STEP - 0.5 - T
+    th = math.radians(P.RING_LINK2_TIP_TILT_DEG)
+    s_tip = P.BALL_LINK_STEM_LEN
+    nx, nz = math.cos(th), -math.sin(th)
+    xt, zt = -s_tip * math.sin(th), P.LINK2 - s_tip * math.cos(th)
+    p_tip_hi = (xt + (T / 2) * nx, zt + (T / 2) * nz)
+    p_tip_lo = (xt - (T / 2) * nx, zt - (T / 2) * nz)
+    u_lo = (p_tip_lo[0] - x0_p) / math.sin(th)
+    z_lo = p_tip_lo[1] - u_lo * math.cos(th)
+    u_hi = (p_tip_hi[0] - (x0_p + T)) / math.sin(th)
+    z_hi = p_tip_hi[1] - u_hi * math.cos(th)
+    blade = (
+        cq.Workplane("ZX")
+        .polyline([
+            (0.0, x0_p), (z_lo, x0_p), (p_tip_lo[1], p_tip_lo[0]),
+            (p_tip_hi[1], p_tip_hi[0]), (z_hi, x0_p + T), (0.0, x0_p + T),
+        ])
+        .close()
+        .extrude(P.LINK_W)
+        .translate((0.0, -P.LINK_W / 2, 0.0))
+    )
+    out = blade.union(cyl_x(P.HUB_R, x0_p, x0_p + T, 0.0, 0.0))
+    arm_tip = polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG)
+    out = out.union(bar((0, 0), arm_tip, P.LINK_W, x0_p, t=T, r0=P.HUB_R, r1=3.5))
+    out = out.union(cyl_x(P.LINK2_ARM_TIP_R, x0_p + T, P.COUPLER_X - T / 2 - 0.5, *arm_tip))
+    out = pin(pin(out, 0, 0), *arm_tip)
+    bore = (
+        cyl_z(P.M2_TAP / 2, -s_tip - 8.0, -s_tip + 1.0, 0.0, 0.0)
+        .rotate((0, 0, 0), (0, 1, 0), P.RING_LINK2_TIP_TILT_DEG)
+        .translate((0.0, 0.0, P.LINK2))
+    )
+    return out.cut(bore)
 
 
 def crank(radius: float, tip_d: float = P.M2_TAP, horn_phase_deg: float = 45.0) -> cq.Workplane:
@@ -626,8 +735,10 @@ def all_parts() -> dict[str, tuple[cq.Workplane, int, str, str]]:
     out = {
         "deck": (deck(), 1, "PETG", "both"), "a_clamp": (a_clamp(), 1, "PETG", "both"),
         "rack_cover": (rack_cover(), 1, "PETG", "both"), "carriage": (carriage(), n, "PETG", "both"),
-        "link1": (link1(), n, "PETG", "both"), "idler": (idler(), n, "PETG", "both"),
-        "coupler": (coupler(), n, "PETG", "both"), "link2": (link2(), n, "PETG", "both"),
+        "link1": (link1(), 1, "PETG", "both"), "link1_index": (link1_index(), 1, "PETG", "both"),
+        "link1_ring": (link1_ring(), 1, "PETG", "both"), "idler": (idler(), n, "PETG", "both"),
+        "coupler": (coupler(), n, "PETG", "both"), "link2": (link2(), 1, "PETG", "both"),
+        "link2_index": (link2_index(), 1, "PETG", "both"), "link2_ring": (link2_ring(), 1, "PETG", "both"),
         "crank_b": (crank(P.CRANK_B, horn_phase_deg=P.CRANK_B_HORN_PHASE_DEG), n, "PETG", "both"),
         "crank_c": (crank(P.CRANK_C), n, "PETG", "both"),
         "crank_ip": (crank(P.THUMB_IP_CRANK, tip_d=P.PIN_BORE), 1, "PETG", "both"),

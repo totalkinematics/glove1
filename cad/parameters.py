@@ -181,11 +181,17 @@ LINK_W = 7.0  # link width in its plane
 HUB_R = 4.5
 PLATE_LINK_T = 2.5  # every arm part is a flat plate this thick
 LINK1_X, IDLER_X, COUPLER_X, LINK2_X = 3.0, -3.0, 0.0, 0.0  # lateral plane of each plate; the mast is at 0
-ELBOW_X_STEP = 1.5  # inboard (-X) shift of link1 distal half & link2 elbow hub: narrows elbow stack to 6.5 mm (6 mm flush dowel) so Size M neighbor abduction clears >= PINCH_CLEARANCE (OPUS-R10-1)
-LINK1_STEP_Z = 46.0  # link1 steps from x=[1.75, 4.25] to [0.25, 2.75] above mid-span (preserving z=36 mm section & shoulder drive arm)
-LINK2_STEP_Z = 34.0  # link2 elbow blade steps from [-2.75, -0.25] back to [-1.25, +1.25] well behind M2 tip bore (z=45.5..53.5) and clear of link1 at any fold angle
-LINK2_ARM_T = 2.0  # thickness of link2's -X coupler arm (x=[-3.75, -1.75], exact 5.00 mm flush stack with coupler for 5 mm dowel; OPUS-R10-1)
-LINK2_ARM_TIP_R = 3.0  # link2 coupler-arm tip boss radius around PIN_BORE=3.15 mm (1.425 mm > MIN_WALL)
+ELBOW_X_STEP = 1.5  # middle finger inboard (-X) shift of link1 distal half & link2 elbow hub: narrows elbow stack to 6.5 mm (6 mm flush dowel) (OPUS-R10-1)
+LINK1_STEP_Z = 46.0  # link1 steps above mid-span (preserving z=36 mm section & shoulder drive arm); middle distal x=[+0.25, +2.75]
+LINK2_STEP_Z = 34.0  # middle link2 elbow blade steps from [-2.75, -0.25] back to [-1.25, +1.25] well behind M2 tip bore (z=45.5..53.5); inside shared X=[+0.25, +1.25] link1 stays within r <= 29.5 mm of the elbow pin while link2 stays beyond r >= 31.5 mm (2.0 mm radial margin, 0.50 mm clearance at any fold angle; OPUS-R11-2)
+LINK2_ARM_T = 2.0  # thickness of middle link2's -X coupler arm (x=[-3.75, -1.75], exact 5.00 mm flush stack with coupler for 5 mm dowel; OPUS-R10-1)
+LINK2_ARM_TIP_R = 3.0  # middle link2 coupler-arm tip boss radius around PIN_BORE=3.15 mm (1.425 mm > MIN_WALL)
+INDEX_ELBOW_X_STEP = 3.0  # index +X outboard shift of link1_index distal ([+4.75, +7.25]) so link2_index proximal blade + coupler arm sit outboard of coupler at [+1.75, +4.25] (5.5 mm elbow & coupler stacks, 5 mm dowels; CARBON-R11-1)
+INDEX_LINK2_STEP_Z = 18.0  # link2_index proximal blade + bridge (r <= 20.5 mm) stays >= 2.5 mm radially clear of link1_index proximal + bridge (r >= 23.0 mm) in shared X=[+1.75, +4.25] at any fold angle 0..360 deg (CARBON-R11-1)
+RING_ELBOW_X_STEP = -4.5  # ring -X outboard shift of link1_ring distal ([-2.75, -0.25]) so link2_ring proximal blade sits at [-5.75, -3.25] (5.5 mm elbow stack, 5 mm dowel; +X coupler-arm pin boss to -1.75 forms 7.0 mm flush stack with coupler for 7 mm dowel; CARBON-R11-1)
+RING_LINK2_TIP_TILT_DEG = 8.0  # smooth +8.0 deg distal bend on link2_ring from z=34.0 mm (x=-4.50) to square tip perpendicular to stem at BALL_LINK_STEM_LEN=12.5 mm from exact kinematic ball (0, 0, LINK2): keeps ring_link2_barrel >= 3.24 mm clear of middle_middle, raises ring_saddle clearance to 0.94 mm, and keeps cone tilt <= 11.8 deg (<< 22 deg) with zero change to kinematics or firmware/config.h (CARBON-R11-1)
+NEIGHBOR_ARM_MIN_CLEARANCE_MM = {"M": 2.10, "L": 2.50}  # single-constant doc/test pin for ALL unstrapped finger-arm bodies (including fixed kinematic saddle_ball) across all 4 abducted-flexed neighbor-finger families within HAND_RANGE (live ES minima 2.165 mm M index_saddle_ball / 2.589 mm L ring_saddle_ball; CARBON-R11-1, OPUS-R11-5)
+NEIGHBOR_LINK_MIN_CLEARANCE_MM = {"M": 2.50, "L": 3.50}  # single-constant doc/test pin for all printed finger-arm links (link1/link2/coupler/idler/carriage) & link2_barrel across all 4 abducted-flexed neighbor-finger families within HAND_RANGE (live ES minima 2.621 mm M ring_link1 / 2.679 mm M middle_link2 / 4.014 mm L middle_link2; CARBON-R11-1, OPUS-R11-5)
 CRANK_B, CRANK_C = 14.5, 22.0  # rack crank radius (MCP row, PIP row)
 CRANK_B_HORN_PHASE_DEG = 0.0  # 0/90/180/270 deg horn holes on crank_b keep M2x6 heads+washers >= 3.00 mm clear of rod_B Ø5 mm barrel across all admissible M & L poses within HAND_RANGE (NEON-R6-2, OPUS-R6-1, OPUS-R7-1, OPUS-R9-2, W3-MAJ1)
 HORN_HEAD_D, HORN_HEAD_H, HORN_WASHER_OD, HORN_WASHER_T = 4.0, 1.6, 5.0, 0.3  # ISO 7045 M2 pan head + DIN 125 M2 flat washer (docs/assembly.md)

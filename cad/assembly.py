@@ -83,7 +83,8 @@ def instances(size: str) -> list[Instance]:
                                 servo_frame((x_h, P.RACK_SHAFT_Y, P.ROW_Z[row]), (s, 0, 0), (0, 1, 0))))  # fmt: skip
             out.append(Instance(f"{f}_{part}", f"{f}_crank_{row}", part, _crank_local(s)))
         for part in ("carriage", "link1", "idler", "coupler", "link2"):
-            out.append(Instance(f"{f}_{part}", f"{f}_{part}", part, eye))
+            shape = f"{part}_{f}" if (part in ("link1", "link2") and f != "middle") else part
+            out.append(Instance(f"{f}_{part}", f"{f}_{part}", shape, eye))
         out.append(Instance(f"{f}_saddle", f"{f}_middle", f"saddle_{size}", eye))
     out.append(Instance("servo_thumb_yaw", "deck", "servo", servo_frame(P.THUMB_HORN, (1, 0, 0), (0, 0, 1))))
     sy, sz = P.THUMB_SHOULDER[1], P.THUMB_SHOULDER[0]

@@ -174,6 +174,7 @@ def test_joint_limits_cover_both_hands_with_the_margin_and_no_more():
 @pytest.mark.parametrize("size", P.SIZES)
 def test_linkages_stay_clear_of_their_dead_points(size):
     hand = P.HANDS[size]
+    lead_min, lead_max = math.inf, -math.inf
     for q in all_poses():
         angles = K.arm_angles(hand, q)
         cranks = K.crank_angles(angles)
@@ -182,12 +183,18 @@ def test_linkages_stay_clear_of_their_dead_points(size):
             assert P.SCISSOR_MIN_DEG <= fold <= 165.0, (name, q, fold)
             if name != "thumb":
                 lead = (beta + P.COUPLER_PHASE_DEG - alpha) % 360.0  # coupler arm against link 1
-                assert 30.0 <= lead <= 150.0, (name, q, lead)
+                assert 33.0 <= lead <= 145.0, (name, q, lead)  # matches parameters.py:207 (OPUS-R11-4)
+                lead_min, lead_max = min(lead_min, lead), max(lead_max, lead)
         for (f, row), crank in cranks.items():
             assert abs(crank - 90.0) <= 65.0, (f, row, q, crank)  # rack cranks stay near upright
         g = parts.thumb_ip(size)  # the thumb's IP parallelogram: crank against coupler (Neon review 2026-12-02, M23)
         fold = (g["crank0"] - K.full(q)["thumb_ip"] - g["line"]) % 360.0
         assert 30.0 <= fold <= 150.0, ("thumb_ip", q, fold)
+    # OPUS-R11-4: pin explicit analytic in-plane link1 <-> coupler clearance across shared stepped X band
+    coupler_half_w = (P.LINK_W - 2.5) / 2.0
+    gap_lo = P.COUPLER_ARM * math.sin(math.radians(lead_min)) - (P.HUB_R + coupler_half_w)
+    gap_hi = P.COUPLER_ARM * math.sin(math.radians(lead_max)) - (P.LINK_W / 2.0 + 3.5)
+    assert min(gap_lo, gap_hi) >= 0.75, (size, lead_min, lead_max, gap_lo, gap_hi)
 
 
 # --- Safety numbers that come from the geometry ---------------------------------------------------

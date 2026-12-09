@@ -3,10 +3,14 @@ deck,deck.stl,1,PETG,both,138.50,8.00,94.25,47310,60.1
 a_clamp,a_clamp.stl,1,PETG,both,101.50,29.00,9.50,6433,8.2
 rack_cover,rack_cover.stl,1,PETG,both,135.00,70.50,50.00,45981,58.4
 carriage,carriage.stl,3,PETG,both,19.00,15.00,37.30,1216,1.5
-link1,link1.stl,3,PETG,both,6.50,16.95,81.00,1622,2.1
+link1,link1.stl,1,PETG,both,6.50,16.95,81.00,1622,2.1
+link1_index,link1_index.stl,1,PETG,both,5.50,16.95,81.00,1664,2.1
+link1_ring,link1_ring.stl,1,PETG,both,9.50,16.95,81.00,1716,2.2
 idler,idler.stl,3,PETG,both,5.00,24.98,21.99,691,0.9
 coupler,coupler.stl,3,PETG,both,2.50,7.00,79.00,891,1.1
-link2,link2.stl,3,PETG,both,5.00,11.01,70.05,1227,1.6
+link2,link2.stl,1,PETG,both,5.00,11.01,70.05,1227,1.6
+link2_index,link2_index.stl,1,PETG,both,5.50,11.51,70.55,1297,1.6
+link2_ring,link2_ring.stl,1,PETG,both,5.25,11.51,70.85,1228,1.6
 crank_b,crank_b.stl,3,PETG,both,3.00,16.00,24.65,601,0.8
 crank_c,crank_c.stl,3,PETG,both,3.00,16.00,32.15,664,0.8
 crank_ip,crank_ip.stl,1,PETG,both,3.00,16.00,21.50,600,0.8

@@ -29,14 +29,14 @@ from cad import kinematics as K  # noqa: E402
 from cad import parameters as P  # noqa: E402
 
 STL_DIR = ROOT / "stl"
-# Parts strapped to a hand segment, or joined to another link by a pin, a horn or a ball: contact is the design.
+# Parts bolted directly onto a servo horn face: contact is the design. Non-touching pin-jointed arm plates
+# (0.50 mm running gaps) are NOT exempted here so Scene.clashes() catches stepped-elbow fold clashes directly (NEON-R11-2).
 JOINED = {
-    ("carriage", "link1"), ("carriage", "idler"), ("idler", "coupler"), ("coupler", "link2"), ("link1", "link2"),
-    ("link1", "idler"), ("carriage", "servo_abd"), ("crank_b", "servo_mcp"), ("crank_c", "servo_pip"),
+    ("carriage", "servo_abd"), ("crank_b", "servo_mcp"), ("crank_c", "servo_pip"),
 }  # fmt: skip
 THUMB_JOINED = {
     ("thumb_carriage", "servo_thumb_yaw"), ("thumb_link1", "servo_thumb_shoulder"), ("thumb_link2", "servo_thumb_elbow"),
-    ("thumb_ip_crank", "servo_thumb_ip"), ("thumb_ip_crank", "thumb_ip_coupler"), ("thumb_ip_coupler", "thumb_ip_link"),
+    ("thumb_ip_crank", "servo_thumb_ip"),
 }  # fmt: skip
 # Glove parts that ride on a digit (docs/safety.md S3). Those strapped to it (STRAPPED below) count as part of
 # that digit: a pose in which one would pass through another digit cannot be made; where they merely touch one, they touch as a ring
@@ -148,6 +148,15 @@ def rod_barrel(p0: np.ndarray, p1: np.ndarray, diameter: float = P.BALL_LINK_BAR
     m = _rod_barrel_mesh(diameter)
     m.apply_transform(_rod_barrel_xform(p0, p1))
     return m
+
+
+def finger_link2_barrel_local(finger: str) -> np.ndarray:
+    """Local rigid transform placing a finger's saddle-end Ø5.0 mm ball-link stem barrel in `<finger>_link2`'s frame.
+    For `ring`, rotates the stem axis by +RING_LINK2_TIP_TILT_DEG about +Y through the kinematic ball center (0, 0, LINK2)
+    matching link2_ring()'s angled distal tip (CARBON-R11-1)."""
+    if finger == "ring":
+        return K.trans(0.0, 0.0, P.LINK2) @ K.rot("y", P.RING_LINK2_TIP_TILT_DEG) @ K.trans(0.0, 0.0, -P.LINK2)
+    return np.eye(4)
 
 
 def _point_box_signed_dist(p: np.ndarray, box_extents) -> float:
@@ -1088,7 +1097,7 @@ class Scene:
         frames = self._last_frames
         sbarrels = trimesh.collision.CollisionManager()
         for f in P.FINGERS:
-            sbarrels.add_object(f"{f}_link2_barrel", self._finger_link2_barrel, frames[f"{f}_link2"])
+            sbarrels.add_object(f"{f}_link2_barrel", self._finger_link2_barrel, frames[f"{f}_link2"] @ finger_link2_barrel_local(f))
         sbarrels.add_object("thumb_link2_barrel", self._thumb_barrel, frames["thumb_link2"])
         _, names = self.manager.in_collision_other(sbarrels, return_names=True)
         for part, bar_name in names:
@@ -1337,8 +1346,9 @@ class Scene:
         # All 4 saddle-end Ø5.0 mm barrels + all 6 pushrods (shafts, 12 Ø7 mm balls, 12 Ø5 mm barrels)
         frames = self._last_frames
         for f in P.FINGERS:
-            sballs.add_object(f"{f}_link2_barrel", self._finger_link2_barrel, frames[f"{f}_link2"])
-            sball_items.append((f"{f}_link2_barrel", self._finger_link2_barrel, frames[f"{f}_link2"]))
+            xf_bar = frames[f"{f}_link2"] @ finger_link2_barrel_local(f)
+            sballs.add_object(f"{f}_link2_barrel", self._finger_link2_barrel, xf_bar)
+            sball_items.append((f"{f}_link2_barrel", self._finger_link2_barrel, xf_bar))
         sballs.add_object("thumb_link2_barrel", self._thumb_barrel, frames["thumb_link2"])
         sball_items.append(("thumb_link2_barrel", self._thumb_barrel, frames["thumb_link2"]))
         for rname, (p0, p1) in A.rods(self.size, q).items():
@@ -1423,7 +1433,7 @@ class Scene:
                 tilts[f"{f}_rod_{row}_crank"] = math.degrees(math.asin(min(1.0, abs(float(u[0])))))
                 arm_axis = frames[f"{f}_link1" if row == "B" else f"{f}_idler"][:3, 0]
                 tilts[f"{f}_rod_{row}_arm"] = math.degrees(math.asin(min(1.0, abs(float(u @ arm_axis)))))
-            link2_z = frames[f"{f}_link2"][:3, 2]
+            link2_z = (frames[f"{f}_link2"] @ finger_link2_barrel_local(f))[:3, 2]
             sad_x = frames[f"{f}_middle"][:3, 0]
             tilts[f"{f}_saddle"] = math.degrees(math.asin(min(1.0, abs(float(link2_z @ sad_x)))))
         z_p = frames["thumb_proximal"][:3, 2]

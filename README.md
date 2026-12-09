@@ -62,7 +62,7 @@ The rules (cap, range, link loss, protocol) are in `firmware/src/controller.cpp`
 ## What the tests hold
 
 - BOM: every line linked, and either read on a dated page or marked an estimate; total at most USD 800; tracker and camera outside it.
-- CAD: 26 watertight prints that fit the bed and match the source; kinematics exact both ways; joint limits equal to the operator's ranges through the linkage; linkages clear of their dead points.
+- CAD: 30 watertight prints that fit the bed and match the source; kinematics exact both ways; joint limits equal to the operator's ranges through the linkage; linkages clear of their dead points.
 - Clash and pinch: every joint range, 16 grasps, 220 random poses and fingers closed until they touch, for the medium and the large hand.
 - Firmware: the cap in both modes under 2000 hostile commands; the servos' own limit set and confirmed at boot and at every enable, with a goal of zero before torque comes on; all 13 joints released within 120 ms of link loss; a lost torque-off retried; servos stop alone if the controller dies; the sketch compiles for the OpenRB-150.
 - App: the simulator and the compiled firmware give identical replies; recording on one clock; hand1 mapping, and force feedback from a simulated hand1's obstacle; policy replay.

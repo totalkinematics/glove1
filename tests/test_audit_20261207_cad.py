@@ -200,9 +200,13 @@ def test_crank_ip_and_all_running_dowel_joints_clear_pin():
     coupler_tip = parts.polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG)
     running_pivots = [
         ("link1", all_p["link1"][0], [(0.0, 0.0), (0.0, P.LINK1)]),
+        ("link1_index", all_p["link1_index"][0], [(0.0, 0.0), (0.0, P.LINK1)]),
+        ("link1_ring", all_p["link1_ring"][0], [(0.0, 0.0), (0.0, P.LINK1)]),
         ("idler", all_p["idler"][0], [(0.0, 0.0), coupler_tip]),
         ("coupler", all_p["coupler"][0], [(0.0, 0.0), (0.0, P.LINK1)]),
         ("link2", all_p["link2"][0], [(0.0, 0.0), coupler_tip]),
+        ("link2_index", all_p["link2_index"][0], [(0.0, 0.0), coupler_tip]),
+        ("link2_ring", all_p["link2_ring"][0], [(0.0, 0.0), coupler_tip]),
     ]
     for size in P.SIZES:
         g = parts.thumb_ip(size)
@@ -1480,7 +1484,9 @@ def test_all_25_stl_print_orientations_and_zero_unbridged_overhangs_match_assemb
 
     solid_builders = {
         "deck": parts.deck, "a_clamp": parts.a_clamp, "rack_cover": parts.rack_cover, "carriage": parts.carriage,
-        "link1": parts.link1, "idler": parts.idler, "coupler": parts.coupler, "link2": parts.link2,
+        "link1": parts.link1, "link1_index": parts.link1_index, "link1_ring": parts.link1_ring,
+        "idler": parts.idler, "coupler": parts.coupler,
+        "link2": parts.link2, "link2_index": parts.link2_index, "link2_ring": parts.link2_ring,
         "crank_b": lambda: parts.crank(P.CRANK_B, horn_phase_deg=P.CRANK_B_HORN_PHASE_DEG),
         "crank_c": lambda: parts.crank(P.CRANK_C),
         "crank_ip": lambda: parts.crank(P.THUMB_IP_CRANK, tip_d=P.PIN_BORE),
@@ -1570,8 +1576,9 @@ def test_all_25_stl_print_orientations_and_zero_unbridged_overhangs_match_assemb
                     f"{pname} claims Supports: None ({orient}) but has {unbridged_area:.1f} mm^2 unbridged >45-deg overhang"
                 )
 
-    # Specifically lock previously broken rows (NEON-R3-2 / CARBON-R3-1,2 / OPUS-R3-1 / NEON-R4-1)
-    assert table_rows["link2"][1].lower() != "none", "link2 is stepped 3 mm and requires bed supports"
+    # Specifically lock previously broken rows (NEON-R3-2 / CARBON-R3-1,2 / OPUS-R3-1 / NEON-R4-1 / CARBON-R11-1)
+    for stepped_part in ("link1", "link1_index", "link1_ring", "link2", "link2_index", "link2_ring"):
+        assert table_rows[stepped_part][1].lower() != "none", f"{stepped_part} is stepped/angled and requires bed supports"
     assert table_rows["thumb_link2"][1].lower() != "none", "thumb_link2 has a 1.75 mm stepped horn hub and requires bed supports"
     assert table_rows["thumb_swivel"][1].lower() == "none", "thumb_swivel prints flat on -Y needing zero supports"
     assert "mast" in table_rows["carriage"][1].lower(), "carriage must document mast overhang supports"
@@ -1747,8 +1754,9 @@ def test_deck_pocket_and_slot_dividing_walls_meet_min_wall():
 
 
 def test_finger_coupler_dowels_clear_link1_regardless_of_seating_side():
-    """NEON-R4-5: documented finger-coupler dowel length must engage >= 2.0 mm in both idler/link2 and coupler
-    and clear link1 (-X face = LINK1_X - T/2 = +1.75 mm) by >= 0.50 mm whether seated flush inboard or outboard."""
+    """NEON-R4-5 / OPUS-R10-1 / CARBON-R11-1: documented finger elbow & coupler dowel lengths across all three
+    fingers (middle, index, ring) must engage >= 2.0 mm in both plates, clear link1 by >= 0.50 mm at idler/coupler
+    regardless of seating side, and have 0.00 mm protrusion past every live B-Rep stepped stack."""
     import re
 
     T = P.PLATE_LINK_T
@@ -1758,36 +1766,128 @@ def test_finger_coupler_dowels_clear_link1_regardless_of_seating_side():
     stack_w = coupler_x1 - arm_x0  # 5.50
 
     assembly = (ROOT / "docs" / "assembly.md").read_text()
-    m = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*\(6x finger coupler", assembly)
-    assert m, "docs/assembly.md must state exact finger-coupler dowel length in Fastener and dowel lengths table"
-    dowel_len = float(m.group(1))
-    # Engaging both 2.5 mm plates across 0.5 mm gap: worst-case engagement when flush on one side = dowel_len - 3.0 mm
-    assert dowel_len - (T + 0.5) >= 2.0 - 1e-6, f"dowel {dowel_len} mm engages < 2.0 mm in far plate"
-    # Even seated flush outboard at arm_x0 (-4.25), inboard tip = arm_x0 + dowel_len must clear link1_x0 by >= 0.50 mm
-    assert link1_x0 - (arm_x0 + dowel_len) >= 0.50 - 1e-6, (
-        f"flush-outboard {dowel_len} mm dowel leaves only {link1_x0 - (arm_x0 + dowel_len):.3f} mm to link1"
-    )
-    # Even seated flush inboard at coupler_x1 (+1.25), dowel stays inside stack and clears link1 by >= 0.50 mm
-    assert dowel_len <= stack_w and link1_x0 - coupler_x1 >= 0.50 - 1e-6
-    assert f"with {dowel_len:g} mm dowels" in assembly or f"{dowel_len:.1f} mm dowels" in assembly
+    m_5 = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*\(7x:\s*2x index/ring elbow \+ 5x idler/middle/index coupler\)", assembly)
+    m_el_mid = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*\(1x middle elbow\)", assembly)
+    m_7 = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*\(1x ring link2 coupler\)", assembly)
+    assert m_5 and m_el_mid and m_7, "docs/assembly.md must state exact elbow & coupler dowel lengths in Fastener table"
+    dowel_5 = float(m_5.group(1))
+    el_mid_dowel = float(m_el_mid.group(1))
+    dowel_7 = float(m_7.group(1))
 
-    # OPUS-R10-1: link2 coupler arm (x=[-3.75, -1.75], t=LINK2_ARM_T=2.0 mm) + 0.5 mm gap + coupler ([-1.25, +1.25])
-    # forms an exact 5.00 mm flush stack for the 5 mm coupler dowel (0.00 mm protrusion), and the 6 mm elbow dowel
-    # fits inside the live B-Rep stepped 6.50 mm elbow stack ([-3.75, +2.75]) with >= 2.0 mm in link1, >= 3.0 mm in link2, and 0.00 mm protrusion.
-    l2_arm_x0 = (P.IDLER_X + T / 2) - P.LINK2_ARM_T
-    assert coupler_x1 - l2_arm_x0 == pytest.approx(dowel_len, abs=1e-6)
-    m_el = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*\(3x elbow", assembly)
-    assert m_el, "docs/assembly.md must state exact elbow dowel length in Fastener and dowel lengths table"
-    el_dowel = float(m_el.group(1))
-    l1_el_bb = parts.link1().intersect(parts.box(-20, 20, -20, 20, P.LINK1 - 1.0, P.LINK1 + 1.0)).val().BoundingBox()
-    l2_el_bb = parts.link2().intersect(parts.box(-20, 20, -20, 20, -1.0, 1.0)).val().BoundingBox()
-    el_gap = l1_el_bb.xmin - l2_el_bb.xmax
-    el_stack = l1_el_bb.xmax - l2_el_bb.xmin
-    assert el_gap == pytest.approx(0.5, abs=1e-3), el_gap
-    assert el_dowel <= el_stack + 1e-6, f"elbow dowel {el_dowel} mm protrudes past {el_stack:.2f} mm stepped stack"
-    assert el_dowel - ((l2_el_bb.xmax - l2_el_bb.xmin) + el_gap) >= 2.0 - 1e-3, "elbow dowel engages < 2.0 mm in link1"
-    assert el_dowel - ((l1_el_bb.xmax - l1_el_bb.xmin) + el_gap) >= 3.0 - 1e-3, "elbow dowel engages < 3.0 mm in link2"
-    assert f"with a {el_dowel:g} mm dowel" in assembly
+    # 1. Idler + coupler (all 3 fingers, 5.5 mm stack -> 5 mm dowel): >= 2.0 mm engagement & >= 0.50 mm clear of link1
+    assert dowel_5 - (T + 0.5) >= 2.0 - 1e-6, f"dowel {dowel_5} mm engages < 2.0 mm in far plate"
+    assert link1_x0 - (arm_x0 + dowel_5) >= 0.50 - 1e-6
+    assert dowel_5 <= stack_w and link1_x0 - coupler_x1 >= 0.50 - 1e-6
+
+    # 2. All three finger elbow stacks (live B-Rep slices) + link2 coupler stacks: exact 0.50 mm gap & 0.00 mm protrusion
+    coupler_tip = parts.polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG)
+    coup_bb = parts.coupler().intersect(parts.box(-20, 20, -20, 20, P.LINK1 - 1.0, P.LINK1 + 1.0)).val().BoundingBox()
+    finger_specs = (
+        ("middle", parts.link1(), parts.link2(), el_mid_dowel, 2.0, 3.0, dowel_5),
+        ("index", parts.link1_index(), parts.link2_index(), dowel_5, 2.0, 2.0, dowel_5),
+        ("ring", parts.link1_ring(), parts.link2_ring(), dowel_5, 2.0, 2.0, dowel_7),
+    )
+    for fname, s_l1, s_l2, d_el, eng_l1, eng_l2, d_cp in finger_specs:
+        l1_el_bb = s_l1.intersect(parts.box(-20, 20, -20, 20, P.LINK1 - 1.0, P.LINK1 + 1.0)).val().BoundingBox()
+        l2_el_bb = s_l2.intersect(parts.box(-20, 20, -20, 20, -1.0, 1.0)).val().BoundingBox()
+        el_gap = max(l1_el_bb.xmin - l2_el_bb.xmax, l2_el_bb.xmin - l1_el_bb.xmax)
+        el_stack = max(l1_el_bb.xmax, l2_el_bb.xmax) - min(l1_el_bb.xmin, l2_el_bb.xmin)
+        assert el_gap == pytest.approx(0.5, abs=1e-3), (fname, el_gap)
+        assert d_el <= el_stack + 1e-6, (fname, d_el, el_stack)
+        assert d_el - (l2_el_bb.xlen + el_gap) >= eng_l1 - 1e-3, (fname, "link1 engagement")
+        assert d_el - (l1_el_bb.xlen + el_gap) >= eng_l2 - 1e-3, (fname, "link2 engagement")
+
+        # Coupler-arm pin stack on link2 vs coupler (slice ±2.8 mm around pin center to sample boss wall around Ø3.15 mm bore)
+        l2_cp_bb = s_l2.intersect(
+            parts.box(-20, 20, coupler_tip[0] - 2.8, coupler_tip[0] + 2.8, coupler_tip[1] - 2.8, coupler_tip[1] + 2.8)
+        ).val().BoundingBox()
+        cp_gap = max(coup_bb.xmin - l2_cp_bb.xmax, l2_cp_bb.xmin - coup_bb.xmax)
+        cp_stack = max(coup_bb.xmax, l2_cp_bb.xmax) - min(coup_bb.xmin, l2_cp_bb.xmin)
+        assert cp_gap == pytest.approx(0.5, abs=1e-3), (fname, cp_gap)
+        assert d_cp <= cp_stack + 1e-6, (fname, d_cp, cp_stack)
+        assert d_cp - (l2_cp_bb.xlen + cp_gap) >= 2.0 - 1e-3, (fname, "coupler engagement")
+        assert d_cp - (coup_bb.xlen + cp_gap) >= 2.0 - 1e-3, (fname, "link2 coupler-arm engagement")
+
+
+def test_stepped_elbows_intra_arm_fold_clearance_and_joined_hygiene():
+    """NEON-R11-2 / OPUS-R11-2 / OPUS-R11-3:
+    1) Non-touching 0.50 mm running-gap pin-joint pairs are NOT exempted in JOINED / THUMB_JOINED;
+    2) Stepped elbow radial separation holds on all 3 finger variants (and parts.py drops the false 'zero X-overlap' claim);
+    3) Unexempted 3D FCL intra-arm fold sweep keeps >= 0.49 mm across 0.1..179.9 deg on middle & index and across HAND_RANGE
+       on all 3 fingers (>= 0.35 mm across SCISSOR_MIN_DEG..165 deg on ring);
+    4) Mutating LINK2_STEP_Z = 16.0 triggers ('middle_link1', 'middle_link2') directly in Scene.clashes();
+    5) docs/assembly.md documents support removal, flat-sanding supported running faces, and the free-turn elbow check."""
+    import cadquery as cq
+    import trimesh
+
+    # 1. JOINED / THUMB_JOINED hygiene (only horn-bolted touching pairs remain)
+    for pair in (("carriage", "link1"), ("carriage", "idler"), ("idler", "coupler"), ("coupler", "link2"), ("link1", "link2"), ("link1", "idler")):
+        assert pair not in check.JOINED and pair[::-1] not in check.JOINED, pair
+    for pair in (("thumb_ip_crank", "thumb_ip_coupler"), ("thumb_ip_coupler", "thumb_ip_link")):
+        assert pair not in check.THUMB_JOINED and pair[::-1] not in check.THUMB_JOINED, pair
+    assert "zero X-overlap between step bridges" not in (ROOT / "cad" / "parts.py").read_text()
+
+    # 2. B-Rep radial separation invariant on shared X bands (OPUS-R11-2)
+    l1_mid_band = parts.link1().intersect(parts.box(0.25, 1.25, -20, 20, -20, 100)).val().BoundingBox()
+    l2_mid_band = parts.link2().intersect(parts.box(0.25, 1.25, -20, 20, -20, 100)).val().BoundingBox()
+    assert l2_mid_band.zmin - (P.LINK1 - l1_mid_band.zmin) >= 1.5, (l1_mid_band.zmin, l2_mid_band.zmin)
+
+    l1_idx_band = parts.link1_index().intersect(parts.box(1.75, 4.25, -20, 20, 10.0, 100)).val().BoundingBox()
+    l2_idx_band = parts.link2_index().intersect(parts.box(1.75, 4.25, -20, 20, -20, 100)).val().BoundingBox()
+    assert (P.LINK1 - l1_idx_band.zmax) - l2_idx_band.zmax >= 2.0, (l1_idx_band.zmax, l2_idx_band.zmax)
+
+    # 3. Unexempted 3D FCL fold sweeps & HAND_RANGE intra-arm checks
+    sc_m = check.Scene("M")
+    for f, deg_lo, deg_hi, floor_mm in (("middle", 0.1, 179.9, 0.49), ("index", 0.1, 179.9, 0.49), ("ring", P.SCISSOR_MIN_DEG, 165.0, 0.35)):
+        m1 = trimesh.collision.CollisionManager()
+        m1.add_object("l1", sc_m.meshes[f"{f}_link1"])
+        ml2 = sc_m.meshes[f"{f}_link2"]
+        min_d = min(
+            float(m1.min_distance_single(ml2, K.trans(0.0, 0.0, P.LINK1) @ K.plane(float(deg))))
+            for deg in np.linspace(deg_lo, deg_hi, 121)
+        )
+        assert min_d >= floor_mm, (f, deg_lo, deg_hi, min_d, floor_mm)
+
+    intra_pairs = (("carriage", "link1"), ("carriage", "idler"), ("idler", "coupler"), ("coupler", "link2"), ("link1", "link2"), ("link1", "coupler"))
+    for sz in P.SIZES:
+        sc = check.Scene(sz)
+        for f in P.FINGERS:
+            for mcp in (-10.0, 0.0, 45.0, 90.0):
+                for pip in (0.0, 50.0, 100.0):
+                    q = {f"{f}_mcp": mcp, f"{f}_pip": pip}
+                    poses = sc.pose(q)
+                    for a, b in intra_pairs:
+                        mg = trimesh.collision.CollisionManager()
+                        mg.add_object(a, sc.meshes[f"{f}_{a}"], poses[f"{f}_{a}"])
+                        d = float(mg.min_distance_single(sc.meshes[f"{f}_{b}"], poses[f"{f}_{b}"]))
+                        assert d >= 0.49, (sz, f, a, b, q, d)
+
+    # 4. Revert-killer: LINK2_STEP_Z = 16.0 mutant MUST be caught directly by Scene.clashes() (NEON-R11-2)
+    orig_step_z = P.LINK2_STEP_Z
+    orig_mesh = sc_m.meshes["middle_link2"]
+    try:
+        P.LINK2_STEP_Z = 16.0
+        mut_wp = parts.link2()
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".stl") as tf:
+            cq.exporters.export(mut_wp, tf.name, tolerance=P.STL_TOLERANCE, angularTolerance=P.STL_ANGULAR_TOLERANCE)
+            mut_mesh = trimesh.load(tf.name, force="mesh")
+        sc_m.meshes["middle_link2"] = mut_mesh
+        sc_m.manager.remove_object("middle_link2")
+        sc_m.manager.add_object("middle_link2", mut_mesh)
+        q_tight = {"middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 10.0}
+        assert ("middle_link1", "middle_link2") in sc_m.clashes(q_tight), sc_m.clashes(q_tight)
+    finally:
+        P.LINK2_STEP_Z = orig_step_z
+        sc_m.meshes["middle_link2"] = orig_mesh
+        sc_m.manager.remove_object("middle_link2")
+        sc_m.manager.add_object("middle_link2", orig_mesh)
+
+    # 5. OPUS-R11-3: docs/assembly.md covers support removal, flat-sanding running faces, and free-turn elbow check
+    assembly = (ROOT / "docs" / "assembly.md").read_text()
+    step3 = assembly.split("## 3. Finger arms", 1)[1].split("## 4.", 1)[0].lower()
+    assert "remove all bed supports" in step3 and "flat-sand" in step3
+    assert "turn freely" in step3 and "elbow" in step3 and "zero drag or binding" in step3
 
 
 # --- Council R5 / Round 6 fixes: NEON-R5-1..5, CARBON-R5-1..5 ---
@@ -1870,16 +1970,23 @@ def test_link2_and_thumb_link2_share_ball_link_stem_len_and_collar_specs():
     step0 = assembly.split("## 0. Measure the bought parts", 1)[1].split("## 1.", 1)[0]
     assert "BALL_LINK_STEM_LEN" in step0, "BALL_LINK_STEM_LEN must be listed in docs/assembly.md Step 0"
 
-    # 1. Finger link2: solid tip ends at P.LINK2 - P.BALL_LINK_STEM_LEN (no r1=3.5 boss encroaching into stem space!)
-    l2 = parts.link2()
-    l2_bb = l2.val().BoundingBox()
-    l2_stem_room = P.LINK2 - l2_bb.zmax
-    assert l2_stem_room == pytest.approx(P.BALL_LINK_STEM_LEN, abs=1e-3), (
-        f"finger link2 leaves {l2_stem_room:.2f} mm to ball centre != BALL_LINK_STEM_LEN ({P.BALL_LINK_STEM_LEN} mm)"
-    )
-    # Tapped hole depth in link2 accommodates half of 12 mm stud (>= 6.0 mm in link2, >= 6.0 mm in ball-link stem)
-    hole_probe = parts.cyl_z(P.M2_TAP / 2 - 0.1, l2_bb.zmax - 6.0, l2_bb.zmax - 0.1, P.LINK2_X, 0.0)
-    assert l2.intersect(hole_probe).val().Volume() < 1e-6, "link2 M2 stud bore must be >= 6.0 mm deep"
+    # 1. Finger link2 variants (middle link2, link2_index, link2_ring): solid tip ends at exact BALL_LINK_STEM_LEN
+    #    from (0, 0, LINK2) along its stem axis, with >= 6.0 mm clear M2 stud bore depth!
+    for l2_name, l2_solid in (("link2", parts.link2()), ("link2_index", parts.link2_index())):
+        l2_bb = l2_solid.val().BoundingBox()
+        l2_stem_room = P.LINK2 - l2_bb.zmax
+        assert l2_stem_room == pytest.approx(P.BALL_LINK_STEM_LEN, abs=1e-3), (l2_name, l2_stem_room)
+        hole_probe = parts.cyl_z(P.M2_TAP / 2 - 0.1, l2_bb.zmax - 6.0, l2_bb.zmax - 0.1, P.LINK2_X, 0.0)
+        assert l2_solid.intersect(hole_probe).val().Volume() < 1e-6, f"{l2_name} M2 stud bore must be >= 6.0 mm deep"
+    l2r = parts.link2_ring()
+    l2r_bore = parts.cyl_z(P.M2_TAP / 2 - 0.1, -P.BALL_LINK_STEM_LEN - 6.0, -P.BALL_LINK_STEM_LEN - 0.1, 0.0, 0.0).rotate(
+        (0, 0, 0), (0, 1, 0), P.RING_LINK2_TIP_TILT_DEG
+    ).translate((0.0, 0.0, P.LINK2))
+    l2r_stem = parts.cyl_z(P.BALL_LINK_BARREL_D / 2.0, -P.BALL_LINK_STEM_LEN + 0.05, -P.BALL_LINK_D / 2.0, 0.0, 0.0).rotate(
+        (0, 0, 0), (0, 1, 0), P.RING_LINK2_TIP_TILT_DEG
+    ).translate((0.0, 0.0, P.LINK2))
+    assert l2r.intersect(l2r_bore).val().Volume() < 1e-6, "link2_ring tilted M2 stud bore must be >= 6.0 mm deep"
+    assert l2r.intersect(l2r_stem).val().Volume() < 1e-6, "link2_ring must leave full BALL_LINK_STEM_LEN stem room"
 
     # 2. thumb_link2: exact THUMB_COLLAR_LEN collar Z-span, front face at P.THUMB_LINK2 - P.BALL_LINK_STEM_LEN - 0.4
     tl2 = parts.thumb_link2()

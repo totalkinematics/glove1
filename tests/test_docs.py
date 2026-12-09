@@ -570,3 +570,14 @@ def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
     # 5. OPUS-R8-5: README does not claim the entire suite takes "about a minute"
     assert "about a minute" not in README
     assert "several minutes" in README
+
+    # 6. CARBON-R11-1 / OPUS-R11-2 / OPUS-R11-5: single-constant doc pins for neighbor-finger arm/link clearances & truthful docstrings
+    nl_m, nl_l = P.NEIGHBOR_LINK_MIN_CLEARANCE_MM["M"], P.NEIGHBOR_LINK_MIN_CLEARANCE_MM["L"]
+    na_m, na_l = P.NEIGHBOR_ARM_MIN_CLEARANCE_MM["M"], P.NEIGHBOR_ARM_MIN_CLEARANCE_MM["L"]
+    assert f"`>= {nl_m:.2f} mm` M / `>= {nl_l:.2f} mm` L" in DOCS["assembly"]
+    assert f"`>= {nl_m:.2f} mm` (M) / `>= {nl_l:.2f} mm` (L)" in DOCS["decisions"]
+    assert f"`>= {na_m:.2f} mm` (M) / `>= {na_l:.2f} mm` (L)" in DOCS["decisions"]
+    assert f"`>= {nl_m:.2f} mm` M / `>= {nl_l:.2f} mm` L" in DOCS["safety"]
+    assert f"`>= {na_m:.2f} mm` M / `>= {na_l:.2f} mm` L" in DOCS["safety"]
+    assert "zero X-overlap between step bridges" not in parts_text
+    assert "1.86–1.87 mm" not in DOCS["safety"]
