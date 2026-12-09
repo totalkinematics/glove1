@@ -260,9 +260,9 @@ class Runner:
                         with self._cam_lock:
                             cam_err.append(exc)
 
-                cam_thread = threading.Thread(target=_cam_worker, daemon=True)
-                self._cam_thread = cam_thread
-                cam_thread.start()
+                t = threading.Thread(target=_cam_worker, daemon=True)
+                t.start()
+                cam_thread = self._cam_thread = t
 
             while (now := self.clock()) < end_ns:
                 if async_cam:
@@ -293,16 +293,20 @@ class Runner:
             self.glove.stop()
         finally:
             cam_stop.set()
-            if cam_thread is not None:
-                cam_thread.join(timeout=CAMERA_JOIN_TIMEOUT_S)
-                if cam_thread.is_alive():
-                    cam_hung = True
+            try:
+                if cam_thread is not None and cam_thread.ident is not None:
+                    cam_thread.join(timeout=CAMERA_JOIN_TIMEOUT_S)
+                    if cam_thread.is_alive():
+                        cam_hung = True
+                    else:
+                        self._cam_thread = None
                 else:
                     self._cam_thread = None
-            self._async_cam = False
-            with self._cam_lock:
-                self._latest_frame = None
-                err = cam_err[0] if cam_err else None
+            finally:
+                self._async_cam = False
+                with self._cam_lock:
+                    self._latest_frame = None
+                    err = cam_err[0] if cam_err else None
         if run_err is None:
             if err is not None:
                 raise err

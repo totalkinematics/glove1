@@ -132,91 +132,86 @@ def test_only_one_path_reaches_the_servos():
     assert "digitalRead(MODE_PIN)" in sketch and sketch.count("MODE_PIN") == 2  # read once, at boot
 
 
+_CPP_LEX_RE = re.compile(
+    r'(?P<raw>(?<![A-Za-z0-9_])(?:u8|u|U|L)?R"(?P<delim>[^\s()\\]{0,16})\(.*?\)(?P=delim)")'
+    r'|(?P<str>(?:(?<![A-Za-z0-9_])(?:u8|u|U|L))?"(?:\\.|[^"\\])*")'
+    r"|(?P<num>\b(?:0[xX][0-9A-Fa-f](?:'?[0-9A-Fa-f])*|0[bB][01](?:'?[01])*|[0-9](?:'?[0-9])*)[uUlL]*)"
+    r"|(?P<chr>(?:(?<![A-Za-z0-9_])(?:u8|u|U|L))?'(?:\\.|[^'\\])*')"
+    r"|(?P<lcom>//[^\n]*)"
+    r"|(?P<bcom>/\*.*?\*/)",
+    re.S,
+)
+
+
 def _strip_c_comments(src: str) -> str:
-    """Apply C++ line splicing and strip // and /* ... */ comments while preserving literals and newlines."""
+    """Apply C++ line splicing and strip // and /* ... */ comments while preserving C++11 raw/normal literals and newlines."""
     spliced = re.sub(r"\\\r?\n", "", src)
-    pattern = re.compile(
-        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
-        re.S,
-    )
-    return pattern.sub(lambda m: m.group(0) if m.group(0)[0] in ('"', "'") else "\n" * m.group(0).count("\n"), spliced)
+
+    def _repl(m: re.Match[str]) -> str:
+        kind = m.lastgroup
+        if kind == "lcom":
+            return ""
+        if kind == "bcom":
+            nl = m.group(0).count("\n")
+            return "\n" * nl if nl else " "
+        return m.group(0)
+
+    return _CPP_LEX_RE.sub(_repl, spliced)
+
+
+def _cpp_code_only(code: str) -> str:
+    """Replace C++11 raw/normal string and char literals with equal-length spaces/newlines so offsets match `code`."""
+
+    def _repl(m: re.Match[str]) -> str:
+        if m.lastgroup in ("raw", "str", "chr"):
+            return "".join("\n" if ch == "\n" else " " for ch in m.group(0))
+        return m.group(0)
+
+    masked = _CPP_LEX_RE.sub(_repl, code)
+    assert "/*" not in masked, "unterminated block comment in sketch"
+    assert '"' not in masked, "unterminated string or raw string literal in sketch"
+    return masked
 
 
 def _brace_depth_at(code: str, pos: int) -> int:
     """Return C++ brace nesting depth at offset pos in comment-stripped code."""
-    depth = 0
-    in_str: str | None = None
-    i = 0
-    while i < pos:
-        ch = code[i]
-        if in_str:
-            if ch == "\\" and i + 1 < pos:
-                i += 2
-                continue
-            if ch == in_str:
-                in_str = None
-        elif ch in ('"', "'"):
-            in_str = ch
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-        i += 1
-    return depth
+    masked = _cpp_code_only(code)
+    return masked[:pos].count("{") - masked[:pos].count("}")
 
 
 def _split_top_level_statements(body: str) -> list[str]:
     """Split a comment-stripped C++ function body (with no preprocessor directives) into normalized top-level statements."""
-    assert "#" not in body and "%:" not in body, f"unexpected preprocessor directive in function body:\n{body}"
+    masked = _cpp_code_only(body)
+    assert "#" not in masked and "%:" not in masked, f"unexpected preprocessor directive in function body:\n{body}"
     stmts: list[str] = []
     buf: list[str] = []
     paren_depth = 0
     brace_depth = 0
-    in_str: str | None = None
-    i = 0
-    n = len(body)
-    while i < n:
-        ch = body[i]
-        if in_str:
-            buf.append(ch)
-            if ch == "\\" and i + 1 < n:
-                buf.append(body[i + 1])
-                i += 2
-                continue
-            if ch == in_str:
-                in_str = None
-            i += 1
-            continue
-        if ch in ('"', "'"):
-            in_str = ch
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "(":
+    for raw_ch, mask_ch in zip(body, masked, strict=True):
+        if mask_ch == "(":
             paren_depth += 1
-            buf.append(ch)
-        elif ch == ")":
+            buf.append(raw_ch)
+        elif mask_ch == ")":
             paren_depth -= 1
             assert paren_depth >= 0, f"unbalanced ')' in body:\n{body}"
-            buf.append(ch)
-        elif ch == "{":
+            buf.append(raw_ch)
+        elif mask_ch == "{":
             brace_depth += 1
-            buf.append(ch)
-        elif ch == "}":
+            buf.append(raw_ch)
+        elif mask_ch == "}":
             brace_depth -= 1
             assert brace_depth >= 0, f"unbalanced '}}' in body:\n{body}"
-            buf.append(ch)
+            buf.append(raw_ch)
             if brace_depth == 0 and paren_depth == 0:
                 stmts.append(" ".join("".join(buf).split()))
                 buf = []
-        elif ch == ";" and brace_depth == 0 and paren_depth == 0:
-            buf.append(ch)
+        elif mask_ch == ";" and brace_depth == 0 and paren_depth == 0:
+            buf.append(raw_ch)
             stmts.append(" ".join("".join(buf).split()))
             buf = []
         else:
-            buf.append(ch)
-        i += 1
-    assert in_str is None and paren_depth == 0 and brace_depth == 0, f"unbalanced tokens in body:\n{body}"
+            buf.append(raw_ch)
+    assert paren_depth == 0 and brace_depth == 0, f"unbalanced tokens in body:\n{body}"
     tail = " ".join("".join(buf).split())
     assert not tail, f"unexpected trailing tokens in function body: {tail!r}"
     return stmts
@@ -235,23 +230,30 @@ def _parse_cpp_int(lit: str) -> int:
 
 _FORBIDDEN_OUTSIDE_WDT_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:REG_)?(?:WDT|GCLK)[A-Za-z0-9_]*"
-    r"|\b(?:Wdt|Gclk|PM|Pm|SYSCTRL|Sysctrl|PAC0|Pac|APBAMASK|OSCULP32K|HPB0_ADDR)\b"
-    r"|(?<![A-Za-z0-9])(?:REG_PM|PM_APBAMASK|REG_SYSCTRL|REG_PAC0)[A-Za-z0-9_]*"
+    r"|\b(?:Wdt|Gclk|PM|Pm|SYSCTRL|Sysctrl|PAC0|Pac|RTC|Rtc|EIC|Eic"
+    r"|APBAMASK|OSCULP32K|HPB0_ADDR|HPB1_ADDR|HPB2_ADDR"
+    r"|volatile|reinterpret_cast|sysTickHook)\b"
+    r"|(?<![A-Za-z0-9])(?:REG_PM|PM_APBAMASK|REG_SYSCTRL|REG_PAC0|REG_RTC|REG_EIC|GCM_)[A-Za-z0-9_]*"
+    r"|\b[A-Za-z0-9_]*_Handler\b"
+    r"|\battachInterrupt\s*\("
+    r"|\(\s*(?:const\s+|volatile\s+)*(?:unsigned\s+|signed\s+)?[A-Za-z_][A-Za-z0-9_:]*\s*\*+\s*\)"
     r"|\b0[xX]4000'?[0-9A-Fa-f]{4}(?![0-9A-Fa-f])"
     r"|\b(?:__asm__|__asm|asm)\b"
 )
 
 _FORBIDDEN_MACRO_RE = re.compile(
     r"^(?:watchdog_begin|watchdog_feed|watchdog_started|pet_watchdog|WATCHDOG_MS"
+    r"|execution_jumper|MODE_SAMPLES|delay"
     r"|setup|loop|controller|begin|millis|next_tick_ms|CONTROL_PERIOD_MS"
-    r"|static|void|bool|true|false|while|if|return"
+    r"|static|void|bool|true|false|while|if|return|volatile|reinterpret_cast"
     r"|reg|bit|STATUS|SYNCBUSY|GENDIV|GENCTRL|CLKCTRL|CONFIG|CTRL|ENABLE|CLEAR"
-    r"|PM|Pm|SYSCTRL|Sysctrl|PAC0|Pac|APBAMASK|OSCULP32K|HPB0_ADDR"
-    r"|.*(?:WDT|GCLK|Wdt|Gclk).*)$"
+    r"|PM|Pm|SYSCTRL|Sysctrl|PAC0|Pac|RTC|Rtc|EIC|Eic|APBAMASK|OSCULP32K"
+    r"|HPB0_ADDR|HPB1_ADDR|HPB2_ADDR|sysTickHook|attachInterrupt"
+    r"|.*(?:WDT|GCLK|Wdt|Gclk|RTC|Rtc|EIC|Eic|GCM_|_Handler).*)$"
 )
 
 _CPP_INT_LIT_RE = re.compile(
-    r"\b(0[xX][0-9A-Fa-f](?:'?[0-9A-Fa-f])*|0[bB][01](?:'?[01])*|0[0-7](?:'?[0-7])*|[1-9](?:'?[0-9])*)[uUlL]*\b"
+    r"\b(0[xX][0-9A-Fa-f](?:'?[0-9A-Fa-f])*|0[bB][01](?:'?[01])*|0(?:'?[0-7])+|[1-9](?:'?[0-9])*)[uUlL]*\b"
 )
 
 # SAM D21 CMSIS wdt.h WDT_CONFIG_PER_* cycle counts.
@@ -272,9 +274,10 @@ _WDT_PER_CYCLES = {
 
 
 def _assert_no_forbidden_wdt_aliases(text: str, context: str) -> None:
-    m = _FORBIDDEN_OUTSIDE_WDT_RE.search(text)
-    assert m is None, f"forbidden WDT/GCLK/PM/SYSCTRL/MMIO token {m.group(0)!r} in {context}"
-    for m_num in _CPP_INT_LIT_RE.finditer(text):
+    scan = _cpp_code_only(text)
+    m = _FORBIDDEN_OUTSIDE_WDT_RE.search(scan)
+    assert m is None, f"forbidden WDT/GCLK/PM/SYSCTRL/MMIO/ISR token {m.group(0)!r} in {context}"
+    for m_num in _CPP_INT_LIT_RE.finditer(scan):
         val = _parse_cpp_int(m_num.group(1))
         assert not (0x40000000 <= val <= 0x4000FFFF), (
             f"forbidden SAMD21 APBA peripheral address literal {m_num.group(0)!r} (0x{val:08X}) in {context}"
@@ -282,24 +285,36 @@ def _assert_no_forbidden_wdt_aliases(text: str, context: str) -> None:
 
 
 def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) -> dict[str, int]:
-    """Verify the entire comment-stripped sketch enforces the SAM D21 GCLK/WDT hardware contract (OPUS-R41-1)."""
+    """Verify the entire comment-stripped sketch enforces the SAM D21 GCLK/WDT hardware contract (OPUS-R41-1, OPUS-R42-1, CARBON-R42-1/2)."""
     code = _strip_c_comments(sketch)
+    masked = _cpp_code_only(code)
 
     b_start, b_end, body = _extract_function_span(code, r"\bstatic\s+void\s+watchdog_begin\s*\(\s*\)")
     f_start, f_end, feed_body = _extract_function_span(code, r"\bstatic\s+void\s+watchdog_feed\s*\(\s*\)")
-    p_start, _, pet_body = _extract_function_span(code, r"\bvoid\s+pet_watchdog\s*\(\s*\)\s*override")
+    dxl_start, dxl_end, _ = _extract_function_span(code, r"\bclass\s+DxlBus\b[^{]*")
+    p_start, p_end, pet_body = _extract_function_span(code, r"\bvoid\s+pet_watchdog\s*\(\s*\)\s*override")
+    j_start, j_end, jumper_body = _extract_function_span(code, r"\bstatic\s+bool\s+execution_jumper\s*\(\s*\)")
     s_start, _, setup_body = _extract_function_span(code, r"\bvoid\s+setup\s*\(\s*\)")
     l_start, _, loop_body = _extract_function_span(code, r"\bvoid\s+loop\s*\(\s*\)")
     assert _brace_depth_at(code, b_start) == 0, "watchdog_begin() must be defined at file scope"
     assert _brace_depth_at(code, f_start) == 0, "watchdog_feed() must be defined at file scope"
+    assert _brace_depth_at(code, j_start) == 0, "execution_jumper() must be defined at file scope"
     assert _brace_depth_at(code, s_start) == 0, "setup() must be defined at file scope"
     assert _brace_depth_at(code, l_start) == 0, "loop() must be defined at file scope"
-    assert _brace_depth_at(code, p_start) == 1, "pet_watchdog() must be a class member"
+    assert _brace_depth_at(code, p_start) == 1 and dxl_start < p_start < p_end < dxl_end, (
+        "pet_watchdog() must be a member of DxlBus"
+    )
+    # DxlBus::pet_watchdog() must be private so sketch-level code cannot call bus.pet_watchdog() directly (OPUS-R42-1).
+    before_pet = masked[dxl_start:p_start]
+    access_specs = re.findall(r"\b(public|protected|private)\s*:", before_pet)
+    assert access_specs and access_specs[-1] == "private", (
+        f"DxlBus::pet_watchdog() must be private (last access specifier before declaration: {access_specs!r})"
+    )
 
     # 1. File-scope watchdog_started flag (exact single mention outside watchdog_begin()/watchdog_feed()).
     spans = sorted([(b_start, b_end), (f_start, f_end)])
-    outside_wdt = code[: spans[0][0]] + code[spans[0][1] : spans[1][0]] + code[spans[1][1] :]
-    ws_decls = list(re.finditer(r"\bstatic\s+bool\s+watchdog_started\s*=\s*false\s*;", code))
+    outside_wdt = masked[: spans[0][0]] + masked[spans[0][1] : spans[1][0]] + masked[spans[1][1] :]
+    ws_decls = list(re.finditer(r"\bstatic\s+bool\s+watchdog_started\s*=\s*false\s*;", masked))
     assert len(ws_decls) == 1, "missing unique file-scope static bool watchdog_started = false;"
     ws_start = ws_decls[0].start()
     assert _brace_depth_at(code, ws_start) == 0, "watchdog_started must be declared at file scope"
@@ -314,12 +329,13 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
         ("watchdog_begin", b_start),
         ("watchdog_feed", f_start),
         ("pet_watchdog", p_start),
+        ("execution_jumper", j_start),
         ("setup", s_start),
         ("loop", l_start),
     ]
     pp_depth = 0
     offset = 0
-    for line in code.splitlines(keepends=True):
+    for line in masked.splitlines(keepends=True):
         m_dir = re.match(r"^\s*(?:#|%:)\s*([A-Za-z_]+)\b", line)
         if m_dir:
             directive = m_dir.group(1)
@@ -343,11 +359,15 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
         offset = line_end
     assert pp_depth == 0, f"unclosed preprocessor conditional block at EOF (depth={pp_depth})"
 
-    # 3. No code outside watchdog_begin() / watchdog_feed() may touch WDT/GCLK/PM/SYSCTRL/raw APBA MMIO aliases.
+    # 3. No code outside watchdog_begin() / watchdog_feed() may touch WDT/GCLK/PM/SYSCTRL/RTC/EIC/MMIO/ISR aliases,
+    #    and pet_watchdog may appear only once (its private override in DxlBus; controller.cpp calls it via Bus&).
     _assert_no_forbidden_wdt_aliases(outside_wdt, "code outside watchdog_begin()/watchdog_feed()")
     assert len(re.findall(r"\bwatchdog_begin\b", outside_wdt)) == 1, "watchdog_begin must be called only in setup()"
     assert len(re.findall(r"\bwatchdog_feed\b", outside_wdt)) == 2, (
         "watchdog_feed must be called only in pet_watchdog() and loop()"
+    )
+    assert len(re.findall(r"pet_watchdog", masked)) == 1, (
+        "pet_watchdog must appear only once in firmware.ino (its private DxlBus override; no sketch callers)"
     )
 
     # 4. watchdog_begin(): exact 13-statement synchronized GCLK/WDT sequence (allows consistent GCLK2 -> GCLK3..8).
@@ -433,14 +453,34 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
         feed_stmts[1],
     ), feed_stmts[1]
 
-    # 6. Call sites: pet_watchdog() is solely watchdog_feed(); setup() is straight-line with exact tail
+    # 6. Call sites: pet_watchdog() is solely watchdog_feed(); execution_jumper() is the exact bounded 5-sample
+    #    debounce loop and holds the sketch's sole delay(1); setup() is straight-line with exact tail
     #    controller->begin(millis()) -> watchdog_begin() -> next_tick_ms; loop() starts with sole watchdog_feed().
     pet_stmts = _split_top_level_statements(pet_body)
     assert len(pet_stmts) == 1 and re.fullmatch(r"watchdog_feed\s*\(\s*\)\s*;", pet_stmts[0]), pet_stmts
 
+    jumper_stmts = _split_top_level_statements(jumper_body)
+    assert len(jumper_stmts) == 2, f"execution_jumper() must have exactly 2 statements, found {jumper_stmts}"
+    assert re.fullmatch(
+        r"for\s*\(\s*int\s+i\s*=\s*0\s*;\s*i\s*<\s*MODE_SAMPLES\s*;\s*(?:i\+\+|\+\+i)\s*\)\s*\{\s*"
+        r"if\s*\(\s*digitalRead\s*\(\s*MODE_PIN\s*\)\s*!=\s*LOW\s*\)\s*"
+        r"(?:return\s+false\s*;|\{\s*return\s+false\s*;\s*\})\s*"
+        r"delay\s*\(\s*1\s*\)\s*;\s*\}",
+        jumper_stmts[0],
+    ), jumper_stmts[0]
+    assert re.fullmatch(r"return\s+true\s*;", jumper_stmts[1]), jumper_stmts[1]
+    m_samples = re.findall(r"\bconst\s+int\s+MODE_SAMPLES\s*=\s*(\d+)\s*;", masked)
+    assert len(m_samples) == 1 and 5 <= int(m_samples[0]) <= 20, f"unexpected MODE_SAMPLES: {m_samples}"
+    delay_matches = list(re.finditer(r"\bdelay\s*\(([^()]*)\)", masked))
+    assert len(delay_matches) == 1, f"sketch must have exactly one delay() call (delay(1) in execution_jumper()), found {len(delay_matches)}"
+    assert delay_matches[0].group(1).strip() == "1" and j_start <= delay_matches[0].start() < j_end, (
+        f"the sole delay() call must be delay(1) inside execution_jumper(), got delay({delay_matches[0].group(1)!r})"
+    )
+    assert not re.search(r"\bdelayMicroseconds\s*\(", masked), "delayMicroseconds() is forbidden in sketch"
+
     setup_lines: list[str] = []
     setup_pp_depth = 0
-    for line in setup_body.splitlines():
+    for line in _cpp_code_only(setup_body).splitlines():
         if re.match(r"^\s*(?:#|%:)", line):
             if re.match(r"^\s*(?:#|%:)\s*if\s+defined\s*\(\s*BDPIN_DXL_PWR_EN\s*\)\s*$", line):
                 setup_pp_depth += 1
@@ -470,7 +510,7 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
     _assert_no_forbidden_wdt_aliases(loop_body, "loop()")
     loop_stmts = _split_top_level_statements(loop_body)
     assert len(loop_stmts) >= 1 and re.fullmatch(r"watchdog_feed\s*\(\s*\)\s*;", loop_stmts[0]), loop_stmts
-    assert len(re.findall(r"\bwatchdog_feed\b", loop_body)) == 1, loop_body
+    assert len(re.findall(r"\bwatchdog_feed\b", _cpp_code_only(loop_body))) == 1, loop_body
 
     # 7. Derive exact hardware WDT periods from parsed GCLK/WDT registers and pin against sketch (+ host tests).
     divider = 1 << (div_val + 1)  # GCLK_GENCTRL_DIVSEL is pinned above
@@ -515,25 +555,18 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
 
 
 def _extract_function_span(code: str, signature_re: str) -> tuple[int, int, str]:
-    """Return (start, end, body) of the unique brace-balanced function matching signature_re in comment-stripped C++."""
-    matches = list(re.finditer(signature_re + r"\s*\{", code))
+    """Return (start, end, body) of the unique brace-balanced block matching signature_re in comment-stripped C++."""
+    masked = _cpp_code_only(code)
+    matches = list(re.finditer(signature_re + r"\s*\{", masked))
     assert len(matches) == 1, f"expected 1 match for {signature_re!r}, found {len(matches)}"
     m = matches[0]
     start = m.end()
     depth = 1
     i = start
-    in_str: str | None = None
-    while i < len(code) and depth > 0:
-        ch = code[i]
-        if in_str:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == in_str:
-                in_str = None
-        elif ch in ('"', "'"):
-            in_str = ch
-        elif ch == "{":
+    n = len(masked)
+    while i < n and depth > 0:
+        ch = masked[i]
+        if ch == "{":
             depth += 1
         elif ch == "}":
             depth -= 1
@@ -542,21 +575,19 @@ def _extract_function_span(code: str, signature_re: str) -> tuple[int, int, str]
     return m.start(), i, code[start : i - 1]
 
 
-def test_the_board_watchdog_and_the_mode_jumper_are_set_up_safely():  # Neon review 2026-12-02; Council R41-R42 NEON-R40-1, OPUS-R40-1, OPUS-R41-1
+def test_the_board_watchdog_and_the_mode_jumper_are_set_up_safely():  # Neon review 2026-12-02; Council R41-R43 NEON-R40-1, OPUS-R40-1, OPUS-R41-1, OPUS-R42-1, CARBON-R42-1/2
     """SAMD21: every GCLK/WDT write-synchronized register must wait for SYNCBUSY, watchdog_feed() must not write
     WDT->CLEAR before GCLK_WDT and WDT are enabled, setup() must capture next_tick_ms after watchdog_begin(), and
-    the mode jumper is sampled several times at boot (a glitch keeps worn)."""
+    the mode jumper is sampled several times at boot (a glitch keeps worn) with the sketch's sole delay(1)."""
     sketch = (FW / "firmware.ino").read_text()
     _assert_sketch_watchdog_contract(sketch)
 
     eeprom_ms = int(re.search(r"DXL_EEPROM_TIMEOUT_MS = (\d+);", sketch).group(1))
     assert eeprom_ms >= 40 and "DXL_EEPROM_TIMEOUT_MS" in sketch[sketch.index("bool write(") :]
-    m = re.search(r"static bool execution_jumper\(\) \{(.*?)\n\}", sketch, re.S)
-    assert m and "digitalRead(MODE_PIN) != LOW" in m.group(1) and "return false" in m.group(1)
-    assert int(re.search(r"MODE_SAMPLES = (\d+);", sketch).group(1)) >= 5
     assert "Controller the_controller(bus, execution_jumper())" in sketch
-    # OpenRB-150 onboard DXL power FET stays LOW (external hub power, docs/wiring.md W3) and setup() has no delay(500).
-    assert "digitalWrite(BDPIN_DXL_PWR_EN, LOW)" in sketch and "delay(500)" not in sketch and "dxl.begin" not in sketch
+    # OpenRB-150 onboard DXL power FET stays LOW (external hub power, docs/wiring.md W3); _assert_sketch_watchdog_contract
+    # pins execution_jumper()'s exact 5-sample debounce loop and enforces that its delay(1) is the sole delay() in sketch.
+    assert "digitalWrite(BDPIN_DXL_PWR_EN, LOW)" in sketch and "dxl.begin" not in sketch
 
 
 def test_r38_watchdog_comment_and_deadline_constants_match_host_test():  # Council R37-R38, OPUS-R37-2, OPUS-R38-1, OPUS-R38-2
@@ -709,6 +740,26 @@ _WDT_MUTANTS: list[tuple[str, object]] = [
     ("K18_gendiv_5", lambda s: _replace_once(s, "GCLK_GENDIV_DIV(4)", "GCLK_GENDIV_DIV(5)")),
     ("K19_guard_and", lambda s: _replace_once(s, "!watchdog_started || !WDT->CTRL.bit.ENABLE", "!watchdog_started && !WDT->CTRL.bit.ENABLE")),
     ("K20_no_clkctrl_unclocked", lambda s: _replace_once(s, "  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;\n", "")),
+    # Round 42 survivors: OPUS-R42-1 (P01-P09) and CARBON-R42-1/2 (C01-C07).
+    ("P01_bus_pet_second_feed_in_loop", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  bus.pet_watchdog();\n")),
+    ("P02_feed_inside_usb_wait_loop", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  while (!USBDevice.configured()) bus.pet_watchdog();\n")),
+    ("P03_pet_in_DxlBus_write", lambda s: _insert_after_once(s, "  bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t size) override {\n", "    pet_watchdog();\n")),
+    ("P04_systickhook_feeds_wdt_every_1ms", lambda s: _insert_after_once(s, "static uint32_t next_tick_ms;\n", 'extern "C" int sysTickHook() { bus.pet_watchdog(); return 0; }\n')),
+    ("P04b_systick_handler_and_attach_interrupt", lambda s: _insert_after_once(s, "static uint32_t next_tick_ms;\n", 'extern "C" void SysTick_Handler() {}\n')),
+    ("P04c_attach_interrupt_in_setup", lambda s: _insert_after_once(s, "  pinMode(LED_BUILTIN, OUTPUT);\n", "  attachInterrupt(MODE_PIN, nullptr, CHANGE);\n")),
+    ("P05_wait_for_host_in_execution_jumper", lambda s: _insert_after_once(s, "static bool execution_jumper() {\n", "  while (!Serial) { }\n")),
+    ("P06_delay_before_release", lambda s: _replace_once(s, "  controller->begin(millis());\n", "  delay(2000);\n  controller->begin(millis());\n")),
+    ("P07_rtc_neg_offset_wdt_ctrl", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  *((volatile uint8_t *)RTC - 0x400) = 0;\n")),
+    ("P08_rtc_neg_offset_gclk_clkctrl", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  *((volatile uint16_t *)RTC - 0x3FF) = 3;\n")),
+    ("P09_pet_watchdog_made_public", lambda s: _replace_once(s, " private:\n  void pet_watchdog() override { watchdog_feed(); }\n", "  void pet_watchdog() override { watchdog_feed(); }\n\n private:\n")),
+    ("C01_raw_string_comment_mask_bypass", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", '  (void)R"(" /* )";\n  WDT->CTRL.reg = 0;\n  REG_WDT_CTRL = 0;\n  (void)R"( */ ")";\n')),
+    ("C02_octal_digit_sep_apba_addr", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  (void)0'100'0001'0000UL;\n")),
+    ("C03_rtc_neg_offset_no_volatile", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  (void)RTC;\n")),
+    ("C04_eic_neg_offset_no_volatile", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  (void)EIC;\n")),
+    ("C05_shift_mmio_wdt", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  *(volatile uint8_t *)(0x40001UL << 12) = 0;\n")),
+    ("C06_reinterpret_cast_mmio_wdt", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  *reinterpret_cast<uint8_t *>(0x40001UL << 12) = 0;\n")),
+    ("C07_gcm_wdt_token", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  (void)GCM_WDT;\n")),
+    ("C08_c_cast_shift_mmio_no_volatile", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  *(uint8_t *)(0x40001UL << 12) = 0;\n")),
 ]
 
 
@@ -730,10 +781,23 @@ def test_r42_watchdog_contract_accepts_consistent_gclk_renumbering():  # Council
     assert periods["gen_id"] == 3 and periods["hw_nominal_ms"] == 500
 
 
+def test_r43_watchdog_contract_accepts_benign_raw_string_literal():  # Council R43, CARBON-R42-1
+    """A benign C++11 raw string literal containing an unescaped quote and brace outside WDT helpers must pass."""
+    sketch = (FW / "firmware.ino").read_text()
+    host_test = (ROOT / "tests" / "firmware_host_test.cpp").read_text()
+    benign = _insert_after_once(
+        sketch,
+        "void loop() {\n  watchdog_feed();\n",
+        '  (void)sizeof(R"(12" {)");\n',
+    )
+    periods = _assert_sketch_watchdog_contract(benign, host_test)
+    assert periods["hw_nominal_ms"] == 500
+
+
 @pytest.mark.parametrize(("mutant_id", "mutate"), _WDT_MUTANTS, ids=[m[0] for m in _WDT_MUTANTS])
-def test_r42_watchdog_contract_kills_mutants(mutant_id, mutate):  # Council R42, OPUS-R41-1
-    """Every Opus R41 survivor (S01-S07), register/MMIO/macro alias mutant (E01-E21), and prior WDT mutant (K01-K20)
-    must fail _assert_sketch_watchdog_contract without needing arduino-cli."""
+def test_r42_watchdog_contract_kills_mutants(mutant_id, mutate):  # Council R42-R43, OPUS-R41-1, OPUS-R42-1, CARBON-R42-1/2
+    """Every Opus R41/R42 survivor (S01-S07, P01-P09), Carbon R42 bypass (C01-C07), register/MMIO/macro alias
+    mutant (E01-E21), and prior WDT mutant (K01-K20) must fail _assert_sketch_watchdog_contract."""
     sketch = (FW / "firmware.ino").read_text()
     host_test = (ROOT / "tests" / "firmware_host_test.cpp").read_text()
     mutated = mutate(sketch)

@@ -459,3 +459,17 @@ def test_decisions_a3_arm_servo_counts_match_mapping():  # Council R34, OPUS-R33
     assert "each arm's three currents" not in a3_line.lower(), a3_line
     assert "three per finger arm, four on the thumb" in a3_line.lower(), a3_line
     assert "`app/mapping.servo_currents`" in a3_line, a3_line
+
+
+def test_between_sizes_fist_overshoot_docs_match_code():  # Council R43, OPUS-R42-2
+    """README.md, docs/calibration.md, and docs/decisions.md A5 must match app/mapping.py MAX_PHALANX_OVERSHOOT_MM
+    and accurately describe record/teleop/info overshoot behavior without contradicting code."""
+    from app.mapping import MAX_PHALANX_OVERSHOOT_MM
+
+    mm_tag = f"{MAX_PHALANX_OVERSHOOT_MM:.1f} mm"
+    assert mm_tag in README and "decisions A5" in README
+    assert "reads PIP about 20 deg wrong in a fist with either" not in README
+    assert mm_tag in DOCS["calibration"] and "decisions A5" in DOCS["calibration"]
+    a5_line = next(line for line in DOCS["decisions"].splitlines() if line.startswith("| A5 |"))
+    assert f"MAX_PHALANX_OVERSHOOT_MM = {MAX_PHALANX_OVERSHOOT_MM:.1f}" in a5_line
+    assert "hand_angles_with_overshoot" in a5_line

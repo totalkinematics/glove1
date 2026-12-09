@@ -13,6 +13,7 @@ neither has been run against hardware yet (README: what is left).
 from __future__ import annotations
 
 import math
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -22,7 +23,7 @@ import numpy as np
 
 from app.io_utils import atomic_write, validate_output_path
 from app.link import GloveClient, GloveError, SerialLink
-from app.mapping import _preview, finite_real, validate_hand_size
+from app.mapping import _preview, finite_real, hand_angles_with_overshoot, hand_size_overshoot_hint, validate_hand_size
 from cad import kinematics as K
 from cad import parameters as P
 
@@ -219,6 +220,7 @@ class Recorder:
 
     def reset(self) -> None:
         self.joint, self.frames, self.poses = [], [], []
+        self.model_overshoot_samples = 0
         self._last_glove_ms = None
         self._last_host_ns = None
         self._saw_homed = False
@@ -234,15 +236,19 @@ class Recorder:
         self.glove._validate_status(q, allow_execution=False, require_home=False)
 
     def _append_joint(self, s) -> None:
+        named = s.named()
         try:
-            hand = K.hand_angles(self.hand, s.named())
+            hand = K.hand_angles(self.hand, named)
+            overshoot: tuple[str, ...] = ()
         except K.Unreachable:
             if self._effective_require_homed():
                 q = self.glove.query()
                 self._validate_worn_query(q)
                 if q.get("homed") != "1":
                     raise GloveError("controller reset during recording (home lost)") from None
-            raise
+            hand, overshoot = hand_angles_with_overshoot(self.hand, named)
+        if overshoot:
+            self.model_overshoot_samples += 1
         self.joint.append((s.host_ns, s.glove_ms, s.angles, tuple(hand[n] for n in K.HAND_NAMES), s.currents))
 
     def _abort_enabled(self) -> None:
@@ -335,6 +341,7 @@ class Recorder:
         joint_start = len(self.joint)
         frames_start = len(self.frames)
         poses_start = len(self.poses)
+        overshoot_start = self.model_overshoot_samples
         start = self.clock()
         end_ns = start + seconds_f * 1e9
         async_cam = self.camera is not None and getattr(self.camera, "blocking", True) and self.clock is time.monotonic_ns
@@ -370,9 +377,9 @@ class Recorder:
                     with cam_lock:
                         cam_err.append(exc)
 
-            cam_thread = threading.Thread(target=_cam_worker, daemon=True)
-            self._cam_thread = cam_thread
-            cam_thread.start()
+            t = threading.Thread(target=_cam_worker, daemon=True)
+            t.start()
+            cam_thread = self._cam_thread = t
 
         cam_hung = False
         err: BaseException | None = None
@@ -492,7 +499,7 @@ class Recorder:
             self._in_record = False
             self._record_require_homed = False
             try:
-                if cam_thread is not None:
+                if cam_thread is not None and cam_thread.ident is not None:
                     cam_stop.set()
                     cam_thread.join(timeout=CAMERA_JOIN_TIMEOUT_S)
                     if cam_thread.is_alive():
@@ -511,6 +518,7 @@ class Recorder:
                     del self.joint[joint_start:]
                     del self.frames[frames_start:]
                     del self.poses[poses_start:]
+                    self.model_overshoot_samples = overshoot_start
                     self._saw_homed = saw_homed_before
                     self._last_glove_ms = last_glove_ms_before
                     self._last_host_ns = last_host_ns_before
@@ -518,6 +526,14 @@ class Recorder:
             raise err
         if cam_hung:
             raise RuntimeError("camera reader thread did not stop cleanly")
+        take_overshoot = self.model_overshoot_samples - overshoot_start
+        if take_overshoot > 0:
+            noun = "sample" if take_overshoot == 1 else "samples"
+            print(
+                f"note: {take_overshoot} {noun} exceeded the size-{self.size} hand model in a tight fist: "
+                f"{hand_size_overshoot_hint(self.size)}",
+                file=sys.stderr,
+            )
 
     def save(self, path: Path) -> Path:
         out = validate_episode_output_path(path)

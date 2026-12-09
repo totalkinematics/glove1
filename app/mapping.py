@@ -210,6 +210,118 @@ def validate_hand_size(size: object) -> P.Hand:
     return P.HANDS[size]
 
 
+MAX_PHALANX_OVERSHOOT_MM = 3.0
+"""Max distal finger saddle-ball reach exceedance above `l1 + SADDLE_RHO` tolerated as a between-sizes /
+slightly-longer-phalanx tight-fist reading (decisions A5, OPUS-R42-2). Covers 1-3 mm longer proximal phalanges
+(e.g. 45 mm index in size M, 48 mm middle in M, 48-49 mm index in L, and halfway M/L wearers) while continuing to
+raise K.Unreachable on bench poses (~20+ mm), unclipped/reset poses, thumb corners, behind-MCP, and box corners."""
+_OVERSHOOT_MCP_LO_DEG = P.FINGER_MCP[0] - 20.0  # -30 deg: covers MCP=-10 + PIP=100 (-20.2 deg), rejects -80 deg corners
+_OVERSHOOT_MCP_HI_DEG = P.FINGER_MCP[1] + 15.0  # 105 deg
+_OVERSHOOT_ABD_MAX_DEG = 45.0
+
+
+def hand_size_overshoot_hint(size: str) -> str:
+    """Operator-facing hint naming hand size when a tight fist exceeds the chosen hand model."""
+    if size == "M":
+        return "try --size L or check the fingertip caps"
+    return f"check the fingertip caps (size {size} is the largest hand model)"
+
+
+def hand_angles_with_overshoot(
+    hand: P.Hand,
+    servo_deg: Mapping[str, float],
+) -> tuple[dict[str, float], tuple[str, ...]]:
+    """Solve operator joint angles, tolerating small distal finger-PIP model overshoot (decisions A5, OPUS-R42-2).
+
+    First calls `K.hand_angles(hand, servo_deg)`. When that raises `K.Unreachable`, checks whether:
+    - every servo angle is finite and inside the firmware joint limit box `[j.lo, j.hi]`,
+    - the thumb is strictly reachable via the exact `cad/kinematics.py` inverse, and
+    - every unreachable finger (`index`, `middle`, `ring`) sits forward of its MCP (`p[2] > 0`), has an
+      anatomically plausible MCP/abduction, and exceeds ONLY the distal `l1 + SADDLE_RHO` ceiling by at most
+      `MAX_PHALANX_OVERSHOOT_MM`.
+
+    Returns `(hand_angles, overshoot_fingers)` where any overshooting finger keeps its valid `abd` and continuous
+    `lead = 0` `mcp` estimate while its `pip` is `float("nan")`. Re-raises the original `K.Unreachable` for every
+    genuine fault (thumb corner, behind-MCP, ball too close to MCP, large overshoot / bench / unclipped / home-lost,
+    out-of-box or non-finite servo angle, or pushrod closure failure).
+    """
+    try:
+        return K.hand_angles(hand, servo_deg), ()
+    except K.Unreachable as exc:
+        if not isinstance(servo_deg, Mapping):
+            raise
+        s: dict[str, float] = {}
+        for j in P.JOINTS:
+            if j.name not in servo_deg:
+                raise exc
+            try:
+                v = finite_real(servo_deg[j.name], f"servo angle {j.name!r}")
+            except ValueError:
+                raise exc from None
+            if not (j.lo <= v <= j.hi):
+                raise exc
+            s[j.name] = v
+
+        # Thumb must remain strictly reachable (same closed-form inverse as cad/kinematics.py:hand_angles).
+        try:
+            y0, a0, b0 = K.HOME_ARM["thumb"]
+            alpha = s["thumb_shoulder"] + a0
+            tball = K.arm_frames(
+                K.ARMS["thumb"],
+                s["thumb_yaw"] + y0,
+                alpha,
+                alpha + s["thumb_elbow"] + (b0 - a0),
+            )["ball"]
+            tp = tball - np.array(hand.cmc)
+            bx = K.thumb_ball_x(hand)
+            if not tp[0] ** 2 + tp[1] ** 2 > bx * bx:
+                raise exc
+            radial = math.sqrt(tp[0] ** 2 + tp[1] ** 2 - bx * bx)
+            heading = math.atan2(tp[1], tp[0]) - math.atan2(-bx, radial)
+            t1, thumb_mcp = K._inverse_two_link(radial, tp[2], hand.lengths["thumb"][0], P.THUMB_RHO, P.THUMB_ETA_DEG)
+            thumb_out = {
+                "thumb_opp": P.THUMB_PLANE0_DEG - math.degrees(heading),
+                "thumb_abd": -t1 - P.THUMB_SPLAY0,
+                "thumb_mcp": thumb_mcp,
+                "thumb_ip": s["thumb_ip"] + K.HAND_HOME["thumb_ip"],
+            }
+        except K.Unreachable:
+            raise exc from None
+
+        out: dict[str, float] = {}
+        overshoot: list[str] = []
+        for f in P.FINGERS:
+            try:
+                ball = K.arm_frames(K.ARMS[f], *K._arm_from_servos(f, s))["ball"]
+            except K.Unreachable:
+                raise exc from None
+            p = ball - np.array(hand.mcp[f])
+            if not p[2] > 0.0:
+                raise exc
+            abd_deg = math.degrees(math.atan2(p[0], p[2]))
+            local = (K.rot("y", -abd_deg) @ np.append(p, 1.0))[:3]
+            y, z = float(local[1]), float(local[2])
+            l1, rho = hand.lengths[f][0], P.SADDLE_RHO
+            try:
+                mcp, pip = K._inverse_two_link(y, z, l1, rho, P.SADDLE_ETA_DEG)
+            except K.Unreachable:
+                d = math.hypot(y, z)
+                c = (y * y + z * z - l1 * l1 - rho * rho) / (2.0 * l1 * rho)
+                if not (c > 1.0 and d <= l1 + rho + MAX_PHALANX_OVERSHOOT_MM):
+                    raise exc from None
+                mcp = math.degrees(-math.atan2(y, z))
+                if not (_OVERSHOOT_MCP_LO_DEG <= mcp <= _OVERSHOOT_MCP_HI_DEG and abs(abd_deg) <= _OVERSHOOT_ABD_MAX_DEG):
+                    raise exc from None
+                pip = float("nan")
+                overshoot.append(f)
+            out[f"{f}_abd"], out[f"{f}_mcp"], out[f"{f}_pip"] = abd_deg, mcp, pip
+
+        if not overshoot:
+            raise exc
+        out.update(thumb_out)
+        return {n: out[n] for n in K.HAND_NAMES}, tuple(overshoot)
+
+
 def to_hand1(operator: Mapping[str, float]) -> dict[str, float]:
     """Operator joint angles (cad.kinematics names) -> hand1's 18 joint goals, inside hand1's limits."""
     if not isinstance(operator, Mapping):

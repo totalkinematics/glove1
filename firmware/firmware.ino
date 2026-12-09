@@ -106,9 +106,9 @@ class DxlBus : public glove1::Bus {
   bool hw_alert() const override { return hw_alert_; }
   uint32_t read_us() const override { return read_us_; }
   uint32_t now_ms(uint32_t) const override { return millis(); }
-  void pet_watchdog() override { watchdog_feed(); }
 
  private:
+  void pet_watchdog() override { watchdog_feed(); }
   dxl2::Transport<decltype(DXL_SERIAL), ArduinoClock> proto_;
   uint8_t joint_ids_[NUM_JOINTS];
   uint8_t raw_state_[NUM_JOINTS * STATE_BLOCK_LEN];

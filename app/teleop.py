@@ -30,6 +30,7 @@ from app.mapping import (
     feedback_torques,
     finite_real,
     finite_vector,
+    hand_angles_with_overshoot,
     servo_currents,
     to_hand1,
     validate_hand_size,
@@ -376,6 +377,8 @@ class Bridge:
         self.cap_ma = float(P.WORN_CURRENT_CAP_MA)
         self._glove_enabled = False
         self._hand1_enabled = False
+        self._last_goals: dict[str, float] | None = None
+        self.model_overshoot_steps: int = 0
 
     def _rollback(self) -> None:
         if self._glove_enabled:
@@ -395,6 +398,8 @@ class Bridge:
         if q_init.get("homed") == "1" and self.require_home is not False:
             req_home = True
         self.currents = [0.0] * len(P.JOINTS)  # a reused bridge sends no feedback left over from its last run
+        self._last_goals = None
+        self.model_overshoot_steps = 0
         self.hand1.check_disabled()  # disarm any already-enabled hand1 before checking limits or pose (CARBON-R27-2)
         try:
             flashed = self.hand1.limits()  # before anything is enabled: a hand1 flashed from another table is refused
@@ -425,7 +430,10 @@ class Bridge:
             self.glove._abort_enabled()
         if not state.fresh:
             raise GloveError("the glove's servo bus is down (hub switched off?): cannot read starting pose")
-        operator = K.hand_angles(self.hand, state.named())
+        operator, overshoot = hand_angles_with_overshoot(self.hand, state.named())
+        if overshoot:
+            for f in overshoot:
+                operator[f"{f}_pip"] = P.FINGER_PIP[1]
         goals = to_hand1(operator)  # validate finite non-bool operator pose before curled check and hand1 command
         if not self.allow_curled:
             curled = [n for n in K.HAND_NAMES if abs(operator[n] - K.HAND_HOME[n]) > self.start_tol_deg]
@@ -434,6 +442,7 @@ class Bridge:
                     f"open your hand before starting teleop ({', '.join(curled)} more than {self.start_tol_deg:g} deg "
                     "from open home; pass --allow-curled to start curled anyway)"
                 )
+        self._last_goals = dict(goals)
         self._glove_enabled = False
         self._hand1_enabled = False
         self.hand1.check_disabled()  # verify hand1 is unpowered before P can refresh its 300 ms timer or move servos
@@ -472,11 +481,33 @@ class Bridge:
     def step(self) -> tuple[State, dict[str, float], dict[str, float]]:
         """One cycle. Returns the glove state, the goals sent to hand1 and the torque asked on the operator."""
         state = self.glove.torque(self.currents)  # last cycle's feedback out, this cycle's angles back
-        operator = K.hand_angles(self.hand, state.named())
+        operator, overshoot = hand_angles_with_overshoot(self.hand, state.named())
+        if overshoot:
+            self.model_overshoot_steps += 1
+            prev = self._last_goals
+            for f in overshoot:
+                operator[f"{f}_pip"] = prev[f"{f}_pip_flex"] if prev is not None else P.FINGER_PIP[1]
         goals = to_hand1(operator)
+        if overshoot and self._last_goals is not None:
+            for f in overshoot:
+                goals[f"{f}_pip_flex"] = self._last_goals[f"{f}_pip_flex"]
+                if f == "ring":
+                    goals["pinky_pip_flex"] = self._last_goals["pinky_pip_flex"]
+        self._last_goals = dict(goals)
         self.hand1.command(goals)
         torque = feedback_torques(self.hand1.loads(), self.gain)
-        raw_currents = servo_currents(self.hand, operator, torque, cap_ma=self.cap_ma)
+        op_for_fb = operator
+        if overshoot:
+            op_for_fb = dict(operator)
+            for f in overshoot:
+                for axis in ("abd", "mcp", "pip"):
+                    torque[f"{f}_{axis}"] = 0.0
+                    op_for_fb[f"{f}_{axis}"] = K.HAND_HOME[f"{f}_{axis}"]
+        raw_currents = servo_currents(self.hand, op_for_fb, torque, cap_ma=self.cap_ma)
+        if overshoot:
+            for f in overshoot:
+                for axis in ("abd", "mcp", "pip"):
+                    raw_currents[P.JOINT_NAMES.index(f"{f}_{axis}")] = 0.0
         self.currents = finite_vector(raw_currents, len(P.JOINTS), "servo currents", message="servo currents must be finite")
         return state, goals, torque
 

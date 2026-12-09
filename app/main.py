@@ -30,6 +30,7 @@ from pathlib import Path
 
 from app.io_utils import atomic_write, resolve_output_path, validate_output_path
 from app.link import HOME_COUNTS, ZERO_TRIM_LIMIT_COUNTS, GloveClient, GloveError, SerialLink, SimLink, _validate_port
+from app.mapping import hand_angles_with_overshoot, hand_size_overshoot_hint
 from app.policy import Runner, load_policy
 from app.recorder import RealSenseCamera, Recorder, SimCamera, SimTracker, ViveTracker, validate_episode_output_path
 from app.sim import SimGlove
@@ -223,11 +224,21 @@ def main(argv: list[str] | None = None) -> int:
                     servo = state.named()
                     print("servo joints, deg:", {name: round(v, 1) for name, v in servo.items()})
                     try:
-                        hand = K.hand_angles(P.HANDS[args.size], servo)
+                        hand, overshoot = hand_angles_with_overshoot(P.HANDS[args.size], servo)
                     except K.Unreachable as exc:
-                        print(f"operator joints: unreachable (bench / unclipped / check home): {exc}")
+                        print(
+                            f"operator joints: unreachable (bench / unclipped / check home / check hand size --size {args.size}): {exc}"
+                        )
                     else:
-                        print("operator joints, deg:", {name: round(v) for name, v in hand.items()})
+                        print(
+                            "operator joints, deg:",
+                            {name: (round(v) if math.isfinite(v) else "over-model") for name, v in hand.items()},
+                        )
+                        if overshoot:
+                            print(
+                                f"note: {', '.join(overshoot)} PIP exceeded the size-{args.size} hand model in a tight fist: "
+                                f"{hand_size_overshoot_hint(args.size)}"
+                            )
         elif args.command == "record":
             assert record_out is not None
             camera = tracker = recorder = None
@@ -293,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
                           else SerialLink(args.hand1_port, 115200, timeout_s=HAND1_SERIAL_TIMEOUT_S))  # fmt: skip
             goals: dict[str, float] | None = None
             teleop_err: BaseException | None = None
+            bridge: Bridge | None = None
             try:  # hand1's port is freed whatever happens, as the glove's is below
                 bridge = Bridge(
                     glove,
@@ -337,6 +349,13 @@ def main(argv: list[str] | None = None) -> int:
                     hand1_close_err = exc
                 if teleop_err is None and hand1_close_err is not None:
                     raise hand1_close_err
+            if bridge is not None and bridge.model_overshoot_steps > 0:
+                noun = "step" if bridge.model_overshoot_steps == 1 else "steps"
+                print(
+                    f"note: {bridge.model_overshoot_steps} {noun} exceeded the size-{args.size} hand model in a tight fist "
+                    f"(held previous PIP goal with zero finger feedback): {hand_size_overshoot_hint(args.size)}",
+                    file=sys.stderr,
+                )
             if goals is not None:
                 print("last hand1 goals:", {k: round(v, 1) for k, v in goals.items()})
         elif args.command == "hold":  # one joint's current for the bench checks; the others at zero
@@ -408,6 +427,15 @@ def main(argv: list[str] | None = None) -> int:
                     raise close_err
             final = [round(a, 1) for a in states[-1].angles] if states else []
             print(f"{len(states)} steps; final servo angles {final}")
+    except K.Unreachable as exc:
+        link_err = exc
+        other_hint = "try --size L, or " if args.size == "M" else ""
+        print(
+            f"error: {args.command} stopped — unreachable pose for hand size {args.size} "
+            f"({other_hint}check --size, fingertip caps / unclipped rods, bench pose, or --home): {exc}",
+            file=sys.stderr,
+        )
+        return 1
     except BaseException as exc:
         link_err = exc
         raise

@@ -16259,5 +16259,437 @@ def test_r40_deep_cwd_relative_dotdot_and_ancestor_symlink_paths(tmp_path, monke
         monkeypatch.undo()
 
 
+# --- Round 43 (OPUS-R42-2, OPUS-R42-3): between-sizes fist overshoot & policy cam thread start teardown ---
+def test_r43_between_sizes_fist_overshoot_record_info_and_genuine_unreachable(tmp_path, monkeypatch, capsys):
+    """OPUS-R42-2 (d1_probe.py reproduction):
+    1. hand_angles_with_overshoot tolerates 1-3 mm proximal-phalanx distal finger-PIP reach overshoot
+       (45 mm index in M, 48 mm middle in M, 48-49 mm index in L, halfway M/L hand in M) while still
+       raising K.Unreachable on thumb corners, behind-MCP, ball too close, >3 mm bench/unclipped
+       overshoots, hyperextended box corners, out-of-box or non-finite servo angles, and pushrod failures.
+    2. Recorder.record(3.0) for a 45 mm wearer in size M (and 48 mm wearer in size L) completes without
+       discarding the take, stores NaN only for the out-of-model finger PIP (valid MCP/abd, intact finite
+       servo_deg/current_ma playable by ReplayPolicy), tracks model_overshoot_samples, and prints a post-take
+       summary naming hand size.
+    3. Genuine K.Unreachable still aborts Recorder (rolling back joint and model_overshoot_samples),
+       exits app.main record cleanly with exit code 1 (no raw traceback) naming hand size, and updates
+       app.main info for both small overshoot (over-model + hint) and genuine unreachable (names --size)."""
+    import dataclasses
+    import math
+    import numpy as np
+
+    from app.link import HOME_COUNTS
+    from app.mapping import MAX_PHALANX_OVERSHOOT_MM, hand_angles_with_overshoot
+    from app.policy import ReplayPolicy
+    from app.recorder import Recorder
+    from cad import kinematics as K
+    from tests.helpers import firmware_box_samples
+
+    M, L = P.HANDS["M"], P.HANDS["L"]
+
+    def _with_prox(base: P.Hand, finger: str, prox: float) -> P.Hand:
+        lengths = dict(base.lengths)
+        lengths[finger] = (prox,) + tuple(base.lengths[finger][1:])
+        return dataclasses.replace(base, lengths=lengths)
+
+    # 1. Unit checks: valid between-sizes wearers succeed with NaN PIP only on overshooting finger.
+    for model, finger, prox, pip in (
+        (M, "index", 45.0, 92.0),
+        (M, "index", 45.0, 95.0),
+        (M, "index", 45.0, 100.0),
+        (M, "middle", 48.0, 100.0),
+        (L, "index", 48.0, 100.0),
+        (L, "index", 49.0, 92.0),
+        (L, "index", 49.0, 100.0),
+    ):
+        wearer = _with_prox(model, finger, prox)
+        s = K.servo_angles(wearer, K.full({f"{finger}_mcp": 90.0, f"{finger}_pip": pip}))
+        with pytest.raises(K.Unreachable):
+            K.hand_angles(model, s)
+        q, ov = hand_angles_with_overshoot(model, s)
+        assert ov == (finger,), (model.name, finger, prox, pip, ov)
+        assert math.isnan(q[f"{finger}_pip"])
+        assert math.isfinite(q[f"{finger}_mcp"]) and 75.0 <= q[f"{finger}_mcp"] <= 90.0
+        assert math.isfinite(q[f"{finger}_abd"]) and abs(q[f"{finger}_abd"]) < 1.0
+        for name, val in q.items():
+            if name != f"{finger}_pip":
+                assert math.isfinite(val), (name, val)
+
+    # Halfway M/L hand read in size M: all three fingers overshoot by ~1.8-2.3 mm <= 3.0 mm.
+    mid_hand = P.Hand(
+        "mid",
+        0.5 * (M.breadth + L.breadth),
+        0.5 * (M.thickness + L.thickness),
+        0.5 * (M.wrist_z + L.wrist_z),
+        {k: tuple(0.5 * (a + b) for a, b in zip(M.mcp[k], L.mcp[k])) for k in M.mcp},
+        {k: tuple(0.5 * (a + b) for a, b in zip(M.lengths[k], L.lengths[k])) for k in M.lengths},
+        {k: tuple(0.5 * (a + b) for a, b in zip(M.radii[k], L.radii[k])) for k in M.radii},
+        tuple(0.5 * (a + b) for a, b in zip(M.cmc, L.cmc)),
+    )
+    s_mid = K.servo_angles(mid_hand, K.full({f"{f}_mcp": 90.0 for f in P.FINGERS} | {f"{f}_pip": 100.0 for f in P.FINGERS}))
+    q_mid, ov_mid = hand_angles_with_overshoot(M, s_mid)
+    assert ov_mid == P.FINGERS
+    assert all(math.isnan(q_mid[f"{f}_pip"]) for f in P.FINGERS)
+    assert all(math.isfinite(q_mid[n]) for n in K.HAND_NAMES if not n.endswith("_pip"))
+
+    # Genuine impossible poses MUST still raise K.Unreachable!
+    box = list(firmware_box_samples(500, 3))
+    # (a) thumb corner
+    thumb_bad = next(s for s in box if _is_thumb_unreachable(M, s))
+    with pytest.raises(K.Unreachable):
+        hand_angles_with_overshoot(M, thumb_bad)
+    # (b) behind-MCP
+    behind_bad = box[0]
+    with pytest.raises(K.Unreachable):
+        hand_angles_with_overshoot(M, behind_bad)
+    # (c) hyperextended backward box corner (mcp < -30 deg despite small distal d overshoot, e.g. sample #96)
+    hyper_bad = box[96]
+    with pytest.raises(K.Unreachable):
+        hand_angles_with_overshoot(M, hyper_bad)
+    # (d) large overshoot (> MAX_PHALANX_OVERSHOOT_MM): empty-glove bench pose (index_pip=hi, +23 mm) and +5 mm phalanx
+    bench_s = {j.name: (j.hi if j.name == "index_pip" else 0.0) for j in P.JOINTS}
+    with pytest.raises(K.Unreachable):
+        hand_angles_with_overshoot(M, bench_s)
+    far_wearer = _with_prox(M, "index", M.lengths["index"][0] + MAX_PHALANX_OVERSHOOT_MM + 2.0)
+    s_far = K.servo_angles(far_wearer, K.full({"index_mcp": 90.0, "index_pip": 100.0}))
+    with pytest.raises(K.Unreachable):
+        hand_angles_with_overshoot(M, s_far)
+    # (e) ball too close to MCP (in-box, p[2] > 0, d < |l1 - rho|, c < -1.0): never mistaken for distal overshoot
+    home_s = {j.name: 0.0 for j in P.JOINTS}
+    s_close = {**home_s, **{f"index_{ax}": box[102][f"index_{ax}"] for ax in ("abd", "mcp", "pip")}}
+    with pytest.raises(K.Unreachable, match="outside 19.0 to 67.0"):
+        K.hand_angles(M, s_close)
+    with pytest.raises(K.Unreachable):
+        hand_angles_with_overshoot(M, s_close)
+    # (f) out-of-box servo angle and non-finite servo angle even if finger would otherwise be small overshoot
+    s_45 = K.servo_angles(_with_prox(M, "index", 45.0), K.full({"index_mcp": 90.0, "index_pip": 95.0}))
+    j0 = P.JOINTS[0]
+    with pytest.raises(K.Unreachable):
+        hand_angles_with_overshoot(M, {**s_45, j0.name: j0.hi + 1.0})
+    with pytest.raises(K.Unreachable):
+        hand_angles_with_overshoot(M, {**s_45, "index_pip": float("nan")})
+
+    # 2. End-to-end Recorder.record(3.0) reproducing Opus d1_probe.py: 45 mm wearer in size M, and 48 mm wearer in size L.
+    for size, prox, target_pip, expect_hint in (
+        ("M", 45.0, 95.0, "try --size L"),
+        ("L", 48.0, 100.0, "largest hand model"),
+    ):
+        clock = ManualClock(5_000_000_000)
+        sim = SimGlove(lambda t, _p=target_pip: {"index_mcp": 90.0 * min(t / 1.5, 1.0), "index_pip": _p * min(t / 1.5, 1.0)}, size)
+        sim.hand = _with_prox(P.HANDS[size], "index", prox)
+        link = SimLink(sim, clock)
+        glove = GloveClient(link, clock)
+
+        def _sleep(s: float, _clk=clock, _lnk=link) -> None:
+            _clk.advance_ms(max(s, 0.001) * 1000.0)
+            _lnk.poll()
+
+        rec = Recorder(glove, size=size, clock=clock, sleep=_sleep, require_home=False)
+        capsys.readouterr()
+        rec.record(3.0)
+        err_text = capsys.readouterr().err
+        assert len(rec.joint) >= 290, (size, len(rec.joint))
+        assert rec.model_overshoot_samples > 0, (size, rec.model_overshoot_samples)
+        assert f"size-{size}" in err_text and expect_hint in err_text, err_text
+        ep_path = tmp_path / f"overshoot_{size}.npz"
+        rec.save(ep_path)
+        with np.load(ep_path) as data:
+            servo_arr = data["servo_deg"]
+            hand_arr = data["hand_deg"]
+            assert np.all(np.isfinite(servo_arr))
+            pip_idx = K.HAND_NAMES.index("index_pip")
+            mcp_idx = K.HAND_NAMES.index("index_mcp")
+            assert int(np.count_nonzero(np.isnan(hand_arr[:, pip_idx]))) == rec.model_overshoot_samples
+            assert np.all(np.isfinite(hand_arr[:, mcp_idx]))
+            for col in range(len(K.HAND_NAMES)):
+                if col != pip_idx:
+                    assert np.all(np.isfinite(hand_arr[:, col])), (size, K.HAND_NAMES[col])
+        # ReplayPolicy uses only servo_deg and replays the recorded episode cleanly.
+        rp = ReplayPolicy(ep_path)
+        act = rp.act({"t": 2.5})
+        assert act.shape == (N,) and np.all(np.isfinite(act))
+
+    # 3. Genuine K.Unreachable during record() rolls back both joint rows and model_overshoot_samples.
+    clock_rb = ManualClock(5_000_000_000)
+    sim_rb = SimGlove(None, "M")
+    sim_rb.deg = [s_45[n] for n in P.JOINT_NAMES]
+    clock_rb.advance_ms(P.CONTROL_PERIOD_MS)
+    link_rb = SimLink(sim_rb, clock_rb)
+    link_rb.poll()
+    glove_rb = GloveClient(link_rb, clock_rb)
+    step_rb = [0]
+
+    def _sleep_rb(s: float) -> None:
+        step_rb[0] += 1
+        if step_rb[0] == 2:
+            sim_rb.deg = [thumb_bad[n] for n in P.JOINT_NAMES]
+        clock_rb.advance_ms(max(s * 1000.0, P.CONTROL_PERIOD_MS))
+        link_rb.poll()
+
+    rec_rb = Recorder(glove_rb, size="M", clock=clock_rb, sleep=_sleep_rb, require_home=False)
+    with pytest.raises(K.Unreachable):
+        rec_rb.record(0.05)
+    assert len(rec_rb.joint) == 0 and rec_rb.model_overshoot_samples == 0
+
+    # 4. app.main info & record CLI behavior for small overshoot vs genuine K.Unreachable.
+    sim_info = SimGlove(None, "M")
+    sim_info.deg = [s_45[n] for n in P.JOINT_NAMES]
+    clk_info = ManualClock(1_000_000_000)
+    lnk_info = SimLink(sim_info, clk_info)
+    clk_info.advance_ms(P.CONTROL_PERIOD_MS)
+    lnk_info.poll()
+
+    class _KeepLink:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def request(self, line: str, timeout_s=None) -> str:
+            return self._inner.request(line, timeout_s=timeout_s)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "SerialLink", lambda _port, *_a, **_kw: _KeepLink(lnk_info))
+    assert cli.main(["info", "--port", "fake", "--size", "M"]) == 0
+    out_ov = capsys.readouterr().out
+    assert "'index_pip': 'over-model'" in out_ov and "try --size L" in out_ov, out_ov
+
+    # Genuine bench unreachable in `info` mentions hand size (--size).
+    sim_info.deg = [bench_s[n] for n in P.JOINT_NAMES]
+    clk_info.advance_ms(P.CONTROL_PERIOD_MS)
+    lnk_info.poll()
+    assert cli.main(["info", "--port", "fake", "--size", "M"]) == 0
+    out_un = capsys.readouterr().out
+    assert "unreachable" in out_un.lower() and "--size" in out_un, out_un
+
+    # Genuine K.Unreachable in `app.main record` prints a clean operator error naming hand size and returns 1 (no traceback).
+    home_file = tmp_path / "home.json"
+    home_file.write_text(json.dumps([HOME_COUNTS] * N))
+    assert cli.main(["record", str(tmp_path / "fail.npz"), "--port", "fake", "--home", str(home_file), "--size", "M", "--seconds", "0.05"]) == 1
+    err_cli = capsys.readouterr().err
+    assert "unreachable" in err_cli.lower() and "--size" in err_cli and not (tmp_path / "fail.npz").exists(), err_cli
+
+
+def _is_thumb_unreachable(hand: P.Hand, s: dict[str, float]) -> bool:
+    from cad import kinematics as K
+
+    try:
+        K.hand_angles(hand, s)
+    except K.Unreachable as exc:
+        return "thumb" in str(exc)
+    return False
+
+
+def test_r43_between_sizes_fist_overshoot_teleop_holds_goal_and_zeroes_finger_feedback(tmp_path, monkeypatch, capsys):
+    """OPUS-R42-2 (d1_teleop_probe.py reproduction):
+    1. 45 mm index wearer in size M stepping Bridge.step() for 300 steps (3.0 s) while closing to a fist
+       runs cleanly without raising K.Unreachable or releasing hand1 / glove.
+    2. Overshooting finger holds its previous hand1 PIP goal while other joints keep updating live, and
+       receives strictly 0 mA feedback current even when hand1 is blocked on that finger while non-overshooting
+       blocked fingers still receive normal non-zero feedback.
+    3. Ring finger overshoot holds both ring_pip_flex and pinky_pip_flex with zero ring feedback.
+    4. Genuine K.Unreachable (thumb corner, large overshoot) still raises K.Unreachable in Bridge.step(),
+       and app.main teleop stops both devices (glove first) and returns exit code 1 with a clean stderr error."""
+    import dataclasses
+    import math
+
+    from app.link import HOME_COUNTS
+    from app.teleop import Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+    from tests.helpers import firmware_box_samples
+
+    M = P.HANDS["M"]
+
+    def _with_prox(base: P.Hand, finger: str, prox: float) -> P.Hand:
+        lengths = dict(base.lengths)
+        lengths[finger] = (prox,) + tuple(base.lengths[finger][1:])
+        return dataclasses.replace(base, lengths=lengths)
+
+    # 1. Exact reproduction of Opus d1_teleop_probe.py: 45 mm index wearer, size M, 300 steps (3.0 s), closing fist
+    #    while middle finger also moves and both index & middle encounter a SimHand1 obstacle.
+    clock = ManualClock(5_000_000_000)
+
+    def _wearer_pose(t: float) -> dict[str, float]:
+        k = min(t / 1.5, 1.0)
+        return {
+            "index_mcp": 90.0 * k,
+            "index_pip": 95.0 * k,
+            "middle_mcp": 70.0 * k,
+            "middle_pip": 60.0 * k,
+        }
+
+    sim = SimGlove(_wearer_pose, "M")
+    sim.hand = _with_prox(M, "index", 45.0)
+    link = SimLink(sim, clock)
+    glove = GloveClient(link, clock)
+    hand1 = SimHand1(lambda: clock() // 1_000_000, blocked={"index_pip_flex": 40.0, "middle_mcp_flex": 30.0})
+    bridge = Bridge(glove, Hand1(hand1), "M", require_home=False)
+    bridge.start()
+
+    last_pre_ov_pip: float | None = None
+    middle_goals_during_ov: list[float] = []
+    saw_nonzero_middle_fb_during_ov = False
+    for _ in range(300):
+        prev_ov = bridge.model_overshoot_steps
+        _state, goals, torque = bridge.step()
+        if bridge.model_overshoot_steps == prev_ov:
+            last_pre_ov_pip = goals["index_pip_flex"]
+        else:
+            assert last_pre_ov_pip is not None
+            assert goals["index_pip_flex"] == last_pre_ov_pip == pytest.approx(100.0)
+            assert all(torque[f"index_{ax}"] == 0.0 for ax in ("abd", "mcp", "pip"))
+            assert all(bridge.currents[P.JOINT_NAMES.index(f"index_{ax}")] == 0.0 for ax in ("abd", "mcp", "pip"))
+            middle_goals_during_ov.append(goals["middle_mcp_flex"])
+            if any(abs(bridge.currents[P.JOINT_NAMES.index(f"middle_{ax}")]) > 0.0 for ax in ("abd", "mcp", "pip")):
+                saw_nonzero_middle_fb_during_ov = True
+        assert all(math.isfinite(v) for v in goals.values())
+        assert hand1.enabled and sim.controller.enabled
+        clock.advance_ms(P.CONTROL_PERIOD_MS)
+        link.poll()
+
+    assert bridge.model_overshoot_steps > 100
+    assert saw_nonzero_middle_fb_during_ov, "non-overshooting blocked middle finger must still receive feedback"
+    assert len(middle_goals_during_ov) > 50
+    bridge.stop()
+    assert not hand1.enabled and not sim.controller.enabled and sum(1 for s in sim.bus.servo if s.torque) == 0
+
+    # 2. Ring finger overshoot holds both ring_pip_flex and copied pinky_pip_flex with zero ring feedback.
+    clock_r = ManualClock(5_000_000_000)
+    sim_r = SimGlove(lambda t: {"ring_mcp": 90.0 * min(t / 1.0, 1.0), "ring_pip": 98.0 * min(t / 1.0, 1.0)}, "M")
+    sim_r.hand = _with_prox(M, "ring", 45.0)
+    link_r = SimLink(sim_r, clock_r)
+    glove_r = GloveClient(link_r, clock_r)
+    hand1_r = SimHand1(lambda: clock_r() // 1_000_000, blocked={"ring_pip_flex": 40.0})
+    bridge_r = Bridge(glove_r, Hand1(hand1_r), "M", require_home=False)
+    bridge_r.start()
+    for _ in range(150):
+        prev_ov = bridge_r.model_overshoot_steps
+        _, g_r, t_r = bridge_r.step()
+        if bridge_r.model_overshoot_steps > prev_ov:
+            assert g_r["ring_pip_flex"] == pytest.approx(100.0)
+            assert g_r["pinky_pip_flex"] == pytest.approx(100.0)
+            assert all(t_r[f"ring_{ax}"] == 0.0 for ax in ("abd", "mcp", "pip"))
+            assert all(bridge_r.currents[P.JOINT_NAMES.index(f"ring_{ax}")] == 0.0 for ax in ("abd", "mcp", "pip"))
+        clock_r.advance_ms(P.CONTROL_PERIOD_MS)
+        link_r.poll()
+    assert bridge_r.model_overshoot_steps > 20
+    bridge_r.stop()
+    assert not hand1_r.enabled and not sim_r.controller.enabled
+
+    # 3. Genuine impossible pose (thumb corner) in Bridge.step() still raises K.Unreachable & stops cleanly via CLI.
+    thumb_bad = next(s for s in firmware_box_samples(500, 3) if _is_thumb_unreachable(M, s))
+    clock_b = ManualClock(5_000_000_000)
+    sim_b = SimGlove(None, "M")
+    link_b = SimLink(sim_b, clock_b)
+    hand1_b = SimHand1(lambda: clock_b() // 1_000_000)
+    home_file = tmp_path / "home.json"
+    home_file.write_text(json.dumps([HOME_COUNTS] * N))
+    steps_b = [0]
+
+    class _FaultGloveSerial:
+        def request(self, line: str, timeout_s=None) -> str:
+            if line.startswith("T "):
+                steps_b[0] += 1
+                if steps_b[0] >= 2:
+                    sim_b.deg = [thumb_bad[n] for n in P.JOINT_NAMES]
+                    clock_b.advance_ms(P.CONTROL_PERIOD_MS)
+                    link_b.poll()
+            return link_b.request(line, timeout_s=timeout_s)
+
+        def close(self) -> None:
+            link_b.close()
+
+    class _Hand1Serial:
+        def request(self, line: str, timeout_s=None) -> str:
+            return hand1_b.request(line)
+
+        def close(self) -> None:
+            hand1_b.close()
+
+    monkeypatch.setattr(cli, "SerialLink", lambda port, *_a, **_kw: _FaultGloveSerial() if port == "g" else _Hand1Serial())
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: (clock_b.advance_ms(P.CONTROL_PERIOD_MS), link_b.poll()))
+    assert cli.main(["teleop", "--port", "g", "--hand1-port", "h1", "--home", str(home_file), "--size", "M", "--seconds", "0.5"]) == 1
+    err_t = capsys.readouterr().err
+    assert "unreachable" in err_t.lower() and "--size" in err_t, err_t
+    assert not sim_b.controller.enabled and sum(1 for s in sim_b.bus.servo if s.torque) == 0
+    assert not hand1_b.enabled
+
+
+def test_r43_policy_and_recorder_cam_thread_start_failure_surfaces_unmasked(monkeypatch):
+    """OPUS-R42-3 (d2_probe.py reproduction):
+    When threading.Thread.start raises RuntimeError("can't start new thread") for _cam_worker,
+    Runner.run() must surface the original RuntimeError unmasked (never "cannot join thread before it is started"),
+    send X to release the glove, and leave _async_cam=False, _cam_thread=None, _latest_frame=None.
+    Recorder.record() must likewise surface the original error unmasked with _cam_thread=None."""
+    import threading
+    import time
+    import numpy as np
+
+    from app.policy import Runner
+    from app.recorder import Recorder
+
+    class _BlockingCam:
+        blocking = True
+
+        def read(self):
+            return np.zeros((4, 4, 3), np.uint8)
+
+    class _ZeroPolicy:
+        def act(self, _obs):
+            return [0.0] * N
+
+    real_start = threading.Thread.start
+
+    def _failing_start(self):
+        if getattr(getattr(self, "_target", None), "__name__", "") == "_cam_worker":
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _failing_start)
+
+    # 1. Policy Runner (exact d2_probe.py scenario).
+    clock = ManualClock(1_000_000_000)
+    sim = SimGlove(None, "M", execution_mode=True)
+    inner = SimLink(sim, clock)
+    cmds: list[str] = []
+
+    class _SpyLink:
+        def request(self, line: str, timeout_s=None) -> str:
+            cmds.append(line.split()[0])
+            return inner.request(line, timeout_s=timeout_s)
+
+        def close(self) -> None:
+            inner.close()
+
+    glove = GloveClient(_SpyLink(), clock)
+    runner = Runner(
+        glove,
+        _ZeroPolicy(),
+        camera=_BlockingCam(),
+        hz=50.0,
+        clock=time.monotonic_ns,
+        allow_execution=True,
+        require_home=False,
+    )
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        runner.run(0.2)
+    assert "X" in cmds and cmds[-1] == "X", cmds
+    assert not sim.controller.enabled and sum(1 for s in sim.bus.servo if s.torque) == 0
+    assert runner._async_cam is False
+    assert runner._cam_thread is None
+    assert runner._latest_frame is None
+    assert not runner.camera_thread_alive
+
+    # 2. Recorder.record() with the same Thread.start failure also surfaces unmasked with _cam_thread=None.
+    clock_r = ManualClock(1_000_000_000)
+    sim_r = SimGlove(None, "M")
+    link_r = SimLink(sim_r, clock_r)
+    glove_r = GloveClient(link_r, clock_r)
+    rec = Recorder(glove_r, camera=_BlockingCam(), clock=time.monotonic_ns, require_home=False)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        rec.record(0.2)
+    assert rec._cam_thread is None and not rec.camera_thread_alive
+
+
+
 
 
