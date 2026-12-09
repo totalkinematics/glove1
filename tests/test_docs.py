@@ -215,12 +215,50 @@ def test_assembly_and_calibration_dimensions_match_the_kinematics():
     assert m_ties is not None, "assembly.md missing THUMB_ELBOW_TIE_Z coordinates"
     assert (float(m_ties.group(1)), float(m_ties.group(2))) == pytest.approx(P.THUMB_ELBOW_TIE_Z, abs=1e-9), (m_ties.groups(), P.THUMB_ELBOW_TIE_Z)
     step0 = a.split("## 0. Measure the bought parts", 1)[1].split("## 1.", 1)[0]
-    m_sfe = re.search(
-        r"\|\s*`XL330\.shaft_from_end`\s*\|\s*(\d+\.\d+) mm \(verified window `\[9\.0, 10\.5\] mm`\)",
+    # OPUS-R18-1 / OPUS-R18-2 / NEON-R18-1 / CARBON-R18-1: pin BOTH Step-0 verified windows and EVERY caveat threshold
+    # directly from cad/parameters.py constants (zero hardcoded duplicate literals; kills D7/D8/D9/D16 doc mutants).
+    sfe_lo, sfe_hi = P.SFE_VERIFIED_WINDOW
+    sfe_nom = P.SFE_NOMINAL
+    pm, pl = P.PINCH_MIN_CLEARANCE_MM["M"], P.PINCH_MIN_CLEARANCE_MM["L"]
+    rb = P.RING_ROD_B_BARREL_MIN_CLEARANCE_MM
+    m_sfe_row = re.search(
+        r"\|\s*`XL330\.shaft_from_end`\s*\|\s*(\d+\.\d+) mm \(verified window `\[(\d+\.\d+), (\d+\.\d+)\] mm`\)\s*\|([^\n]+)\|",
         step0,
     )
-    assert m_sfe is not None and float(m_sfe.group(1)) == pytest.approx(P.XL330.shaft_from_end, abs=1e-9), step0
-    assert f"RACK_SHAFT_Y = {P.RACK_SHAFT_Y:.1f} mm" in step0
+    assert m_sfe_row is not None, step0
+    assert float(m_sfe_row.group(1)) == pytest.approx(sfe_nom, abs=1e-9)
+    assert (float(m_sfe_row.group(2)), float(m_sfe_row.group(3))) == pytest.approx((sfe_lo, sfe_hi), abs=1e-9)
+    sfe_desc = m_sfe_row.group(4)
+    assert f"adapt automatically across `[{sfe_lo:.1f}, {sfe_hi:.1f}] mm` with fixed `RACK_SHAFT_Y = {P.RACK_SHAFT_Y:.1f} mm`" in sfe_desc
+    assert f"dividing wall `>= MIN_WALL = {P.MIN_WALL:.1f} mm`" in sfe_desc
+    assert f"`ring_rod_B` barrel `>= {rb:.2f} mm` and crank ball `>= {P.ROD_CLEARANCE:.2f} mm` `>= ROD_CLEARANCE`" in sfe_desc
+    assert f"`servo_thumb_ip` wearer pinch `>= {pm:.2f} mm` M / `>= {pl:.2f} mm` L with `> {P.PINCH_CLEARANCE:.1f} mm` raw-lip clearance" in sfe_desc
+    assert f"printed exact baseline clearances in the docs are at nominal `{sfe_nom:.1f} mm`" in sfe_desc
+    assert f"`< {sfe_lo:.1f} mm` thins `deck`'s `index_B`/`thumb_yaw` wall below `MIN_WALL = {P.MIN_WALL:.1f} mm`" in sfe_desc
+    assert (
+        f"`> {sfe_hi:.1f} mm` pushes `ring_rod_B` below `ROD_CLEARANCE = {P.ROD_CLEARANCE:.1f} mm` "
+        f"and shrinks opposing-fingertip `servo_thumb_ip` pinch below the `{pm:.2f}`/`{pl:.2f} mm` baseline"
+    ) in sfe_desc
+    # Pin Step-0 BALL_STANDOFF global & local thumb_swivel/thumb_saddle verified windows from cad/parameters.py
+    bs_nom = P.BALL_STANDOFF_NOMINAL
+    bs_lo, bs_hi = P.BALL_STANDOFF_VERIFIED_WINDOW
+    sw_lo, sw_hi = P.THUMB_SWIVEL_BALL_STANDOFF_WINDOW
+    m_bs_row = re.search(
+        r"\|\s*`BALL_LINK_D`, `BALL_LINK_STEM_LEN`, `BALL_STANDOFF`\s*\|\s*7 mm, 12\.5 mm, (\d+\.\d+) mm \(verified window `\[(\d+\.\d+), (\d+\.\d+)\] mm`\)\s*\|([^\n]+)\|",
+        step0,
+    )
+    assert m_bs_row is not None, step0
+    assert float(m_bs_row.group(1)) == pytest.approx(bs_nom, abs=1e-9)
+    assert (float(m_bs_row.group(2)), float(m_bs_row.group(3))) == pytest.approx((bs_lo, bs_hi), abs=1e-9)
+    bs_desc = m_bs_row.group(4)
+    assert f"verified across `[{bs_lo:.2f}, {bs_hi:.1f}] mm` on the current rack and finger saddles" in bs_desc
+    assert f"`< {bs_lo:.2f} mm` blocks straight `+Z` Axis-1 Ø5.0 mm washer insertion on `thumb_swivel`" in bs_desc
+    assert f"`> {bs_hi:.1f} mm` causes opposing rack crank-ball overlap until `RACK` X spacing is widened (`GLOVE1-CAD-4`) and pushes `saddle_M`'s fin past `r_ring - 1.5`" in bs_desc
+    assert (
+        f"locally `thumb_swivel` + `thumb_saddle`'s parametric relief notch clears Axis-1 washer insertion, "
+        f"`>= 0.15 mm` 360° B-Rep swivel gap, `>= MIN_WALL` tie-slot wall, and `>= {P.PINCH_CLEARANCE:.1f} mm` hand pinch across `[{sw_lo:.2f}, {sw_hi:.1f}] mm`"
+    ) in bs_desc
+    assert "below `2.85 mm` re-check `P.JOINTS` / `firmware/config.h`" in bs_desc
 
 
 def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
@@ -704,3 +742,30 @@ def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
         assert m_if.group(1) == f"{home_if_l:.2f}", (label, m_if.group(1), home_if_l)
         assert m_if.group(2) == f"{home_if_m:.2f}", (label, m_if.group(2), home_if_m)
         assert "0.18 mm at home" not in text, label
+
+    # 9. OPUS-R18-1 / OPUS-R18-2: every nominal-baseline clearance claim in docs & parameters.py is honestly scoped
+    #    to nominal XL330.shaft_from_end and Step-0 P.SFE_VERIFIED_WINDOW, with zero stale [9.0, 10.5] or 13.07 literals.
+    sfe_lo, sfe_hi = P.SFE_VERIFIED_WINDOW
+    sfe_nom = P.SFE_NOMINAL
+    sfe_win_str = f"[{sfe_lo:.1f}, {sfe_hi:.1f}] mm"
+    for label, text in (
+        ("README.md", README),
+        ("docs/assembly.md", DOCS["assembly"]),
+        ("docs/decisions.md", DOCS["decisions"]),
+        ("docs/safety.md", DOCS["safety"]),
+        ("cad/parameters.py", params_text),
+        ("cad/parts.py", parts_text),
+    ):
+        assert "[9.0, 10.5]" not in text, f"stale unverified [9.0, 10.5] window in {label}"
+    assert "13.07" not in parts_text, "stale frozen literal 13.07 in cad/parts.py (OPUS-R18-2)"
+    assert "Z=[-4.5, +29.5]" not in parts_text, "stale hardcoded servo_thumb_ip Z span comment in cad/parts.py (OPUS-R18-2)"
+    assert f"at nominal `XL330.shaft_from_end = {sfe_nom:.1f} mm` and across Step-0 verified window `{sfe_win_str}`" in README
+    assert DOCS["assembly"].count(f"at nominal `XL330.shaft_from_end = {sfe_nom:.1f} mm` and across Step-0 verified window `{sfe_win_str}`") == 2
+    assert DOCS["decisions"].count(f"at nominal `XL330.shaft_from_end = {sfe_nom:.1f} mm` and across Step-0 verified window `{sfe_win_str}`") == 2
+    assert (
+        f"across the Step-0 verified `XL330.shaft_from_end` window `{sfe_win_str}` "
+        f"(exact out-of-`HAND_RANGE` thresholds below are measured at the nominal `{sfe_nom:.1f} mm` baseline; "
+        f"smaller values in `{sfe_win_str}` are strictly more conservative)"
+    ) in DOCS["safety"]
+    assert params_text.count(f"Step-0 verified window {sfe_win_str}") == 4
+    assert params_text.count(f"nominal XL330.shaft_from_end = {sfe_nom:.1f} mm") == 4

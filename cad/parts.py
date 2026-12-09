@@ -625,7 +625,7 @@ def thumb_saddle(size: str) -> cq.Workplane:
     by, bz = polar(P.THUMB_RHO, P.THUMB_ETA_DEG)
     top = r + P.SADDLE_PAD + P.CAP_WALL
     ball_x = K.thumb_ball_x(P.HANDS[size])  # the ball link stands off the back of the thumb; the fin is beside it
-    fin_x = ball_x + P.BALL_STANDOFF  # inner fin face sits BALL_STANDOFF from the ball centre (same stud SKU)
+    fin_x = ball_x + P.BALL_STANDOFF_NOMINAL  # inner fin face offset +3.0 mm inboard of Axis-1 pivot centre ball_x (ball stud sits on thumb_swivel)
     edge = top * math.cos(math.asin(r / top))  # y of the cap's side edges
     body = (g["z"] - (S.h - S.shaft_from_end), g["z"] + S.shaft_from_end)  # short end distal (+Z), long end proximal (-Z; NEON-R7-1)
     bed_y = g["y"] - S.w / 2
@@ -654,17 +654,26 @@ def thumb_saddle(size: str) -> cq.Workplane:
     # and +THUMB_IP_BED_GUARD_Z (+10.0 mm) past its +Z face (zero overhangs when printed +Y down) so opposing
     # fingertips stay > PINCH_CLEARANCE across all admissible poses within HAND_RANGE and thumb_ip in [-3, +83] deg.
     bed = box(min(bx0 - 1.0, fin_x), bx1 + P.THUMB_IP_BED_GUARD_X, bed_bot, bed_y, body[0] - 4.5, body[1] + P.THUMB_IP_BED_GUARD_Z)
-    # Full-height XZ relief notch on the unused rear-outer (-X, -Z) bed corner up to body[0] (-4.5 mm nominal),
-    # plus a 0.5 mm underside step along bed_bot extending to max(body[0] + 0.25, bz + 13.07) so thumb_swivel's
-    # fixed-bz 360-deg sweep envelope stays at the full 0.20 mm axial boss floor across Step-0 shaft_from_end in
-    # [9.0, 10.5] mm while preserving 100% of servo_thumb_ip's +Y flat seat, 2.0 mm >= MIN_WALL bed thickness,
-    # zero overhang when printed +Y down, and >= MIN_WALL to the -X tie slot (NEON-R8-1, CARBON-R8-1, CARBON-R17-1).
-    z_step = max(body[0] + 0.25, bz + 13.07)
-    bed = bed.cut(box(min(bx0 - 1.0, fin_x) - 1.0, ball_x + 6.1, bed_bot - 1.0, bed_y + 1.0, body[0] - 5.0, body[0]))
-    bed = bed.cut(box(min(bx0 - 1.0, fin_x) - 1.0, ball_x + 6.1, bed_bot - 1.0, bed_bot + 0.5, body[0] - 0.1, z_step))
+    # Full-height XZ relief notch on the unused rear-outer (-X, -Z) bed corner up to body[0], plus a 0.5 mm underside
+    # step along bed_bot derived from thumb_swivel's 360-deg sweep envelope (sw_x_back = BALL_STANDOFF + 5.0, hub_x = 3.4,
+    # y_max = 3.8, diagonal rear edge z in [10.5, 15.0]): keeps the exact nominal (-4.25 mm, ball_x + 6.1 mm) relief at
+    # nominal (shaft_from_end = 9.5 mm, BALL_STANDOFF = 3.0 mm) with 0 STL drift while tracking Step-0 shaft_from_end
+    # and BALL_STANDOFF edits at the full 0.20 mm axial boss floor, 100% flat +Y servo seat, 2.0 mm >= MIN_WALL bed
+    # thickness, zero overhang when printed +Y down, and >= MIN_WALL to the -X tie slot (NEON-R8-1, CARBON-R8-1,
+    # CARBON-R17-1, NEON-R18-1, CARBON-R18-1, OPUS-R18-2).
+    sw_x_back = P.BALL_STANDOFF + 5.0
+    sw_r_xy = math.hypot(sw_x_back, 3.8)
+    dy_bed = bed_bot - by
+    sw_x_clear = math.sqrt(max(0.0, (dy_bed - 0.35) ** 2 - 3.8**2))
+    sw_z_clear = 10.5 + (15.0 - 10.5) * max(0.0, sw_x_back - sw_x_clear) / max(1e-6, sw_x_back - 3.4)
+    z_step = max(body[0] + 0.25, bz + sw_z_clear)
+    sw_dx_req = math.sqrt(max(0.0, (sw_r_xy + 0.25) ** 2 - dy_bed**2))
+    notch_x = ball_x + max(6.1, sw_dx_req)
+    bed = bed.cut(box(min(bx0 - 1.0, fin_x) - 1.0, notch_x, bed_bot - 1.0, bed_y + 1.0, body[0] - 5.0, body[0]))
+    bed = bed.cut(box(min(bx0 - 1.0, fin_x) - 1.0, notch_x, bed_bot - 1.0, bed_bot + 0.5, body[0] - 0.1, z_step))
     out = out.union(bed)
-    # Longitudinal YZ-plane cable-tie slots strictly outside servo_thumb_ip Z=[-4.5, +29.5], inboard of the -X horn
-    # and recessed inside +X=r+THUMB_IP_SERVO_X_SHIFT, with 1.3 mm underside channels (>= MIN_WALL to posts, notch, and roof).
+    # Longitudinal YZ-plane cable-tie slots strictly outside servo_thumb_ip's body span [body[0], body[1]], inboard of the
+    # -X horn and recessed inside +X=r+THUMB_IP_SERVO_X_SHIFT, with 1.3 mm underside channels (>= MIN_WALL to posts, notch, and roof).
     for x_lo, x_hi in ((bx0 + P.THUMB_IP_TIE_NEG_OFFSET, bx0 + P.THUMB_IP_TIE_NEG_OFFSET + 4.0), (bx1 - 5.2, bx1 - 1.2)):
         out = out.cut(box(x_lo, x_hi, bed_bot - 1, bed_y + 1, body[0] - 2.9, body[0] - 0.3))
         out = out.cut(box(x_lo, x_hi, bed_bot - 1, bed_y + 1, body[1] + 0.3, body[1] + 2.9))

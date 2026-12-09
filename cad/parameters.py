@@ -44,6 +44,8 @@ class Servo:
 
 
 XL330 = Servo(w=20.0, h=34.0, d=26.0, shaft_from_end=9.5, horn_d=16.0, horn_t=3.0, horn_pcd=11.0, mass_g=18.0)
+SFE_NOMINAL = 9.5  # nominal XL330.shaft_from_end baseline (docs/assembly.md step 0)
+SFE_VERIFIED_WINDOW = (9.2, 9.5)  # verified Step-0 XL330.shaft_from_end window (mm): every clearance & wall floor holds (deck index_B<->thumb_yaw wall >= MIN_WALL = 1.2 mm from 9.2 mm; ring_rod_B barrel >= 1.01 mm & crank ball >= 1.00 mm >= ROD_CLEARANCE, and servo_thumb_ip pinch >= 2.40 mm M / >= 2.60 mm L with > 2.0 mm raw-lip clearance through 9.5 mm; docs/assembly.md step 0)
 SERVO_MODEL = "XL330-M077-T"
 SERVO_STALL_TORQUE_NM, SERVO_STALL_CURRENT_A = 0.215, 1.47  # at 5.0 V (ROBOTIS e-manual)
 SERVO_NO_LOAD_RPM, SERVO_GEAR_RATIO = 383.0, 77.5
@@ -217,10 +219,13 @@ CRANK_B_HORN_PHASE_DEG = 0.0  # 0/90/180/270 deg horn holes on crank_b keep M2x6
 HORN_HEAD_D, HORN_HEAD_H, HORN_WASHER_OD, HORN_WASHER_T = 4.0, 1.6, 5.0, 0.3  # ISO 7045 M2 pan head + DIN 125 M2 flat washer (docs/assembly.md)
 ARM_B, ARM_C = 8.95, 22.0  # driven arm radii: scaled with CRANK_B/CRANK_C to lift ring_rod_B's Ø5.0 mm barrel >= ROD_CLEARANCE above servo_middle_mcp while keeping P.JOINTS unchanged and adjacent driven balls well separated (CARBON-R4-1, OPUS-R7-1/CARBON-R7-1)
 CRANK_T, BALL_STANDOFF = 3.0, 3.0  # crank thickness; consistent ball-centre standoff across all 16 ball studs (cranks, link1, idler, saddles, thumb_swivel)
+BALL_STANDOFF_NOMINAL = 3.0  # nominal M2 ball-stud standoff baseline (docs/assembly.md step 0)
+BALL_STANDOFF_VERIFIED_WINDOW = (2.65, 3.0)  # verified Step-0 global BALL_STANDOFF window (mm) on current rack and finger saddles (Axis-1 Ø5.0 mm washer +Z insertion >= 0.15 mm from 2.65 mm; rack crank-ball separation >= 0.00 mm and saddle_M fin <= r_ring - 1.5 through 3.0 mm; >= 2.85 mm keeps P.JOINTS unchanged without re-syncing limits)
+THUMB_SWIVEL_BALL_STANDOFF_WINDOW = (2.65, 3.3)  # verified Step-0 local thumb_swivel + thumb_saddle window (mm): Axis-1 Ø5.0 mm washer +Z insertion >= 0.15 mm, 360-deg B-Rep swivel gap >= 0.15 mm (0.20 mm axial boss floor) with >= MIN_WALL -X tie-slot wall, and thumb_swivel_band() barrel >= 0.15 mm / hand >= PINCH_CLEARANCE across [2.65, 3.3] mm
 STUD_BOSS_T, BALL_STUD_SHANK_MAX = 2.5, 2.5  # +X stud bosses on link1 and thumb_swivel, -X stepped r=2.15 mm stud boss on idler (all 5.0 mm), cranks (3.0 mm), saddles (3.0 mm) all >= BALL_STUD_SHANK_MAX (2.5 mm): 0.0 mm bare thread protrusion across all 16 studs (NEON-R4-2, CARBON-R4-2, W3-MIN13)
 ARM_X_B = LINK1_X + PLATE_LINK_T / 2 + STUD_BOSS_T + BALL_STANDOFF  # 9.75: link 1 outer boss face + BALL_STANDOFF
 ARM_X_C = -(abs(IDLER_X) + PLATE_LINK_T / 2 + STUD_BOSS_T + BALL_STANDOFF)  # -9.75: idler outer -X boss face - BALL_STANDOFF
-ARM_PHASE_B_DEG = 88.5  # link 1's drive arm leads link 1 by this, keeping ring_rod_B's Ø5.0 mm barrel clear of servo_middle_mcp (>= 1.01 mm) including flexed-middle poses (unconstrained HAND_RANGE floor 1.013 mm M), adjacent fanned driven balls >= 1.14 mm (L) / >= 1.76 mm (M) apart, and intra-finger rod/barrel/crank clearance >= 1.15 mm across all admissible poses within HAND_RANGE (CARBON-R4-1, NEON-R5-3, OPUS-R6-1, OPUS-R7-1, OPUS-R7-3, NEON-R7-3, OPUS-R8-3, OPUS-R9-2, W3-MAJ1)
+ARM_PHASE_B_DEG = 88.5  # link 1's drive arm leads link 1 by this, keeping ring_rod_B's Ø5.0 mm barrel clear of servo_middle_mcp (>= 1.01 mm) including flexed-middle poses (unconstrained HAND_RANGE floor 1.013 mm M at nominal XL330.shaft_from_end = 9.5 mm; holds across Step-0 verified window [9.2, 9.5] mm), adjacent fanned driven balls >= 1.14 mm (L) / >= 1.76 mm (M) apart, and intra-finger rod/barrel/crank clearance >= 1.15 mm across all admissible poses within HAND_RANGE (CARBON-R4-1, NEON-R5-3, OPUS-R6-1, OPUS-R7-1, OPUS-R7-3, NEON-R7-3, OPUS-R8-3, OPUS-R9-2, W3-MAJ1)
 # The idler's drive arm leads link 2 by this. The back row's rod flies over the front row's crank and its ball
 # link in the same plane; this phase, the 22.0 mm driven arm and the 22.0 mm crank keep both intra-finger (all
 # admissible solo & fanned M/L poses within HAND_RANGE >= 1.15 mm, including Ø5.0 mm barrels) and adjacent-finger
@@ -228,7 +233,7 @@ ARM_PHASE_B_DEG = 88.5  # link 1's drive arm leads link 1 by this, keeping ring_
 # CARBON-R4-1, NEON-R5-3, OPUS-R7-1, OPUS-R7-3, NEON-R7-3, OPUS-R8-3, OPUS-R9-2, W3-MAJ1, W3-MIN12).
 ARM_PHASE_C_DEG = 230.5
 ADJ_DRIVEN_BALL_MIN_CLEARANCE_MM = {"M": 1.76, "L": 1.14}  # single-constant doc/test pin for adjacent shoulder-axle driven balls (live 1.7615 mm M / 1.1511 mm L; OPUS-R8-3, W3-MIN12)
-RING_ROD_B_BARREL_MIN_CLEARANCE_MM = 1.01  # single-constant doc/test pin for ring_rod_B Ø5.0 mm crank barrel vs servo_middle_mcp including flexed-middle poses (live admissible 1.0218 mm M / 1.1090 mm L; unconstrained HAND_RANGE floor 1.0132 mm M; OPUS-R8-3, W3-MAJ1)
+RING_ROD_B_BARREL_MIN_CLEARANCE_MM = 1.01  # single-constant doc/test pin for ring_rod_B Ø5.0 mm crank barrel vs servo_middle_mcp including flexed-middle poses (nominal XL330.shaft_from_end = 9.5 mm baseline: live admissible 1.0218 mm M / 1.1090 mm L, unconstrained HAND_RANGE floor 1.0132 mm M; holds >= 1.01 mm across Step-0 verified window [9.2, 9.5] mm; OPUS-R8-3, W3-MAJ1)
 COUPLER_ARM = 14.0  # coupler pin radius on the idler arm = link 2's arm (parallelogram along link 1)
 COUPLER_PHASE_DEG = 194.5  # the coupler arms stay 33 to 145 deg off link 1 over the whole range: clear of the dead points
 ROD_D, BALL_LINK_D = 2.0, 7.0  # M2 pushrod; ball-link body diameter (nominal)
@@ -291,11 +296,11 @@ THUMB_SADDLE_START, THUMB_SADDLE_LEN = 6.0, 14.0
 THUMB_BED_GAP = 2.5  # bed plate between the cradle and the IP servo
 THUMB_CROWN_GAP = 4.0  # dorsal strap tunnel above the thumb cap crown (clears thumb_ip_link >= 1.90 mm & 3.0 mm tip-strap overlap >= 0.58 mm to ip=-3 deg)
 THUMB_IP_SERVO_Z = 20.0  # IP servo axis along the proximal phalanx, from the MCP (short end distal +Z, long end proximal -Z; NEON-R7-1)
-THUMB_IP_SERVO_X_SHIFT = -4.5  # recess IP servo -4.5 mm off the finger-facing +X thumb edge (with THUMB_IP_BED_GUARD_X = 2.0 mm keeping thumb_saddle's +X bed edge at r - 2.5 mm and THUMB_IP_BED_GUARD_Z = 10.0 mm guarding the distal +Z lip) so opposing fingertips stay >= 2.40 mm M / >= 2.60 mm L (> PINCH_CLEARANCE) clear across all admissible poses within HAND_RANGE (and uncoupled G13 thumb_ip firmware limits [-3, +83] deg) including the curled-thumb thumb_ip=80/83 basins and the ulnar-index abd_range taper ridge (NEON-R7-1, NEON-R8-3, CARBON-R8-3, OPUS-R8-2, NEON-R9-1, NEON-R9-2, OPUS-R9-2, CARBON-R10-1, NEON-R10-1)
+THUMB_IP_SERVO_X_SHIFT = -4.5  # recess IP servo -4.5 mm off the finger-facing +X thumb edge (with THUMB_IP_BED_GUARD_X = 2.0 mm keeping thumb_saddle's +X bed edge at r - 2.5 mm and THUMB_IP_BED_GUARD_Z = 10.0 mm guarding the distal +Z lip) so opposing fingertips stay >= 2.40 mm M / >= 2.60 mm L (> PINCH_CLEARANCE) clear across all admissible poses within HAND_RANGE (and uncoupled G13 thumb_ip firmware limits [-3, +83] deg) at nominal XL330.shaft_from_end = 9.5 mm and across Step-0 verified window [9.2, 9.5] mm, including the curled-thumb thumb_ip=80/83 basins and the ulnar-index abd_range taper ridge (NEON-R7-1, NEON-R8-3, CARBON-R8-3, OPUS-R8-2, NEON-R9-1, NEON-R9-2, OPUS-R9-2, CARBON-R10-1, NEON-R10-1)
 THUMB_IP_BED_GUARD_X = 2.0  # integral flush +X bed guard lip past servo_thumb_ip (keeps thumb_saddle bed +X edge at r - 2.5 mm, zero overhang on +Y print bed, guards curled-thumb index-over-thumb pinch through firmware thumb_ip = 83 deg; NEON-R9-1)
 THUMB_IP_BED_GUARD_Z = 10.0  # integral flush +Z distal bed guard extension past servo_thumb_ip's +Z face (body[1] + 10.0 mm, zero overhang on +Y print bed, clears thumb_ip_link >= 4.21 mm & 3.0 mm tip strap >= 3.78 mm across [-3, +83] deg, eliminates the thumb_opp~73 deg distal-edge thumb_ip=83 pinch basin; NEON-R9-1)
 THUMB_IP_TIE_NEG_OFFSET = 8.0  # -X cable-tie slot inner offset from bx0 on thumb_saddle (keeps >= 1.40 mm M / >= 3.40 mm L wall to swivel relief notch and >= 2.00 mm to fin post)
-PINCH_MIN_CLEARANCE_MM = {"M": 2.40, "L": 2.60}  # conservative single-constant doc/test pin strictly below verified continuous M/L ulnar-taper ridge minima (2.4189 mm M / 2.6222 mm L) across all admissible poses within HAND_RANGE and uncoupled thumb_ip firmware limits [-3, +83] deg (OPUS-R8-2, NEON-R9-2, OPUS-R9-2, CARBON-R10-1, NEON-R10-1)
+PINCH_MIN_CLEARANCE_MM = {"M": 2.40, "L": 2.60}  # conservative single-constant doc/test pin strictly below verified nominal XL330.shaft_from_end = 9.5 mm continuous M/L ulnar-taper ridge minima (2.4189 mm M / 2.6222 mm L; >= 2.40 mm M / >= 2.60 mm L holds across Step-0 verified window [9.2, 9.5] mm) across all admissible poses within HAND_RANGE and uncoupled thumb_ip firmware limits [-3, +83] deg (OPUS-R8-2, NEON-R9-2, OPUS-R9-2, CARBON-R10-1, NEON-R10-1)
 THUMB_IP_CRANK = 10.0  # crank = tip-link arm
 THUMB_IP_COUPLER_BOSS_H = 2.0  # +X dowel bosses on thumb_ip_coupler_{M,L}: shifts main bar 2.5 mm off crank_ip (>= 0.60 mm clear of M2x6 pan head + washer, NEON-R6-1) while keeping 0.50 mm hub gap
 THUMB_IP_LEAD_DEG = 130.0  # crank leads the servo-to-IP line by this at ip = 0 (50 at full flexion)

@@ -1206,7 +1206,9 @@ def test_opposed_thumb_pinch_grasps_clear_servo_thumb_ip_and_all_unstrapped_part
         assert m, f"{rel} missing conservative M/L servo_thumb_ip pinch clearance"
         doc_val = float(m.group(idx))
         assert doc_val == pytest.approx(pinch_floor, abs=1e-9), (rel, scene.size, doc_val, pinch_floor)
-        assert min_srv_gap - 0.03 <= doc_val <= min_srv_gap - 0.005, (rel, scene.size, doc_val, min_srv_gap)
+        assert doc_val <= min_srv_gap - 0.005, (rel, scene.size, doc_val, min_srv_gap)
+        if math.isclose(P.XL330.shaft_from_end, P.SFE_NOMINAL, abs_tol=1e-9):
+            assert min_srv_gap - 0.03 <= doc_val, (rel, scene.size, doc_val, min_srv_gap)
 
     # 3. Revert-killers: (a) old distal flush (+X=r, short_end=-Z) pose fails pinch();
     #    (b) x_shift=-3.0 fails PINCH_CLEARANCE on ulnar ridge and curled-thumb witnesses;
@@ -1366,19 +1368,21 @@ def test_scene_admissible_enforces_hand_range_and_pins_out_of_range_boundary_sen
                              "index_abd": 0.047, "index_mcp": 63.897, "index_pip": 52.511, "middle_abd": -10.0, "middle_mcp": -10.0, "ring_abd": -15.0, "ring_mcp": -10.0},
         },
     }[scene.size]
+    is_nom_sfe = math.isclose(P.XL330.shaft_from_end, P.SFE_NOMINAL, abs_tol=1e-9)
     for label, qw in oob_witnesses.items():
         allow_fw = label.startswith("fw83")
         assert not scene.admissible(qw, include_thumb_ip_fw=allow_fw), (scene.size, label)
         assert check.in_hand_range({**qw, "thumb_mcp": 60.0}, include_thumb_ip_fw=allow_fw), (scene.size, label)
-        assert scene.feasible(qw) and check.in_firmware_limits(scene.size, qw), (scene.size, label)
-        dw, hitw = _d_srv_idx(qw)
-        if label.endswith("_pinch"):
-            assert dw < P.PINCH_CLEARANCE, (scene.size, label, dw)
-        else:
-            assert hitw and dw <= 0.0, (scene.size, label, dw, hitw)
-            assert any(p == "servo_thumb_ip" and h == "index_distal" and g <= 0.0 for p, h, g in scene.pinch(qw)), (
-                scene.size, label, scene.pinch(qw),
-            )
+        if is_nom_sfe:
+            assert scene.feasible(qw) and check.in_firmware_limits(scene.size, qw), (scene.size, label)
+            dw, hitw = _d_srv_idx(qw)
+            if label.endswith("_pinch"):
+                assert dw < P.PINCH_CLEARANCE, (scene.size, label, dw)
+            else:
+                assert hitw and dw <= 0.0, (scene.size, label, dw, hitw)
+                assert any(p == "servo_thumb_ip" and h == "index_distal" and g <= 0.0 for p, h, g in scene.pinch(qw)), (
+                    scene.size, label, scene.pinch(qw),
+                )
 
     # Seeded multi-joint local search perturbing (thumb_opp, thumb_abd, index_abd, index_mcp, index_pip) inside HAND_RANGE
     # confirms no earlier onset slips > 1.0 deg below the documented multi-joint thresholds (CARBON-R11-2, OPUS-R11-1).
@@ -1457,7 +1461,9 @@ def test_scene_admissible_enforces_hand_range_and_pins_out_of_range_boundary_sen
         return float(srv_mid.min_distance_other(scene._rod_barrel_mgr))
 
     rmcp_cross = _first_feasible_crossing(q_ring, "ring_mcp", -10.0, -20.0, lambda qt: _d_ring_bar(qt) < P.ROD_CLEARANCE, n_scan=501)
-    assert rmcp_cross is not None
+    if is_nom_sfe:
+        assert rmcp_cross is not None
+    assert _d_ring_bar(q_ring) >= P.RING_ROD_B_BARREL_MIN_CLEARANCE_MM, (scene.size, _d_ring_bar(q_ring))
     last_ok_rm = None
     for rm in np.linspace(-10.0, -20.0, 501):
         qt = {**q_ring, "ring_mcp": float(rm)}
@@ -1501,9 +1507,14 @@ def test_scene_admissible_enforces_hand_range_and_pins_out_of_range_boundary_sen
     assert abs(float(m_hr.group(idx + 2)) - tmcp_hr80_cont_doc) <= 0.1, (scene.size, "HR_80 contact", m_hr.group(idx + 2), tmcp_hr80_cont_doc)
     assert abs(float(m_fw.group(idx)) - tmcp_fw83_pinch_doc) <= 0.1, (scene.size, "FW_83 pinch", m_fw.group(idx), tmcp_fw83_pinch_doc)
     assert abs(float(m_fw.group(idx + 2)) - tmcp_fw83_cont_doc) <= 0.1, (scene.size, "FW_83 contact", m_fw.group(idx + 2), tmcp_fw83_cont_doc)
-    assert abs(float(m_rg.group(idx)) - rmcp_cross) <= 0.15, (scene.size, "ring_mcp", m_rg.group(idx), rmcp_cross)
     doc_edge = float(m_rg_e.group(idx))
-    assert d_ring_edge - 0.015 <= doc_edge <= d_ring_edge + 0.005, (scene.size, "ring edge", doc_edge, d_ring_edge)
+    if is_nom_sfe:
+        assert abs(float(m_rg.group(idx)) - rmcp_cross) <= 0.15, (scene.size, "ring_mcp", m_rg.group(idx), rmcp_cross)
+        assert d_ring_edge - 0.015 <= doc_edge <= d_ring_edge + 0.005, (scene.size, "ring edge", doc_edge, d_ring_edge)
+    else:
+        # Inside Step-0 SFE_VERIFIED_WINDOW below nominal 9.5 mm, ring_rod_B clearance is strictly more conservative
+        assert rmcp_cross is None or rmcp_cross <= float(m_rg.group(idx)) + 0.15, (scene.size, rmcp_cross, m_rg.group(idx))
+        assert d_ring_edge >= doc_edge - 0.015, (scene.size, d_ring_edge, doc_edge)
     assert "index-tip pinch" in calib.lower() and "servo_thumb_ip" in calib
     assert "mcp hyperextension" in calib.lower() and "rack" in calib.lower()
 
@@ -1765,5 +1776,3 @@ def test_exact_segment_cylinder_box_and_horn_gap_helpers():
     gaps = sc.inter_finger_rod_gaps()
     assert ("index_rod_B", "servo_index_mcp") in gaps and gaps[("index_rod_B", "servo_index_mcp")] > 5.0
     assert ("index_rod_B_crank_barrel", "servo_index_mcp") in gaps and gaps[("index_rod_B_crank_barrel", "servo_index_mcp")] > 5.0
-
-
