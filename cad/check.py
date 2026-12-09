@@ -1013,9 +1013,11 @@ class Scene:
         self._thumb_sw_mgr.add_object("thumb_swivel", self.meshes["thumb_swivel"])
         self._thumb_tl2_mgr = trimesh.collision.CollisionManager()
         self._thumb_tl2_mgr.add_object("thumb_link2", self.meshes["thumb_link2"])
+        self._thumb_saddle_mgr = trimesh.collision.CollisionManager()
+        self._thumb_saddle_mgr.add_object("thumb_saddle", self.meshes["thumb_saddle"])
         self._thumb_other_mgr = trimesh.collision.CollisionManager()
         for i in self.instances:
-            if i.name not in ("thumb_swivel", "thumb_link2"):
+            if i.name not in ("thumb_swivel", "thumb_link2", "thumb_saddle"):
                 self._thumb_other_mgr.add_object(i.name, self.meshes[i.name])
         self._last_frames: dict[str, np.ndarray] = {}
         # Cached circumscribed hand-segment capsules (fixed per hand size) shared across pinch(), feasible(),
@@ -1580,12 +1582,14 @@ class Scene:
         barrel_d: float = P.BALL_LINK_BARREL_D,
         check_hand: bool = True,
         swivel_mesh: trimesh.Trimesh | None = None,
+        saddle_mesh: trimesh.Trimesh | None = None,
     ) -> dict[str, object]:
         """Sweep thumb_swivel's uncentred free Axis-1 DoF φ across the full ±cone_deg ball-link cone
         [-φ_max(a), +φ_max(a)] (sin φ_max = sin(cone_deg) / sin a, or 180 deg when sin a <= sin(cone_deg)) and check
-        real 3D clashes against thumb_link2, a modeled Øbarrel_d ball-link stem barrel along thumb_link2, all other
-        glove parts (including thumb_saddle), and pinch clearance (>= PINCH_CLEARANCE) to all hand capsules
-        (OPUS-R5-3, NEON-R6-6, CARBON-R6-2)."""
+        real 3D clashes against thumb_link2, a modeled Øbarrel_d ball-link stem barrel along thumb_link2, thumb_saddle
+        (tracked and refined independently so an unrelated part hit can never mask a narrow thumb_saddle collision),
+        all other glove parts, and pinch clearance (>= PINCH_CLEARANCE) to all hand capsules (OPUS-R5-3, NEON-R6-6,
+        CARBON-R6-2, CARBON-R18-2)."""
         frames = A.link_frames(self.size, q)
         z_p = frames["thumb_proximal"][:3, 2]
         z_l2 = frames["thumb_link2"][:3, 2]
@@ -1611,8 +1615,15 @@ class Scene:
         else:
             bar_mgr = trimesh.collision.CollisionManager()
             bar_mgr.add_object("thumb_ball_barrel", self._make_thumb_barrel(barrel_d), t_tl2)
+        if saddle_mesh is None:
+            sad_mgr = self._thumb_saddle_mgr
+        else:
+            sad_mgr = trimesh.collision.CollisionManager()
+            sad_mgr.add_object("thumb_saddle", saddle_mesh)
         for inst in self.instances:
-            if inst.name not in ("thumb_swivel", "thumb_link2"):
+            if inst.name == "thumb_saddle":
+                sad_mgr.set_transform("thumb_saddle", frames[inst.link] @ inst.local)
+            elif inst.name not in ("thumb_swivel", "thumb_link2"):
                 self._thumb_other_mgr.set_transform(inst.name, frames[inst.link] @ inst.local)
 
         hand_mgr = None
@@ -1625,13 +1636,18 @@ class Scene:
         pinches: list[tuple[str, str, float, float]] = []
         min_link2 = (math.inf, 0.0)
         min_barrel = (math.inf, 0.0)
+        min_saddle = (math.inf, 0.0)
         min_other = (math.inf, "", 0.0)
         min_hand = (math.inf, "", 0.0)
         max_tilt = 0.0
 
-        phis = [float(p) for p in np.linspace(-phi_max, phi_max, n_phi)]
+        # Scale angular sampling with phi_max so the grid step never exceeds 1.0 deg even at collinear phi_max = 180 deg
+        # (CARBON-R18-2: 361 samples at 180 deg instead of coarse 6.0 deg steps, unchanged 61 samples for phi_max <= 30 deg).
+        n_steps = max(n_phi, int(math.ceil(2.0 * phi_max)) + 1)
+        phis = [float(p) for p in np.linspace(-phi_max, phi_max, n_steps)]
         l2_vals: list[float] = []
         bar_vals: list[float] = []
+        sad_vals: list[float] = []
         oth_vals: list[float] = []
         hand_vals: list[float] = []
 
@@ -1655,6 +1671,15 @@ class Scene:
             if d_bar <= 1e-6:
                 clashes.append(("thumb_swivel", "thumb_ball_barrel", round(phi_f, 2)))
 
+            d_sad = float(sad_mgr.min_distance_other(sw_mgr))
+            sad_vals.append(d_sad)
+            if d_sad < min_saddle[0]:
+                min_saddle = (d_sad, phi_f)
+            if d_sad < min_other[0]:
+                min_other = (d_sad, "thumb_saddle", phi_f)
+            if d_sad <= 1e-6:
+                clashes.append(("thumb_swivel", "thumb_saddle", round(phi_f, 2)))
+
             d_oth, opair = self._thumb_other_mgr.min_distance_other(sw_mgr, return_names=True)
             d_oth = float(d_oth)
             oname = str(opair[0])
@@ -1676,7 +1701,7 @@ class Scene:
                 if d_h < P.PINCH_CLEARANCE:
                     pinches.append(("thumb_swivel", hname, round(d_h, 2), round(phi_f, 2)))
 
-        # Continuous bounded scalar refinement around every near-minimum grid basin (OPUS-R6-2)
+        # Continuous bounded scalar refinement around every near-minimum grid basin (OPUS-R6-2, CARBON-R18-2)
         if len(phis) >= 2 and phi_max > 0.0:
             step = 2.0 * phi_max / (len(phis) - 1)
 
@@ -1728,11 +1753,28 @@ class Scene:
                 if r_bar <= 1e-6:
                     clashes.append(("thumb_swivel", "thumb_ball_barrel", round(r_bar_phi, 2)))
 
+            # Refine thumb_saddle independently of self._thumb_other_mgr so an unrelated part hit (e.g. thumb_carriage
+            # at d_oth == 0.0) can NEVER mask a narrow thumb_saddle collision (CARBON-R18-2).
+            r_sad, _, r_sad_phi = _refine(sad_mgr, sad_vals)
+            if r_sad < min_saddle[0]:
+                min_saddle = (r_sad, r_sad_phi)
+                if r_sad <= 1e-6:
+                    clashes.append(("thumb_swivel", "thumb_saddle", round(r_sad_phi, 2)))
+            if r_sad < min_other[0]:
+                min_other = (r_sad, "thumb_saddle", r_sad_phi)
+
             r_oth, r_oth_name, r_oth_phi = _refine(self._thumb_other_mgr, oth_vals, with_name=True)
             if r_oth < min_other[0]:
                 min_other = (r_oth, r_oth_name, r_oth_phi)
-                if r_oth <= 1e-6:
-                    clashes.append(("thumb_swivel", r_oth_name, round(r_oth_phi, 2)))
+            if r_oth <= 1e-6:
+                sw_mgr.set_transform("thumb_swivel", t_sw0 @ K.rot("z", r_oth_phi))
+                _, hit_pairs = self._thumb_other_mgr.in_collision_other(sw_mgr, return_names=True)
+                existing_oth = {(c[1], c[2]) for c in clashes}
+                for hn in sorted({str(p[0]) for p in hit_pairs}) or [r_oth_name]:
+                    entry = (hn, round(r_oth_phi, 2))
+                    if entry not in existing_oth:
+                        clashes.append(("thumb_swivel", hn, entry[1]))
+                        existing_oth.add(entry)
 
             if hand_mgr is not None:
                 r_h, r_h_name, r_h_phi = _refine(hand_mgr, hand_vals, with_name=True)
@@ -1744,6 +1786,7 @@ class Scene:
         return {
             "gimbal_margin_deg": gimbal_margin,
             "phi_max_deg": phi_max,
+            "n_phi_steps": len(phis),
             "max_tilt_deg": max_tilt,
             "clashes": clashes,
             "pinches": pinches,
@@ -1751,6 +1794,8 @@ class Scene:
             "worst_link2_phi_deg": min_link2[1],
             "min_barrel_gap": min_barrel[0],
             "worst_barrel_phi_deg": min_barrel[1],
+            "min_saddle_gap": min_saddle[0],
+            "worst_saddle_phi_deg": min_saddle[1],
             "min_other_gap": min_other[0],
             "worst_other_part": min_other[1],
             "worst_other_phi_deg": min_other[2],

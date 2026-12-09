@@ -191,4 +191,3 @@ def test_bom_loader_and_cli_reject_nan_inf_subcent_and_invalid_ceiling(tmp_path)
         res = run_total("--ceiling", bad_c)
         assert res.returncode == 2, (bad_c, res.returncode, res.stderr)
         assert "Traceback" not in res.stderr, (bad_c, res.stderr)
-
