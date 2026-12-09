@@ -21,8 +21,8 @@ from pathlib import Path
 import numpy as np
 
 from app.link import GloveClient, GloveError, SerialLink, State
-from app.mapping import _preview, finite_real, finite_vector, validate_hand_size
-from app.recorder import CAMERA_HZ, CAMERA_JOIN_TIMEOUT_S
+from app.mapping import _preview, finite_real, finite_vector, hand_angles_with_overshoot, validate_hand_size
+from app.recorder import CAMERA_HZ, CAMERA_JOIN_TIMEOUT_S, _stop_camera_thread
 from cad import kinematics as K
 from cad import parameters as P
 
@@ -188,8 +188,8 @@ class Runner:
 
     def observe(self, state: State, t: float) -> dict:
         try:
-            hand = K.hand_angles(self.hand, state.named())
-            hand_deg = np.array([hand[n] for n in K.HAND_NAMES])
+            hand, _ = hand_angles_with_overshoot(self.hand, state.named())
+            hand_deg = np.array([hand[n] for n in K.HAND_NAMES], dtype=float)
         except K.Unreachable:
             hand_deg = None  # bench/execution servo-limit corners need not correspond to an anatomical pose (GLOVE1-FWA-13)
         pose_raw = self.tracker.read() if self.tracker is not None else None
@@ -261,8 +261,8 @@ class Runner:
                             cam_err.append(exc)
 
                 t = threading.Thread(target=_cam_worker, daemon=True)
-                t.start()
                 cam_thread = self._cam_thread = t
+                t.start()
 
             while (now := self.clock()) < end_ns:
                 if async_cam:
@@ -292,14 +292,9 @@ class Runner:
             cam_stop.set()
             self.glove.stop()
         finally:
-            cam_stop.set()
             try:
-                if cam_thread is not None and cam_thread.ident is not None:
-                    cam_thread.join(timeout=CAMERA_JOIN_TIMEOUT_S)
-                    if cam_thread.is_alive():
-                        cam_hung = True
-                    else:
-                        self._cam_thread = None
+                if _stop_camera_thread(cam_thread, cam_stop, CAMERA_JOIN_TIMEOUT_S):
+                    cam_hung = True
                 else:
                     self._cam_thread = None
             finally:

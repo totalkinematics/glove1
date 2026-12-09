@@ -16308,7 +16308,7 @@ def test_r43_between_sizes_fist_overshoot_record_info_and_genuine_unreachable(tm
         q, ov = hand_angles_with_overshoot(model, s)
         assert ov == (finger,), (model.name, finger, prox, pip, ov)
         assert math.isnan(q[f"{finger}_pip"])
-        assert math.isfinite(q[f"{finger}_mcp"]) and 75.0 <= q[f"{finger}_mcp"] <= 90.0
+        assert math.isfinite(q[f"{finger}_mcp"]) and abs(q[f"{finger}_mcp"] - 90.0) <= 11.0 and q[f"{finger}_mcp"] <= 90.0
         assert math.isfinite(q[f"{finger}_abd"]) and abs(q[f"{finger}_abd"]) < 1.0
         for name, val in q.items():
             if name != f"{finger}_pip":
@@ -16688,6 +16688,392 @@ def test_r43_policy_and_recorder_cam_thread_start_failure_surfaces_unmasked(monk
     with pytest.raises(RuntimeError, match="can't start new thread"):
         rec.record(0.2)
     assert rec._cam_thread is None and not rec.camera_thread_alive
+    assert rec._in_record is False and rec._record_require_homed is False
+
+
+# --- Round 44 (NEON-R43-1/2, CARBON-R43-1/3, OPUS-R43-1/4): Runner parity, cam interrupt join, Recorder Q order, M07 pin ---
+def test_r44_runner_observe_overshoot_parity_with_recorder():
+    """NEON-R43-1 / OPUS-R43-1: Runner.observe() must use hand_angles_with_overshoot() so live hand_deg
+    matches Recorder's stored (13,) array (NaN only at overshooting finger PIP, 12 valid finite joints)
+    on between-sizes tight-fist poses, while still returning hand_deg=None on genuine K.Unreachable corners."""
+    import dataclasses
+    import math
+    import numpy as np
+
+    from app.link import State
+    from app.policy import Runner
+    from app.recorder import Recorder
+    from cad import kinematics as K
+    from tests.helpers import firmware_box_samples
+
+    M, L = P.HANDS["M"], P.HANDS["L"]
+    wearer_45 = dataclasses.replace(M, lengths={**M.lengths, "index": (45.0, *M.lengths["index"][1:])})
+
+    class _ZeroPolicy:
+        def act(self, _obs):
+            return [0.0] * N
+
+    clock = ManualClock(1_000_000_000)
+    glove = GloveClient(SimLink(SimGlove(None, "M"), clock), clock)
+    runner = Runner(glove, _ZeroPolicy(), size="M", clock=clock, require_home=False)
+    rec = Recorder(glove, size="M", clock=clock, require_home=False)
+
+    # 1. 45 mm M tight-fist poses (PIP 95 and 100): exact NaN-aware parity between Runner.observe() and Recorder.
+    pip_idx = K.HAND_NAMES.index("index_pip")
+    for pip in (95.0, 100.0):
+        s = K.servo_angles(wearer_45, K.full({"index_mcp": 90.0, "index_pip": pip}))
+        st = State(
+            host_ns=1_000,
+            glove_ms=10,
+            enabled=False,
+            angles=tuple(s[n] for n in P.JOINT_NAMES),
+            currents=(0.0,) * N,
+            fresh=True,
+        )
+        obs = runner.observe(st, 0.25)
+        rec._append_joint(st)
+        rec_hand = np.array(rec.joint[-1][3], dtype=float)
+        assert obs["hand_deg"] is not None, pip
+        assert obs["hand_deg"].shape == (len(K.HAND_NAMES),)
+        assert np.array_equal(obs["hand_deg"], rec_hand, equal_nan=True)
+        assert math.isnan(obs["hand_deg"][pip_idx])
+        assert int(np.count_nonzero(np.isfinite(obs["hand_deg"]))) == len(K.HAND_NAMES) - 1
+
+    # 2. Halfway M/L hand in size M: all 3 finger PIPs NaN, other 10 joints finite, exact parity with Recorder.
+    mid_hand = P.Hand(
+        "mid",
+        0.5 * (M.breadth + L.breadth),
+        0.5 * (M.thickness + L.thickness),
+        0.5 * (M.wrist_z + L.wrist_z),
+        {k: tuple(0.5 * (a + b) for a, b in zip(M.mcp[k], L.mcp[k])) for k in M.mcp},
+        {k: tuple(0.5 * (a + b) for a, b in zip(M.lengths[k], L.lengths[k])) for k in M.lengths},
+        {k: tuple(0.5 * (a + b) for a, b in zip(M.radii[k], L.radii[k])) for k in M.radii},
+        tuple(0.5 * (a + b) for a, b in zip(M.cmc, L.cmc)),
+    )
+    s_mid = K.servo_angles(mid_hand, K.full({f"{f}_mcp": 90.0 for f in P.FINGERS} | {f"{f}_pip": 100.0 for f in P.FINGERS}))
+    st_mid = State(2_000, 20, False, tuple(s_mid[n] for n in P.JOINT_NAMES), (0.0,) * N, True)
+    obs_mid = runner.observe(st_mid, 0.5)
+    rec._append_joint(st_mid)
+    assert obs_mid["hand_deg"] is not None
+    assert np.array_equal(obs_mid["hand_deg"], np.array(rec.joint[-1][3], dtype=float), equal_nan=True)
+    assert int(np.count_nonzero(np.isnan(obs_mid["hand_deg"]))) == len(P.FINGERS)
+
+    # 3. Genuine K.Unreachable corners MUST still yield hand_deg=None (GLOVE1-FWA-13).
+    box = list(firmware_box_samples(500, 3))
+    thumb_bad = next(s for s in box if _is_thumb_unreachable(M, s))
+    bench_bad = {j.name: (j.hi if j.name == "index_pip" else 0.0) for j in P.JOINTS}
+    s_45 = K.servo_angles(wearer_45, K.full({"index_mcp": 90.0, "index_pip": 95.0}))
+    out_of_box = {**s_45, P.JOINTS[0].name: P.JOINTS[0].hi + 1.0}
+    for bad in (thumb_bad, box[0], bench_bad, out_of_box):
+        st_bad = State(3_000, 30, False, tuple(bad[n] for n in P.JOINT_NAMES), (0.0,) * N, True)
+        assert runner.observe(st_bad, 0.75)["hand_deg"] is None
+
+
+def test_r44_cam_thread_interrupt_during_start_stops_and_joins_before_close(monkeypatch):
+    """NEON-R43-2 / CARBON-R43-1: Both Recorder.record() and Runner.run() must publish _cam_thread BEFORE
+    t.start() and call t.start() strictly INSIDE try/finally so a BaseException (KeyboardInterrupt) inside
+    Thread.start() AFTER the OS thread launched still signals cam_stop and joins the worker BEFORE returning
+    to camera.close(), and never races camera.close() against an active camera.read()."""
+    import threading
+    import time
+    import numpy as np
+
+    from app.policy import Runner
+    from app.recorder import Recorder
+
+    class _RaceDetectCam:
+        blocking = True
+
+        def __init__(self) -> None:
+            self.entered_read = threading.Event()
+            self.release_read = threading.Event()
+            self.in_read = False
+            self.concurrent_close = False
+            self.close_called = False
+            self.read_calls = 0
+            self._lock = threading.Lock()
+
+        def read(self):
+            with self._lock:
+                self.read_calls += 1
+                self.in_read = True
+            self.entered_read.set()
+            try:
+                self.release_read.wait(timeout=1.0)
+                return np.zeros((4, 4, 3), np.uint8)
+            finally:
+                with self._lock:
+                    self.in_read = False
+
+        def close(self) -> None:
+            with self._lock:
+                if self.in_read:
+                    self.concurrent_close = True
+                self.close_called = True
+
+    class _ZeroPolicy:
+        def act(self, _obs):
+            return [0.0] * N
+
+    real_start = threading.Thread.start
+
+    # 1. KeyboardInterrupt arrives inside Thread.start() AFTER the real OS thread is running inside camera.read().
+    for mode in ("recorder", "runner"):
+        cam = _RaceDetectCam()
+        spawned: list[threading.Thread] = []
+
+        def _interrupt_after_launch(self, _cam=cam, _spawned=spawned):
+            if getattr(getattr(self, "_target", None), "__name__", "") == "_cam_worker":
+                real_start(self)
+                _spawned.append(self)
+                assert _cam.entered_read.wait(timeout=2.0), "worker thread did not enter camera.read()"
+                assert self.is_alive()
+                # Release the blocking read shortly after KeyboardInterrupt enters finally/join.
+                threading.Timer(0.05, _cam.release_read.set).start()
+                raise KeyboardInterrupt("simulated Ctrl-C inside Thread.start()")
+            return real_start(self)
+
+        monkeypatch.setattr(threading.Thread, "start", _interrupt_after_launch)
+
+        clock = ManualClock(1_000_000_000)
+        sim = SimGlove(None, "M", execution_mode=(mode == "runner"))
+        inner = SimLink(sim, clock)
+        cmds: list[str] = []
+
+        class _SpyLink:
+            def request(self, line: str, timeout_s=None) -> str:
+                cmds.append(line.split()[0])
+                return inner.request(line, timeout_s=timeout_s)
+
+            def close(self) -> None:
+                inner.close()
+
+        glove = GloveClient(_SpyLink(), clock)
+        if mode == "recorder":
+            obj = Recorder(glove, camera=cam, clock=time.monotonic_ns, require_home=False)
+            with pytest.raises(KeyboardInterrupt, match="simulated Ctrl-C"):
+                obj.record(0.5)
+            assert obj._in_record is False and obj._record_require_homed is False
+        else:
+            obj = Runner(
+                glove,
+                _ZeroPolicy(),
+                camera=cam,
+                hz=50.0,
+                clock=time.monotonic_ns,
+                allow_execution=True,
+                require_home=False,
+            )
+            with pytest.raises(KeyboardInterrupt, match="simulated Ctrl-C"):
+                obj.run(0.5)
+            assert obj._async_cam is False and obj._latest_frame is None
+            assert "X" in cmds and cmds[-1] == "X", cmds
+            assert not sim.controller.enabled
+
+        assert len(spawned) == 1
+        assert not spawned[0].is_alive(), f"{mode}: worker thread was leaked unjoined after KeyboardInterrupt in start()"
+        assert obj._cam_thread is None and not obj.camera_thread_alive
+        # Mirror app/main.py:289,415 teardown: close only when camera_thread_alive is False.
+        if not obj.camera_thread_alive:
+            cam.close()
+        assert cam.close_called is True
+        assert cam.concurrent_close is False, f"{mode}: camera.close() raced with active camera.read()!"
+
+    # 2. Narrow CPython window: Thread.start() interrupted after _ident is set but BEFORE _started.set().
+    #    cam_stop.set() runs before _started.set(), join's RuntimeError is guarded (original error surfaces),
+    #    and _cam_worker observes cam_stop.is_set() without reading camera.
+    def _interrupt_ident_before_started(self):
+        if getattr(getattr(self, "_target", None), "__name__", "") == "_cam_worker":
+            self._ident = 999999  # simulates _set_ident() before _started.set()
+            raise KeyboardInterrupt("interrupted before _started.set()")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _interrupt_ident_before_started)
+    cam2 = _RaceDetectCam()
+    clk2 = ManualClock(1_000_000_000)
+    rec2 = Recorder(GloveClient(SimLink(SimGlove(None, "M"), clk2), clk2), camera=cam2, clock=time.monotonic_ns, require_home=False)
+    with pytest.raises(KeyboardInterrupt, match="before _started.set"):
+        rec2.record(0.2)
+    assert rec2._cam_thread is None and not rec2.camera_thread_alive and cam2.read_calls == 0
+
+    sim3 = SimGlove(None, "M", execution_mode=True)
+    clk3 = ManualClock(1_000_000_000)
+    runner3 = Runner(
+        GloveClient(SimLink(sim3, clk3), clk3),
+        _ZeroPolicy(),
+        camera=cam2,
+        hz=50.0,
+        clock=time.monotonic_ns,
+        allow_execution=True,
+        require_home=False,
+    )
+    with pytest.raises(KeyboardInterrupt, match="before _started.set"):
+        runner3.run(0.2)
+    assert runner3._cam_thread is None and not runner3.camera_thread_alive
+    assert runner3._async_cam is False and runner3._latest_frame is None
+    assert not sim3.controller.enabled and cam2.read_calls == 0
+
+
+def test_r44_recorder_overshoot_avoids_per_sample_q_and_still_detects_home_loss():
+    """CARBON-R43-3: Recorder._append_joint() must try hand_angles_with_overshoot() BEFORE issuing USB Q,
+    so a 1.0 s require_home=True tight-fist recording emits zero per-sample Q round-trips (and direct
+    sample_joints() emits ['H', 'Q'], not ['H', 'Q', 'Q']), while genuine home-lost K.Unreachable still
+    queries Q and raises GloveError('controller reset during recording (home lost)')."""
+    import dataclasses
+    import math
+
+    from app.link import HOME_COUNTS
+    from app.recorder import Recorder
+    from cad import kinematics as K
+
+    M = P.HANDS["M"]
+    wearer_45 = dataclasses.replace(M, lengths={**M.lengths, "index": (45.0, *M.lengths["index"][1:])})
+    s_45 = K.servo_angles(wearer_45, K.full({"index_mcp": 90.0, "index_pip": 95.0}))
+    pip_idx = K.HAND_NAMES.index("index_pip")
+
+    clock = ManualClock(5_000_000_000)
+    sim = SimGlove(None, "M")
+    sim.deg = [s_45[n] for n in P.JOINT_NAMES]
+    inner = SimLink(sim, clock)
+    clock.advance_ms(P.CONTROL_PERIOD_MS)
+    inner.poll()
+    cmds: list[str] = []
+
+    class _SpyLink:
+        def request(self, line: str, timeout_s=None) -> str:
+            cmds.append(line.split()[0])
+            return inner.request(line, timeout_s=timeout_s)
+
+        def close(self) -> None:
+            inner.close()
+
+    glove = GloveClient(_SpyLink(), clock)
+    glove.set_home([HOME_COUNTS] * N)
+
+    def _sleep(s: float) -> None:
+        clock.advance_ms(max(s, 0.001) * 1000.0)
+        inner.poll()
+
+    rec = Recorder(glove, size="M", clock=clock, sleep=_sleep, require_home=True)
+
+    # 1. Direct sample_joints() on a benign tight-fist overshoot emits ['H', 'Q'] (no duplicate Q).
+    cmds.clear()
+    rec.sample_joints()
+    assert cmds == ["H", "Q"], f"expected single ['H', 'Q'] on direct sample_joints(), got {cmds}"
+    assert rec.model_overshoot_samples == 1 and math.isnan(rec.joint[-1][3][pip_idx])
+
+    # 2. Full 1.0 s require_home=True recording in continuous 45 mm tight fist emits zero per-sample Q traffic.
+    rec.reset()
+    cmds.clear()
+    rec.record(1.0)
+    assert len(rec.joint) >= 95
+    assert rec.model_overshoot_samples == len(rec.joint)
+    assert cmds.count("H") == len(rec.joint)
+    assert cmds.count("Q") <= 4, f"expected <= 4 Q commands (check + q_tail only), got {cmds.count('Q')} in {cmds[:20]}"
+
+    # 3. Genuine home-lost K.Unreachable mid-take STILL queries Q and raises GloveError('home lost'), rolling back.
+    bench_bad = {j.name: (j.hi if j.name == "index_pip" else 0.0) for j in P.JOINTS}
+    rec.reset()
+    cmds.clear()
+    step = [0]
+
+    def _sleep_drop_home(s: float) -> None:
+        step[0] += 1
+        if step[0] == 3:
+            # Drop home without jumping glove_ms so _append_joint()'s K.Unreachable -> Q path is exercised directly.
+            sim.controller.homed = False
+            sim.deg = [bench_bad[n] for n in P.JOINT_NAMES]
+        clock.advance_ms(max(s, 0.001) * 1000.0)
+        inner.poll()
+
+    rec_hl = Recorder(glove, size="M", clock=clock, sleep=_sleep_drop_home, require_home=True)
+    with pytest.raises(GloveError, match="home lost"):
+        rec_hl.record(0.1)
+    assert len(rec_hl.joint) == 0 and rec_hl.model_overshoot_samples == 0
+    # Startup check() issues Q + L, then genuine K.Unreachable on step 3 issues an extra Q to classify home loss.
+    assert cmds.count("Q") >= 2, cmds
+
+
+def test_r44_teleop_start_in_over_model_tight_fist_pins_pip_ceiling_seed():
+    """OPUS-R43-4 (pins app/teleop.py:434-436 mutant M07): starting Bridge while the wearer already holds an
+    over-model tight fist (no prior _last_goals) must:
+    - refuse cleanly with 'open your hand' RuntimeError (not ValueError on NaN) when allow_curled=False,
+      leaving both glove and hand1 disabled;
+    - seed the overshooting finger's PIP goal at P.FINGER_PIP[1] (100 deg; and pinky_pip_flex=100 for ring)
+      on Step 0 when allow_curled=True, keep all goals finite and zero that finger's feedback while closing
+      hand1 to full fist, and disable both devices on stop()."""
+    import dataclasses
+    import math
+
+    from app.teleop import Bridge, Hand1, SimHand1
+    from cad import kinematics as K
+
+    M = P.HANDS["M"]
+
+    def _with_prox(base: P.Hand, finger: str, prox: float) -> P.Hand:
+        return dataclasses.replace(base, lengths={**base.lengths, finger: (prox, *base.lengths[finger][1:])})
+
+    # 1. Index finger already in 45 mm M over-model tight fist at start.
+    s_index_fist = K.servo_angles(_with_prox(M, "index", 45.0), K.full({"index_mcp": 90.0, "index_pip": 95.0}))
+    # 1a. allow_curled=False -> RuntimeError("open your hand"), NOT ValueError, both devices stay disabled.
+    clk_ref = ManualClock(5_000_000_000)
+    sim_ref = SimGlove(None, "M")
+    sim_ref.deg = [s_index_fist[n] for n in P.JOINT_NAMES]
+    lnk_ref = SimLink(sim_ref, clk_ref)
+    clk_ref.advance_ms(P.CONTROL_PERIOD_MS)
+    lnk_ref.poll()
+    h1_ref = SimHand1(lambda: clk_ref() // 1_000_000)
+    b_ref = Bridge(GloveClient(lnk_ref, clk_ref), Hand1(h1_ref), "M", allow_curled=False, require_home=False)
+    with pytest.raises(RuntimeError, match="open your hand"):
+        b_ref.start()
+    assert not sim_ref.controller.enabled and not h1_ref.enabled
+
+    # 1b. allow_curled=True -> seeds index_pip_flex at 100 deg ceiling before Step 0, holds through steps, stops cleanly.
+    clk_ok = ManualClock(5_000_000_000)
+    sim_ok = SimGlove(None, "M")
+    sim_ok.deg = [s_index_fist[n] for n in P.JOINT_NAMES]
+    lnk_ok = SimLink(sim_ok, clk_ok)
+    clk_ok.advance_ms(P.CONTROL_PERIOD_MS)
+    lnk_ok.poll()
+    h1_ok = SimHand1(lambda: clk_ok() // 1_000_000, blocked={"index_pip_flex": 40.0})
+    b_ok = Bridge(GloveClient(lnk_ok, clk_ok), Hand1(h1_ok), "M", allow_curled=True, require_home=False)
+    b_ok.start()
+    assert b_ok._last_goals is not None
+    assert b_ok._last_goals["index_pip_flex"] == pytest.approx(P.FINGER_PIP[1]) == pytest.approx(100.0)
+    assert h1_ok.goal["index_pip_flex"] == pytest.approx(100.0)
+    for _ in range(20):
+        _, goals, torque = b_ok.step()
+        assert goals["index_pip_flex"] == pytest.approx(100.0)
+        assert all(math.isfinite(v) for v in goals.values())
+        assert all(torque[f"index_{ax}"] == 0.0 for ax in ("abd", "mcp", "pip"))
+        assert all(b_ok.currents[P.JOINT_NAMES.index(f"index_{ax}")] == 0.0 for ax in ("abd", "mcp", "pip"))
+        clk_ok.advance_ms(P.CONTROL_PERIOD_MS)
+        lnk_ok.poll()
+    assert b_ok.model_overshoot_steps == 20
+    b_ok.stop()
+    assert not sim_ok.controller.enabled and sum(1 for s in sim_ok.bus.servo if s.torque) == 0
+    assert not h1_ok.enabled
+
+    # 2. Ring finger already in 45 mm M over-model tight fist at start -> seeds both ring_pip_flex and pinky_pip_flex.
+    s_ring_fist = K.servo_angles(_with_prox(M, "ring", 45.0), K.full({"ring_mcp": 90.0, "ring_pip": 98.0}))
+    clk_r = ManualClock(5_000_000_000)
+    sim_r = SimGlove(None, "M")
+    sim_r.deg = [s_ring_fist[n] for n in P.JOINT_NAMES]
+    lnk_r = SimLink(sim_r, clk_r)
+    clk_r.advance_ms(P.CONTROL_PERIOD_MS)
+    lnk_r.poll()
+    h1_r = SimHand1(lambda: clk_r() // 1_000_000)
+    b_r = Bridge(GloveClient(lnk_r, clk_r), Hand1(h1_r), "M", allow_curled=True, require_home=False)
+    b_r.start()
+    assert b_r._last_goals is not None
+    assert b_r._last_goals["ring_pip_flex"] == pytest.approx(100.0)
+    assert b_r._last_goals["pinky_pip_flex"] == pytest.approx(100.0)
+    assert h1_r.goal["ring_pip_flex"] == pytest.approx(100.0)
+    assert h1_r.goal["pinky_pip_flex"] == pytest.approx(100.0)
+    _, goals_r0, _ = b_r.step()
+    assert goals_r0["ring_pip_flex"] == pytest.approx(100.0) and goals_r0["pinky_pip_flex"] == pytest.approx(100.0)
+    b_r.stop()
+    assert not sim_r.controller.enabled and not h1_r.enabled
 
 
 

@@ -132,31 +132,49 @@ def test_only_one_path_reaches_the_servos():
     assert "digitalRead(MODE_PIN)" in sketch and sketch.count("MODE_PIN") == 2  # read once, at boot
 
 
-_CPP_LEX_RE = re.compile(
-    r'(?P<raw>(?<![A-Za-z0-9_])(?:u8|u|U|L)?R"(?P<delim>[^\s()\\]{0,16})\(.*?\)(?P=delim)")'
-    r'|(?P<str>(?:(?<![A-Za-z0-9_])(?:u8|u|U|L))?"(?:\\.|[^"\\])*")'
-    r"|(?P<num>\b(?:0[xX][0-9A-Fa-f](?:'?[0-9A-Fa-f])*|0[bB][01](?:'?[01])*|[0-9](?:'?[0-9])*)[uUlL]*)"
-    r"|(?P<chr>(?:(?<![A-Za-z0-9_])(?:u8|u|U|L))?'(?:\\.|[^'\\])*')"
-    r"|(?P<lcom>//[^\n]*)"
-    r"|(?P<bcom>/\*.*?\*/)",
+_SPLICE = r"(?:\\\r?\n)"
+_OPT_SPLICE = r"(?:\\\r?\n)*"
+_STR_PFX = rf"(?:u{_OPT_SPLICE}8|[uUL]){_OPT_SPLICE}"
+
+# Single-pass ISO C++11 Phase-2/Phase-3 scanner:
+# - Raw string literals preserve inner backslash-newlines verbatim ([lex.phases]/2, [lex.pptoken]/3).
+# - Normal string/char literals forbid bare newlines and consume Phase-2 splices cleanly.
+# - Identifiers and pp-numbers ([lex.ppnumber]) include GNU '$' and float exponents with digit separators.
+_CPP_PHASE23_RE = re.compile(
+    rf'(?P<raw>(?:{_STR_PFX})?R{_OPT_SPLICE}"(?P<delim>[^\s()\\]{{0,16}})\(.*?\)(?P=delim)")'
+    rf'|(?P<str>(?:{_STR_PFX})?"(?:{_SPLICE}|\\{_OPT_SPLICE}[^\r\n]|[^"\\\n])*")'
+    rf"|(?P<chr>(?:{_STR_PFX})?'(?:{_SPLICE}|\\{_OPT_SPLICE}[^\r\n]|[^'\\\n])*')"
+    rf"|(?P<lcom>/{_OPT_SPLICE}/(?:{_SPLICE}|[^\n])*)"
+    rf"|(?P<bcom>/{_OPT_SPLICE}\*.*?\*{_OPT_SPLICE}/)"
+    rf"|(?P<num>(?:\.{_OPT_SPLICE}[0-9]|[0-9])(?:{_SPLICE}|[eEpP]{_OPT_SPLICE}[+-]|'{_OPT_SPLICE}[A-Za-z0-9_]|[A-Za-z0-9_.])*)"
+    rf"|(?P<ident>[A-Za-z_$](?:{_OPT_SPLICE}[A-Za-z0-9_$])*)",
     re.S,
 )
 
 
 def _strip_c_comments(src: str) -> str:
-    """Apply C++ line splicing and strip // and /* ... */ comments while preserving C++11 raw/normal literals and newlines."""
-    spliced = re.sub(r"\\\r?\n", "", src)
-
-    def _repl(m: re.Match[str]) -> str:
+    """Apply ISO C++11 Phase-2 line splicing (reverted inside raw string literals) and strip // and /* */ comments."""
+    out: list[str] = []
+    pos = 0
+    for m in _CPP_PHASE23_RE.finditer(src):
+        if m.start() > pos:
+            out.append(re.sub(_SPLICE, "", src[pos : m.start()]))
         kind = m.lastgroup
+        tok = m.group(0)
         if kind == "lcom":
-            return ""
-        if kind == "bcom":
-            nl = m.group(0).count("\n")
-            return "\n" * nl if nl else " "
-        return m.group(0)
-
-    return _CPP_LEX_RE.sub(_repl, spliced)
+            pass
+        elif kind == "bcom":
+            nl = tok.count("\n")
+            out.append("\n" * nl if nl else " ")
+        elif kind == "raw":
+            q = tok.index('"')
+            out.append(re.sub(_SPLICE, "", tok[:q]) + tok[q:])
+        else:
+            out.append(re.sub(_SPLICE, "", tok))
+        pos = m.end()
+    if pos < len(src):
+        out.append(re.sub(_SPLICE, "", src[pos:]))
+    return "".join(out)
 
 
 def _cpp_code_only(code: str) -> str:
@@ -167,10 +185,67 @@ def _cpp_code_only(code: str) -> str:
             return "".join("\n" if ch == "\n" else " " for ch in m.group(0))
         return m.group(0)
 
-    masked = _CPP_LEX_RE.sub(_repl, code)
+    masked = _CPP_PHASE23_RE.sub(_repl, code)
     assert "/*" not in masked, "unterminated block comment in sketch"
     assert '"' not in masked, "unterminated string or raw string literal in sketch"
+    assert "'" not in re.sub(r"(?<=[0-9A-Za-z_])'(?=[0-9A-Za-z_])", "", masked), (
+        "unterminated char literal in sketch"
+    )
     return masked
+
+
+def _keep_brace_depth(masked: str, target_depth: int) -> str:
+    """Return `masked` with characters outside brace depth `target_depth` replaced by spaces/newlines."""
+    out: list[str] = []
+    depth = 0
+    for ch in masked:
+        if ch == "{":
+            out.append(ch if depth == target_depth else " ")
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            assert depth >= 0, "unbalanced '}' in sketch"
+            out.append(ch if depth == target_depth else " ")
+        elif depth == target_depth or ch == "\n":
+            out.append(ch)
+        else:
+            out.append(" ")
+    assert depth == 0, "unbalanced '{' in sketch"
+    return "".join(out)
+
+
+def _top_level_brace_headers(masked: str) -> list[str]:
+    """Return the normalized declaration header preceding every file-scope `{ ... }` block in `masked`."""
+    headers: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_pp = False
+    for i, ch in enumerate(masked):
+        if depth == 0:
+            if ch == "\n":
+                in_pp = False
+                buf.append(" ")
+            elif in_pp:
+                continue
+            elif (ch == "#" or masked[i : i + 2] == "%:") and (i == 0 or masked[i - 1] == "\n" or not "".join(buf).strip()):
+                in_pp = True
+                buf.clear()
+            elif ch == "{":
+                headers.append(" ".join("".join(buf).split()))
+                buf.clear()
+                depth = 1
+            elif ch == ";":
+                buf.clear()
+            else:
+                buf.append(ch)
+        else:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                assert depth >= 0, "unbalanced '}' in sketch"
+    assert depth == 0, "unbalanced '{' in sketch"
+    return headers
 
 
 def _brace_depth_at(code: str, pos: int) -> int:
@@ -229,27 +304,36 @@ def _parse_cpp_int(lit: str) -> int:
 
 
 _FORBIDDEN_OUTSIDE_WDT_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:REG_)?(?:WDT|GCLK)[A-Za-z0-9_]*"
+    r"(?<![A-Za-z0-9_])(?:REG_)?(?:WDT|GCLK)[A-Za-z0-9_]*"
     r"|\b(?:Wdt|Gclk|PM|Pm|SYSCTRL|Sysctrl|PAC0|Pac|RTC|Rtc|EIC|Eic"
+    r"|SysTick|SCB|NVIC|DSU|NVMCTRL|SCS_BASE|SysTick_BASE"
     r"|APBAMASK|OSCULP32K|HPB0_ADDR|HPB1_ADDR|HPB2_ADDR"
-    r"|volatile|reinterpret_cast|sysTickHook)\b"
-    r"|(?<![A-Za-z0-9])(?:REG_PM|PM_APBAMASK|REG_SYSCTRL|REG_PAC0|REG_RTC|REG_EIC|GCM_)[A-Za-z0-9_]*"
+    r"|typedef|using|union|nullptr|NULL|volatile|reinterpret_cast|static_cast|const_cast|uintptr_t|intptr_t"
+    r"|memcpy|memmove|memset|bcopy|__builtin_memcpy|__builtin_memmove|__builtin_memset"
+    r"|noInterrupts|__disable_irq|__set_PRIMASK|__WFI|__WFE"
+    r"|sysTickHook|attachInterrupt|serialEvent|yield|while|do)\b"
+    r"|(?<![A-Za-z0-9_])(?:REG_PM|PM_APBAMASK|REG_SYSCTRL|REG_PAC0|REG_RTC|REG_EIC|GCM_)[A-Za-z0-9_]*"
     r"|\b[A-Za-z0-9_]*_Handler\b"
-    r"|\battachInterrupt\s*\("
-    r"|\(\s*(?:const\s+|volatile\s+)*(?:unsigned\s+|signed\s+)?[A-Za-z_][A-Za-z0-9_:]*\s*\*+\s*\)"
-    r"|\b0[xX]4000'?[0-9A-Fa-f]{4}(?![0-9A-Fa-f])"
+    r"|\(\s*(?:(?:const|volatile|struct|class|union|unsigned|signed)\s+)*[A-Za-z_][A-Za-z0-9_:]*(?:\s+(?:const|volatile))*\s*\*+(?:\s*(?:const|volatile|__restrict__|restrict))*\s*\)"
+    r"|\b0[xX](?:4000|E000)[0-9A-Fa-f']{4,}(?![0-9A-Fa-f])"
     r"|\b(?:__asm__|__asm|asm)\b"
 )
 
-_FORBIDDEN_MACRO_RE = re.compile(
-    r"^(?:watchdog_begin|watchdog_feed|watchdog_started|pet_watchdog|WATCHDOG_MS"
-    r"|execution_jumper|MODE_SAMPLES|delay"
-    r"|setup|loop|controller|begin|millis|next_tick_ms|CONTROL_PERIOD_MS"
-    r"|static|void|bool|true|false|while|if|return|volatile|reinterpret_cast"
-    r"|reg|bit|STATUS|SYNCBUSY|GENDIV|GENCTRL|CLKCTRL|CONFIG|CTRL|ENABLE|CLEAR"
-    r"|PM|Pm|SYSCTRL|Sysctrl|PAC0|Pac|RTC|Rtc|EIC|Eic|APBAMASK|OSCULP32K"
-    r"|HPB0_ADDR|HPB1_ADDR|HPB2_ADDR|sysTickHook|attachInterrupt"
-    r"|.*(?:WDT|GCLK|Wdt|Gclk|RTC|Rtc|EIC|Eic|GCM_|_Handler).*)$"
+_ALLOWED_TOP_LEVEL_BLOCK_RES = (
+    re.compile(r"^static void watchdog_begin\s*\(\s*\)$"),
+    re.compile(r"^static void watchdog_feed\s*\(\s*\)$"),
+    re.compile(r"^struct ArduinoClock$"),
+    re.compile(r"^class DxlBus\s*:\s*public glove1::Bus$"),
+    re.compile(r"^class UsbTxSink$"),
+    re.compile(r"^static bool execution_jumper\s*\(\s*\)$"),
+    re.compile(r"^void setup\s*\(\s*\)$"),
+    re.compile(r"^void loop\s*\(\s*\)$"),
+)
+
+_ALLOWED_FOR_HEADER_RE = re.compile(
+    r"^(?:int\s+j\s*=\s*0\s*;\s*j\s*<\s*NUM_JOINTS\s*;\s*(?:j\+\+|\+\+j)"
+    r"|uint8_t\s+ep\s*=\s*1\s*;\s*ep\s*<\s*USB_EPT_NUM\s*;\s*(?:ep\+\+|\+\+ep)"
+    r"|int\s+i\s*=\s*0\s*;\s*i\s*<\s*MODE_SAMPLES\s*;\s*(?:i\+\+|\+\+i))$"
 )
 
 _CPP_INT_LIT_RE = re.compile(
@@ -275,19 +359,37 @@ _WDT_PER_CYCLES = {
 
 def _assert_no_forbidden_wdt_aliases(text: str, context: str) -> None:
     scan = _cpp_code_only(text)
+    assert "$" not in scan, f"forbidden GNU '$' identifier character in {context}"
     m = _FORBIDDEN_OUTSIDE_WDT_RE.search(scan)
-    assert m is None, f"forbidden WDT/GCLK/PM/SYSCTRL/MMIO/ISR token {m.group(0)!r} in {context}"
+    assert m is None, f"forbidden WDT/GCLK/clock/MMIO/alias/loop token {m.group(0)!r} in {context}"
     for m_num in _CPP_INT_LIT_RE.finditer(scan):
         val = _parse_cpp_int(m_num.group(1))
-        assert not (0x40000000 <= val <= 0x4000FFFF), (
-            f"forbidden SAMD21 APBA peripheral address literal {m_num.group(0)!r} (0x{val:08X}) in {context}"
+        assert not (0x40000000 <= val <= 0x4000FFFF or 0xE000E000 <= val <= 0xE000EFFF), (
+            f"forbidden SAMD21 APBA/SCS peripheral address literal {m_num.group(0)!r} (0x{val:08X}) in {context}"
         )
 
 
 def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) -> dict[str, int]:
-    """Verify the entire comment-stripped sketch enforces the SAM D21 GCLK/WDT hardware contract (OPUS-R41-1, OPUS-R42-1, CARBON-R42-1/2)."""
+    """Static regression and structural allowlist guard on firmware/firmware.ino's SAM D21 GCLK/WDT contract
+    (OPUS-R41-1, OPUS-R42-1, CARBON-R42-1/2, NEON-R43-3, CARBON-R43-2, OPUS-R43-3)."""
     code = _strip_c_comments(sketch)
     masked = _cpp_code_only(code)
+    assert "$" not in masked, "GNU '$' identifier extension is forbidden in firmware.ino"
+    assert "<%" not in masked and "%>" not in masked, "C++ digraph braces are forbidden in firmware.ino"
+
+    # 0. Strict file-scope block allowlist: firmware.ino defines only its 8 known types/functions
+    #    (blocks stray helpers called from setup(), custom ISRs, sysTickHook, serialEvent, and static ctors).
+    top_headers = _top_level_brace_headers(masked)
+    assert len(top_headers) == len(_ALLOWED_TOP_LEVEL_BLOCK_RES), (
+        f"firmware.ino must define only the {len(_ALLOWED_TOP_LEVEL_BLOCK_RES)} allowed top-level blocks, "
+        f"found {len(top_headers)}: {top_headers!r}"
+    )
+    unmatched = list(top_headers)
+    for pat in _ALLOWED_TOP_LEVEL_BLOCK_RES:
+        hits = [h for h in unmatched if pat.fullmatch(h)]
+        assert len(hits) == 1, f"expected unique top-level block matching {pat.pattern!r}, found {hits!r} in {top_headers!r}"
+        unmatched.remove(hits[0])
+    assert not unmatched, f"unexpected top-level blocks in firmware.ino: {unmatched!r}"
 
     b_start, b_end, body = _extract_function_span(code, r"\bstatic\s+void\s+watchdog_begin\s*\(\s*\)")
     f_start, f_end, feed_body = _extract_function_span(code, r"\bstatic\s+void\s+watchdog_feed\s*\(\s*\)")
@@ -304,11 +406,13 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
     assert _brace_depth_at(code, p_start) == 1 and dxl_start < p_start < p_end < dxl_end, (
         "pet_watchdog() must be a member of DxlBus"
     )
-    # DxlBus::pet_watchdog() must be private so sketch-level code cannot call bus.pet_watchdog() directly (OPUS-R42-1).
-    before_pet = masked[dxl_start:p_start]
-    access_specs = re.findall(r"\b(public|protected|private)\s*:", before_pet)
-    assert access_specs and access_specs[-1] == "private", (
-        f"DxlBus::pet_watchdog() must be private (last access specifier before declaration: {access_specs!r})"
+    # Brace-depth-aware visibility check: nested `{ private: }` inside a method or inner struct cannot fool DxlBus scope.
+    dxl_open = masked.index("{", dxl_start) + 1
+    dxl_top_before_pet = _keep_brace_depth(masked[dxl_open:p_start], 0)
+    access_specs = re.findall(r"\b(public|protected|private)\s*:", dxl_top_before_pet)
+    visibility = access_specs[-1] if access_specs else "private"
+    assert visibility == "private", (
+        f"DxlBus::pet_watchdog() must be private at class scope (access specifiers before declaration: {access_specs!r})"
     )
 
     # 1. File-scope watchdog_started flag (exact single mention outside watchdog_begin()/watchdog_feed()).
@@ -322,8 +426,8 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
         "watchdog_started must not be read or mutated outside watchdog_begin()/watchdog_feed()"
     )
 
-    # 2. Whole-sketch preprocessor hygiene: no macro shadowing of watchdog/GCLK/WDT/PM/keyword symbols,
-    #    no token-pasting in #define, and all watchdog declarations/functions sit at preprocessor depth 0.
+    # 2. Strict whole-sketch preprocessor allowlist: only #include "...", #define DXL_SERIAL Serial1, and
+    #    balanced #if defined(BDPIN_DXL_PWR_EN) / #endif, with all watchdog targets at depth 0.
     depth_targets = [
         ("watchdog_started", ws_start),
         ("watchdog_begin", b_start),
@@ -335,33 +439,42 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
     ]
     pp_depth = 0
     offset = 0
-    for line in masked.splitlines(keepends=True):
-        m_dir = re.match(r"^\s*(?:#|%:)\s*([A-Za-z_]+)\b", line)
+    for raw_line, mask_line in zip(code.splitlines(keepends=True), masked.splitlines(keepends=True), strict=True):
+        m_dir = re.match(r"^\s*(?:#|%:)\s*([A-Za-z_]+)\b", mask_line)
         if m_dir:
             directive = m_dir.group(1)
-            if directive in ("if", "ifdef", "ifndef"):
+            if directive == "include":
+                assert re.match(r'^\s*(?:#|%:)\s*include\s+"[^"\n]+"\s*$', raw_line), (
+                    f"unexpected #include directive: {raw_line!r}"
+                )
+            elif directive == "define":
+                assert re.match(r"^\s*(?:#|%:)\s*define\s+DXL_SERIAL\s+Serial1\s*$", mask_line), (
+                    f"only `#define DXL_SERIAL Serial1` is allowed in firmware.ino, got: {raw_line!r}"
+                )
+            elif directive == "if":
+                assert re.match(r"^\s*(?:#|%:)\s*if\s+defined\s*\(\s*BDPIN_DXL_PWR_EN\s*\)\s*$", mask_line), (
+                    f"unexpected #if directive: {raw_line!r}"
+                )
                 pp_depth += 1
             elif directive == "endif":
+                assert re.match(r"^\s*(?:#|%:)\s*endif\s*$", mask_line), f"malformed #endif: {raw_line!r}"
                 pp_depth -= 1
                 assert pp_depth >= 0, "unbalanced #endif in sketch"
-            elif directive in ("define", "undef"):
-                m_name = re.match(r"^\s*(?:#|%:)\s*(?:define|undef)\s+([A-Za-z_][A-Za-z0-9_]*)", line)
-                assert m_name is not None, f"malformed #{directive} line: {line!r}"
-                assert not _FORBIDDEN_MACRO_RE.match(m_name.group(1)), (
-                    f"forbidden #{directive} shadowing {m_name.group(1)!r}"
-                )
-                if directive == "define":
-                    assert "##" not in line and "%:%:" not in line, f"token-pasting macro forbidden: {line!r}"
-        line_end = offset + len(line)
+            else:
+                raise AssertionError(f"forbidden preprocessor directive #{directive} in firmware.ino: {raw_line!r}")
+        line_end = offset + len(mask_line)
         for label, pos in depth_targets:
             if offset <= pos < line_end:
                 assert pp_depth == 0, f"{label} must sit at preprocessor depth 0 (found depth {pp_depth})"
         offset = line_end
     assert pp_depth == 0, f"unclosed preprocessor conditional block at EOF (depth={pp_depth})"
 
-    # 3. No code outside watchdog_begin() / watchdog_feed() may touch WDT/GCLK/PM/SYSCTRL/RTC/EIC/MMIO/ISR aliases,
-    #    and pet_watchdog may appear only once (its private override in DxlBus; controller.cpp calls it via Bus&).
+    # 3. Regression guard on code outside watchdog_begin() / watchdog_feed(): forbid WDT/GCLK/clock/MMIO/alias/
+    #    blocking-loop constructs, allow only bounded known for-loops, and pin exact call-site counts.
     _assert_no_forbidden_wdt_aliases(outside_wdt, "code outside watchdog_begin()/watchdog_feed()")
+    for m_for in re.finditer(r"\bfor\s*\(([^()]*)\)", outside_wdt):
+        hdr = " ".join(m_for.group(1).split())
+        assert _ALLOWED_FOR_HEADER_RE.fullmatch(hdr), f"unbounded or unexpected for-loop outside WDT helpers: for ({hdr})"
     assert len(re.findall(r"\bwatchdog_begin\b", outside_wdt)) == 1, "watchdog_begin must be called only in setup()"
     assert len(re.findall(r"\bwatchdog_feed\b", outside_wdt)) == 2, (
         "watchdog_feed must be called only in pet_watchdog() and loop()"
@@ -508,6 +621,8 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
     assert len(re.findall(r"\bwatchdog_begin\b", setup_no_pp)) == 1, setup_body
 
     _assert_no_forbidden_wdt_aliases(loop_body, "loop()")
+    assert "*" not in _cpp_code_only(loop_body), f"pointer declaration/dereference forbidden in loop():\n{loop_body}"
+    assert "*" not in setup_no_pp, f"pointer declaration/dereference forbidden in setup():\n{setup_body}"
     loop_stmts = _split_top_level_statements(loop_body)
     assert len(loop_stmts) >= 1 and re.fullmatch(r"watchdog_feed\s*\(\s*\)\s*;", loop_stmts[0]), loop_stmts
     assert len(re.findall(r"\bwatchdog_feed\b", _cpp_code_only(loop_body))) == 1, loop_body
@@ -760,7 +875,49 @@ _WDT_MUTANTS: list[tuple[str, object]] = [
     ("C06_reinterpret_cast_mmio_wdt", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  *reinterpret_cast<uint8_t *>(0x40001UL << 12) = 0;\n")),
     ("C07_gcm_wdt_token", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  (void)GCM_WDT;\n")),
     ("C08_c_cast_shift_mmio_no_volatile", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  *(uint8_t *)(0x40001UL << 12) = 0;\n")),
+    # Round 43 survivors: NEON-R43-3, CARBON-R43-2, OPUS-R43-3 (16 new mutants).
+    ("R43_01a_raw_string_line_splice_opus_B2", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", '  (void)(R"x()x\\\n")x");\n  WDT->CTRL.reg = 0;\n  // "\n')),
+    ("R43_01b_raw_string_line_splice_carbon_W2", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", '  (void)R"( )\\\n" /*\n)"; WDT->CTRL.reg = 0; REG_WDT_CTRL = 0; /*\n*/;\n')),
+    ("R43_02a_dollar_ident_raw_prefix_B1", lambda s: _insert_after_once(_insert_after_once(s, "#define DXL_SERIAL Serial1\n", "#define X$R\n"), "void loop() {\n  watchdog_feed();\n", '  (void)X$R"( "; WDT->CTRL.reg = 0; (void) " )";\n')),
+    ("R43_02b_dollar_ident_no_macro", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  int a$b = 0; (void)a$b;\n")),
+    ("R43_03_using_ptr_alias_mmio_W3a", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  using P8 = uint8_t *;\n  *P8(0x40001UL << 12) = 0;\n")),
+    ("R43_04_typedef_functional_cast_mmio_B11", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  typedef uint8_t *ByteP;\n  *ByteP(0x40001UL << 12) = 0;\n")),
+    ("R43_05_memcpy_pointer_mmio_B12", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  const uint32_t wdt_ctrl = 0x40001UL << 12;\n  uint8_t *p;\n  memcpy(&p, &wdt_ctrl, sizeof p);\n  *p = 0;\n")),
+    ("R43_06_trailing_const_ptr_cast_mmio", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  *(uint8_t * const)(0x40001UL << 12) = 0;\n")),
+    ("R43_07_systick_disable_clock_freeze_W3c", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  SysTick->CTRL = 0;\n")),
+    ("R43_08a_nointerrupts_clock_freeze_W3b", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  noInterrupts();\n")),
+    ("R43_08b_disable_irq_clock_freeze", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  __disable_irq();\n")),
+    ("R43_09_nested_struct_public_pet_watchdog_W4", lambda s: _replace_once(s, " private:\n  void pet_watchdog() override { watchdog_feed(); }\n", "  struct Unused { private: int x; };\n  void pet_watchdog() override { watchdog_feed(); }\n\n private:\n")),
+    ("R43_10_setup_helper_blocks_on_serial", lambda s: _replace_once(s, "void setup() {\n", "static void wait_usb() { while (!Serial) {} }\n\nvoid setup() {\n  wait_usb();\n")),
+    ("R43_11_float_exp_digit_sep_chr_mask", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  (void)1e1'0; WDT->CTRL.reg = 0; (void)2e1'0;\n")),
+    ("R43_12_union_type_pun_mmio", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  union { uint32_t a; uint8_t *p; } u; u.a = 0x40001UL << 12; *u.p = 0;\n")),
+    ("R43_13_null_ptr_arith_mmio", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  uint8_t *p = 0; p[0x40001UL << 12] = 0;\n")),
 ]
+
+
+def test_r44_cpp_phase23_lexer_handles_raw_strings_splices_dollar_and_float_exp():  # Council R44, NEON-R43-3, CARBON-R43-2, OPUS-R43-3
+    """Direct unit checks on _strip_c_comments / _cpp_code_only proving ISO C++11 Phase-2/3 soundness:
+    line splices inside raw strings are reverted, '$' stays part of identifiers, float-exponent digit
+    separators never mask subsequent code as char literals, and line-spliced comments still strip."""
+    # 1. Raw-string splice reversal (B2 and W2) exposes WDT->CTRL.reg = 0 as live code.
+    b2 = '(void)(R"x()x\\\n")x");\nWDT->CTRL.reg = 0;\n// "\n'
+    assert "WDT->CTRL.reg = 0;" in _cpp_code_only(_strip_c_comments(b2))
+    w2 = '(void)R"( )\\\n" /*\n)"; WDT->CTRL.reg = 0; REG_WDT_CTRL = 0; /*\n*/;\n'
+    w2_code = _cpp_code_only(_strip_c_comments(w2))
+    assert "WDT->CTRL.reg = 0;" in w2_code and "REG_WDT_CTRL = 0;" in w2_code
+    # 2. '$' identifier prefix (B1) and spliced identifier prefix do not trigger raw string lexing.
+    b1 = '(void)X$R"( "; WDT->CTRL.reg = 0; (void) " )";'
+    assert "WDT->CTRL.reg = 0;" in _cpp_code_only(_strip_c_comments(b1))
+    spliced_id = '(void)foo\\\nR"( "; WDT->CTRL.reg = 0; (void) " )";'
+    assert "WDT->CTRL.reg = 0;" in _cpp_code_only(_strip_c_comments(spliced_id))
+    # 3. Float-exponent digit separators do not confuse char-literal lexing.
+    flt = "(void)1e1'0; WDT->CTRL.reg = 0; (void)2e1'0;"
+    assert "WDT->CTRL.reg = 0;" in _cpp_code_only(_strip_c_comments(flt))
+    # 4. Spliced raw-string prefix R\\\n"(...)" and benign raw string R"(12" {)" still mask inner braces/quotes.
+    spliced_raw = '(void)sizeof(R\\\n"(12" {)");'
+    assert "{" not in _cpp_code_only(_strip_c_comments(spliced_raw))
+    # 5. Line-spliced single-line comment still comments out the next line (E20).
+    assert "watchdog_begin" not in _strip_c_comments("// disabled \\\n  watchdog_begin();\n")
 
 
 def test_r42_watchdog_contract_accepts_consistent_gclk_renumbering():  # Council R42, OPUS-R41-1
@@ -795,9 +952,9 @@ def test_r43_watchdog_contract_accepts_benign_raw_string_literal():  # Council R
 
 
 @pytest.mark.parametrize(("mutant_id", "mutate"), _WDT_MUTANTS, ids=[m[0] for m in _WDT_MUTANTS])
-def test_r42_watchdog_contract_kills_mutants(mutant_id, mutate):  # Council R42-R43, OPUS-R41-1, OPUS-R42-1, CARBON-R42-1/2
-    """Every Opus R41/R42 survivor (S01-S07, P01-P09), Carbon R42 bypass (C01-C07), register/MMIO/macro alias
-    mutant (E01-E21), and prior WDT mutant (K01-K20) must fail _assert_sketch_watchdog_contract."""
+def test_r42_watchdog_contract_kills_mutants(mutant_id, mutate):  # Council R42-R44, OPUS-R41-1, OPUS-R42-1, CARBON-R42-1/2, NEON-R43-3, CARBON-R43-2, OPUS-R43-3
+    """Every Opus R41/R42 survivor (S01-S07, P01-P09), Carbon R42 bypass (C01-C08), R43 survivor (R43_01-R43_13),
+    register/MMIO/macro alias mutant (E01-E21), and prior WDT mutant (K01-K20) must fail _assert_sketch_watchdog_contract."""
     sketch = (FW / "firmware.ino").read_text()
     host_test = (ROOT / "tests" / "firmware_host_test.cpp").read_text()
     mutated = mutate(sketch)

@@ -461,15 +461,39 @@ def test_decisions_a3_arm_servo_counts_match_mapping():  # Council R34, OPUS-R33
     assert "`app/mapping.servo_currents`" in a3_line, a3_line
 
 
-def test_between_sizes_fist_overshoot_docs_match_code():  # Council R43, OPUS-R42-2
+def test_between_sizes_fist_overshoot_docs_match_code():  # Council R43-R44, OPUS-R42-2, OPUS-R43-2
     """README.md, docs/calibration.md, and docs/decisions.md A5 must match app/mapping.py MAX_PHALANX_OVERSHOOT_MM
-    and accurately describe record/teleop/info overshoot behavior without contradicting code."""
-    from app.mapping import MAX_PHALANX_OVERSHOOT_MM
+    and accurately report the computed MCP error bands (~4-8 deg low on closing between-sizes rows, ~6.5-11 deg low
+    on over-model tight-fist rows) and Runner.observe/record/teleop/info overshoot behavior."""
+    import dataclasses
+
+    from app.mapping import MAX_PHALANX_OVERSHOOT_MM, hand_angles_with_overshoot
 
     mm_tag = f"{MAX_PHALANX_OVERSHOOT_MM:.1f} mm"
     assert mm_tag in README and "decisions A5" in README
     assert "reads PIP about 20 deg wrong in a fist with either" not in README
+    assert "MCP and abduction stay within a few degrees" not in README
+    assert "~4–8 deg low" in README and "~6.5–11 deg low" in README and "`Runner.observe`" in README
     assert mm_tag in DOCS["calibration"] and "decisions A5" in DOCS["calibration"]
+    assert "~4–8 deg low" in DOCS["calibration"] and "~6.5–11 deg low" in DOCS["calibration"]
     a5_line = next(line for line in DOCS["decisions"].splitlines() if line.startswith("| A5 |"))
     assert f"MAX_PHALANX_OVERSHOOT_MM = {MAX_PHALANX_OVERSHOOT_MM:.1f}" in a5_line
     assert "hand_angles_with_overshoot" in a5_line
+    assert "valid MCP/abduction" not in a5_line
+    assert "~4–8 deg low" in a5_line and "~6.5–11 deg low" in a5_line and "`Runner.observe`" in a5_line
+
+    # Pin the documented MCP error bands against computed kinematics for a 45 mm index wearer in size M.
+    M = P.HANDS["M"]
+    wearer_45 = dataclasses.replace(M, lengths={**M.lengths, "index": (45.0, *M.lengths["index"][1:])})
+    valid_errs = []
+    ov_errs = []
+    for pip in (80.0, 90.0, 95.0, 100.0):
+        s = K.servo_angles(wearer_45, K.full({"index_mcp": 90.0, "index_pip": pip}))
+        q, ov = hand_angles_with_overshoot(M, s)
+        err = 90.0 - q["index_mcp"]  # positive = reads low
+        if ov:
+            ov_errs.append(err)
+        else:
+            valid_errs.append(err)
+    assert valid_errs and all(3.5 <= e <= 8.5 for e in valid_errs), valid_errs
+    assert ov_errs and all(6.5 <= e <= 11.0 for e in ov_errs), ov_errs

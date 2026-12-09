@@ -33,6 +33,33 @@ CAMERA_TIMEOUT_MS = 200  # bounded wait_for_frames timeout (6x 30 Hz period, << 
 CAMERA_JOIN_TIMEOUT_S = 2.0
 
 
+def _stop_camera_thread(
+    cam_thread: threading.Thread | None,
+    cam_stop: threading.Event,
+    timeout_s: float = CAMERA_JOIN_TIMEOUT_S,
+) -> bool:
+    """Signal cam_stop and join cam_thread if started; return True iff the thread is still alive.
+
+    Calling cam_stop.set() unconditionally first establishes a happens-before edge: if a newly spawned OS
+    thread was interrupted inside Thread.start() before _started.set(), it observes cam_stop.is_set() on
+    entry to _cam_worker() and exits without touching the camera, while any thread that already reached
+    _started.set() is joined cleanly before returning (NEON-R43-2, CARBON-R43-1).
+    """
+    cam_stop.set()
+    if cam_thread is None:
+        return False
+    started = getattr(cam_thread, "_started", None)
+    if cam_thread.is_alive() or (started.is_set() if started is not None else cam_thread.ident is not None):
+        try:
+            cam_thread.join(timeout=timeout_s)
+        except RuntimeError:
+            if cam_thread.is_alive():
+                cam_thread.join(timeout=timeout_s)
+    elif cam_thread.is_alive():
+        cam_thread.join(timeout=timeout_s)
+    return cam_thread.is_alive()
+
+
 def quaternion(r) -> tuple[float, float, float, float]:
     """Rotation matrix -> unit quaternion (x, y, z, w), by Shepperd's method: it divides by the largest of the four
     candidates, so it holds at half turns, where the trace alone goes to zero."""
@@ -238,15 +265,14 @@ class Recorder:
     def _append_joint(self, s) -> None:
         named = s.named()
         try:
-            hand = K.hand_angles(self.hand, named)
-            overshoot: tuple[str, ...] = ()
+            hand, overshoot = hand_angles_with_overshoot(self.hand, named)
         except K.Unreachable:
             if self._effective_require_homed():
                 q = self.glove.query()
                 self._validate_worn_query(q)
                 if q.get("homed") != "1":
                     raise GloveError("controller reset during recording (home lost)") from None
-            hand, overshoot = hand_angles_with_overshoot(self.hand, named)
+            raise
         if overshoot:
             self.model_overshoot_samples += 1
         self.joint.append((s.host_ns, s.glove_ms, s.angles, tuple(hand[n] for n in K.HAND_NAMES), s.currents))
@@ -358,29 +384,6 @@ class Recorder:
         cam_frames: list[tuple[int, np.ndarray]] = []
         cam_err: list[BaseException] = []
         cam_thread: threading.Thread | None = None
-        if async_cam:
-            cam_period_s = 1.0 / CAMERA_HZ
-
-            def _cam_worker() -> None:
-                try:
-                    while not cam_stop.is_set() and self.clock() < end_ns:
-                        t_frame = time.monotonic()
-                        frame = self.camera.read()
-                        ts = self.clock()
-                        if frame is not None and ts <= end_ns:
-                            with cam_lock:
-                                cam_frames.append((ts, frame))
-                        wait_s = cam_period_s - (time.monotonic() - t_frame)
-                        if wait_s > 0.0:
-                            cam_stop.wait(wait_s)
-                except BaseException as exc:
-                    with cam_lock:
-                        cam_err.append(exc)
-
-            t = threading.Thread(target=_cam_worker, daemon=True)
-            t.start()
-            cam_thread = self._cam_thread = t
-
         cam_hung = False
         err: BaseException | None = None
         succeeded = False
@@ -392,6 +395,28 @@ class Recorder:
                 self._saw_homed = True
             self._last_glove_ms = None
             self._last_host_ns = None
+            if async_cam:
+                cam_period_s = 1.0 / CAMERA_HZ
+
+                def _cam_worker() -> None:
+                    try:
+                        while not cam_stop.is_set() and self.clock() < end_ns:
+                            t_frame = time.monotonic()
+                            frame = self.camera.read()
+                            ts = self.clock()
+                            if frame is not None and ts <= end_ns:
+                                with cam_lock:
+                                    cam_frames.append((ts, frame))
+                            wait_s = cam_period_s - (time.monotonic() - t_frame)
+                            if wait_s > 0.0:
+                                cam_stop.wait(wait_s)
+                    except BaseException as exc:
+                        with cam_lock:
+                            cam_err.append(exc)
+
+                t = threading.Thread(target=_cam_worker, daemon=True)
+                cam_thread = self._cam_thread = t
+                t.start()
             while (now := self.clock()) < end_ns:
                 with cam_lock:
                     loop_err = cam_err[0] if cam_err else None
@@ -499,13 +524,10 @@ class Recorder:
             self._in_record = False
             self._record_require_homed = False
             try:
-                if cam_thread is not None and cam_thread.ident is not None:
-                    cam_stop.set()
-                    cam_thread.join(timeout=CAMERA_JOIN_TIMEOUT_S)
-                    if cam_thread.is_alive():
-                        cam_hung = True
-                    else:
-                        self._cam_thread = None
+                if _stop_camera_thread(cam_thread, cam_stop, CAMERA_JOIN_TIMEOUT_S):
+                    cam_hung = True
+                else:
+                    self._cam_thread = None
                 with cam_lock:
                     err = cam_err[0] if cam_err else None
                 joined = True
