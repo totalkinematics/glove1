@@ -180,7 +180,7 @@ CARRIAGE_PLATE_Z = (-6.8, 7.0)  # extent about the abduction axis (>= MIN_WALL &
 CARRIAGE_HALF_W = 9.5
 MAST_BOSS_R = 4.5
 MAST_TOP, MAST_DEEP_Y = 2.0, 38.0  # mast: this far above the shoulder axis; deep web underside ahead of the servo
-MAST_DEEP_Z = XL330.shaft_from_end + 1.5  # 11.0 mm nominal: tracks XL330.shaft_from_end in Step 0 so deep web keeps >= 0.61 mm clear of own servo case at firmware abd extremes (OPUS-R14-2)
+MAST_DEEP_Z = XL330.shaft_from_end + 1.5  # 11.0 mm nominal (0.613 mm worst own-servo-case clearance at nominal shaft_from_end = 9.5 mm); tracks Step-0 XL330.shaft_from_end updates above the 0.50 mm floor (OPUS-R14-2, OPUS-R15-1)
 SHOULDER_Z = 26.0  # shoulder axle (G1) ahead of the abduction axis
 SHOULDER_Y = HORN_TOP_Y + 1.5  # 48.5: the mast runs forward from the carriage plate
 RACK_SHAFT_Y = SERVO_Y + XL330.h - XL330.shaft_from_end  # 42.5: rack servos stand shaft end up

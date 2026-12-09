@@ -129,6 +129,22 @@ def test_horn_screws_stop_inside_the_horn():
     assert "ISO 7092" in hs_doc and "DIN 433" in hs_doc and "4.5 mm" in hs_doc
 
 
+def test_k4_and_s3_document_horn_only_exemption_and_own_servo_case_sweep():
+    """OPUS-R15-2: docs/decisions.md K4 and docs/safety.md S3 accurately state that ONLY the servo horn is exempt
+    for a horn-bolted part, while its own XL330 plastic case body is swept across full P.JOINTS with a 0.50 mm floor."""
+    k4_line = next(line for line in DOCS["decisions"].splitlines() if line.startswith("| K4 |"))
+    s3_clash = next(line for line in DOCS["safety"].splitlines() if line.startswith("- Clash:"))
+    floor_str = f"{check.OWN_SERVO_CASE_MIN_CLEARANCE:.2f} mm"
+    for label, text in (("decisions.md K4", k4_line), ("safety.md S3", s3_clash)):
+        assert "ONLY the servo horn is exempt" in text, label
+        assert "own XL330 plastic case body" in text, label
+        assert "own_servo_case_gaps" in text, label
+        assert "P.JOINTS" in text, label
+        assert floor_str in text and "OWN_SERVO_CASE_MIN_CLEARANCE" in text, label
+        assert "unless a part bolts directly to a servo horn or seats on a ball stud" not in text, label
+        assert "except where a part bolts directly to a servo horn or seats on a ball stud" not in text, label
+
+
 def test_assembly_and_calibration_dimensions_match_the_kinematics():
     a = DOCS["assembly"]
     for f in P.FINGERS:

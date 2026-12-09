@@ -2931,22 +2931,74 @@ def test_m6_rack_clearances_pinned_in_parameters_and_decisions():
 
 
 def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regression(monkeypatch):
-    """OPUS-R14-2:
-    1) P.MAST_DEEP_Z tracks XL330.shaft_from_end + 1.5 (11.0 mm nominal) so Step-0 shaft_from_end corrections
-       carry the finger-carriage deep web forward 1:1 with the servo case end;
+    """OPUS-R14-2 / OPUS-R15-1:
+    1) AST and dynamic-evaluation checks on cad/parameters.py prove MAST_DEEP_Z is derived from
+       XL330.shaft_from_end (not a hardcoded numeric literal) so Step-0 shaft_from_end updates track 1:1;
     2) Scene.own_servo_case_gaps() sweeps ALL 13 horn-bolted parts against their own XL330 plastic case body
        (horn excluded) across full P.JOINTS firmware limits on both M and L, verifying >= 0.50 mm clearance
-       (index/ring carriage ~0.613 mm, middle carriage ~0.937 mm, all 10 other horn-bolted parts ~3.000 mm);
-    3) Negative controls prove that shifting XL330.shaft_from_end to 10.15 mm (or building carriage with stale
-       MAST_DEEP_Z = 10.2 mm) fails Scene.own_servo_case_gaps(), Scene.clashes() at extreme abduction, and check.main()."""
+       and matching the analytic deep-web corner formula (nominal 0.613 mm index/ring, 0.937 mm middle; all
+       10 other horn-bolted parts ~3.000 mm);
+    3) A genuine Step-0 behavioral test evaluates cad/parameters.py at shaft_from_end = 10.0 mm
+       (MAST_DEEP_Z = 11.5 mm), rebuilds carriage.stl, confirms own_servo_case_gaps() stays >= 0.50 mm
+       (~0.589 mm index/ring, ~0.924 mm middle), and confirms check.main() exits 0;
+    4) Negative controls prove that shifting shaft_from_end by +0.65 mm without rebuilding carriage (or
+       building carriage with stale MAST_DEEP_Z - 0.8 mm) fails Scene.own_servo_case_gaps(), Scene.clashes()
+       at extreme abduction, and check.main()."""
+    import ast
+    import re
+    import sys
     import tempfile
+    import types
 
     import cadquery as cq
     import trimesh
 
-    # 1. Parametric link: MAST_DEEP_Z derives from XL330.shaft_from_end + 1.5 (exact 11.0 mm at nominal 9.5 mm)
+    # 1a. Non-tautological AST check: MAST_DEEP_Z must derive from XL330.shaft_from_end (NOT a numeric literal)
+    params_path = Path(P.__file__)
+    params_src = params_path.read_text()
+    params_tree = ast.parse(params_src, filename=str(params_path))
+    mast_assigns = []
+    for node in params_tree.body:
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "MAST_DEEP_Z" for t in node.targets):
+                mast_assigns.append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "MAST_DEEP_Z":
+            if node.value is not None:
+                mast_assigns.append(node.value)
+    assert len(mast_assigns) == 1, f"Expected 1 top-level MAST_DEEP_Z assignment, found {len(mast_assigns)}"
+    mast_rhs = mast_assigns[0]
+    assert not isinstance(mast_rhs, ast.Constant), "MAST_DEEP_Z must not be a hardcoded numeric literal"
+    assert any(
+        isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "XL330" and n.attr == "shaft_from_end"
+        for n in ast.walk(mast_rhs)
+    ), "MAST_DEEP_Z assignment must reference XL330.shaft_from_end"
+
+    # 1b. Dynamic evaluation of cad/parameters.py across distinct Step-0 shaft_from_end values (9.5 mm and 10.0 mm)
+    def _eval_params_with_sfe(sfe: float) -> dict[str, object]:
+        patched, n_sub = re.subn(
+            r"(XL330\s*=\s*Servo\([^\n]*?\bshaft_from_end\s*=\s*)([0-9.]+)",
+            rf"\g<1>{sfe}",
+            params_src,
+            count=1,
+        )
+        assert n_sub == 1, "Could not locate XL330.shaft_from_end in cad/parameters.py"
+        mod_name = "_step0_params_eval"
+        mod = types.ModuleType(mod_name)
+        mod.__file__ = str(params_path)
+        sys.modules[mod_name] = mod
+        try:
+            exec(compile(patched, str(params_path), "exec"), mod.__dict__)
+        finally:
+            sys.modules.pop(mod_name, None)
+        return mod.__dict__
+
+    ns_nom = _eval_params_with_sfe(9.5)
+    step0_sfe = 10.0
+    ns_step0 = _eval_params_with_sfe(step0_sfe)
+    assert ns_nom["MAST_DEEP_Z"] == pytest.approx(11.0, abs=1e-12)
+    step0_mast_deep_z = float(ns_step0["MAST_DEEP_Z"])
+    assert step0_mast_deep_z == pytest.approx(step0_sfe + 1.5, abs=1e-12)
     assert P.MAST_DEEP_Z == pytest.approx(P.XL330.shaft_from_end + 1.5, abs=1e-12)
-    assert P.MAST_DEEP_Z == 11.0
 
     # 2. Live full-firmware sweep across all 13 horn-bolted pairs on both M and L
     q_verify = {
@@ -2955,15 +3007,28 @@ def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regressio
         "ring_abd": -12.0, "ring_mcp": 20.0, "ring_pip": 40.0,
         "thumb_opp": 50.0, "thumb_abd": 35.0, "thumb_mcp": 30.0, "thumb_ip": 45.0,
     }
+    joints = {j.name: j for j in P.JOINTS}
+
+    def _analytic_carriage_gap(finger: str, mast_deep_z: float, sfe: float) -> float:
+        j = joints[f"{finger}_abd"]
+        yaw0 = K.HOME_ARM[finger][0]
+        max_theta = math.radians(max(abs(yaw0 + j.lo), abs(yaw0 + j.hi)))
+        return mast_deep_z * math.cos(max_theta) - (P.PLATE_LINK_T / 2.0) * math.sin(max_theta) - sfe
+
     for size in P.SIZES:
         sc = check.Scene(size)
         gaps = sc.own_servo_case_gaps()
         assert len(gaps) == len(P.JOINTS) == 13
         for pair, (min_gap, worst_s) in gaps.items():
             assert min_gap >= check.OWN_SERVO_CASE_MIN_CLEARANCE >= 2.0 * P.SERVO_POCKET_CLEAR, (size, pair, min_gap, worst_s)
-        for f, lo, hi in (("index", 0.60, 0.63), ("middle", 0.92, 0.96), ("ring", 0.60, 0.63)):
+        for f in P.FINGERS:
             g, _ = gaps[(f"{f}_carriage", f"servo_{f}_abd_case")]
-            assert lo <= g <= hi, (size, f, g)
+            exp = _analytic_carriage_gap(f, P.MAST_DEEP_Z, P.XL330.shaft_from_end)
+            assert g == pytest.approx(exp, abs=0.005), (size, f, g, exp)
+        if math.isclose(P.XL330.shaft_from_end, 9.5, abs_tol=1e-9):
+            for f, lo, hi in (("index", 0.60, 0.63), ("middle", 0.92, 0.96), ("ring", 0.60, 0.63)):
+                g, _ = gaps[(f"{f}_carriage", f"servo_{f}_abd_case")]
+                assert lo <= g <= hi, (size, f, g)
         # All 10 non-carriage horn-bolted parts stay >= horn_t (3.000 mm) clear of their own case
         for (part_name, case_name), (g, _) in gaps.items():
             if not part_name.endswith("_carriage") or part_name == "thumb_carriage":
@@ -2971,7 +3036,6 @@ def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regressio
         # Verify servo-frame 1-DoF rotation matches A.link_frames to machine precision on all 13 pairs
         poses0, poses1 = sc.pose(None), sc.pose(q_verify)
         s0, s1 = K.servo_angles(P.HANDS[size], None), K.servo_angles(P.HANDS[size], q_verify)
-        joints = {j.name: j for j in P.JOINTS}
         for part_name, servo_name in sc._horn_bolted_pairs:
             jname = servo_name.removeprefix("servo_")
             rel0 = np.linalg.inv(poses0[servo_name]) @ poses0[part_name]
@@ -2979,21 +3043,57 @@ def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regressio
             pred = K.rot("z", joints[jname].sign * (s1[jname] - s0[jname])) @ rel0
             assert float(np.max(np.abs(pred - rel1))) < 1e-11, (size, part_name, servo_name)
 
-    # 3a. Negative control: shifting shaft_from_end to 10.15 mm collides at firmware abduction extremes
+    # 3. Genuine Step-0 behavioral test: shaft_from_end = 10.0 mm -> MAST_DEEP_Z = 11.5 mm, rebuild carriage.stl,
+    #    confirm own_servo_case_gaps() stays >= 0.50 mm (~0.589 mm index/ring, ~0.924 mm middle) and check.main() == 0
+    s = P.XL330
+    step0_box = ((-s.w / 2.0, s.w / 2.0), (-(s.h - step0_sfe), step0_sfe), (-s.horn_t - s.d, -s.horn_t))
+    with monkeypatch.context() as mp:
+        mp.setattr(P, "MAST_DEEP_Z", step0_mast_deep_z)
+        step0_carriage_wp = parts.carriage()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_stl_dir = Path(tmp_dir)
+        for stl_file in check.STL_DIR.glob("*.stl"):
+            if stl_file.name != "carriage.stl":
+                (tmp_stl_dir / stl_file.name).symlink_to(stl_file)
+        cq.exporters.export(
+            step0_carriage_wp,
+            str(tmp_stl_dir / "carriage.stl"),
+            tolerance=P.STL_TOLERANCE,
+            angularTolerance=P.STL_ANGULAR_TOLERANCE,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(check, "STL_DIR", tmp_stl_dir)
+            mp.setattr(A, "SERVO_BOX", step0_box)
+            for size in P.SIZES:
+                sc_step0 = check.Scene(size)
+                step0_gaps = sc_step0.own_servo_case_gaps()
+                assert len(step0_gaps) == len(P.JOINTS) == 13
+                for pair, (min_gap, worst_s) in step0_gaps.items():
+                    assert min_gap >= check.OWN_SERVO_CASE_MIN_CLEARANCE, (size, pair, min_gap, worst_s)
+                for f in P.FINGERS:
+                    g, _ = step0_gaps[(f"{f}_carriage", f"servo_{f}_abd_case")]
+                    exp = _analytic_carriage_gap(f, step0_mast_deep_z, step0_sfe)
+                    assert g == pytest.approx(exp, abs=0.005), (size, f, g, exp)
+                assert 0.58 <= step0_gaps[("index_carriage", "servo_index_abd_case")][0] <= 0.60
+                assert 0.91 <= step0_gaps[("middle_carriage", "servo_middle_abd_case")][0] <= 0.94
+                assert 0.58 <= step0_gaps[("ring_carriage", "servo_ring_abd_case")][0] <= 0.60
+            assert check.main() == 0, "cad/check.py main() must exit 0 for Step-0 shaft_from_end=10.0 mm with tracked MAST_DEEP_Z=11.5 mm"
+
+    # 4a. Negative control: shifting shaft_from_end by +0.65 mm without rebuilding carriage collides at abd extremes
+    bad_sfe = P.XL330.shaft_from_end + 0.65
     sc_m = check.Scene("M")
-    bad_gaps = sc_m.own_servo_case_gaps(shaft_from_end=10.15)
+    bad_gaps = sc_m.own_servo_case_gaps(shaft_from_end=bad_sfe)
     for f in ("index", "ring"):
         g, ang = bad_gaps[(f"{f}_carriage", f"servo_{f}_abd_case")]
         assert g == 0.0 and g < check.OWN_SERVO_CASE_MIN_CLEARANCE, (f, g, ang)
     g_mid, _ = bad_gaps[("middle_carriage", "servo_middle_abd_case")]
     assert g_mid < check.OWN_SERVO_CASE_MIN_CLEARANCE, g_mid
 
-    # 3b. Negative control: monkeypatching A.SERVO_BOX to shaft_from_end=10.15 mm fails BOTH check.main() AND Scene.clashes()
-    s = P.XL330
-    shifted_box = ((-s.w / 2.0, s.w / 2.0), (-(s.h - 10.15), 10.15), (-s.horn_t - s.d, -s.horn_t))
+    # 4b. Negative control: monkeypatching A.SERVO_BOX to shaft_from_end=bad_sfe fails BOTH check.main() AND Scene.clashes()
+    shifted_box = ((-s.w / 2.0, s.w / 2.0), (-(s.h - bad_sfe), bad_sfe), (-s.horn_t - s.d, -s.horn_t))
     with monkeypatch.context() as mp:
         mp.setattr(A, "SERVO_BOX", shifted_box)
-        assert check.main() == 1, "cad/check.py main() must fail when XL330 shaft_from_end shifts to 10.15 mm"
+        assert check.main() == 1, f"cad/check.py main() must fail when XL330 shaft_from_end shifts to {bad_sfe} mm"
         sc_bad = check.Scene("M")
         home_s = {j.name: 0.0 for j in P.JOINTS}
         q_ext = K.hand_angles(P.HANDS["M"], {**home_s, "index_abd": 19.0, "ring_abd": -19.0})
@@ -3001,9 +3101,9 @@ def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regressio
         assert ("index_carriage", "servo_index_abd_case") in clash_hits, clash_hits
         assert ("ring_carriage", "servo_ring_abd_case") in clash_hits, clash_hits
 
-    # 3c. Negative control: stale carriage deep web (MAST_DEEP_Z = 10.2 mm) at nominal shaft_from_end = 9.5 mm collides
+    # 4c. Negative control: stale carriage deep web (MAST_DEEP_Z - 0.8 mm) at current shaft_from_end collides
     with monkeypatch.context() as mp:
-        mp.setattr(P, "MAST_DEEP_Z", 10.2)
+        mp.setattr(P, "MAST_DEEP_Z", P.MAST_DEEP_Z - 0.8)
         bad_wp = parts.carriage()
     with tempfile.NamedTemporaryFile(suffix=".stl") as tf:
         cq.exporters.export(bad_wp, tf.name, tolerance=P.STL_TOLERANCE, angularTolerance=P.STL_ANGULAR_TOLERANCE)
