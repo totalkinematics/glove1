@@ -154,8 +154,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "home":
             assert args.home is not None
             home_path, home_dest = resolve_output_path(args.home, label="home path", temp_suffix=".tmp")
-            if args.arm and home_dest.exists():
-                saved_home = _load_home_counts(home_dest)
+            if args.arm:
+                try:
+                    os.stat(home_dest)
+                except FileNotFoundError:
+                    pass
+                else:
+                    saved_home = _load_home_counts(home_dest)
         elif args.home is not None:
             raw_home = args.home
             if "\x00" in raw_home:

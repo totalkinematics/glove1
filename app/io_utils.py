@@ -19,7 +19,17 @@ _DEFAULT_PATH_MAX = 4096 if sys.platform.startswith("linux") else 1024
 _TEMP_PREFIX = ".tmp-"
 _TEMP_TOKEN_BYTES = 8
 _TEMP_CREATE_ATTEMPTS = 64
-_MAX_SYMLINK_HOPS = 40
+def _default_max_symlink_hops() -> int:
+    with contextlib.suppress(AttributeError, OSError, ValueError):
+        val = os.sysconf("SC_SYMLOOP_MAX")
+        if val > 0:
+            return val
+    if sys.platform == "darwin" or sys.platform.startswith(("freebsd", "openbsd", "netbsd")):
+        return 32
+    return 40
+
+
+_MAX_SYMLINK_HOPS = _default_max_symlink_hops()
 _DIR_OPEN_FLAGS = getattr(os, "O_SEARCH", os.O_RDONLY) | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
 _DIR_NOFOLLOW_FLAGS = _DIR_OPEN_FLAGS | getattr(os, "O_NOFOLLOW", 0)
 
@@ -44,18 +54,21 @@ def _dir_pathconf(
     fallback: Path | None = None,
     fd: int | None = None,
 ) -> int:
-    """Query `os.pathconf` on `directory` (falling back to `fallback`, `os.fpathconf(fd)`, then `default`)."""
-    probes = (directory, fallback) if fallback is not None and fallback != directory else (directory,)
-    for probe in probes:
-        try:
-            limit = os.pathconf(probe, name)
-        except (AttributeError, OSError, ValueError):
-            continue
-        if limit > 0:
-            return limit
+    """Query `os.pathconf` on `directory` (falling back to `os.fpathconf(fd)`, `fallback`, then `default`)."""
+    try:
+        limit = os.pathconf(directory, name)
+    except (AttributeError, OSError, ValueError):
+        limit = -1
+    if limit > 0:
+        return limit
     if fd is not None:
         with contextlib.suppress(AttributeError, OSError, ValueError):
             limit = os.fpathconf(fd, name)
+            if limit > 0:
+                return limit
+    if fallback is not None and fallback != directory:
+        with contextlib.suppress(AttributeError, OSError, ValueError):
+            limit = os.pathconf(fallback, name)
             if limit > 0:
                 return limit
     return default
@@ -160,7 +173,8 @@ def _walk_path_fd(
     """Walk and validate an output file path step-by-step using POSIX `*at()` `dir_fd` syscalls.
 
     Uses a single explicit component worklist and a single flat symlink hop counter (`<= max_hops`,
-    default 40 >= macOS MAXSYMLINKS=32) with zero recursion and zero string-path re-anchoring heuristics.
+    matching host kernel MAXSYMLINKS: 32 on Darwin/BSD, 40 on Linux) with zero recursion and zero
+    string-path re-anchoring heuristics.
     """
     raw = str(path)
     if "\x00" in raw:
@@ -171,8 +185,6 @@ def _walk_path_fd(
     if p.name in ("", ".", ".."):
         raise ValueError(f"{label} {p} is a directory")
 
-    st_cwd, st_root = os.stat("."), os.stat("/")
-    cwd_id, root_id = (st_cwd.st_dev, st_cwd.st_ino), (st_root.st_dev, st_root.st_ino)
     caller_is_abs = bool(p.anchor)
     cur_fd = _open_dir_fd(p.anchor if caller_is_abs else ".")
     canon_path = Path(p.anchor) if caller_is_abs else Path(".")
@@ -180,12 +192,21 @@ def _walk_path_fd(
     hops = 0
 
     try:
+        st_start = os.fstat(cur_fd)
+        start_id = (st_start.st_dev, st_start.st_ino)
+        if caller_is_abs:
+            cwd_id: tuple[int, int] | None = None
+            root_id = start_id
+        else:
+            cwd_id = start_id
+            st_root = os.stat("/")
+            root_id = (st_root.st_dev, st_root.st_ino)
 
         def _sync_ids(fd: int) -> None:
             nonlocal canon_path, rel_from_cwd
             st_cur = os.fstat(fd)
             cur_id = (st_cur.st_dev, st_cur.st_ino)
-            if cur_id == cwd_id:
+            if cwd_id is not None and cur_id == cwd_id:
                 rel_from_cwd = Path(".")
                 if not caller_is_abs:
                     canon_path = Path(".")
@@ -200,8 +221,7 @@ def _walk_path_fd(
             _sync_ids(cur_fd)
 
         def _cur_limit(kind: str, default: int) -> int:
-            probe = canon_path if len(os.fsencode(str(canon_path))) < _DEFAULT_PATH_MAX else Path(".")
-            return _dir_pathconf(probe, kind, default, fallback=Path("."), fd=cur_fd)
+            return _dir_pathconf(canon_path, kind, default, fallback=None if caller_is_abs else Path("."), fd=cur_fd)
 
         def _broken_msg(err_out: Path, comp: str, *, in_leaf: bool, loop: bool = False) -> ValueError:
             if in_leaf:
@@ -320,13 +340,17 @@ def _walk_path_fd(
         if suffix is not None:
             if not p.name.endswith(suffix) and not missing_tail:
                 try:
-                    st_raw = os.stat(p.name, dir_fd=cur_fd)
+                    lst_raw = os.stat(p.name, dir_fd=cur_fd, follow_symlinks=False)
                 except OSError as exc:
                     if exc.errno in (errno.EACCES, errno.EPERM):
                         raise PermissionError(f"{label} {p}: directory {canon_path} is not accessible") from exc
                 else:
-                    if stat.S_ISDIR(st_raw.st_mode):
+                    if stat.S_ISDIR(lst_raw.st_mode):
                         raise ValueError(f"{label} {p} is a directory")
+                    if stat.S_ISLNK(lst_raw.st_mode):
+                        with contextlib.suppress(OSError):
+                            if stat.S_ISDIR(os.stat(p.name, dir_fd=cur_fd).st_mode):
+                                raise ValueError(f"{label} {p} is a directory")
             out = p if p.name.endswith(suffix) else p.with_name(p.name + suffix)
         else:
             out = p
@@ -338,13 +362,15 @@ def _walk_path_fd(
         _check_name_length(_sample_temp_name(eff_temp_suffix), name_max=name_max, label=label, out=out)
         _check_name_length(out.name, name_max=name_max, label=label, out=out)
 
-        # Reject caller paths that the OS kernel itself cannot lstat/stat due to ENAMETOOLONG
+        # Reject caller paths that the OS kernel itself cannot lstat/stat due to ENAMETOOLONG or ELOOP
         # (so preflight matches real open(out) / ReplayPolicy(out) on the caller's path string).
         try:
             lst_caller = os.lstat(out)
         except OSError as exc:
             if exc.errno == errno.ENAMETOOLONG:
                 raise ValueError(f"{label} {out}: path exceeds filesystem path limit ({path_max} bytes)") from exc
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"{label} {out}: too many levels of symbolic links (symlink loop)") from exc
             lst_caller = None
         if lst_caller is not None and stat.S_ISLNK(lst_caller.st_mode):
             try:
@@ -352,6 +378,8 @@ def _walk_path_fd(
             except OSError as exc:
                 if exc.errno == errno.ENAMETOOLONG:
                     raise ValueError(f"{label} {out}: symlink target exceeds filesystem path/name limit") from exc
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"{label} {out} is a broken symlink (symlink loop)") from exc
 
         if missing_tail:
             if not os.access(".", os.W_OK | os.X_OK, dir_fd=cur_fd):
