@@ -14573,7 +14573,7 @@ def test_r36_opus_r35_1_atomic_writes_respect_umask_and_preserve_existing_mode(t
         u002_ep = rec.save(tmp_path / "u002_ep.npz")
         assert _mode(u002_ep) == 0o664
 
-        # 3. Reading umask uses restrictive probe 0o077 (never 0) and restores the active umask.
+        # 3. Kernel applies active umask inside os.open(..., 0o666) with zero os.umask() calls.
         umask_calls: list[int] = []
         real_umask = os.umask
 
@@ -14588,7 +14588,7 @@ def test_r36_opus_r35_1_atomic_writes_respect_umask_and_preserve_existing_mode(t
             assert _mode(probe_home) == 0o664
         finally:
             monkeypatch.undo()
-        assert umask_calls == [0o077, 0o002], umask_calls
+        assert umask_calls == [], umask_calls
 
         # 4. Failure in os.fchmod cleans up fd and temp file without corrupting destination.
         fchmod_target = tmp_path / "fchmod_target.json"
@@ -14601,7 +14601,7 @@ def test_r36_opus_r35_1_atomic_writes_respect_umask_and_preserve_existing_mode(t
         finally:
             monkeypatch.undo()
         assert fchmod_target.read_text(encoding="utf-8") == orig_text
-        assert not any(p.name.startswith(f".{fchmod_target.name}.") for p in tmp_path.iterdir())
+        assert not any(p.name.startswith((".tmp-", f".{fchmod_target.name}.")) for p in tmp_path.iterdir())
     finally:
         os.umask(orig_umask)
 
@@ -14868,5 +14868,562 @@ def test_r36_opus_r35_2_atomic_writes_through_live_symlinks_and_refuses_bad_syml
             assert opens == [], opens
         finally:
             monkeypatch.undo()
+
+
+# --- Round 37 (NEON-R36-1..2, CARBON-R36-1..4, OPUS-R36-1..2): POSIX traversal, zero-umask atomic IO,
+#     direct atomic_write guards, ValueError save-salvage, and 255-byte NAME_MAX filenames ---
+def test_r37_reject_nonexistent_parent_dotdot_traversal_and_allow_valid_dotdot(tmp_path, monkeypatch, capsys):
+    """NEON-R36-1 / CARBON-R36-1: Paths with '..' after a non-existent ancestor (e.g. rw/ghost/../target)
+    must be rejected with ValueError before mkdir or opening any hardware link, leaving zero ghost dirs
+    and preserving live symlinks, FIFOs, 0o444/0o600 files, and existing home --arm counts. Valid '..'
+    traversals across existing directories and directory symlinks must continue to work with POSIX semantics."""
+    import os
+    import stat
+    from pathlib import Path
+
+    from app.io_utils import atomic_write, validate_output_path
+    from app.link import HOME_COUNTS
+    from app.recorder import validate_episode_output_path
+
+    rw = tmp_path / "rw"
+    sub = rw / "sub"
+    other = tmp_path / "other"
+    other_sub = other / "deep"
+    ro_dir = tmp_path / "ro_dir"
+    for d in (rw, sub, other, other_sub, ro_dir):
+        d.mkdir(parents=True)
+
+    # Fixtures under rw/sub: live symlink (0o600 target), FIFO, 0o444 file, calibrated home.json, subdir.
+    real_home = sub / "real_home.json"
+    orig_counts = [HOME_COUNTS + (i - 6) * 4 for i in range(N)]
+    real_home.write_text(json.dumps(orig_counts), encoding="utf-8")
+    real_home.chmod(0o600)
+    live_link = sub / "live_link.json"
+    live_link.symlink_to(real_home)
+
+    fifo = sub / "pipe.npz"
+    os.mkfifo(fifo)
+
+    ro_file = sub / "ro.json"
+    ro_file.write_text("keep-me", encoding="utf-8")
+
+    cal_home = sub / "cal.json"
+    cal_counts = [HOME_COUNTS + 12] * N
+    cal_home.write_text(json.dumps(cal_counts), encoding="utf-8")
+
+    existing_dir = sub / "dir_target"
+    existing_dir.mkdir()
+
+    # Valid existing directory symlink: rw/dir_link -> other/deep, so rw/dir_link/../target resolves to other/target.
+    dir_link = rw / "dir_link"
+    dir_link.symlink_to(other_sub)
+    other_real = other / "real_other.json"
+    other_real.write_text(json.dumps(orig_counts), encoding="utf-8")
+    other_real.chmod(0o660)
+    other_link = other / "link_other.json"
+    other_link.symlink_to(other_real)
+
+    try:
+        if os.geteuid() != 0:
+            ro_file.chmod(0o444)
+            ro_dir.chmod(0o555)
+
+        ghost_cases = [
+            (rw / "ghost_sym" / ".." / "sub" / "live_link.json", rw / "ghost_sym"),
+            (rw / "ghost_fifo" / ".." / "sub" / "pipe.npz", rw / "ghost_fifo"),
+            (rw / "ghost_ro" / ".." / "sub" / "ro.json", rw / "ghost_ro"),
+            (rw / "ghost_cal" / ".." / "sub" / "cal.json", rw / "ghost_cal"),
+            (rw / "ghost_dir" / ".." / "sub" / "dir_target", rw / "ghost_dir"),
+            (rw / "ghost_rodir" / ".." / ".." / "ro_dir" / "out.json", rw / "ghost_rodir"),
+            (rw / "ghost_nested" / "inner" / ".." / "sub" / "live_link.json", rw / "ghost_nested"),
+        ]
+        for bad_path, ghost_dir in ghost_cases:
+            with pytest.raises(ValueError, match=r"\.\."):
+                validate_output_path(bad_path, label="home path")
+            with pytest.raises(ValueError, match=r"\.\."):
+                validate_episode_output_path(bad_path)
+            with pytest.raises(ValueError, match=r"\.\."):
+                atomic_write(bad_path, lambda fh: fh.write(b"nope"), label="home path")
+            assert not ghost_dir.exists(), f"ghost directory materialized: {ghost_dir}"
+
+        # Pre-link CLI rejection with zero link opens, zero ghost dirs, and intact targets.
+        opens: list[str] = []
+        monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+        monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+        cli_bad_argvs = [
+            ["home", "--sim", "--home", str(rw / "g_cli1" / ".." / "sub" / "live_link.json")],
+            ["home", "--sim", "--arm", "thumb", "--home", str(rw / "g_cli2" / ".." / "sub" / "cal.json")],
+            ["record", str(rw / "g_cli3" / ".." / "sub" / "pipe.npz"), "--sim", "--seconds", "0.05"],
+            ["home", "--sim", "--home", str(rw / "g_cli4" / ".." / ".." / "ro_dir" / "h.json")],
+        ]
+        try:
+            for argv in cli_bad_argvs:
+                with pytest.raises(SystemExit) as exc_info:
+                    cli.main(argv)
+                assert exc_info.value.code == 2, (argv, exc_info.value.code)
+                assert "Traceback" not in capsys.readouterr().err
+            assert opens == [], opens
+        finally:
+            monkeypatch.undo()
+
+        # Verify every target and filesystem invariant remained 100% untouched.
+        for gname in ("g_cli1", "g_cli2", "g_cli3", "g_cli4"):
+            assert not (rw / gname).exists()
+        assert live_link.is_symlink()
+        assert json.loads(real_home.read_text(encoding="utf-8")) == orig_counts
+        assert stat.S_IMODE(os.stat(real_home).st_mode) == 0o600
+        assert stat.S_ISFIFO(os.lstat(fifo).st_mode)
+        assert ro_file.read_text(encoding="utf-8") == "keep-me"
+        if os.geteuid() != 0:
+            assert stat.S_IMODE(os.stat(ro_file).st_mode) == 0o444
+        assert json.loads(cal_home.read_text(encoding="utf-8")) == cal_counts
+        assert existing_dir.is_dir()
+
+        # Positive cases: valid '..' across existing directory and across existing directory symlink.
+        existing_sub = rw / "existing_sub"
+        existing_sub.mkdir()
+        valid_dotdot_cal = existing_sub / ".." / "sub" / "cal.json"
+        _patch_cli_clock(monkeypatch)
+        assert cli.main(["home", "--sim", "--arm", "thumb", "--home", str(valid_dotdot_cal)]) == 0
+        monkeypatch.undo()
+        capsys.readouterr()
+        updated_cal = json.loads(cal_home.read_text(encoding="utf-8"))
+        # Non-thumb finger joints must keep their prior calibration counts (not reset to 2048).
+        for idx, name in enumerate(P.JOINT_NAMES):
+            if not name.startswith("thumb"):
+                assert updated_cal[idx] == HOME_COUNTS + 12, (name, updated_cal[idx])
+
+        # Symlink-before-'..' POSIX semantics: rw/dir_link/../link_other.json writes through other/link_other.json
+        # to other/real_other.json, preserving symlink identity and 0o660 mode.
+        via_dir_link = dir_link / ".." / "link_other.json"
+        _patch_cli_clock(monkeypatch)
+        assert cli.main(["home", "--sim", "--home", str(via_dir_link)]) == 0
+        monkeypatch.undo()
+        capsys.readouterr()
+        assert other_link.is_symlink()
+        assert stat.S_IMODE(os.stat(other_real).st_mode) == 0o660
+        assert json.loads(other_real.read_text(encoding="utf-8")) != orig_counts
+
+        # Relative '../out.json' from an existing working directory also works.
+        prev_cwd = os.getcwd()
+        os.chdir(existing_sub)
+        try:
+            rel_out = Path("..") / "rel_ok.json"
+            assert validate_output_path(rel_out, label="home path") == rel_out
+            atomic_write(rel_out, lambda fh: fh.write("ok"), mode="w", encoding="utf-8", label="home path")
+            assert (rw / "rel_ok.json").read_text(encoding="utf-8") == "ok"
+        finally:
+            os.chdir(prev_cwd)
+    finally:
+        ro_file.chmod(0o600)
+        ro_dir.chmod(0o700)
+
+
+def test_r37_zero_umask_calls_and_concurrent_mkdir_thread_safety(tmp_path, monkeypatch, capsys):
+    """CARBON-R36-2: app/io_utils.py must never call os.umask(), keeping concurrent atomic_write + mkdir
+    threads completely race-free under umask(0o002) (100% 0o775 dirs and 0o664 files), while opening
+    existing-target sibling temps with private mode 0o600 before fchmod."""
+    import ast
+    import os
+    import stat
+    import threading
+    from pathlib import Path
+
+    from app import io_utils
+    from app.link import HOME_COUNTS
+    from app.recorder import Recorder
+
+    # 1. Static check: app/io_utils.py has zero os.umask references and no _current_umask / _UMASK_LOCK.
+    io_src = Path(io_utils.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(io_src)
+    umask_refs = [
+        node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr == "umask"
+    ]
+    assert umask_refs == [], f"app/io_utils.py must not reference os.umask: {umask_refs}"
+    assert not hasattr(io_utils, "_current_umask")
+    assert not hasattr(io_utils, "_UMASK_LOCK")
+
+    # 2. Runtime spy: zero os.umask() calls across atomic_write, CLI home, and Recorder.save.
+    orig_umask = os.umask(0o002)
+    try:
+        umask_calls: list[int] = []
+        real_umask = os.umask
+
+        def _spy_umask(mask: int) -> int:
+            umask_calls.append(mask)
+            return real_umask(mask)
+
+        monkeypatch.setattr(os, "umask", _spy_umask)
+        try:
+            io_utils.atomic_write(tmp_path / "direct.json", lambda fh: fh.write("[]"), mode="w", encoding="utf-8")
+            _patch_cli_clock(monkeypatch)
+            assert cli.main(["home", "--sim", "--home", str(tmp_path / "cli_home.json")]) == 0
+            capsys.readouterr()
+            clock, _, link, glove = _rig(cli.demo_operator)
+            rec = Recorder(glove, clock=clock, sleep=lambda s: (clock.advance_ms(s * 1000), link.poll()), require_home=False)
+            rec.record(0.03)
+            rec.save(tmp_path / "ep.npz")
+        finally:
+            monkeypatch.undo()
+        assert umask_calls == [], f"unexpected os.umask() calls: {umask_calls}"
+        for p in (tmp_path / "direct.json", tmp_path / "cli_home.json", tmp_path / "ep.npz"):
+            assert stat.S_IMODE(os.stat(p).st_mode) == 0o664, (p, oct(stat.S_IMODE(os.stat(p).st_mode)))
+
+        # 3. Existing 0o600 target opens sibling temp with mode 0o600 (never momentarily 0o644/0o664).
+        secret = tmp_path / "secret.json"
+        secret.write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+        secret.chmod(0o600)
+        open_modes: list[int] = []
+        real_open = os.open
+
+        def _spy_open(path, flags, mode=0o777, *args, **kwargs):
+            if Path(path).name.startswith(".tmp-"):
+                open_modes.append(mode)
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _spy_open)
+        try:
+            cli._atomic_write_text(secret, json.dumps([HOME_COUNTS + 1] * N))
+            cli._atomic_write_text(tmp_path / "brand_new.json", json.dumps([HOME_COUNTS] * N))
+        finally:
+            monkeypatch.undo()
+        assert open_modes == [0o600, 0o666], open_modes
+        assert stat.S_IMODE(os.stat(secret).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(tmp_path / "brand_new.json").st_mode) == 0o664
+
+        # 4. Concurrent atomic_write + mkdir stress under umask(0o002): zero 0o700 dir or 0o600 file races.
+        race_root = tmp_path / "concurrent"
+        race_root.mkdir()
+        bad_dirs: list[tuple[str, str]] = []
+        bad_files: list[tuple[str, str]] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def _worker(tid: int) -> None:
+            try:
+                barrier.wait()
+                for i in range(60):
+                    d = race_root / f"t{tid}_{i}"
+                    if tid % 2 == 0:
+                        f = d / "out.json"
+                        io_utils.atomic_write(f, lambda fh: fh.write(b"ok"))
+                        dm = stat.S_IMODE(os.stat(d).st_mode)
+                        fm = stat.S_IMODE(os.stat(f).st_mode)
+                        if dm != 0o775:
+                            with lock:
+                                bad_dirs.append((str(d), oct(dm)))
+                        if fm != 0o664:
+                            with lock:
+                                bad_files.append((str(f), oct(fm)))
+                    else:
+                        d.mkdir()
+                        dm = stat.S_IMODE(os.stat(d).st_mode)
+                        if dm != 0o775:
+                            with lock:
+                                bad_dirs.append((str(d), oct(dm)))
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(tid,)) for tid in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == [], errors
+        assert bad_dirs == [], f"concurrent mkdir mode races: {bad_dirs[:5]}"
+        assert bad_files == [], f"concurrent file mode races: {bad_files[:5]}"
+    finally:
+        os.umask(orig_umask)
+
+
+def test_r37_direct_atomic_write_enforces_validation_guards(tmp_path):
+    """NEON-R36-2 / CARBON-R36-3: Direct calls to atomic_write() and _atomic_write_text() must enforce
+    the same guards as validate_output_path(): reject 0o444/0o400 files & symlinks to them, trailing
+    directory slashes, embedded NUL bytes, symlink-loop ancestors, and non-regular files."""
+    import os
+    import stat
+
+    from app.io_utils import atomic_write
+
+    # 1. Trailing slashes and directory-only strings.
+    trailing_base = tmp_path / "trailing_dir"
+    for bad_str in (
+        str(trailing_base) + "/",
+        str(trailing_base) + "\\",
+        str(tmp_path / "sub") + "/.",
+        str(tmp_path / "sub") + "/..",
+        "",
+        ".",
+        "..",
+        str(tmp_path / "bad\x00name.json"),
+    ):
+        with pytest.raises(ValueError):
+            atomic_write(bad_str, lambda fh: fh.write(b"x"))
+        with pytest.raises(ValueError):
+            cli._atomic_write_text(bad_str, "x")
+    assert not trailing_base.exists()
+
+    # 2. Symlink-loop ancestor raises ValueError (not raw OSError ELOOP).
+    loop_self = tmp_path / "loop_self"
+    loop_self.symlink_to(loop_self)
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    for bad_loop in (loop_self / "a.json", loop_a / "sub" / "b.json"):
+        with pytest.raises(ValueError, match="symlink loop"):
+            atomic_write(bad_loop, lambda fh: fh.write(b"x"))
+        with pytest.raises(ValueError, match="symlink loop"):
+            cli._atomic_write_text(bad_loop, "x")
+
+    # 3. Direct 0o444 / 0o400 regular files and live symlinks to 0o444 files are refused with PermissionError.
+    if os.geteuid() != 0:
+        ro_444 = tmp_path / "ro444.json"
+        ro_444.write_text("stay-444", encoding="utf-8")
+        ro_400 = tmp_path / "ro400.json"
+        ro_400.write_text("stay-400", encoding="utf-8")
+        ro_link = tmp_path / "ro_link.json"
+        ro_link.symlink_to(ro_444)
+        ro_444.chmod(0o444)
+        ro_400.chmod(0o400)
+        try:
+            for target in (ro_444, ro_400, ro_link):
+                with pytest.raises(PermissionError, match="not writable"):
+                    atomic_write(target, lambda fh: fh.write(b"clobbered"))
+                with pytest.raises(PermissionError, match="not writable"):
+                    cli._atomic_write_text(target, "clobbered")
+            assert ro_444.read_text(encoding="utf-8") == "stay-444"
+            assert stat.S_IMODE(os.stat(ro_444).st_mode) == 0o444
+            assert ro_400.read_text(encoding="utf-8") == "stay-400"
+            assert ro_link.is_symlink()
+            assert not any(p.name.startswith(".tmp-") for p in tmp_path.iterdir())
+        finally:
+            ro_444.chmod(0o600)
+            ro_400.chmod(0o600)
+
+
+def test_r37_save_salvage_catches_mid_run_value_errors_for_record_and_home(tmp_path, monkeypatch, capsys):
+    """CARBON-R36-4 / OPUS-R36-1: Mid-run destination mutations that raise ValueError (broken symlink,
+    target replaced by directory or FIFO, parent replaced by regular file) or PermissionError (target
+    chmod 0o444) must trigger the fallback .npz copy for `record` and stderr captured-count dump for `home`."""
+    import os
+    import re
+    import shutil
+    from pathlib import Path
+
+    from app.link import HOME_COUNTS, GloveClient
+    from app.policy import ReplayPolicy
+    from app.recorder import Recorder
+
+    fallback_tmp = tmp_path / "fallback_tmp"
+    fallback_tmp.mkdir()
+    real_mkstemp = cli.tempfile.mkstemp
+
+    def _isolated_mkstemp(*args, **kwargs):
+        if "dir" not in kwargs or kwargs["dir"] is None:
+            kwargs = {**kwargs, "dir": str(fallback_tmp)}
+        return real_mkstemp(*args, **kwargs)
+
+    # 1. `record` mid-run mutations: broken symlink, replaced by dir, parent replaced by file, replaced by FIFO.
+    real_record = Recorder.record
+    for case in ("broken_symlink", "target_to_dir", "parent_to_file", "target_to_fifo"):
+        case_dir = tmp_path / f"rec_{case}"
+        sub = case_dir / "sub"
+        sub.mkdir(parents=True)
+        if case == "broken_symlink":
+            real_ep = sub / "real.npz"
+            real_ep.write_bytes(b"placeholder")
+            ep_out = sub / "latest.npz"
+            ep_out.symlink_to(real_ep)
+
+            def _mutate(_real=real_ep) -> None:
+                _real.unlink()
+        elif case == "target_to_dir":
+            ep_out = sub / "demo.npz"
+
+            def _mutate(_p=ep_out) -> None:
+                _p.mkdir()
+        elif case == "parent_to_file":
+            ep_out = sub / "demo.npz"
+
+            def _mutate(_sub=sub) -> None:
+                shutil.rmtree(_sub)
+                _sub.write_text("not-a-dir", encoding="utf-8")
+        else:
+            ep_out = sub / "demo.npz"
+
+            def _mutate(_p=ep_out) -> None:
+                os.mkfifo(_p)
+
+        recorded_n = [0]
+
+        def _record_then_mutate(self, secs: float, _m=_mutate, _n=recorded_n) -> None:
+            real_record(self, secs)
+            _n[0] = len(self.joint)
+            _m()
+
+        _patch_cli_clock(monkeypatch)
+        monkeypatch.setattr(cli.tempfile, "mkstemp", _isolated_mkstemp)
+        monkeypatch.setattr(Recorder, "record", _record_then_mutate)
+        try:
+            with pytest.raises(ValueError):
+                cli.main(["record", str(ep_out), "--sim", "--seconds", "0.05"])
+        finally:
+            monkeypatch.undo()
+
+        err = capsys.readouterr().err
+        m = re.search(r"saved fallback copy to (\S+\.npz)", err)
+        assert m, (case, err)
+        fb = Path(m.group(1))
+        assert fb.exists() and fb.parent == fallback_tmp
+        pol = ReplayPolicy(fb)
+        assert len(pol.t) == recorded_n[0] >= 1
+        fb.unlink()
+        assert list(fallback_tmp.iterdir()) == [], (case, list(fallback_tmp.iterdir()))
+
+    # 2. `home` mid-run mutations after Z: broken symlink, replaced by dir, parent replaced by file, 0o444 target.
+    real_set_home = GloveClient.set_home
+    home_cases = ["broken_symlink", "target_to_dir", "parent_to_file"]
+    if os.geteuid() != 0:
+        home_cases.append("target_to_0444")
+
+    for case in home_cases:
+        case_dir = tmp_path / f"home_{case}"
+        sub = case_dir / "sub"
+        sub.mkdir(parents=True)
+        expected_exc = PermissionError if case == "target_to_0444" else ValueError
+        cleanup_ro: Path | None = None
+        if case == "broken_symlink":
+            real_h = sub / "real.json"
+            real_h.write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+            h_out = sub / "home.json"
+            h_out.symlink_to(real_h)
+
+            def _h_mutate(_real=real_h) -> None:
+                _real.unlink()
+        elif case == "target_to_dir":
+            h_out = sub / "home.json"
+
+            def _h_mutate(_p=h_out) -> None:
+                _p.mkdir()
+        elif case == "parent_to_file":
+            h_out = sub / "home.json"
+
+            def _h_mutate(_sub=sub) -> None:
+                shutil.rmtree(_sub)
+                _sub.write_text("not-a-dir", encoding="utf-8")
+        else:
+            h_out = sub / "home.json"
+            h_out.write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+            cleanup_ro = h_out
+
+            def _h_mutate(_p=h_out) -> None:
+                _p.chmod(0o444)
+
+        def _set_home_then_mutate(self, *args, _m=_h_mutate, **kwargs):
+            res = real_set_home(self, *args, **kwargs)
+            _m()
+            return res
+
+        _patch_cli_clock(monkeypatch)
+        monkeypatch.setattr(GloveClient, "set_home", _set_home_then_mutate)
+        try:
+            with pytest.raises(expected_exc):
+                cli.main(["home", "--sim", "--home", str(h_out)])
+        finally:
+            monkeypatch.undo()
+            if cleanup_ro is not None:
+                cleanup_ro.chmod(0o600)
+
+        err = capsys.readouterr().err
+        m_counts = re.search(r"captured home counts: (\[[^\]]+\])", err)
+        assert m_counts, (case, err)
+        captured = json.loads(m_counts.group(1))
+        assert len(captured) == N and all(isinstance(c, int) for c in captured)
+
+
+def test_r37_name_max_255_byte_filenames_succeed_and_overlong_rejected_pre_link(tmp_path, monkeypatch, capsys):
+    """OPUS-R36-2: Short fixed-length temp filenames allow full 255-byte home.json and .npz names (including
+    short symlinks targeting 255-byte files) to validate and save cleanly without ENAMETOOLONG, while >255-byte
+    names (including normalized .npz suffix and multibyte UTF-8) are rejected pre-link with exit 2."""
+    import os
+
+    from app.policy import ReplayPolicy
+    from app.recorder import validate_episode_output_path
+
+    try:
+        name_max = os.pathconf(tmp_path, "PC_NAME_MAX")
+    except (AttributeError, OSError, ValueError):
+        name_max = 255
+    assert name_max >= 255
+
+    # 1. Exact 255-byte home.json, 255-byte .npz (explicit & stem-normalized), and short link -> 255-byte target.
+    home_255 = tmp_path / ("h" * (name_max - len(".json")) + ".json")
+    assert len(os.fsencode(home_255.name)) == name_max
+    ep_255_explicit = tmp_path / ("e" * (name_max - len(".npz")) + ".npz")
+    assert len(os.fsencode(ep_255_explicit.name)) == name_max
+    ep_255_stem = tmp_path / ("s" * (name_max - len(".npz")))
+    assert len(os.fsencode(ep_255_stem.name + ".npz")) == name_max
+
+    assert cli._validate_home_output_path(home_255) == home_255
+    assert validate_episode_output_path(ep_255_explicit) == ep_255_explicit
+    assert validate_episode_output_path(ep_255_stem) == ep_255_stem.with_name(ep_255_stem.name + ".npz")
+
+    _patch_cli_clock(monkeypatch)
+    assert cli.main(["home", "--sim", "--home", str(home_255)]) == 0
+    assert cli.main(["record", str(ep_255_explicit), "--sim", "--seconds", "0.05"]) == 0
+    assert cli.main(["record", str(ep_255_stem), "--sim", "--seconds", "0.05"]) == 0
+    monkeypatch.undo()
+    capsys.readouterr()
+
+    assert len(json.loads(home_255.read_text(encoding="utf-8"))) == N
+    assert len(ReplayPolicy(ep_255_explicit).t) >= 1
+    assert len(ReplayPolicy(ep_255_stem.with_name(ep_255_stem.name + ".npz")).t) >= 1
+
+    # Short symlink pointing to a 255-byte canonical target saves cleanly without ENAMETOOLONG.
+    short_link = tmp_path / "short.json"
+    short_link.symlink_to(home_255)
+    home_255.chmod(0o660)
+    _patch_cli_clock(monkeypatch)
+    assert cli.main(["home", "--sim", "--home", str(short_link)]) == 0
+    monkeypatch.undo()
+    capsys.readouterr()
+    assert short_link.is_symlink()
+    assert len(json.loads(home_255.read_text(encoding="utf-8"))) == N
+    assert not any(p.name.startswith(".tmp-") for p in tmp_path.iterdir())
+
+    # 2. >NAME_MAX filenames (ASCII 256 bytes, normalized .npz 256 bytes, multibyte UTF-8 > 255 bytes, and
+    #    overlong missing directory component) are rejected pre-link with ValueError / exit 2 and zero link opens.
+    over_home = tmp_path / ("x" * (name_max - len(".json") + 1) + ".json")
+    over_ep_stem = tmp_path / ("y" * (name_max - len(".npz") + 1))  # + ".npz" == name_max + 1
+    over_utf8 = tmp_path / ("é" * ((name_max // 2) + 1) + ".json")  # > name_max UTF-8 bytes
+    over_dir = tmp_path / "new_parent" / ("d" * (name_max + 1)) / "home.json"
+
+    for bad_h in (over_home, over_utf8, over_dir):
+        with pytest.raises(ValueError, match="name limit"):
+            cli._validate_home_output_path(bad_h)
+    with pytest.raises(ValueError, match="name limit"):
+        validate_episode_output_path(over_ep_stem)
+
+    opens: list[str] = []
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+    try:
+        for argv in (
+            ["home", "--sim", "--home", str(over_home)],
+            ["home", "--sim", "--home", str(over_utf8)],
+            ["home", "--sim", "--home", str(over_dir)],
+            ["record", str(over_ep_stem), "--sim", "--seconds", "0.05"],
+        ):
+            with pytest.raises(SystemExit) as exc_info:
+                cli.main(argv)
+            assert exc_info.value.code == 2, (argv, exc_info.value.code)
+            assert "Traceback" not in capsys.readouterr().err
+        assert opens == [], opens
+    finally:
+        monkeypatch.undo()
+    assert not (tmp_path / "new_parent").exists()
 
 

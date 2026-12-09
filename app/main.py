@@ -60,7 +60,7 @@ def _validate_home_output_path(path: str | Path) -> Path:
     return validate_output_path(path, label="home path")
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: str | Path, text: str) -> None:
     """Write UTF-8 text atomically via a sibling temp file, preserving mode/umask and writing through live symlinks."""
     atomic_write(path, lambda fh: fh.write(text), mode="w", encoding="utf-8", suffix=".tmp", label="home path")
 
@@ -153,8 +153,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "home":
             assert args.home is not None
             home_path = _validate_home_output_path(args.home)
-            if args.arm and home_path.exists():
-                saved_home = _load_home_counts(home_path)
+            canonical_home = Path(os.path.realpath(home_path))
+            if args.arm and canonical_home.exists():
+                saved_home = _load_home_counts(canonical_home)
         elif args.home is not None:
             raw_home = args.home
             if "\x00" in raw_home:
@@ -201,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
                 counts = glove.set_home()
             try:
                 _atomic_write_text(home_path, json.dumps(counts))
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 print(
                     f"warning: failed to write home file {home_path} ({exc}); captured home counts: {json.dumps(counts)}",
                     file=sys.stderr,
@@ -241,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
                 recorder.record(seconds)
                 try:
                     saved = recorder.save(record_out)
-                except OSError as save_exc:
+                except (OSError, ValueError) as save_exc:
                     fallback: Path | None = None
                     try:
                         fd, fallback_raw = tempfile.mkstemp(prefix="glove1_episode_", suffix=".npz")
