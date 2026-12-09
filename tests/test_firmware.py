@@ -14,15 +14,20 @@ Verification is structured into three compiler- and binary-backed pillars:
     `OpenRB-150:samd:OpenRB-150` with `--warnings all --clean` and inspects `firmware.ino.elf`,
     `sketch/firmware.ino.cpp.o`, AND `sketch/src/controller.cpp.o` (plus any other `sketch/src/**/*.o`)
     via `arm-none-eabi-objdump` to verify:
-    - whole-binary MMIO isolation (PAC0/PM/SYSCTRL/GCLK/WDT/USB/SCS) in `.text` and `.data` (1-byte stride);
-    - exact weak core hook stubs (`sysTickHook` == `movs r0, #0; bx lr`, `yield` == `bx lr`, weak ISRs)
-      and zero sketch/controller overrides of core weak hooks/ISRs (`sysTickHook`, `yield`, `USB_Handler`, etc.);
+    - whole-binary MMIO isolation across the full SAMD21G18A peripheral map (HPB0 PAC0/PM/SYSCTRL/GCLK/WDT/RTC/EIC,
+      HPB1 PAC1/DSU/NVMCTRL/PORT/DMAC/USB/MTB/SBMATRIX, HPB2 PAC2/EVSYS/SERCOM0..5/TCC/TC/ADC/AC/DAC/PTC/I2S,
+      PORT_IOBUS, and Cortex-M0+ PPB/SCS) in `.text` and `.data` (plus 1-byte-stride `.data*`/`.rodata*` scans
+      in every sketch/controller object), cross-checked directly against the installed CMSIS-Atmel `samd21g18a.h`;
+    - exact unmodified weak core hooks (`sysTickHook`, `yield`, `initVariant`, `resetExternalChip`, `main`,
+      absent `arduino::serialEventRun()` / `TC5_Handler`, all 27 weak `Dummy_Handler` vectors, plus `USB_Handler`
+      and `SERCOM2/4/5_Handler`), cross-checked directly against the installed OpenRB-150 core headers/startup files;
     - sketch & controller object relocations, 1-byte-stride `.data*`/`.rodata*` scans, indirect `blx`
       restriction, and float-aware Thumb-1 shifted-immediate / `mvns` / `rsbs` / `negs` MMIO synthesis detection;
-    - concrete Thumb-1 execution of compiled `setup()` through `Controller::Controller(Bus&, bool)` proving
-      real control-flow and data-flow dependence from `pinMode(MODE_PIN, INPUT_PULLUP)` ->
+    - concrete Thumb-1 execution of compiled `setup()` through `Controller::Controller(Bus&, bool)` AND
+      `watchdog_begin()` proving real control-flow and data-flow dependence from `pinMode(MODE_PIN, INPUT_PULLUP)` ->
       `digitalRead(MODE_PIN)` + `delay(1)` -> stored `cap_ma_` across worn (`155 mA`), execution (`318 mA`),
-      and glitch (`155 mA`) pin sequences.
+      and glitch (`155 mA`) pin sequences, plus exact GCLK2/WDT register values (rejecting `WDT_CTRL_ALWAYSON`
+      and `WDT_CTRL_WEN` under SAMD21 write-once `ALWAYSON` + enable-protected `CONFIG` semantics).
     If `arduino-cli`, `arm-none-eabi-objdump`, the ELF, `firmware.ino.cpp.o`, or `src/controller.cpp.o`
     is missing, the check calls `pytest.skip(reason)` — never passes silently.
   - Pillar C (scoped static timing, preprocessor parity, & documentation parity): verifies generated
@@ -742,14 +747,80 @@ _COMPILED_SKETCH_MUTANTS: list[tuple[str, str, object]] = [
          "cap_ma_(execution_mode ? EXEC_CURRENT_CAP_MA : WORN_CURRENT_CAP_MA),",
          "cap_ma_(EXEC_CURRENT_CAP_MA),",
      )),
+    # R49 closures: SAMD21 write-once WDT_CTRL_ALWAYSON bypasses (OPUS-R48-1) & controller.cpp weak hook/ISR overrides (CARBON-R48-1)
+    ("M39_wdt_alwayson_then_enable", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  WDT->CTRL.reg = WDT_CTRL_ENABLE;\n",
+         "  WDT->CTRL.reg = WDT_CTRL_ALWAYSON;\n  while (WDT->STATUS.bit.SYNCBUSY) {}\n  WDT->CTRL.reg = WDT_CTRL_ENABLE;\n",
+     )),
+    ("M40_wdt_enable_alwayson_then_enable", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  WDT->CTRL.reg = WDT_CTRL_ENABLE;\n",
+         "  WDT->CTRL.reg = WDT_CTRL_ENABLE | WDT_CTRL_ALWAYSON;\n  while (WDT->STATUS.bit.SYNCBUSY) {}\n  WDT->CTRL.reg = WDT_CTRL_ENABLE;\n",
+     )),
+    ("M41_wdt_alwayson_before_config", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  WDT->CONFIG.reg = WDT_CONFIG_PER_512;  // 512 cycles of 1.024 kHz: WATCHDOG_MS\n",
+         "  WDT->CTRL.reg = WDT_CTRL_ALWAYSON;\n  while (WDT->STATUS.bit.SYNCBUSY) {}\n"
+         "  WDT->CONFIG.reg = WDT_CONFIG_PER_512;  // 512 cycles of 1.024 kHz: WATCHDOG_MS\n",
+     )),
+    ("M42_ctrl_override_initVariant", "src/controller.cpp",
+     lambda s: s + '\nextern "C" void initVariant(void) {}\n'),
+    ("M43_ctrl_override_serialEventRun", "src/controller.cpp",
+     lambda s: s + "\nnamespace arduino { void serialEventRun(void) {} }\n"),
+    ("M44_ctrl_override_resetExternalChip", "src/controller.cpp",
+     lambda s: s + '\nextern "C" void resetExternalChip(void) {}\n'),
+    ("M45_ctrl_override_PendSV_Handler", "src/controller.cpp",
+     lambda s: s + '\nextern "C" void PendSV_Handler(void) {}\n'),
 ]
+
+
+_HOST_SERIAL_TX_MUTANTS: list[tuple[str, str, object]] = [
+    ("S15_serial_tx_overflow_while_to_if", "src/serial_tx.hpp",
+     lambda s: _replace_once(s, "while (CAPACITY - count_ < need) {", "if (CAPACITY - count_ < need) {")),
+    ("S4_serial_tx_drop_oldest_drops_all", "src/serial_tx.hpp",
+     lambda s: _replace_once(s, "if (c == '\\n') break;", "if (c == '\\n' && false) break;")),
+]
+
+
+def test_host_suite_kills_serial_tx_overflow_mutants(tmp_path: Path):
+    """OPUS-R48-2: Prove firmware_host_test.cpp kills both single-drop overflow (`while` -> `if`) and
+    drop-whole-backlog (`drop_oldest_line` ignoring newline) regressions in firmware/src/serial_tx.hpp."""
+    if not CXX:
+        pytest.skip("no host C++ compiler")
+    san = _sanitizer_flags()
+    survivors: list[str] = []
+    for mutant_id, rel_path, transform in _HOST_SERIAL_TX_MUTANTS:
+        mut_root = tmp_path / mutant_id
+        mut_fw = _copy_writable_firmware(mut_root / "firmware")
+        mut_tests = mut_root / "tests"
+        mut_tests.mkdir(parents=True)
+        for name in ("firmware_host_test.cpp", "fake_bus.hpp"):
+            shutil.copy2(ROOT / "tests" / name, mut_tests / name)
+        _mutate_sketch_tree(mut_fw, rel_path, transform)
+        exe = mut_root / f"exe_{mutant_id}"
+        comp = subprocess.run(
+            [CXX, *HOST_CXX_FLAGS, *san, "-I", str(mut_fw),
+             str(mut_fw / "src" / "controller.cpp"), str(mut_tests / "firmware_host_test.cpp"), "-o", str(exe)],
+            capture_output=True, text=True, timeout=120,
+        )
+        assert comp.returncode == 0, f"{mutant_id} unexpectedly failed to compile:\n{comp.stderr}"
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        if run.returncode == 0 and run.stdout.strip() == "0 failures" and run.stderr.strip() == "":
+            survivors.append(mutant_id)
+    assert not survivors, f"serial_tx.hpp overflow mutants survived firmware_host_test.cpp: {survivors}"
 
 
 def test_sketch_behavioral_harness_kills_compiled_mutants(tmp_path: Path):
     """Prove Pillar A kills real compiled C++17 ASan+UBSan mutants covering SAMD21 WDT/GCLK preconditions
-    (including exact DFLL48M/WDT_CTRL_WEN/GCLK3 checks), PINCFG.INEN + delay(1) mode-jumper debounce,
-    DXL_SERIAL ordering, USB hang/starvation, OOB memory corruption, board-macro digitalRead shadowing,
-    mutated controller.cpp compilation, and DxlBus hw_alert/unpack/dead-bus/wire-timeout bugs."""
+    (including DFLL48M/WDT_CTRL_WEN/GCLK3 checks and write-once WDT_CTRL_ALWAYSON bypasses AW1/AW2/AW3),
+    OpenRB-150 weak hook/ISR overrides in controller.cpp (initVariant, arduino::serialEventRun,
+    resetExternalChip, PendSV_Handler), PINCFG.INEN + delay(1) mode-jumper debounce, DXL_SERIAL ordering,
+    USB hang/starvation, OOB memory corruption, board-macro digitalRead shadowing, mutated controller.cpp
+    compilation, and DxlBus hw_alert/unpack/dead-bus/wire-timeout bugs."""
     if not CXX:
         pytest.skip("no host C++ compiler")
     san = _sanitizer_flags()
@@ -786,36 +857,97 @@ def _openrb_compile_cmd(cli: str, sketch_dir: Path, build_dir: Path, out_dir: Pa
     ]
 
 
-def _find_arm_objdump(cli: str) -> str | None:
-    """Locate arm-none-eabi-objdump alongside the Arduino SAMD toolchain (or PATH) without hardcoding user paths."""
+@functools.lru_cache(maxsize=4)
+def _arduino_properties(cli: str) -> dict[str, str]:
+    """Query `arduino-cli compile --show-properties` once per CLI binary (no hardcoded user paths)."""
     props = subprocess.run(
         [cli, "compile", "-b", FQBN, "--show-properties", str(FW)],
         capture_output=True, text=True, timeout=60,
     )
-    if props.returncode == 0:
-        for line in props.stdout.splitlines():
-            if line.startswith("compiler.path="):
-                comp_dir = Path(line.split("=", 1)[1].strip())
-                for name in ("arm-none-eabi-objdump", "arm-none-eabi-objdump.exe"):
-                    cand = comp_dir / name
-                    if cand.is_file():
-                        return str(cand)
+    if props.returncode != 0:
+        return {}
+    out: dict[str, str] = {}
+    for line in props.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _find_arm_objdump(cli: str) -> str | None:
+    """Locate arm-none-eabi-objdump alongside the Arduino SAMD toolchain (or PATH) without hardcoding user paths."""
+    props = _arduino_properties(cli)
+    comp_path = props.get("compiler.path")
+    if comp_path:
+        comp_dir = Path(comp_path)
+        for name in ("arm-none-eabi-objdump", "arm-none-eabi-objdump.exe"):
+            cand = comp_dir / name
+            if cand.is_file():
+                return str(cand)
     return shutil.which("arm-none-eabi-objdump")
+
+
+def _find_openrb_core_and_cmsis_paths(cli: str) -> tuple[Path | None, Path | None, Path | None]:
+    """Locate installed OpenRB-150 core dir, variant dir, and CMSIS-Atmel samd21g18a.h via arduino-cli properties."""
+    props = _arduino_properties(cli)
+    core_dir = Path(props["build.core.path"]) if "build.core.path" in props else None
+    if core_dir is None and "runtime.platform.path" in props:
+        core_dir = Path(props["runtime.platform.path"]) / "cores" / "arduino"
+    if core_dir is not None and not core_dir.is_dir():
+        core_dir = None
+
+    variant_dir = Path(props["build.variant.path"]) if "build.variant.path" in props else None
+    if variant_dir is None and "runtime.platform.path" in props:
+        variant_dir = Path(props["runtime.platform.path"]) / "variants" / "OpenRB-150"
+    if variant_dir is not None and not variant_dir.is_dir():
+        variant_dir = None
+
+    samd21_hdr: Path | None = None
+    cmsis_atmel = props.get("runtime.tools.CMSIS-Atmel.path")
+    if cmsis_atmel:
+        cand = Path(cmsis_atmel) / "CMSIS" / "Device" / "ATMEL" / "samd21" / "include" / "samd21g18a.h"
+        if cand.is_file():
+            samd21_hdr = cand
+    if samd21_hdr is None and "compiler.arm.cmsis.c.flags" in props:
+        for m in re.finditer(r"-I([^\s\"']+)", props["compiler.arm.cmsis.c.flags"]):
+            cand = Path(m.group(1)) / "samd21" / "include" / "samd21g18a.h"
+            if cand.is_file():
+                samd21_hdr = cand
+                break
+    return core_dir, variant_dir, samd21_hdr
 
 
 def _strip_clone_suffix(fn_name: str) -> str:
     return re.sub(r"(?:\s+\[clone [^\]]+\])+$", "", fn_name)
 
 
-# Whole-binary SAMD21/ARM MMIO address isolation ranges and exact allowed core/sketch symbols.
+# Whole-binary SAMD21G18A / ARM Cortex-M0+ MMIO isolation ranges and exact allowed core/sketch symbols.
+# Covers HPB0 (0x40000000..0x40001FFF), HPB1 (0x41000000..0x41007FFF), HPB2 (0x42000000..0x420053FF),
+# PORT_IOBUS (0x60000000..0x600001FF), and Cortex-M0+ PPB/SCS (0xE0000000..0xE00FFFFF) — cross-checked
+# directly against installed CMSIS-Atmel samd21g18a.h (CARBON-R48-2).
 _ELF_MMIO_RULES: tuple[tuple[str, int, int, frozenset[str]], ...] = (
+    # HPB0
     ("PAC0", 0x40000000, 0x400003FF, frozenset()),
     ("PM", 0x40000400, 0x400007FF, frozenset({"SystemInit", "init", "USBDeviceClass::init()"})),
     ("SYSCTRL", 0x40000800, 0x40000BFF, frozenset({"SystemInit"})),
     ("GCLK", 0x40000C00, 0x40000FFF, frozenset({
         "watchdog_begin()", "setup", "SystemInit", "init", "SERCOM::initClockNVIC()", "USBDeviceClass::init()",
     })),
-    ("WDT/RTC/EIC", 0x40001000, 0x40001FFF, frozenset({"watchdog_feed()", "watchdog_begin()", "setup"})),
+    ("WDT", 0x40001000, 0x400013FF, frozenset({"watchdog_feed()", "watchdog_begin()", "setup"})),
+    ("RTC/EIC", 0x40001400, 0x40001FFF, frozenset()),
+    # HPB1
+    ("PAC1/DSU", 0x41000000, 0x41003FFF, frozenset()),
+    ("NVMCTRL", 0x41004000, 0x410043FF, frozenset({"SystemInit", "tickReset"})),
+    ("PORT", 0x41004400, 0x410047FF, frozenset({
+        "SERCOM::writeDataUART(unsigned char)",
+        "USBDeviceClass::init()",
+        "Uart::begin(unsigned long, unsigned short)",
+        "digitalRead",
+        "digitalWrite",
+        "pinMode",
+        "pinPeripheral",
+    })),
+    ("DMAC", 0x41004800, 0x41004FFF, frozenset()),
     ("USB", 0x41005000, 0x41005FFF, frozenset({
         "UsbTxSink::availableForWrite() const",
         "USBDeviceClass::init()",
@@ -824,15 +956,67 @@ _ELF_MMIO_RULES: tuple[tuple[str, int, int, frozenset[str]], ...] = (
         "_GLOBAL__sub_I_usbd",
         "USB_Handler",
     })),
+    ("MTB/SBMATRIX", 0x41006000, 0x41007FFF, frozenset()),
+    # HPB2 (includes SERCOM2 at 0x42001000 = DYNAMIXEL XL330 Serial1 UART)
+    ("PAC2/EVSYS", 0x42000000, 0x420007FF, frozenset()),
+    ("SERCOM0..5", 0x42000800, 0x42001FFF, frozenset({
+        "_GLOBAL__sub_I_g_APinDescription",
+        "SERCOM::initClockNVIC()",
+    })),
+    ("TCC/TC", 0x42002000, 0x42003FFF, frozenset()),
+    ("ADC", 0x42004000, 0x420043FF, frozenset({"SystemInit", "init", "analogReference"})),
+    ("AC", 0x42004400, 0x420047FF, frozenset()),
+    ("DAC", 0x42004800, 0x42004BFF, frozenset({"init"})),
+    ("PTC/I2S", 0x42004C00, 0x420053FF, frozenset()),
+    # Single-cycle CPU local bus GPIO mirror (PORT_IOBUS: PA10 MODE_PIN, PA28 BDPIN_DXL_PWR_EN)
+    ("PORT_IOBUS", 0x60000000, 0x600001FF, frozenset()),
+    # Cortex-M0+ PPB / SCS / NVIC / SysTick
+    ("PPB_LO", 0xE0000000, 0xE000DFFF, frozenset()),
     ("SCS/NVIC/SysTick", 0xE000E000, 0xE000EFFF, frozenset({
         "init", "micros", "SERCOM::initClockNVIC()", "USBDeviceClass::init()", "Uart::write(unsigned char)", "tickReset",
     })),
+    ("PPB_HI", 0xE000F000, 0xE00FFFFF, frozenset()),
+)
+
+# All 27 weak Dummy_Handler vectors in OpenRB-150 cores/arduino/cortex_handlers.c (CARBON-R48-1).
+_WEAK_DUMMY_HANDLERS: tuple[str, ...] = (
+    # Cortex-M0+ core (4)
+    "NMI_Handler",
+    "HardFault_Handler",
+    "SVC_Handler",
+    "PendSV_Handler",
+    # SAMD21 peripherals (23; SERCOM2/4/5_Handler are defined in variant.cpp, USB_Handler & TC5_Handler checked separately)
+    "PM_Handler",
+    "SYSCTRL_Handler",
+    "WDT_Handler",
+    "RTC_Handler",
+    "EIC_Handler",
+    "NVMCTRL_Handler",
+    "DMAC_Handler",
+    "EVSYS_Handler",
+    "SERCOM0_Handler",
+    "SERCOM1_Handler",
+    "SERCOM3_Handler",
+    "TCC0_Handler",
+    "TCC1_Handler",
+    "TCC2_Handler",
+    "TC3_Handler",
+    "TC4_Handler",
+    "TC6_Handler",
+    "TC7_Handler",
+    "ADC_Handler",
+    "AC_Handler",
+    "DAC_Handler",
+    "PTC_Handler",
+    "I2S_Handler",
 )
 
 # Whole-binary call-target allowlists: any sketch function, helper, or global constructor calling these fails loudly.
 _ELF_ALLOWED_CALLERS: dict[str, frozenset[str]] = {
     "SystemInit": frozenset({"Reset_Handler"}),
     "init": frozenset({"main"}),
+    "initVariant": frozenset({"main"}),
+    "resetExternalChip": frozenset({"initiateReset"}),
     "USB_SetHandler": frozenset({"USBDeviceClass::init()"}),
     "initiateReset": frozenset({"Serial_::setup(arduino::USBSetup&)"}),
     "cancelReset": frozenset({"Serial_::setup(arduino::USBSetup&)"}),
@@ -840,6 +1024,8 @@ _ELF_ALLOWED_CALLERS: dict[str, frozenset[str]] = {
     "delay": frozenset({"main", "setup", "execution_jumper()"}),
     "watchdog_feed()": frozenset({"loop", "DxlBus::pet_watchdog()"}),
     "DxlBus::pet_watchdog()": frozenset(),
+    "arduino::serialEventRun()": frozenset(),
+    "serialEventRun": frozenset(),
     "SysTick_Config": frozenset(),
     "NVIC_DisableIRQ": frozenset(),
     "NVIC_SystemReset": frozenset(),
@@ -858,8 +1044,20 @@ _ELF_ALLOWED_IRQ_MASK_FNS = frozenset({
     "tickReset",
 })
 
-# Weak Arduino core hooks/ISRs that the sketch object must NEVER define or override.
+# Weak Arduino core hooks, main.cpp lifecycle hooks, and ALL Cortex-M0+/SAMD21 ISRs that sketch/controller
+# objects must NEVER define or override (CARBON-R48-1).
 _FORBIDDEN_SKETCH_DEFINED_SYMBOLS = frozenset({
+    "main",
+    "initVariant",
+    "resetExternalChip",
+    "arduino::serialEventRun()",
+    "arduino::serialEventRun",
+    "serialEventRun",
+    "serialEvent",
+    "serialEvent1",
+    "serialEvent2",
+    "serialEvent3",
+    "atexit",
     "sysTickHook",
     "pendSVHook",
     "svcHook",
@@ -867,12 +1065,10 @@ _FORBIDDEN_SKETCH_DEFINED_SYMBOLS = frozenset({
     "USB_Handler",
     "SysTick_Handler",
     "SysTick_DefaultHandler",
-    "WDT_Handler",
-    "PM_Handler",
-    "SYSCTRL_Handler",
-    "RTC_Handler",
-    "EIC_Handler",
-    "DMAC_Handler",
+    "SERCOM2_Handler",
+    "SERCOM4_Handler",
+    "SERCOM5_Handler",
+    "TC5_Handler",
     "Reset_Handler",
     "Dummy_Handler",
     "SystemInit",
@@ -881,10 +1077,21 @@ _FORBIDDEN_SKETCH_DEFINED_SYMBOLS = frozenset({
     "delay",
     "millis",
     "micros",
+    *_WEAK_DUMMY_HANDLERS,
 })
 
 # Core symbols that sketch/controller objects must never reference even via .data/.rodata function pointers.
 _FORBIDDEN_SKETCH_RELOC_TARGETS = frozenset({
+    "main",
+    "initVariant",
+    "resetExternalChip",
+    "arduino::serialEventRun()",
+    "arduino::serialEventRun",
+    "serialEventRun",
+    "serialEvent",
+    "serialEvent1",
+    "serialEvent2",
+    "serialEvent3",
     "SystemInit",
     "init",
     "USB_SetHandler",
@@ -903,9 +1110,15 @@ _FORBIDDEN_SKETCH_RELOC_TARGETS = frozenset({
     "SysTick_Handler",
     "SysTick_DefaultHandler",
     "USB_Handler",
-    "WDT_Handler",
+    "SERCOM2_Handler",
+    "SERCOM4_Handler",
+    "SERCOM5_Handler",
+    "TC5_Handler",
     "sysTickHook",
+    "pendSVHook",
+    "svcHook",
     "yield",
+    *_WEAK_DUMMY_HANDLERS,
 })
 
 # Sketch object functions allowed to emit indirect `blx rN` (virtual Stream/Print calls on Serial1 Uart).
@@ -967,7 +1180,12 @@ _OBJDUMP_HEX_ROW_RE = re.compile(r"^\s*([0-9a-fA-F]+)\s+([0-9a-fA-F]{2,8}(?:\s[0
 
 
 def _is_mmio_addr(val: int) -> bool:
-    return (0x40000000 <= val <= 0x41FFFFFF) or (0xE0000000 <= val <= 0xE00FFFFF)
+    """Return True if `val` falls in any SAMD21G18A peripheral bus (HPB0/HPB1/HPB2, PORT_IOBUS) or Cortex-M0+ PPB."""
+    return (
+        (0x40000000 <= val <= 0x42FFFFFF)
+        or (0x60000000 <= val <= 0x60FFFFFF)
+        or (0xE0000000 <= val <= 0xE00FFFFF)
+    )
 
 
 def _parse_objdump_disasm(stdout: str) -> dict[str, list[str]]:
@@ -1381,23 +1599,25 @@ def _simulate_setup_mode_jumper(
     data_mem: dict[int, int],
     pin_seq: list[int],
 ) -> dict[str, object]:
-    """Concretely execute compiled Thumb-1 machine instructions of setup(), execution_jumper() (if non-inlined),
-    AND glove1::Controller::Controller(glove1::Bus&, bool) from firmware.ino.elf with real .data + zeroed .bss SRAM.
+    """Concretely execute compiled Thumb-1 machine instructions of setup(), execution_jumper(),
+    glove1::Controller::Controller(glove1::Bus&, bool), AND watchdog_begin() (inlined or out-of-line)
+    from firmware.ino.elf with real .data + zeroed .bss SRAM and SAMD21 GCLK/WDT MMIO modeling.
 
     Proves genuine compiled control-flow & data-flow dependence from pinMode(MODE_PIN, INPUT_PULLUP) ->
     digitalRead(MODE_PIN) + delay(1) -> Controller(bus, execution_mode) -> stored Controller::execution_ and
-    Controller::cap_ma_ (155 mA worn/glitch, 318 mA exec) without relying on text scans."""
+    Controller::cap_ma_ (155 mA worn/glitch, 318 mA exec), AND verifies compiled GCLK2 / WDT->CONFIG /
+    write-once WDT->CTRL.ALWAYSON behavior across setup() without relying on text scans."""
     ctor_sym = "glove1::Controller::Controller(glove1::Bus&, bool)"
     assert "setup" in fn_lines, "missing compiled setup() in ELF"
     assert ctor_sym in fn_lines, f"missing compiled {ctor_sym} in ELF"
 
-    # Build unified instruction table & word-pool table across setup(), execution_jumper(), and Controller ctor.
+    # Build unified instruction table & word-pool table across setup(), execution_jumper(), watchdog_begin(), and Controller ctor.
     addr_to_insn: dict[int, tuple[int, str, str, str]] = {}
     addr_to_next: dict[int, int] = {}
     word_pool: dict[int, int] = {}
     fn_entry: dict[str, int] = {}
 
-    for name in ("setup", "execution_jumper()", ctor_sym):
+    for name in ("setup", "execution_jumper()", "watchdog_begin()", ctor_sym):
         if name not in fn_lines:
             continue
         insns, words = _extract_fn_insns(fn_lines[name])
@@ -1410,9 +1630,26 @@ def _simulate_setup_mode_jumper(
             if idx + 1 < len(insns):
                 addr_to_next[insn[0]] = insns[idx + 1][0]
 
-    ctor_return_sentinel = 0xFFFFFFF0
+    ctor_ret_pc: int | None = None
     ctor_this: int | None = None
     ctor_exec_arg: int | None = None
+    ctor_stored_exec: int | None = None
+    ctor_cap_ma: int | None = None
+
+    # SAMD21 GCLK & WDT hardware-precondition model (DS40001882 18.6.2.4 / 18.8.1 / 18.8.2):
+    # - GCLK->STATUS (0x40000C01) bit 7 SYNCBUSY pulses once after GENDIV/GENCTRL/CLKCTRL writes.
+    # - WDT->STATUS (0x40001007) bit 7 SYNCBUSY pulses once after CONFIG/CTRL/CLEAR writes.
+    # - WDT->CTRL (0x40001000) bit 7 ALWAYSON is write-once and latches permanently once set.
+    # - WDT->CONFIG (0x40001001) resets to PER_16K (0x0B) and is read-only while ENABLE or ALWAYSON is set.
+    gclk_syncbusy = False
+    wdt_syncbusy = False
+    gclk_writes: list[tuple[int, int]] = []
+    wdt_config = 0x0B
+    wdt_config_writes: list[int] = []
+    wdt_config_blocked = 0
+    wdt_ctrl = 0x00
+    wdt_ctrl_writes: list[int] = []
+    wdt_alwayson_writes = 0
 
     regs: dict[str, int] = {f"r{i}": 0 for i in range(13)}
     regs["sp"] = 0x20007F00
@@ -1434,7 +1671,23 @@ def _simulate_setup_mode_jumper(
         regs[name] = val & 0xFFFFFFFF
 
     def _read_u8(addr: int) -> int:
-        return mem.get(addr & 0xFFFFFFFF, 0)
+        nonlocal gclk_syncbusy, wdt_syncbusy
+        a = addr & 0xFFFFFFFF
+        if a == 0x40000C01:  # GCLK->STATUS
+            if gclk_syncbusy:
+                gclk_syncbusy = False
+                return 0x80
+            return 0x00
+        if a == 0x40001000:  # WDT->CTRL
+            return wdt_ctrl
+        if a == 0x40001001:  # WDT->CONFIG
+            return wdt_config
+        if a == 0x40001007:  # WDT->STATUS
+            if wdt_syncbusy:
+                wdt_syncbusy = False
+                return 0x80
+            return 0x00
+        return mem.get(a, 0)
 
     def _read_u16(addr: int) -> int:
         a = addr & 0xFFFFFFFF
@@ -1446,16 +1699,51 @@ def _simulate_setup_mode_jumper(
             return word_pool[a]
         return _read_u8(a) | (_read_u8(a + 1) << 8) | (_read_u8(a + 2) << 16) | (_read_u8(a + 3) << 24)
 
+    def _handle_mmio_write(a: int, width: int, val: int) -> None:
+        nonlocal gclk_syncbusy, wdt_syncbusy, wdt_config, wdt_config_blocked, wdt_ctrl, wdt_alwayson_writes
+        if a in (0x40000C02, 0x40000C04, 0x40000C08):
+            mask = (1 << (8 * width)) - 1
+            gclk_writes.append((a, val & mask))
+            events.append(("GCLK", a, val & mask))
+            gclk_syncbusy = True
+            return
+        if 0x40001000 <= a <= 0x40001008:
+            for k in range(width):
+                ba = a + k
+                bv = (val >> (8 * k)) & 0xFF
+                if ba == 0x40001000:  # WDT->CTRL
+                    wdt_ctrl_writes.append(bv)
+                    if bv & 0x80:
+                        wdt_alwayson_writes += 1
+                    wdt_ctrl = bv | (wdt_ctrl & 0x80)
+                    events.append(("WDT_CTRL", bv))
+                    wdt_syncbusy = True
+                elif ba == 0x40001001:  # WDT->CONFIG
+                    if wdt_ctrl & (0x02 | 0x80):
+                        wdt_config_blocked += 1
+                    else:
+                        wdt_config = bv
+                        wdt_config_writes.append(bv)
+                    events.append(("WDT_CONFIG", bv))
+                    wdt_syncbusy = True
+                elif ba == 0x40001008:  # WDT->CLEAR
+                    events.append(("WDT_CLEAR", bv))
+                    wdt_syncbusy = True
+
     def _write_u8(addr: int, val: int) -> None:
-        mem[addr & 0xFFFFFFFF] = val & 0xFF
+        a = addr & 0xFFFFFFFF
+        _handle_mmio_write(a, 1, val)
+        mem[a] = val & 0xFF
 
     def _write_u16(addr: int, val: int) -> None:
         a = addr & 0xFFFFFFFF
+        _handle_mmio_write(a, 2, val)
         mem[a] = val & 0xFF
         mem[(a + 1) & 0xFFFFFFFF] = (val >> 8) & 0xFF
 
     def _write_u32(addr: int, val: int) -> None:
         a = addr & 0xFFFFFFFF
+        _handle_mmio_write(a, 4, val)
         for k in range(4):
             mem[(a + k) & 0xFFFFFFFF] = (val >> (8 * k)) & 0xFF
 
@@ -1560,14 +1848,10 @@ def _simulate_setup_mode_jumper(
             if jumped:
                 if call_stack:
                     ret_pc = call_stack.pop()
-                    if ret_pc == ctor_return_sentinel:
+                    if ctor_ret_pc is not None and ret_pc == ctor_ret_pc and ctor_stored_exec is None:
                         assert ctor_this is not None and ctor_exec_arg is not None
-                        return {
-                            "execution_mode": ctor_exec_arg,
-                            "stored_execution": _read_u8(ctor_this + 4),
-                            "cap_ma": _read_u32(ctor_this + 8),
-                            "events": events,
-                        }
+                        ctor_stored_exec = _read_u8(ctor_this + 4)
+                        ctor_cap_ma = _read_u32(ctor_this + 8)
                     pc = ret_pc
                     continue
                 break
@@ -1594,14 +1878,10 @@ def _simulate_setup_mode_jumper(
         if base_m == "bx":
             if ops.strip() == "lr" and call_stack:
                 ret_pc = call_stack.pop()
-                if ret_pc == ctor_return_sentinel:
+                if ctor_ret_pc is not None and ret_pc == ctor_ret_pc and ctor_stored_exec is None:
                     assert ctor_this is not None and ctor_exec_arg is not None
-                    return {
-                        "execution_mode": ctor_exec_arg,
-                        "stored_execution": _read_u8(ctor_this + 4),
-                        "cap_ma": _read_u32(ctor_this + 8),
-                        "events": events,
-                    }
+                    ctor_stored_exec = _read_u8(ctor_this + 4)
+                    ctor_cap_ma = _read_u32(ctor_this + 8)
                 pc = ret_pc
                 continue
             break
@@ -1613,7 +1893,8 @@ def _simulate_setup_mode_jumper(
             if tgt == ctor_sym:
                 ctor_this = regs["r0"]
                 ctor_exec_arg = regs["r2"] & 0xFF
-                call_stack.append(ctor_return_sentinel)
+                ctor_ret_pc = next_pc
+                call_stack.append(next_pc)
                 pc = fn_entry[ctor_sym]
                 continue
             if tgt in fn_entry and tgt != "setup":
@@ -1708,7 +1989,11 @@ def _simulate_setup_mode_jumper(
             ra, rb = parts
             _set_nz(_rreg(ra) & _rreg(rb))
         elif base_m in ("lsls", "lsl"):
-            rd, rs, sh_s = parts
+            if len(parts) == 2:
+                rd, sh_s = parts
+                rs = rd
+            else:
+                rd, rs, sh_s = parts
             imm = _parse_imm(sh_s)
             sh = imm if imm is not None else (_rreg(sh_s) & 0xFF)
             val = (_rreg(rs) << sh) & 0xFFFFFFFF if sh < 32 else 0
@@ -1717,7 +2002,11 @@ def _simulate_setup_mode_jumper(
                 _set_nz(val)
             _wreg(rd, val)
         elif base_m in ("lsrs", "lsr"):
-            rd, rs, sh_s = parts
+            if len(parts) == 2:
+                rd, sh_s = parts
+                rs = rd
+            else:
+                rd, rs, sh_s = parts
             imm = _parse_imm(sh_s)
             sh = imm if imm is not None else (_rreg(sh_s) & 0xFF)
             val = (_rreg(rs) >> sh) & 0xFFFFFFFF if sh < 32 else 0
@@ -1726,7 +2015,11 @@ def _simulate_setup_mode_jumper(
                 _set_nz(val)
             _wreg(rd, val)
         elif base_m in ("asrs", "asr"):
-            rd, rs, sh_s = parts
+            if len(parts) == 2:
+                rd, sh_s = parts
+                rs = rd
+            else:
+                rd, rs, sh_s = parts
             imm = _parse_imm(sh_s)
             sh = imm if imm is not None else (_rreg(sh_s) & 0xFF)
             sval = _rreg(rs)
@@ -1797,8 +2090,25 @@ def _simulate_setup_mode_jumper(
             raise AssertionError(f"unsupported instruction in setup() before Controller ctor at 0x{addr:x}: {raw}")
 
         pc = next_pc
+    else:
+        raise AssertionError("setup() did not return within Thumb-1 simulator step budget")
 
-    raise AssertionError("setup() did not reach Controller::Controller(glove1::Bus&, bool) within step budget")
+    assert ctor_exec_arg is not None and ctor_stored_exec is not None and ctor_cap_ma is not None, (
+        "setup() did not execute Controller::Controller(glove1::Bus&, bool)"
+    )
+    return {
+        "execution_mode": ctor_exec_arg,
+        "stored_execution": ctor_stored_exec,
+        "cap_ma": ctor_cap_ma,
+        "events": events,
+        "gclk_writes": gclk_writes,
+        "wdt_config": wdt_config,
+        "wdt_config_writes": wdt_config_writes,
+        "wdt_config_blocked": wdt_config_blocked,
+        "wdt_ctrl": wdt_ctrl,
+        "wdt_ctrl_writes": wdt_ctrl_writes,
+        "wdt_alwayson_writes": wdt_alwayson_writes,
+    }
 
 
 def _resolve_sketch_obj(elf_path: Path, sketch_obj: Path | None) -> Path | None:
@@ -1822,14 +2132,17 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
 
     Skips explicitly (never returns silently) if `arm-none-eabi-objdump`, `elf_path`, or `sketch_obj` is missing.
     Verifies:
-      1. Whole-binary MMIO isolation (PAC0/PM/SYSCTRL/GCLK/WDT/USB/SCS) in `.text` and `.data`;
+      1. Whole-binary MMIO isolation across HPB0, HPB1 (PAC1/DSU/NVMCTRL/PORT/DMAC/USB/MTB/SBMATRIX),
+         HPB2 (PAC2/EVSYS/SERCOM0..5/TCC/TC/ADC/AC/DAC/PTC/I2S), PORT_IOBUS, and Cortex-M0+ PPB/SCS;
       2. Forbidden core-API call isolation across all functions, static constructors, and `.data` pointers;
-      3. Exact unmodified weak core hooks (`sysTickHook` == `movs r0, #0; bx lr`, `yield` == `bx lr`, weak
-         `USB_Handler` / SAMD21 handlers at `Dummy_Handler`) and ZERO definitions in `sketch_obj`;
-      4. Sketch object relocations, `.data`/`.rodata` word scans, indirect `blx` restriction, and Thumb-1
-         shifted-immediate MMIO synthesis detection;
-      5. Concrete Thumb-1 execution of compiled `setup()` proving `pinMode(MODE_PIN, INPUT_PULLUP)` ->
-         `digitalRead(MODE_PIN)` + `delay(1)` -> `Controller(bus, bool)` across worn/exec/glitch pin sequences.
+      3. Exact unmodified weak core hooks (`sysTickHook`, `yield`, `initVariant`, `resetExternalChip`, `main`,
+         absent `arduino::serialEventRun()` / `TC5_Handler`, `USB_Handler`, `SERCOM2/4/5_Handler`, and all 27
+         weak `Dummy_Handler` vectors) with ZERO definitions in `sketch_obj` or `src/*.o`;
+      4. Sketch/controller object relocations, 1-byte-stride `.data*`/`.rodata*` word scans, indirect `blx`
+         restriction, and float-aware Thumb-1 shifted-immediate / unary MMIO synthesis detection;
+      5. Concrete Thumb-1 execution of compiled `setup()` through `Controller(bus, bool)` and `watchdog_begin()`
+         proving `pinMode(MODE_PIN, INPUT_PULLUP)` -> `digitalRead(MODE_PIN)` + `delay(1)` -> `cap_ma_` across
+         worn/exec/glitch pin sequences plus exact GCLK2/WDT->CONFIG/write-once WDT->CTRL (no ALWAYSON/WEN).
     """
     objdump = _find_arm_objdump(cli)
     if not objdump:
@@ -1887,7 +2200,9 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
     assert not bad_calls, f"forbidden core/watchdog/clock calls in compiled OpenRB-150 ELF: {sorted(set(bad_calls))}"
     assert not bad_irq_fns, f"unexpected IRQ-masking/sleep instructions in compiled ELF: {sorted(bad_irq_fns)}"
 
-    # Scan ELF .data at 1-byte stride for forbidden MMIO pointers and forbidden core function pointers.
+    # Scan linked ELF .data at 4-byte alignment for forbidden MMIO pointers and forbidden core function pointers
+    # (unaligned packed structs inside sketch/controller objects are scanned at 1-byte stride per-section below,
+    # avoiding cross-symbol flash-address LSB collisions such as 0x00000000 followed by 0x00008e60 -> 0x60000000).
     elf_data_secs = _parse_objdump_sections(objdump, elf_path, ["-j", ".data"])
     data_mem: dict[int, int] = {}
     forbidden_fn_addrs: dict[int, str] = {}
@@ -1897,20 +2212,41 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
     for sec_name, (base_addr, raw_bytes) in elf_data_secs.items():
         for i, b in enumerate(raw_bytes):
             data_mem[base_addr + i] = b
-        for off in range(0, len(raw_bytes) - 3, 1):
+        for off in range(0, len(raw_bytes) - 3, 4):
             word = struct.unpack_from("<I", raw_bytes, off)[0]
             for name, lo, hi, _ in _ELF_MMIO_RULES:
                 assert not (lo <= word <= hi), (
                     f"forbidden {name} MMIO address 0x{word:08x} found in ELF {sec_name}+0x{off:x}"
                 )
-            if off % 4 == 0 or (word & 1) == 1:
-                aligned = word & ~1
-                if aligned in forbidden_fn_addrs:
-                    raise AssertionError(
-                        f"forbidden function pointer {forbidden_fn_addrs[aligned]} (0x{word:08x}) found in ELF {sec_name}+0x{off:x}"
-                    )
+            aligned = word & ~1
+            if aligned in forbidden_fn_addrs:
+                raise AssertionError(
+                    f"forbidden function pointer {forbidden_fn_addrs[aligned]} (0x{word:08x}) found in ELF {sec_name}+0x{off:x}"
+                )
 
-    # Exact weak core hook & ISR verification in linked ELF.
+    # Exact weak core hook, main.cpp lifecycle hook, & ALL 27 weak Dummy_Handler ISR verifications (CARBON-R48-1).
+    assert "main" in elf_sym_map and "main" in fn_lines, "missing main in ELF"
+    assert elf_sym_map["main"][1][1] == "w", f"main must remain weak core entry, got {elf_sym_map['main']}"
+    main_asm = "\n".join(fn_lines["main"])
+    for req_main_call in ("<init>", "<__libc_init_array>", "<initVariant>", "<setup>", "<loop>"):
+        assert req_main_call in main_asm, f"main() missing expected core call {req_main_call}:\n{main_asm}"
+    assert "serialEventRun" not in main_asm, f"main() unexpectedly branches to serialEventRun:\n{main_asm}"
+
+    for bad_ev_sym in ("arduino::serialEventRun()", "arduino::serialEventRun", "serialEventRun"):
+        assert bad_ev_sym not in fn_lines, f"forbidden {bad_ev_sym} defined in ELF"
+        if bad_ev_sym in elf_sym_map:
+            ev_addr, _ev_flags, ev_sec = elf_sym_map[bad_ev_sym]
+            assert ev_addr == 0 and ev_sec == "*UND*", f"forbidden {bad_ev_sym} resolved in ELF: {elf_sym_map[bad_ev_sym]}"
+    for fn_name in fn_lines:
+        assert "serialEventRun" not in fn_name, f"forbidden serialEventRun function in ELF: {fn_name}"
+
+    for stub_hook in ("yield", "initVariant", "resetExternalChip"):
+        assert stub_hook in elf_sym_map and stub_hook in fn_lines, f"missing {stub_hook} in ELF"
+        assert elf_sym_map[stub_hook][1][1] == "w", f"{stub_hook} must remain weak, got {elf_sym_map[stub_hook]}"
+        assert _norm_inst_seq(fn_lines[stub_hook]) == ["bx lr"], (
+            f"{stub_hook} overridden (must be exact core stub `bx lr`):\n" + "\n".join(fn_lines[stub_hook])
+        )
+
     assert "sysTickHook" in elf_sym_map and "sysTickHook" in fn_lines, "missing sysTickHook in ELF"
     st_addr, st_flags, _ = elf_sym_map["sysTickHook"]
     assert st_flags[1] == "w", f"sysTickHook must remain weak (W), got flags {st_flags!r}"
@@ -1929,25 +2265,37 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
         if hook in elf_sym_map:
             assert elf_sym_map[hook][1][1] == "w", f"{hook} must remain weak"
             if hook in fn_lines:
-                assert _norm_inst_seq(fn_lines[hook]) == ["movs r0, #0", "bx lr"], f"{hook} overridden"
-
-    assert "yield" in elf_sym_map and "yield" in fn_lines, "missing yield in ELF"
-    assert elf_sym_map["yield"][1][1] == "w", f"yield must remain weak, got {elf_sym_map['yield']}"
-    assert _norm_inst_seq(fn_lines["yield"]) == ["bx lr"], (
-        "yield overridden (must be exact core stub `bx lr`):\n" + "\n".join(fn_lines["yield"])
-    )
+                h_addr = elf_sym_map[hook][0]
+                h_seq = _norm_inst_seq(fn_lines[hook])
+                assert len(h_seq) == 1 and re.match(rf"^b(?:\.n|\.w)?\s+{h_addr:x}(?:\s+<[^>]+>)?$", h_seq[0]), (
+                    f"{hook} overridden:\n" + "\n".join(fn_lines[hook])
+                )
 
     assert "USB_Handler" in elf_sym_map and elf_sym_map["USB_Handler"][1][1] == "w", (
         f"USB_Handler must remain weak core handler, got {elf_sym_map.get('USB_Handler')}"
     )
-    assert "Dummy_Handler" in elf_sym_map, "missing Dummy_Handler in ELF"
+    assert "TC5_Handler" not in fn_lines, "TC5_Handler unexpectedly defined in ELF"
+    if "TC5_Handler" in elf_sym_map:
+        tc5_addr, _tc5_flags, tc5_sec = elf_sym_map["TC5_Handler"]
+        assert tc5_addr == 0 and tc5_sec == "*UND*", f"TC5_Handler overridden in ELF: {elf_sym_map['TC5_Handler']}"
+    for sercom_isr in ("SERCOM2_Handler", "SERCOM4_Handler", "SERCOM5_Handler"):
+        assert sercom_isr in fn_lines and "<Uart::IrqHandler()>" in "\n".join(fn_lines[sercom_isr]), (
+            f"{sercom_isr} unexpectedly modified in ELF"
+        )
+
+    assert "Dummy_Handler" in elf_sym_map and "Dummy_Handler" in fn_lines, "missing Dummy_Handler in ELF"
     dummy_addr = elf_sym_map["Dummy_Handler"][0]
-    for isr in ("WDT_Handler", "PM_Handler", "SYSCTRL_Handler", "RTC_Handler", "EIC_Handler", "DMAC_Handler"):
-        if isr in elf_sym_map:
-            isr_addr, isr_flags, _ = elf_sym_map[isr]
-            assert isr_flags[1] == "w" and isr_addr == dummy_addr, (
-                f"{isr} overridden (addr=0x{isr_addr:x}, flags={isr_flags!r}, Dummy_Handler=0x{dummy_addr:x})"
-            )
+    dummy_seq = _norm_inst_seq(fn_lines["Dummy_Handler"])
+    assert len(dummy_seq) == 1 and re.match(rf"^b(?:\.n|\.w)?\s+{dummy_addr:x}(?:\s+<[^>]+>)?$", dummy_seq[0]), (
+        f"Dummy_Handler overridden:\n" + "\n".join(fn_lines["Dummy_Handler"])
+    )
+    assert len(_WEAK_DUMMY_HANDLERS) == 27
+    for isr in _WEAK_DUMMY_HANDLERS:
+        assert isr in elf_sym_map, f"missing weak vector {isr} in ELF symbol table"
+        isr_addr, isr_flags, _ = elf_sym_map[isr]
+        assert isr_flags[1] == "w" and isr_addr == dummy_addr, (
+            f"{isr} overridden (addr=0x{isr_addr:x}, flags={isr_flags!r}, Dummy_Handler=0x{dummy_addr:x})"
+        )
 
     # 2. Compiled sketch & controller object (`firmware.ino.cpp.o`, `src/controller.cpp.o`, and any other src/*.o).
     src_objs = sorted((resolved_obj.parent / "src").rglob("*.o"))
@@ -1959,7 +2307,8 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
         for _addr, flags, sec, _size, sym_name in obj_syms:
             if flags[5] == "d" or sec in ("*UND*", "*ABS*"):
                 continue
-            assert sym_name not in _FORBIDDEN_SKETCH_DEFINED_SYMBOLS, (
+            sym_base = re.sub(r"\(.*\)$", "", sym_name)
+            assert sym_name not in _FORBIDDEN_SKETCH_DEFINED_SYMBOLS and sym_base not in _FORBIDDEN_SKETCH_DEFINED_SYMBOLS, (
                 f"{obj_path.name} defines forbidden core/hook symbol {sym_name!r} in section {sec}"
             )
 
@@ -2045,7 +2394,7 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
         )
 
     # 3. Positive compiled WDT, setup(), mode-jumper control-flow, and loop() checks on linked ELF.
-    wdt_refs = mmio_refs["WDT/RTC/EIC"]
+    wdt_refs = mmio_refs["WDT"]
     gclk_refs = mmio_refs["GCLK"]
     assert "watchdog_feed()" in wdt_refs and 0x40001000 in wdt_refs["watchdog_feed()"], wdt_refs
     feed_asm = "\n".join(fn_lines.get("watchdog_feed()", ()))
@@ -2056,8 +2405,9 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
     assert any(0x40001000 in wdt_refs.get(fn, ()) for fn in ("setup", "watchdog_begin()")), wdt_refs
     assert any(0x40000C00 in gclk_refs.get(fn, ()) for fn in ("setup", "watchdog_begin()")), gclk_refs
 
-    # Concrete Thumb-1 execution of compiled setup() through Controller::Controller(Bus&, bool)
-    # across worn / execution / glitch pin sequences (verifying both passed execution_mode and stored cap_ma_).
+    # Concrete Thumb-1 execution of compiled setup() through Controller::Controller(Bus&, bool) AND watchdog_begin()
+    # across worn / execution / glitch pin sequences (verifying passed execution_mode, stored cap_ma_, exact GCLK2
+    # configuration, WDT->CONFIG=PER_512 before WDT->CTRL=ENABLE, and zero WDT_CTRL_ALWAYSON/WEN writes; OPUS-R48-1).
     sim_worn = _simulate_setup_mode_jumper(fn_lines, data_mem, [1, 1, 1, 1, 1])
     sim_exec = _simulate_setup_mode_jumper(fn_lines, data_mem, [0, 0, 0, 0, 0])
     sim_glitch = _simulate_setup_mode_jumper(fn_lines, data_mem, [0, 0, 1, 0, 0])
@@ -2082,6 +2432,27 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
         uart_idx = [i for i, e in enumerate(evs) if e == ("Uart::begin", 1_000_000)]
         assert pm_idx and dr_idx and pm_idx[0] < dr_idx[0], f"{tag}: pinMode(MODE_PIN, INPUT_PULLUP) must precede digitalRead(MODE_PIN): {evs}"
         assert uart_idx, f"{tag}: Uart::begin(1000000) missing before Controller::Controller: {evs}"
+        assert sim_res["gclk_writes"] == [
+            (0x40000C08, 0x00000402),  # GENDIV: ID(2) | DIV(4)
+            (0x40000C04, 0x00110302),  # GENCTRL: ID(2) | GENEN | SRC_OSCULP32K | DIVSEL
+            (0x40000C02, 0x00004203),  # CLKCTRL: ID_WDT | CLKEN | GEN_GCLK2
+        ], f"{tag}: unexpected compiled GCLK2 writes in setup(): {sim_res['gclk_writes']}"
+        assert sim_res["wdt_config_blocked"] == 0, (
+            f"{tag}: compiled setup() wrote WDT->CONFIG while WDT->CTRL.ENABLE/ALWAYSON was active: {evs}"
+        )
+        assert sim_res["wdt_config"] == 0x06 and sim_res["wdt_config_writes"] == [0x06], (
+            f"{tag}: compiled setup() must write WDT->CONFIG=PER_512 (0x06) once, got {sim_res['wdt_config_writes']}"
+        )
+        assert sim_res["wdt_alwayson_writes"] == 0 and sim_res["wdt_ctrl"] == 0x02 and sim_res["wdt_ctrl_writes"] == [0x02], (
+            f"{tag}: compiled setup() WDT->CTRL writes must be exactly [0x02] (no ALWAYSON/WEN), "
+            f"got writes={sim_res['wdt_ctrl_writes']} latched=0x{sim_res['wdt_ctrl']:02x} alwayson={sim_res['wdt_alwayson_writes']}"
+        )
+        begin_idx = [i for i, e in enumerate(evs) if e == ("call", "glove1::Controller::begin(unsigned long)")]
+        cfg_idx = [i for i, e in enumerate(evs) if e == ("WDT_CONFIG", 0x06)]
+        ctrl_idx = [i for i, e in enumerate(evs) if e == ("WDT_CTRL", 0x02)]
+        assert begin_idx and cfg_idx and ctrl_idx and begin_idx[0] < cfg_idx[0] < ctrl_idx[0], (
+            f"{tag}: setup() must execute Controller::begin() -> WDT->CONFIG -> WDT->CTRL in order: {evs}"
+        )
 
     exec_reads = [e for e in sim_exec["events"] if e == ("digitalRead", 2)]
     exec_delays = [e for e in sim_exec["events"] if e == ("delay", 1)]
@@ -2155,6 +2526,68 @@ def test_elf_isolation_skips_when_objdump_or_elf_missing(tmp_path: Path, monkeyp
         _assert_openrb_elf_wdt_isolation("arduino-cli", fake_elf, fake_sketch)
 
 
+def test_pillar_b_tables_cover_installed_openrb_core_and_cmsis():
+    """CARBON-R48-1 & CARBON-R48-2: Cross-check Pillar B's weak-hook/ISR and SAMD21 MMIO isolation tables
+    directly against the installed OpenRB-150 core headers/startup sources and CMSIS-Atmel samd21g18a.h so
+    no weak symbol or SAMD21 peripheral base address can be omitted."""
+    cli = shutil.which("arduino-cli")
+    if not cli:
+        pytest.skip("arduino-cli not installed")
+    cores = subprocess.run([cli, "core", "list"], capture_output=True, text=True, timeout=120).stdout
+    if "OpenRB-150" not in cores:
+        pytest.skip("arduino-cli OpenRB-150 board package not installed")
+    core_dir, variant_dir, samd21_hdr = _find_openrb_core_and_cmsis_paths(cli)
+    if core_dir is None or variant_dir is None or samd21_hdr is None:
+        pytest.skip("OpenRB-150 core or CMSIS-Atmel samd21g18a.h not found via arduino-cli properties")
+
+    # 1. Verify EVERY weak function declared/defined across OpenRB-150 cores/arduino/ is covered by Pillar B.
+    weak_fn_re = re.compile(
+        r"(?:__attribute__\s*\(\([^)]*\bweak\b[^)]*\)\)\s*(?:[\w:]+\s+)+(\w+)\s*\("
+        r"|(?:[\w:]+\s+)+(\w+)\s*\([^;{}]*\)\s*__attribute__\s*\(\([^)]*\bweak\b[^)]*\)\))"
+    )
+    discovered_weak: set[str] = set()
+    for path in sorted(core_dir.rglob("*")):
+        if not path.is_file() or path.suffix not in {".c", ".cpp", ".h", ".hpp"}:
+            continue
+        txt = _strip_cpp_comments(path.read_text(errors="replace"))
+        for m in weak_fn_re.finditer(txt):
+            fn = m.group(1) or m.group(2)
+            if fn:
+                discovered_weak.add(fn)
+    assert {"initVariant", "serialEventRun", "resetExternalChip", "yield", "sysTickHook", "main", "USB_Handler"} <= discovered_weak
+    missing_weak = sorted(discovered_weak - _FORBIDDEN_SKETCH_DEFINED_SYMBOLS)
+    assert not missing_weak, f"OpenRB-150 weak symbols missing from _FORBIDDEN_SKETCH_DEFINED_SYMBOLS: {missing_weak}"
+
+    # Verify exact 27 weak Dummy_Handler vectors in cortex_handlers.c (minus variant.cpp SERCOM2/4/5 definitions).
+    cortex_txt = _strip_cpp_comments((core_dir / "cortex_handlers.c").read_text())
+    dummy_aliases = set(
+        re.findall(r"\bvoid\s+(\w+)\s*\([^)]*\)\s*__attribute__\s*\(\([^)]*alias\s*\(\s*\"Dummy_Handler\"\s*\)", cortex_txt)
+    )
+    variant_txt = _strip_cpp_comments((variant_dir / "variant.cpp").read_text())
+    variant_isrs = set(re.findall(r"\bvoid\s+(\w+_Handler)\s*\(\s*\)", variant_txt))
+    expected_dummy = dummy_aliases - variant_isrs
+    assert len(expected_dummy) == 27, f"expected 27 weak Dummy_Handler vectors, got {sorted(expected_dummy)}"
+    assert set(_WEAK_DUMMY_HANDLERS) == expected_dummy, (
+        f"_WEAK_DUMMY_HANDLERS mismatch vs installed cortex_handlers.c: "
+        f"missing={sorted(expected_dummy - set(_WEAK_DUMMY_HANDLERS))} "
+        f"extra={sorted(set(_WEAK_DUMMY_HANDLERS) - expected_dummy)}"
+    )
+
+    # 2. Verify EVERY SAMD21G18A peripheral pointer base in CMSIS-Atmel samd21g18a.h is covered by BOTH
+    #    _is_mmio_addr() and _ELF_MMIO_RULES (including HPB1 PORT/NVMCTRL, HPB2 SERCOM2, and PORT_IOBUS).
+    hdr_txt = _strip_cpp_comments(samd21_hdr.read_text())
+    periphs = re.findall(r"#\s*define\s+(\w+)\s+\(\(\s*\w+\s*\*\s*\)\s*0x([0-9A-Fa-f]+)UL\s*\)", hdr_txt)
+    periph_map = {name: int(addr_hex, 16) for name, addr_hex in periphs}
+    assert len(periph_map) >= 30, f"unexpectedly few peripherals parsed from {samd21_hdr.name}: {sorted(periph_map)}"
+    for required in ("WDT", "GCLK", "PM", "SYSCTRL", "NVMCTRL", "PORT", "USB", "SERCOM2", "PORT_IOBUS"):
+        assert required in periph_map, f"missing {required} in {samd21_hdr.name}"
+    for name, base in sorted(periph_map.items()):
+        assert _is_mmio_addr(base), f"SAMD21 peripheral {name} (0x{base:08x}) omitted from _is_mmio_addr()"
+        assert any(lo <= base <= hi for _, lo, hi, _ in _ELF_MMIO_RULES), (
+            f"SAMD21 peripheral {name} (0x{base:08x}) omitted from _ELF_MMIO_RULES"
+        )
+
+
 def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):
     cli = shutil.which("arduino-cli")
     if not cli:
@@ -2216,7 +2649,7 @@ _ELF_ARM_MUTANTS: list[tuple[str, str, object, str]] = [
          "static uint32_t next_tick_ms;\n",
          "volatile uint8_t *wdt_ctrl_p = (volatile uint8_t *)0x40001000u;\n",
      ).replace("void loop() {\n  watchdog_feed();\n", "void loop() {\n  watchdog_feed();\n  if (next_tick_ms == 0x12345678u) *wdt_ctrl_p = 0;\n", 1),
-     r"\.data.*0x40001000|WDT/RTC/EIC"),
+     r"\.data.*0x40001000|\bWDT\b"),
     ("ELF_M11_extern_dotdata_SystemInit_ptr", "firmware.ino",
      lambda s: _insert_after_once(
          s,
@@ -2326,16 +2759,83 @@ _ELF_ARM_MUTANTS: list[tuple[str, str, object, str]] = [
          1,
      ),
      r"0x40001000.*\.data|\.data.*0x40001000"),
+    # R49 closures: OpenRB-150 weak main.cpp hooks & 21 formerly-unchecked weak ISRs (CARBON-R48-1),
+    # HPB2/SERCOM2, PORT_IOBUS, HPB1 PORT/NVMCTRL direct writes (CARBON-R48-2), and ALWAYSON AW1/AW2/AW3 (OPUS-R48-1)
+    ("ELF_M25_initVariant_override", "firmware.ino",
+     lambda s: s + '\nextern "C" void initVariant(void) { for (;;) {} }\n',
+     r"initVariant"),
+    ("ELF_M26_serialEventRun_in_sketch", "firmware.ino",
+     lambda s: s + "\nnamespace arduino { void serialEventRun(void) { for (;;) {} } }\n",
+     r"serialEventRun"),
+    ("ELF_M27_serialEventRun_in_ctrl", "src/controller.cpp",
+     lambda s: s + "\nnamespace arduino { void serialEventRun(void) { for (;;) {} } }\n",
+     r"serialEventRun"),
+    ("ELF_M28_resetExternalChip_override", "firmware.ino",
+     lambda s: s + '\nextern "C" void resetExternalChip(void) { for (;;) {} }\n',
+     r"resetExternalChip"),
+    ("ELF_M29_weak_isr_PendSV_TC3_HardFault", "firmware.ino",
+     lambda s: s + '\nextern "C" void PendSV_Handler(void) {}\n'
+                   'extern "C" void TC3_Handler(void) {}\n'
+                   'extern "C" void HardFault_Handler(void) {}\n',
+     r"PendSV_Handler|TC3_Handler|HardFault_Handler"),
+    ("ELF_M30_hpb2_sercom2_write_in_loop", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "void loop() {\n  watchdog_feed();\n",
+         "  if (millis() == 0x12345678u) *reinterpret_cast<volatile uint16_t *>(0x42001028u) = 0x00FFu;\n",
+     ),
+     r"SERCOM0\.\.5|0x42001028"),
+    ("ELF_M31_port_iobus_write_in_loop", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "void loop() {\n  watchdog_feed();\n",
+         "  if (millis() == 0x12345678u) *reinterpret_cast<volatile uint32_t *>(0x60000018u) = (1u << 10) | (1u << 28);\n",
+     ),
+     r"PORT_IOBUS|0x60000018"),
+    ("ELF_M32_hpb1_port_and_nvmctrl_in_loop", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "void loop() {\n  watchdog_feed();\n",
+         "  if (millis() == 0x12345678u) {\n"
+         "    *reinterpret_cast<volatile uint32_t *>(0x41004418u) = (1u << 10);\n"
+         "    *reinterpret_cast<volatile uint16_t *>(0x41004000u) = 0xA502u;\n"
+         "  }\n",
+     ),
+     r"PORT|NVMCTRL|0x41004"),
+    ("ELF_M33_wdt_alwayson_aw1_then_enable", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  WDT->CTRL.reg = WDT_CTRL_ENABLE;\n",
+         "  WDT->CTRL.reg = WDT_CTRL_ALWAYSON;\n  while (WDT->STATUS.bit.SYNCBUSY) {}\n  WDT->CTRL.reg = WDT_CTRL_ENABLE;\n",
+     ),
+     r"WDT->CTRL.*ALWAYSON|alwayson=1"),
+    ("ELF_M34_wdt_alwayson_aw2_enable_or_alwayson", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  WDT->CTRL.reg = WDT_CTRL_ENABLE;\n",
+         "  WDT->CTRL.reg = WDT_CTRL_ENABLE | WDT_CTRL_ALWAYSON;\n  while (WDT->STATUS.bit.SYNCBUSY) {}\n  WDT->CTRL.reg = WDT_CTRL_ENABLE;\n",
+     ),
+     r"WDT->CTRL.*ALWAYSON|alwayson=1"),
+    ("ELF_M35_wdt_alwayson_aw3_before_config", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  WDT->CONFIG.reg = WDT_CONFIG_PER_512;  // 512 cycles of 1.024 kHz: WATCHDOG_MS\n",
+         "  WDT->CTRL.reg = WDT_CTRL_ALWAYSON;\n  while (WDT->STATUS.bit.SYNCBUSY) {}\n"
+         "  WDT->CONFIG.reg = WDT_CONFIG_PER_512;  // 512 cycles of 1.024 kHz: WATCHDOG_MS\n",
+     ),
+     r"WDT->CONFIG.*ALWAYSON|WDT->CTRL.*ALWAYSON"),
 ]
 
 
 def test_openrb_elf_isolation_kills_arm_bypass_mutants(tmp_path: Path):
     """Prove Pillar B kills real zero-warning OpenRB-150 ARM Thumb-2 bypasses covering core/clock calls,
-    weak hook/ISR overrides (sysTickHook return 1 / watchdog_started / blx WDT feed, yield, USB_Handler),
-    .data & packed .rodata/.data MMIO/function pointers, PAC0/USB runtime-offset MMIO, Thumb-1 shifted-immediate
-    / mvns / rsbs / negs MMIO in both firmware.ino and src/controller.cpp, ARM-only forced 318 mA worn cap in
-    controller.cpp, #ifdef __arm__ forced execution mode, #define digitalRead macro shadow, and constant-folded
-    mode jumper — each verified to fail with its intended AssertionError reason."""
+    weak hook/ISR overrides (sysTickHook, yield, initVariant, arduino::serialEventRun in sketch/controller,
+    resetExternalChip, USB_Handler, PendSV/TC3/HardFault), HPB2/SERCOM2, PORT_IOBUS, and HPB1 PORT/NVMCTRL
+    direct writes, WDT_CTRL_ALWAYSON bypasses (AW1/AW2/AW3), .data & packed .rodata/.data MMIO/function
+    pointers, PAC0/USB runtime-offset MMIO, Thumb-1 shifted-immediate / mvns / rsbs / negs MMIO in both
+    firmware.ino and src/controller.cpp, ARM-only forced 318 mA worn cap in controller.cpp, #ifdef __arm__
+    forced execution mode, #define digitalRead macro shadow, and constant-folded mode jumper — each verified
+    to fail with its intended AssertionError reason."""
     cli = shutil.which("arduino-cli")
     if not cli:
         pytest.skip("arduino-cli not installed")

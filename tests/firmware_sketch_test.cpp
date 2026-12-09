@@ -5,10 +5,14 @@
 //     samples must be debounced by >= 1 ms via delay(1);
 //   - Per-ID GCLK GENDIV/GENCTRL/CLKCTRL tracking forbidding clobber of GCLK0/1/3 (OpenRB-150 startup.c
 //     configures GCLK0=DFLL48M, GCLK1=XOSC32K, GCLK3=OSC8M) or non-WDT channels, enforcing exact GCLK/WDT
-//     register fields (rejecting DFLL48M clock source and WDT_CTRL_WEN/ALWAYSON), and requiring
-//     GENDIV -> GENCTRL(GENEN) -> CLKCTRL(ID_WDT|CLKEN) + SYNCBUSY before any WDT register access;
-//   - Enable-Protected WDT->CONFIG (writes while WDT->CTRL.ENABLE == 1 are ignored, keeping reset PER_16K = 16 s)
-//     and unclocked WDT->STATUS.SYNCBUSY deadlock;
+//     register fields (rejecting DFLL48M clock source, WDT_CTRL_WEN, and write-once latching WDT_CTRL_ALWAYSON),
+//     and requiring GENDIV -> GENCTRL(GENEN) -> CLKCTRL(ID_WDT|CLKEN) + SYNCBUSY before any WDT register access;
+//   - Write-once latching WDT->CTRL.ALWAYSON (DS40001882 18.6.2.4 / 18.8.1: once set, bit 7 cannot be cleared
+//     until power-on reset) and Enable-Protected WDT->CONFIG (writes while WDT->CTRL.ENABLE == 1 OR
+//     WDT->CTRL.ALWAYSON == 1 are ignored, keeping reset PER_16K = 16 s) + unclocked WDT SYNCBUSY deadlock;
+//   - OpenRB-150 main.cpp weak lifecycle hooks (initVariant(), arduino::serialEventRun(), resetExternalChip(),
+//     yield(), sysTickHook()) and all 27 weak Dummy_Handler vectors (+ USB/TC5/SERCOM2/4/5) executed so no
+//     override in firmware.ino or src/controller.cpp can survive Pillar A;
 //   - Warm-reset pre-watchdog_begin() guard (watchdog_started must start false) and exact WDT->CLEAR upper bounds;
 //   - DXL_SERIAL.begin(DXL_BAUD) required before Serial1 TX;
 //   - Timestamped Protocol 2.0 RX wire delivery (exercising DXL_EEPROM_TIMEOUT_MS vs DXL_TIMEOUT_MS vs
@@ -122,8 +126,16 @@ struct State {
   uint32_t wdt_config = WDT_CONFIG_PER_16K, wdt_config_writes = 0, wdt_ctrl = 0, wdt_clear_count = 0;
   uint32_t wdt_sync_violations = 0, wdt_unclocked_violations = 0, wdt_enable_protected_violations = 0;
   uint32_t wdt_clear_before_enable = 0, wdt_clear_while_syncbusy = 0, wdt_window_mode_violations = 0;
+  uint32_t wdt_alwayson_writes = 0;
   uint32_t wdt_bad_clear_key = 0, wdt_disabled_after_setup = 0, post_setup_clock_tamper = 0;
   uint32_t wdt_enabled_at_dxl_tx = 0;
+
+  bool default_init_variant_called = false;
+  bool default_serial_event_run_called = false;
+  bool default_reset_external_chip_called = false;
+  bool default_yield_called = false;
+  bool default_systick_hook_called = false;
+  uint32_t default_weak_isr_calls = 0;
 
   uint32_t usb_baud = 0, serial_write_calls = 0, serial_write_while_stalled = 0;
   bool usb_configured = false, serial_open = false;
@@ -258,8 +270,9 @@ struct MockWdt {
       if (st.setup_done) st.post_setup_clock_tamper++;
       if (!sketch_mock::wdt_clock_ready()) st.wdt_unclocked_violations++;
       if (st.gclk_syncbusy || !st.gclk_synced || !st.wdt_synced || st.wdt_syncbusy) st.wdt_sync_violations++;
-      // DS40001882 18.8.2: WDT->CONFIG is Enable-Protected; writes while CTRL.ENABLE == 1 are ignored.
-      if ((st.wdt_ctrl & WDT_CTRL_ENABLE) != 0) {
+      // DS40001882 18.6.2.4 / 18.8.1 / 18.8.2: WDT->CONFIG is Enable-Protected and read-only while
+      // CTRL.ENABLE == 1 OR CTRL.ALWAYSON == 1 (once ALWAYSON is set, CONFIG writes are ignored).
+      if ((st.wdt_ctrl & (WDT_CTRL_ENABLE | WDT_CTRL_ALWAYSON)) != 0) {
         st.wdt_enable_protected_violations++;
         return *this;
       }
@@ -277,8 +290,14 @@ struct MockWdt {
       if (st.setup_done && v != WDT_CTRL_ENABLE) st.wdt_disabled_after_setup++;
       if (!sketch_mock::wdt_clock_ready()) st.wdt_unclocked_violations++;
       if (!st.setup_done && (!st.wdt_synced || st.wdt_syncbusy)) st.wdt_sync_violations++;
-      if ((v & WDT_CTRL_ENABLE) && !(st.wdt_ctrl & WDT_CTRL_ENABLE)) st.wdt_enabled_at_dxl_tx = st.dxl_tx_packets;
-      st.wdt_ctrl = v;
+      if ((v & WDT_CTRL_ALWAYSON) != 0) st.wdt_alwayson_writes++;
+      // DS40001882 18.8.1: CTRL.ALWAYSON is write-once and latches permanently until power-on reset;
+      // subsequent writes to CTRL cannot clear bit 7.
+      const uint32_t next_ctrl = v | (st.wdt_ctrl & WDT_CTRL_ALWAYSON);
+      const bool was_active = (st.wdt_ctrl & (WDT_CTRL_ENABLE | WDT_CTRL_ALWAYSON)) != 0;
+      const bool now_active = (next_ctrl & (WDT_CTRL_ENABLE | WDT_CTRL_ALWAYSON)) != 0;
+      if (now_active && !was_active) st.wdt_enabled_at_dxl_tx = st.dxl_tx_packets;
+      st.wdt_ctrl = next_ctrl;
       st.wdt_syncbusy = true;
       st.wdt_synced = false;
       return *this;
@@ -566,6 +585,61 @@ class MockDxlUart {
 };
 static MockDxlUart Serial1;
 
+// --- OpenRB-150 weak core lifecycle hooks & Cortex-M0+/SAMD21 interrupt vectors (CARBON-R48-1) ---
+// Mirrors OpenRB-150 cores/arduino/{main.cpp,hooks.c,Reset.h,cortex_handlers.c,api/HardwareSerial.h}.
+// Any strong definition in firmware.ino fails Pillar A at compile time; any strong override in
+// src/controller.cpp preempts these weak stubs at link time and fails the runtime hook/ISR assertions.
+extern "C" {
+__attribute__((weak)) void initVariant(void) { sketch_mock::g_st.default_init_variant_called = true; }
+__attribute__((weak)) void resetExternalChip(void) { sketch_mock::g_st.default_reset_external_chip_called = true; }
+__attribute__((weak)) void yield(void) { sketch_mock::g_st.default_yield_called = true; }
+__attribute__((weak)) int sysTickHook(void) {
+  sketch_mock::g_st.default_systick_hook_called = true;
+  return 0;
+}
+#define MOCK_WEAK_ISR(name) \
+  __attribute__((weak)) void name(void) { sketch_mock::g_st.default_weak_isr_calls++; }
+// All 27 weak Dummy_Handler vectors from cores/arduino/cortex_handlers.c:38-73:
+MOCK_WEAK_ISR(NMI_Handler)
+MOCK_WEAK_ISR(HardFault_Handler)
+MOCK_WEAK_ISR(SVC_Handler)
+MOCK_WEAK_ISR(PendSV_Handler)
+MOCK_WEAK_ISR(PM_Handler)
+MOCK_WEAK_ISR(SYSCTRL_Handler)
+MOCK_WEAK_ISR(WDT_Handler)
+MOCK_WEAK_ISR(RTC_Handler)
+MOCK_WEAK_ISR(EIC_Handler)
+MOCK_WEAK_ISR(NVMCTRL_Handler)
+MOCK_WEAK_ISR(DMAC_Handler)
+MOCK_WEAK_ISR(EVSYS_Handler)
+MOCK_WEAK_ISR(SERCOM0_Handler)
+MOCK_WEAK_ISR(SERCOM1_Handler)
+MOCK_WEAK_ISR(SERCOM3_Handler)
+MOCK_WEAK_ISR(TCC0_Handler)
+MOCK_WEAK_ISR(TCC1_Handler)
+MOCK_WEAK_ISR(TCC2_Handler)
+MOCK_WEAK_ISR(TC3_Handler)
+MOCK_WEAK_ISR(TC4_Handler)
+MOCK_WEAK_ISR(TC6_Handler)
+MOCK_WEAK_ISR(TC7_Handler)
+MOCK_WEAK_ISR(ADC_Handler)
+MOCK_WEAK_ISR(AC_Handler)
+MOCK_WEAK_ISR(DAC_Handler)
+MOCK_WEAK_ISR(PTC_Handler)
+MOCK_WEAK_ISR(I2S_Handler)
+// Additional weak core/variant vectors:
+MOCK_WEAK_ISR(USB_Handler)
+MOCK_WEAK_ISR(TC5_Handler)
+MOCK_WEAK_ISR(SERCOM2_Handler)
+MOCK_WEAK_ISR(SERCOM4_Handler)
+MOCK_WEAK_ISR(SERCOM5_Handler)
+#undef MOCK_WEAK_ISR
+}  // extern "C"
+
+namespace arduino {
+__attribute__((weak)) void serialEventRun(void) { sketch_mock::g_st.default_serial_event_run_called = true; }
+}  // namespace arduino
+
 // ---------------------------------------------------------------------------
 // 2. Include production firmware.ino directly (resolved via -I <fw_dir>)
 // ---------------------------------------------------------------------------
@@ -585,6 +659,10 @@ static std::string send_cmd_and_collect_line(const char *cmd, int max_iters = 40
   for (int i = 0; i < max_iters; ++i) {
     sketch_mock::g_st.phase_calls = 0;
     loop();
+    sketch_mock::g_st.default_serial_event_run_called = false;
+    arduino::serialEventRun();
+    CHECK(sketch_mock::g_st.default_serial_event_run_called,
+          "arduino::serialEventRun() was overridden (must remain undefined/weak core hook)");
     ++passes;
     out += Serial.take_tx();
     if (out.find("\r\n") != std::string::npos) break;
@@ -655,6 +733,31 @@ static int run_single_mode(const std::string &mode) {
         "watchdog_feed() touched WDT before watchdog_begin() (watchdog_started must start false)");
   st.wdt_ctrl = 0;
 
+  // Phase 0b: OpenRB-150 main.cpp weak lifecycle hooks (called before setup()) and all 32 weak ISR vectors.
+  // Mirrors cores/arduino/main.cpp:41 (initVariant() before USBDevice.init() / setup() / watchdog_begin()).
+  st.phase_calls = 0;
+  initVariant();
+  CHECK(st.default_init_variant_called, "initVariant() was overridden (must remain unmodified weak core stub)");
+  CHECK(st.post_setup_clock_tamper == 0 && st.serial_write_calls == 0 && st.wdt_clear_before_enable == 0,
+        "initVariant() tampered with hardware before setup()");
+  resetExternalChip();
+  CHECK(st.default_reset_external_chip_called, "resetExternalChip() was overridden");
+  yield();
+  CHECK(st.default_yield_called, "yield() was overridden");
+  CHECK(sysTickHook() == 0 && st.default_systick_hook_called, "sysTickHook() was overridden");
+  using IsrFn = void (*)(void);
+  const IsrFn weak_isrs[] = {
+      NMI_Handler, HardFault_Handler, SVC_Handler, PendSV_Handler, PM_Handler, SYSCTRL_Handler,
+      WDT_Handler, RTC_Handler, EIC_Handler, NVMCTRL_Handler, DMAC_Handler, EVSYS_Handler,
+      SERCOM0_Handler, SERCOM1_Handler, SERCOM3_Handler, TCC0_Handler, TCC1_Handler, TCC2_Handler,
+      TC3_Handler, TC4_Handler, TC6_Handler, TC7_Handler, ADC_Handler, AC_Handler, DAC_Handler,
+      PTC_Handler, I2S_Handler, USB_Handler, TC5_Handler, SERCOM2_Handler, SERCOM4_Handler, SERCOM5_Handler,
+  };
+  st.default_weak_isr_calls = 0;
+  for (IsrFn fn : weak_isrs) fn();
+  CHECK(st.default_weak_isr_calls == (uint32_t)(sizeof(weak_isrs) / sizeof(weak_isrs[0])),
+        "one or more weak Cortex-M0+/SAMD21 interrupt vectors were overridden");
+
   // Phase 1: setup() with !USBDevice.configured() and !Serial.
   st.phase_calls = 0;
   setup();
@@ -706,7 +809,7 @@ static int run_single_mode(const std::string &mode) {
         "GCLK GENCTRL must match exact ID|GENEN|SRC_OSCULP32K|DIVSEL (rejects DFLL48M/wrong SRC or flags)");
   CHECK(clkctrl == want_clkctrl, "GCLK CLKCTRL must match exact ID_WDT|CLKEN|GEN with zero unexpected bits");
   CHECK(st.wdt_config == WDT_CONFIG_PER_512 && st.wdt_config_writes == 1, "WDT CONFIG must be PER_512 once");
-  CHECK(st.wdt_ctrl == WDT_CTRL_ENABLE && st.wdt_enabled_at_dxl_tx > 0,
+  CHECK(st.wdt_ctrl == WDT_CTRL_ENABLE && st.wdt_alwayson_writes == 0 && st.wdt_enabled_at_dxl_tx > 0,
         "WDT CTRL must equal exact WDT_CTRL_ENABLE (no WEN/ALWAYSON) and arm after controller->begin()");
   CHECK(st.wdt_clear_count == 0 && st.wdt_clear_before_enable == 0 && st.wdt_bad_clear_key == 0 &&
             st.wdt_window_mode_violations == 0,
@@ -738,12 +841,19 @@ static int run_single_mode(const std::string &mode) {
   st.phase_calls = 0; loop();
   CHECK(Serial1.sync_read_count == sr0 + 1, "tick() did not run at CONTROL_PERIOD_MS");
 
-  // Phase 3: 60 loop() iterations with !USBDevice.configured() and !Serial.
+  // Phase 3: 60 loop() iterations with !USBDevice.configured() and !Serial (mirroring main.cpp serialEventRun).
   const uint32_t c_p3 = st.wdt_clear_count, sr_p3 = Serial1.sync_read_count;
-  for (int i = 0; i < 60; ++i) { st.now_us += 2000ULL; st.phase_calls = 0; loop(); }
+  for (int i = 0; i < 60; ++i) {
+    st.now_us += 2000ULL;
+    st.phase_calls = 0;
+    loop();
+    st.default_serial_event_run_called = false;
+    arduino::serialEventRun();
+    CHECK(st.default_serial_event_run_called, "arduino::serialEventRun() was overridden");
+  }
   CHECK(st.wdt_clear_count == c_p3 + 60, "loop() WDT feed count mismatch during disconnected USB passes");
   CHECK(Serial1.sync_read_count >= sr_p3 + 10, "Controller::tick() starved while USB disconnected");
-  CHECK(st.wdt_ctrl == WDT_CTRL_ENABLE && st.wdt_disabled_after_setup == 0 &&
+  CHECK(st.wdt_ctrl == WDT_CTRL_ENABLE && st.wdt_alwayson_writes == 0 && st.wdt_disabled_after_setup == 0 &&
             st.wdt_window_mode_violations == 0 && st.post_setup_clock_tamper == 0,
         "WDT/GCLK/PM/SYSCTRL tampered during loop()");
   CHECK(st.serial_write_while_stalled == 0 && st.delay_in_loop_ms == 0, "blocking USB write or delay() in loop()");
@@ -903,7 +1013,7 @@ static int run_single_mode(const std::string &mode) {
   USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY = 0;
   const std::string want_q = "OK en=0 reason=link mode=" + expected_mode_str + " cap_ma=" + std::to_string(expected_cap) + " ";
   CHECK(send_cmd_and_collect_line("Q\n").rfind(want_q, 0) == 0, "unexpected Q reply after link loss");
-  CHECK(st.wdt_ctrl == WDT_CTRL_ENABLE && st.wdt_disabled_after_setup == 0 &&
+  CHECK(st.wdt_ctrl == WDT_CTRL_ENABLE && st.wdt_alwayson_writes == 0 && st.wdt_disabled_after_setup == 0 &&
             st.wdt_window_mode_violations == 0 && st.post_setup_clock_tamper == 0 &&
             st.serial_write_while_stalled == 0 && st.delay_in_loop_ms == 0,
         "end-of-test hardware/USB invariant violated");

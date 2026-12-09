@@ -1868,8 +1868,10 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
     CHECK(!tx.pending() && tx.dropped() == 1);
   }
 
-  // 5. Ring overflow drops oldest whole lines first while preserving newest reply and poisoned NUL+CR/LF separator.
+  // 5. Ring overflow drops oldest whole lines first while preserving newest reply and poisoned NUL+CR/LF separator
+  //    (OPUS-R48-2: verify exact single-line AND multi-line eviction FIFO suffixes, killing while->if & drop-all).
   {
+    // 5a. Single mid-line eviction: exact dropped() == 1 and exact preserved 4 x 501 B + "OK\r\n" suffix (2011 B).
     glove1::ReplyTx tx;
     FakeUsbSink sink;
     char big[500];
@@ -1884,7 +1886,7 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
     tx.send_line(big, 2003);
     tx.send_line(big, 2004);
     tx.send_line("OK", 2005);
-    CHECK(tx.dropped() >= 1 && tx.sep_pending() == 3);
+    CHECK(tx.dropped() == 1 && tx.sep_pending() == 3);
     sink.clear_wire();
     sink.host_drain();
     int guard = 0;
@@ -1893,8 +1895,104 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
       sink.host_drain();
     }
     CHECK(!tx.pending() && tx.sep_pending() == 0);
-    CHECK(sink.wire_len >= 7 && !memcmp(sink.wire, "\0\r\n", 3));
+    CHECK(sink.wire_len == 3 + 4 * 501 + 4);
+    CHECK(!memcmp(sink.wire, "\0\r\n", 3));
+    for (int k = 0; k < 4; ++k) {
+      const char *line_ptr = sink.wire + 3 + (size_t)k * 501;
+      CHECK(!memcmp(line_ptr, big, 499) && !memcmp(line_ptr + 499, "\r\n", 2));
+    }
     CHECK(!memcmp(sink.wire + sink.wire_len - 4, "OK\r\n", 4));
+    CHECK(sink.blocked_violations == 0);
+
+    // 5b. Multi-line eviction with mid-line poison: 300 x "Lnnn\r\n" (1800 B), pump one 63 B chunk (leaves L010
+    //     partially sent -> mid_line_ = true, 1737 B queued, 311 B free), then enqueue one 511-char 'Q' line
+    //     (need = 513 B). Requires dropping 35 lines (L010 remainder 3 B + L011..L044 = 204 B -> 207 B freed),
+    //     preserving exact FIFO suffix L045..L299 + Q (2109 B total on wire) with zero spliced fragments.
+    {
+      glove1::ReplyTx txm;
+      FakeUsbSink sinkm;
+      char tag[8];
+      for (int i = 0; i < 300; ++i) {
+        snprintf(tag, sizeof tag, "L%03d", i);
+        txm.send_line(tag, 3000 + (uint32_t)i);
+      }
+      txm.pump(sinkm, 3300);  // sends 63 B: L000\r\n..L009\r\n (60 B) + "L01" (3 B)
+      CHECK(sinkm.wire_len == 63 && sinkm.bank_busy && txm.dropped() == 0);
+
+      char big_q[glove1::ReplyTx::MAX_REPLY_LEN + 1];
+      memset(big_q, 'Q', glove1::ReplyTx::MAX_REPLY_LEN);
+      big_q[glove1::ReplyTx::MAX_REPLY_LEN] = 0;
+      txm.send_line(big_q, 3301);
+      CHECK(txm.dropped() == 35 && txm.sep_pending() == 3 && txm.pending());
+
+      sinkm.host_drain();
+      int mguard = 0;
+      while ((txm.pending() || txm.sep_pending() > 0) && mguard++ < 128) {
+        txm.pump(sinkm, 3302);
+        sinkm.host_drain();
+      }
+      CHECK(!txm.pending() && txm.sep_pending() == 0 && txm.dropped() == 35);
+      CHECK(sinkm.blocked_violations == 0);
+
+      char expected[2200];
+      size_t exp_len = 0;
+      for (int i = 0; i < 10; ++i) {
+        exp_len += (size_t)snprintf(expected + exp_len, sizeof expected - exp_len, "L%03d\r\n", i);
+      }
+      memcpy(expected + exp_len, "L01", 3);
+      exp_len += 3;
+      CHECK(exp_len == 63);
+      memcpy(expected + exp_len, "\0\r\n", 3);
+      exp_len += 3;
+      for (int i = 45; i < 300; ++i) {
+        exp_len += (size_t)snprintf(expected + exp_len, sizeof expected - exp_len, "L%03d\r\n", i);
+      }
+      memcpy(expected + exp_len, big_q, glove1::ReplyTx::MAX_REPLY_LEN);
+      exp_len += glove1::ReplyTx::MAX_REPLY_LEN;
+      memcpy(expected + exp_len, "\r\n", 2);
+      exp_len += 2;
+      CHECK(exp_len == 2109);
+      CHECK(sinkm.wire_len == exp_len && !memcmp(sinkm.wire, expected, exp_len));
+    }
+
+    // 5c. Multi-line eviction WITHOUT mid-line poison: 300 x "Mnnn\r\n" (1800 B, unpumped -> mid_line_ = false,
+    //     248 B free), then enqueue 511-char 'R' (need = 513 B). Evicts 45 complete lines M000..M044 (270 B)
+    //     with sep_pending() == 0 and preserves exact FIFO suffix M045..M299 + R (2043 B, zero NUL bytes).
+    {
+      glove1::ReplyTx txu;
+      FakeUsbSink sinku;
+      char tag[8];
+      for (int i = 0; i < 300; ++i) {
+        snprintf(tag, sizeof tag, "M%03d", i);
+        txu.send_line(tag, 4000 + (uint32_t)i);
+      }
+      char big_r[glove1::ReplyTx::MAX_REPLY_LEN + 1];
+      memset(big_r, 'R', glove1::ReplyTx::MAX_REPLY_LEN);
+      big_r[glove1::ReplyTx::MAX_REPLY_LEN] = 0;
+      txu.send_line(big_r, 4301);
+      CHECK(txu.dropped() == 45 && txu.sep_pending() == 0 && txu.pending());
+
+      int uguard = 0;
+      while ((txu.pending() || txu.sep_pending() > 0) && uguard++ < 128) {
+        txu.pump(sinku, 4302);
+        sinku.host_drain();
+      }
+      CHECK(!txu.pending() && txu.sep_pending() == 0 && txu.dropped() == 45);
+      CHECK(sinku.blocked_violations == 0);
+
+      char expected[2200];
+      size_t exp_len = 0;
+      for (int i = 45; i < 300; ++i) {
+        exp_len += (size_t)snprintf(expected + exp_len, sizeof expected - exp_len, "M%03d\r\n", i);
+      }
+      memcpy(expected + exp_len, big_r, glove1::ReplyTx::MAX_REPLY_LEN);
+      exp_len += glove1::ReplyTx::MAX_REPLY_LEN;
+      memcpy(expected + exp_len, "\r\n", 2);
+      exp_len += 2;
+      CHECK(exp_len == 2043);
+      CHECK(sinku.wire_len == exp_len && !memcmp(sinku.wire, expected, exp_len));
+      CHECK(memchr(sinku.wire, '\0', sinku.wire_len) == nullptr);
+    }
   }
 }
 

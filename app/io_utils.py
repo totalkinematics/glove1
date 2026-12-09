@@ -93,14 +93,30 @@ def _check_dest_and_temp_paths(
                 raise ValueError(f"{label} {out}: path exceeds filesystem path limit ({path_max} bytes)") from exc
 
 
-def _join_collapsing_dotdot(base: Path, target: Path) -> Path:
+def _join_collapsing_dotdot(
+    base: Path,
+    target: Path,
+    *,
+    hop_budget: list[int] | None = None,
+    path_max: int = _DEFAULT_PATH_MAX,
+    label: str = "output path",
+    out: Path | None = None,
+) -> Path:
     """Join `target` onto `base` component-by-component without calling `os.getcwd()`.
 
-    Collapses `dir/..` ONLY when `dir` is a verified existing, searchable, non-symlink directory
-    (`stat.S_ISDIR` on `os.lstat` and `os.access(..., os.X_OK)`), keeping valid multi-hop relative
-    leaf symlink chains within `PATH_MAX` while preserving POSIX `symlink_dir/..` semantics and
-    broken/inaccessible traversal errors.
+    Handles `dir/..` in POSIX order without lexical shortcutting:
+    - When `dir` is a verified existing, searchable, non-symlink directory (`stat.S_ISDIR` on `os.lstat`
+      and `os.access(..., os.X_OK)`), collapses `dir/..` directly to `dir.parent`.
+    - When `dir` is a live, searchable directory symlink (`stat.S_ISLNK` on `os.lstat`, `stat.S_ISDIR` on
+      `os.stat`, and `os.access(..., os.X_OK)`), expands its `os.readlink()` target under the shared
+      `hop_budget` before applying `..` to the resolved target directory, preserving POSIX `symlink_dir/..`
+      semantics while keeping multi-hop relative leaf symlink chains through directory symlinks within
+      `PATH_MAX` in both shallow and deep working directories.
+    - Dangling, looping, non-directory, or non-searchable components are left uncollapsed so kernel
+      stat/lstat reports the exact POSIX error.
     """
+    if hop_budget is None:
+        hop_budget = [_MAX_SYMLINK_HOPS]
     if target.is_absolute():
         cur = Path(target.anchor)
         parts = target.parts[1:]
@@ -111,17 +127,77 @@ def _join_collapsing_dotdot(base: Path, target: Path) -> Path:
         if part in ("", "."):
             continue
         if part == "..":
-            if cur.name not in ("", ".", ".."):
-                try:
-                    st = os.lstat(cur)
-                except OSError:
-                    st = None
-                if st is not None and stat.S_ISDIR(st.st_mode) and os.access(cur, os.X_OK):
-                    cur = cur.parent
-                    continue
-            elif cur.is_absolute() and cur == Path(cur.anchor):
-                continue
-            cur = cur / ".."
+            collapsed = False
+            while True:
+                if cur.name not in ("", ".", ".."):
+                    try:
+                        st = os.lstat(cur)
+                    except OSError:
+                        st = None
+                    if st is not None and stat.S_ISDIR(st.st_mode) and os.access(cur, os.X_OK):
+                        cur = cur.parent
+                        collapsed = True
+                        break
+                    if st is not None and stat.S_ISLNK(st.st_mode):
+                        try:
+                            st_dir = os.stat(cur)
+                        except OSError:
+                            st_dir = None
+                        if st_dir is not None and stat.S_ISDIR(st_dir.st_mode) and os.access(cur, os.X_OK):
+                            try:
+                                raw_dir_target = Path(os.readlink(cur))
+                            except OSError:
+                                break
+                            if raw_dir_target.is_absolute() and len(os.fsencode(str(raw_dir_target))) >= path_max:
+                                break
+                            if hop_budget[0] <= 0:
+                                err_out = out if out is not None else cur
+                                raise ValueError(f"{label} {err_out} is a broken symlink (symlink loop)")
+                            hop_budget[0] -= 1
+                            expanded = _join_collapsing_dotdot(
+                                cur.parent,
+                                raw_dir_target,
+                                hop_budget=hop_budget,
+                                path_max=path_max,
+                                label=label,
+                                out=out,
+                            )
+                            if (
+                                raw_dir_target.is_absolute()
+                                and not cur.is_absolute()
+                                and len(os.fsencode(str(expanded))) >= max(0, path_max - 64)
+                            ):
+                                try:
+                                    exp_st = os.lstat(expanded)
+                                except OSError:
+                                    exp_st = None
+                                if (
+                                    exp_st is not None
+                                    and stat.S_ISDIR(exp_st.st_mode)
+                                    and os.access(expanded, os.X_OK)
+                                    and expanded.name not in ("", ".", "..")
+                                ):
+                                    exp_parent = expanded.parent
+                                else:
+                                    exp_parent = expanded / ".."
+                                try:
+                                    if os.path.samefile(exp_parent, cur.parent):
+                                        cur = cur.parent
+                                        collapsed = True
+                                        break
+                                except OSError:
+                                    pass
+                                if len(os.fsencode(str(cur / ".."))) < len(os.fsencode(str(expanded))):
+                                    break
+                            cur = expanded
+                            continue
+                    break
+                if cur.is_absolute() and cur == Path(cur.anchor):
+                    collapsed = True
+                    break
+                break
+            if not collapsed:
+                cur = cur / ".."
         else:
             cur = cur / part
     return cur
@@ -130,12 +206,14 @@ def _join_collapsing_dotdot(base: Path, target: Path) -> Path:
 def _resolve_leaf_symlink(leaf: Path, *, path_max: int, label: str, out: Path) -> tuple[Path, os.stat_result]:
     """Resolve a live leaf symlink chain via bounded iterative `os.readlink` without prepending `os.getcwd()`.
 
-    Joins each target component-by-component, collapsing verified non-symlink `dir/..` parent segments so
-    valid multi-hop relative leaf symlink chains do not accumulate spurious `dir/..` growth into false
-    `PATH_MAX` failures, while preserving POSIX `symlink_dir/..` semantics and deep working directories.
+    Joins each target component-by-component, collapsing verified searchable `dir/..` segments (and expanding
+    live searchable directory symlinks before `..` under a shared hop budget) so valid multi-hop relative leaf
+    symlink chains do not accumulate spurious `dir/..` or `dir_symlink/..` growth into false `PATH_MAX`
+    failures, while preserving POSIX `symlink_dir/..` semantics and deep working directories.
     """
     cur_leaf = leaf
-    for _ in range(_MAX_SYMLINK_HOPS + 1):
+    hop_budget = [_MAX_SYMLINK_HOPS]
+    while True:
         try:
             lst = os.lstat(cur_leaf)
         except FileNotFoundError:
@@ -152,6 +230,9 @@ def _resolve_leaf_symlink(leaf: Path, *, path_max: int, label: str, out: Path) -
             raise
         if not stat.S_ISLNK(lst.st_mode):
             return cur_leaf, lst
+        if hop_budget[0] <= 0:
+            raise ValueError(f"{label} {out} is a broken symlink (symlink loop)")
+        hop_budget[0] -= 1
         try:
             raw_target = Path(os.readlink(cur_leaf))
         except FileNotFoundError:
@@ -162,8 +243,14 @@ def _resolve_leaf_symlink(leaf: Path, *, path_max: int, label: str, out: Path) -
             if exc.errno == errno.ENAMETOOLONG:
                 raise ValueError(f"{label} {out}: path exceeds filesystem path limit ({path_max} bytes)") from exc
             raise
-        cur_leaf = _join_collapsing_dotdot(cur_leaf.parent, raw_target)
-    raise ValueError(f"{label} {out} is a broken symlink (symlink loop)")
+        cur_leaf = _join_collapsing_dotdot(
+            cur_leaf.parent,
+            raw_target,
+            hop_budget=hop_budget,
+            path_max=path_max,
+            label=label,
+            out=out,
+        )
 
 
 def _validate_and_resolve(

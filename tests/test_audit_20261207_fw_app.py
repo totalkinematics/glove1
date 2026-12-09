@@ -17478,7 +17478,8 @@ def test_r48_leaf_symlink_multihop_dotdot_collapse_and_guards(tmp_path, monkeypa
     finally:
         monkeypatch.undo()
 
-    # 3. Directory-symlink `..` MUST NOT collapse (preserves POSIX symlink-parent resolution, no escape to wrong dir).
+    # 3. Directory-symlink `..` MUST follow POSIX symlink-parent semantics (expand `dir_sym -> nested/rs2`
+    #    before applying `..`, resolving to `nested/target.json`, NEVER lexically collapsing to `target.json`).
     sym_case = real_root / "sym_dotdot_case"
     (sym_case / "nested" / "rs2").mkdir(parents=True)
     wrong_target = sym_case / "target.json"
@@ -17492,7 +17493,7 @@ def test_r48_leaf_symlink_multihop_dotdot_collapse_and_guards(tmp_path, monkeypa
     try:
         out_p, dest_p = io_utils.resolve_output_path("via_dir_sym_up.json", label="home path", temp_suffix=".tmp")
         assert out_p == Path("via_dir_sym_up.json")
-        assert dest_p == Path("dir_sym/../target.json")
+        assert dest_p == Path("nested/target.json")
         io_utils.atomic_write("via_dir_sym_up.json", lambda fh: fh.write(b"UPDATED"), label="home path")
         assert Path("via_dir_sym_up.json").is_symlink()
         assert right_target.read_bytes() == b"UPDATED"
@@ -17577,6 +17578,250 @@ def test_r48_make_dir_of_byte_len_handles_all_50_remainders(tmp_path):
         built = _make_dir_of_byte_len(prefix, target_len, "t", pad_char="c")
         assert len(os.fsencode(str(built))) == target_len
         assert built.is_dir()
+
+
+# --- R49 (CARBON-R48-3): directory-symlink dotdot expansion in shallow/deep cwd, guards, and fuzzing ---
+
+
+def test_r49_dir_symlink_dotdot_multihop_shallow_deep_guards_and_fuzz(tmp_path, monkeypatch, capsys):
+    """CARBON-R48-3: `_join_collapsing_dotdot()` must expand live searchable directory symlinks under a
+    shared hop budget before collapsing `..`, so valid multi-hop relative leaf symlink chains traversing
+    a directory symlink succeed cleanly in both shallow and `PATH_MAX - 15` deep working directories,
+    while preserving POSIX `symlink_dir/..` semantics and rejecting loops, dangling/non-dir/locked links,
+    and real `PATH_MAX` violations."""
+    import os
+    import random
+    import stat
+    from pathlib import Path
+
+    from app import io_utils
+    from app.link import HOME_COUNTS
+
+    real_root = Path(os.path.realpath(tmp_path))
+    path_max = io_utils._dir_path_max(real_root)
+
+    def _build_14hop_dirsym_chain(parent: Path) -> tuple[str, Path, Path]:
+        (parent / "rdir").mkdir()
+        dsym = "dsym_" + "d" * 60
+        (parent / dsym).symlink_to("rdir")
+        tgt = parent / "rdir" / "tgt.json"
+        tgt.write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+        tgt.chmod(0o640)
+        for i in range(14):
+            cn = f"h{i:02d}_" + "x" * 20 + ".json"
+            nn = f"h{i + 1:02d}_" + "x" * 20 + ".json" if i + 1 < 14 else "tgt.json"
+            (parent / "rdir" / cn).symlink_to(f"../{dsym}/{nn}")
+        return dsym, Path(dsym) / ("h00_" + "x" * 20 + ".json"), tgt
+
+    # 1. Exact CARBON-R48-3 reproducer in shallow cwd (14 leaf hops + 14 dir-symlink expansions = 28 <= 32).
+    shallow = real_root / "r49_shallow"
+    shallow.mkdir()
+    dsym_s, rel_entry_s, tgt_s = _build_14hop_dirsym_chain(shallow)
+    monkeypatch.chdir(shallow)
+    _patch_cli_clock(monkeypatch)
+    try:
+        assert os.stat(rel_entry_s).st_size > 0
+        out_p, dest_p = io_utils.resolve_output_path(rel_entry_s, label="home path", temp_suffix=".tmp")
+        assert out_p == rel_entry_s
+        assert dest_p == Path(dsym_s) / "tgt.json"
+        assert len(os.fsencode(str(dest_p))) < 100
+        assert cli.main(["home", "--sim", "--home", str(rel_entry_s)]) == 0
+        capsys.readouterr()
+        assert rel_entry_s.is_symlink() and Path(dsym_s).is_symlink()
+        assert stat.S_IMODE(os.stat(tgt_s).st_mode) == 0o640
+    finally:
+        monkeypatch.undo()
+
+    # 2. Exact CARBON-R48-3 reproducer in deep cwd (`len(cwd) == path_max - 14` so realpath(tgt) == path_max).
+    deep_cwd = _make_dir_of_byte_len(real_root, path_max - 14, "r49_deep_dsym", pad_char="k")
+    monkeypatch.chdir(deep_cwd)
+    try:
+        dsym_d, rel_entry_d, _ = _build_14hop_dirsym_chain(Path("."))
+        assert len(os.fsencode(os.path.realpath(rel_entry_d))) >= path_max
+        out_p, dest_p = io_utils.resolve_output_path(rel_entry_d, label="home path", temp_suffix=".tmp")
+        assert out_p == rel_entry_d
+        assert dest_p == Path(dsym_d) / "tgt.json"
+        io_utils.atomic_write(rel_entry_d, lambda fh: fh.write(b"[49]"), label="home path")
+        assert rel_entry_d.is_symlink() and Path(dsym_d).is_symlink()
+        assert (Path("rdir") / "tgt.json").read_bytes() == b"[49]"
+        assert stat.S_IMODE(os.stat(Path("rdir") / "tgt.json").st_mode) == 0o640
+    finally:
+        monkeypatch.undo()
+
+    # 2b. Deep-cwd absolute directory symlink: kernel `os.stat("via_abs.json")` succeeds (`1004 + 10 = 1014 < 1024`),
+    #     while `deep_abs / <sibling_temp>` (`1002 + 1 + 25 = 1028 >= 1024`) would overflow PATH_MAX if expanded
+    #     naively to an absolute path; collapsing `expanded/.. == cur.parent` keeps `dest == Path("a.json")` (6 B).
+    deep_abs = _make_dir_of_byte_len(real_root, path_max - 22, "r49_deep_abs", pad_char="m")
+    monkeypatch.chdir(deep_abs)
+    try:
+        (Path(".") / "r").mkdir()
+        (Path(".") / "a.json").write_text("OLD", encoding="utf-8")
+        (Path(".") / "abs_dsym").symlink_to(str(deep_abs / "r"))
+        (Path(".") / "via_abs.json").symlink_to("abs_dsym/../a.json")
+        assert os.stat("via_abs.json").st_size > 0
+        assert len(os.fsencode(str(deep_abs / io_utils._sample_temp_name(".tmp")))) >= path_max
+        out_a, dest_a = io_utils.resolve_output_path("via_abs.json", label="home path", temp_suffix=".tmp")
+        assert out_a == Path("via_abs.json")
+        assert dest_a == Path("a.json")
+        io_utils.atomic_write("via_abs.json", lambda fh: fh.write(b"NEW_ABS"), label="home path")
+        assert Path("via_abs.json").is_symlink()
+        assert Path("a.json").read_bytes() == b"NEW_ABS"
+    finally:
+        monkeypatch.undo()
+
+    # 3. Chained dir symlinks, nested symlink-inside-symlink, "."/".." dir-symlink targets, and error guards.
+    edge = real_root / "r49_edge"
+    (edge / "nested" / "rs2").mkdir(parents=True)
+    (edge / "p" / "q").mkdir(parents=True)
+    (edge / "p" / "r" / "s").mkdir(parents=True)
+    (edge / "a" / "b").mkdir(parents=True)
+    (edge / "wrong.json").write_text("WRONG", encoding="utf-8")
+    (edge / "nested" / "target.json").write_text("RIGHT", encoding="utf-8")
+    (edge / "p" / "r" / "target.json").write_text("NESTED", encoding="utf-8")
+    (edge / "target.json").write_text("ROOT", encoding="utf-8")
+    (edge / "reg.txt").write_text("FILE", encoding="utf-8")
+
+    (edge / "dsym1").symlink_to("nested/rs2")
+    (edge / "dsym2").symlink_to("dsym1")
+    (edge / "via_chained.json").symlink_to("dsym2/../target.json")
+
+    (edge / "sym_a").symlink_to("p/q")
+    (edge / "p" / "q" / "sym_b").symlink_to("../r/s")
+    (edge / "via_nested.json").symlink_to("sym_a/sym_b/../target.json")
+
+    (edge / "a" / "sym_dot").symlink_to(".")
+    (edge / "a" / "via_dot.json").symlink_to("sym_dot/../target.json")
+    (edge / "a" / "b" / "sym_up").symlink_to("..")
+    (edge / "via_up.json").symlink_to("a/b/sym_up/../target.json")
+
+    # Dangling, non-dir, looping, and unsearchable directory symlinks before `..`.
+    (edge / "dangling_dsym").symlink_to("missing_dir")
+    (edge / "via_dangling.json").symlink_to("dangling_dsym/../target.json")
+    (edge / "file_dsym").symlink_to("reg.txt")
+    (edge / "via_file_dsym.json").symlink_to("file_dsym/../target.json")
+    (edge / "dloop1").symlink_to("dloop2")
+    (edge / "dloop2").symlink_to("dloop1")
+    (edge / "via_dloop.json").symlink_to("dloop1/../target.json")
+
+    # Shared hop-budget exhaustion across dir-symlink expansions (direct _join_collapsing_dotdot check).
+    monkeypatch.chdir(edge)
+    try:
+        assert io_utils.resolve_output_path("via_chained.json", label="home path")[1] == Path("nested/target.json")
+        assert io_utils.resolve_output_path("via_nested.json", label="home path")[1] == Path("p/r/target.json")
+        assert io_utils.resolve_output_path("a/via_dot.json", label="home path")[1] == Path("target.json")
+        assert io_utils.resolve_output_path("via_up.json", label="home path")[1] == Path("target.json")
+
+        with pytest.raises(ValueError, match="broken symlink"):
+            io_utils.resolve_output_path("via_dangling.json", label="home path")
+        with pytest.raises(ValueError, match="broken symlink"):
+            io_utils.resolve_output_path("via_file_dsym.json", label="home path")
+        with pytest.raises(ValueError, match="symlink loop"):
+            io_utils.resolve_output_path("via_dloop.json", label="home path")
+        with pytest.raises(ValueError, match="symlink loop"):
+            io_utils._join_collapsing_dotdot(
+                Path("."),
+                Path("dsym2/../target.json"),
+                hop_budget=[1],
+                path_max=path_max,
+                label="home path",
+                out=Path("via_chained.json"),
+            )
+
+        if os.geteuid() != 0:
+            locked = edge / "locked_behind_sym"
+            locked.mkdir()
+            (edge / "sym_locked").symlink_to("locked_behind_sym")
+            (edge / "via_sym_locked.json").symlink_to("sym_locked/../target.json")
+            locked.chmod(0o000)
+            try:
+                with pytest.raises(PermissionError, match="not accessible"):
+                    io_utils.resolve_output_path("via_sym_locked.json", label="home path")
+            finally:
+                locked.chmod(0o755)
+    finally:
+        monkeypatch.undo()
+
+    # 4. Deterministic randomized fuzzing: 200 multi-hop chains mixing real dirs, relative/chained/absolute
+    #    directory symlinks, and `..` traversals (checked with both absolute and relative arguments).
+    fuzz_root = real_root / "r49_fuzz"
+    fuzz_root.mkdir()
+    real_dirs = [fuzz_root / "d0", fuzz_root / "d1" / "sub", fuzz_root / "d2" / "x" / "y"]
+    for d in real_dirs:
+        d.mkdir(parents=True)
+    # Mix of relative, chained, and absolute directory symlinks.
+    (fuzz_root / "ds_rel0").symlink_to("d0")
+    (fuzz_root / "ds_rel1").symlink_to("d1/sub")
+    (fuzz_root / "ds_chain").symlink_to("ds_rel1")
+    (fuzz_root / "ds_abs2").symlink_to(str(fuzz_root / "d2" / "x" / "y"))
+    (fuzz_root / "d1" / "ds_local").symlink_to("sub")
+    (fuzz_root / "d2" / "x" / "ds_up").symlink_to("../../d1/sub")
+
+    rng = random.Random(49)
+    entry_dirs = [
+        ("d0", fuzz_root / "d0", 1),
+        ("d1/sub", fuzz_root / "d1" / "sub", 2),
+        ("d2/x/y", fuzz_root / "d2" / "x" / "y", 3),
+        ("ds_rel0", fuzz_root / "d0", 1),
+        ("ds_rel1", fuzz_root / "d1" / "sub", 2),
+        ("ds_chain", fuzz_root / "d1" / "sub", 2),
+        ("ds_abs2", fuzz_root / "d2" / "x" / "y", 3),
+        ("d1/ds_local", fuzz_root / "d1" / "sub", 2),
+        ("d2/x/ds_up", fuzz_root / "d1" / "sub", 2),
+    ]
+    monkeypatch.chdir(fuzz_root)
+    try:
+        for case_idx in range(200):
+            tgt_dir = rng.choice(real_dirs)
+            tgt_file = tgt_dir / f"tgt_{case_idx}.json"
+            tgt_file.write_text("INIT", encoding="utf-8")
+            n_hops = rng.randint(1, 7)
+            next_real_dir = tgt_dir
+            next_name = tgt_file.name
+            first_link: Path | None = None
+            for hop_idx in range(n_hops - 1, -1, -1):
+                # Pick a hosting real directory and an entry prefix reaching `next_real_dir`.
+                host_real = rng.choice(real_dirs)
+                link_path = host_real / f"c{case_idx}_h{hop_idx}.json"
+                # Choose either a direct relative path, absolute path, or directory-symlink-with-dotdot detour!
+                mode = rng.randrange(4)
+                if mode == 0:
+                    # Traverse through a directory symlink + `..` detour.
+                    ds_prefix, ds_real, ds_depth = rng.choice(entry_dirs)
+                    # Build path from host_real to fuzz_root, then ds_prefix, then ".." * ds_depth, then rel(next_real_dir).
+                    host_depth = len(host_real.relative_to(fuzz_root).parts)
+                    to_root = "/".join([".."] * host_depth)
+                    back_to_root = "/".join([".."] * ds_depth)
+                    rel_next = next_real_dir.relative_to(fuzz_root).as_posix()
+                    target_str = f"{to_root}/{ds_prefix}/{back_to_root}/{rel_next}/{next_name}"
+                elif mode == 1:
+                    # Reach next_real_dir via a matching directory symlink if available.
+                    cands = [p for p, rd, _ in entry_dirs if rd == next_real_dir]
+                    host_depth = len(host_real.relative_to(fuzz_root).parts)
+                    to_root = "/".join([".."] * host_depth)
+                    target_str = f"{to_root}/{rng.choice(cands)}/{next_name}"
+                elif mode == 2:
+                    target_str = str(next_real_dir / next_name)
+                else:
+                    target_str = os.path.relpath(next_real_dir / next_name, host_real)
+                link_path.symlink_to(target_str)
+                next_real_dir = host_real
+                next_name = link_path.name
+                first_link = link_path
+
+            assert first_link is not None
+            # Access via both relative (optionally through a matching dir symlink) and absolute arguments.
+            rel_cands = [p for p, rd, _ in entry_dirs if rd == first_link.parent]
+            rel_arg = Path(rng.choice(rel_cands)) / first_link.name
+            for arg in (rel_arg, first_link):
+                _, dest = io_utils.resolve_output_path(arg, label="home path", temp_suffix=".tmp")
+                assert os.path.realpath(dest) == os.path.realpath(tgt_file), (case_idx, arg, dest, tgt_file)
+                payload = f"ok_{case_idx}_{arg.is_absolute()}".encode()
+                io_utils.atomic_write(arg, lambda fh, b=payload: fh.write(b), label="home path")
+                assert first_link.is_symlink()
+                assert tgt_file.read_bytes() == payload
+    finally:
+        monkeypatch.undo()
+
 
 
 
