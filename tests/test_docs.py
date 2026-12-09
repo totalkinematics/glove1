@@ -360,23 +360,60 @@ def test_carbon_r25_4_hardware_hold_examples_require_home_and_w4_order(tmp_path,
     assert f"thumb_ip: {P.WORN_CURRENT_CAP_MA} mA measured at the end" in out, out
 
 
-def test_teleop_start_home_tolerance_matches_docs():  # Council R33, OPUS-R32-1
-    """app/teleop.py START_HOME_TOL_DEG (15 deg) must match every open-hand tolerance number in docs/safety.md S5 and README.md."""
+def test_teleop_start_home_tolerance_matches_docs():  # Council R33/R34, OPUS-R32-1, OPUS-R33-2
+    """app/teleop.py START_HOME_TOL_DEG (15 deg) and app/mapping.py MATRIX commanded-pose bounds must match
+    docs/safety.md S5 and README.md, and both docs must warn to keep clear of all hand1 joints (no false snap bound)."""
+    import numpy as np
+
+    from app.mapping import HAND1_NAMES, MATRIX
     from app.teleop import START_HOME_TOL_DEG
 
     assert START_HOME_TOL_DEG == 15.0
+    row_bounds = {h: float(np.sum(np.abs(row)) * START_HOME_TOL_DEG) for h, row in zip(HAND1_NAMES, MATRIX)}
+    pinky_abd_bound = row_bounds["pinky_mcp_abd"]
+    thumb_mcp_bound = row_bounds["thumb_mcp_flex"]
+    assert pinky_abd_bound == pytest.approx(20.0)
+    assert max(row_bounds.values()) == pytest.approx(pinky_abd_bound)
+    assert thumb_mcp_bound == pytest.approx(16.0)
 
     safety_s5 = DOCS["safety"].split("## S5.", 1)[1]
     s5_pm = re.search(r"`K\.HAND_HOME`\s*±\s*(\d+(?:\.\d+)?)\s*deg", safety_s5)
-    s5_snap = re.search(r"bounds finger snaps to\s*≤\s*(\d+(?:\.\d+)?)\s*deg", safety_s5)
-    s5_tol = re.search(r"plus up to\s*(\d+(?:\.\d+)?)\s*deg tolerance", safety_s5)
+    s5_pinky = re.search(r"up to\s*(\d+(?:\.\d+)?)\s*deg on pinky abduction", safety_s5)
+    s5_thumb = re.search(r"up to\s*(\d+(?:\.\d+)?)\s*deg on thumb MCP", safety_s5)
     assert s5_pm is not None and float(s5_pm.group(1)) == START_HOME_TOL_DEG, safety_s5
-    assert s5_snap is not None and float(s5_snap.group(1)) == START_HOME_TOL_DEG, safety_s5
-    assert s5_tol is not None and float(s5_tol.group(1)) == START_HOME_TOL_DEG, safety_s5
+    assert s5_pinky is not None and float(s5_pinky.group(1)) == pytest.approx(pinky_abd_bound), safety_s5
+    assert s5_thumb is not None and float(s5_thumb.group(1)) == pytest.approx(thumb_mcp_bound), safety_s5
+    assert not re.search(r"bounds finger snaps to", safety_s5, re.I), safety_s5
+    assert "clear of `hand1`'s thumb" not in safety_s5.lower(), safety_s5
+    s5_l = safety_s5.lower()
+    assert "cannot know where unpowered or limp joints" in s5_l, safety_s5
+    for part in ("every finger", "the thumb", "the wrist", "forearm roll"):
+        assert part in s5_l, (part, safety_s5)
 
     rm_more = re.search(r"more than\s*(\d+(?:\.\d+)?)\s*deg from\s*`K\.HAND_HOME`", README)
-    rm_snap = re.search(r"bounds finger snaps to\s*≤\s*(\d+(?:\.\d+)?)\s*deg", README)
-    rm_tol = re.search(r"plus up to\s*(\d+(?:\.\d+)?)\s*deg tolerance", README)
+    rm_pinky = re.search(r"up to\s*(\d+(?:\.\d+)?)\s*deg on pinky abduction", README)
+    rm_thumb = re.search(r"up to\s*(\d+(?:\.\d+)?)\s*deg on thumb MCP", README)
     assert rm_more is not None and float(rm_more.group(1)) == START_HOME_TOL_DEG, README
-    assert rm_snap is not None and float(rm_snap.group(1)) == START_HOME_TOL_DEG, README
-    assert rm_tol is not None and float(rm_tol.group(1)) == START_HOME_TOL_DEG, README
+    assert rm_pinky is not None and float(rm_pinky.group(1)) == pytest.approx(pinky_abd_bound), README
+    assert rm_thumb is not None and float(rm_thumb.group(1)) == pytest.approx(thumb_mcp_bound), README
+    assert not re.search(r"bounds finger snaps to", README, re.I), README
+    rm_teleop = next(line for line in README.splitlines() if "Open-hand teleop start:" in line).lower()
+    assert "cannot know where unpowered or limp joints" in rm_teleop, rm_teleop
+    for part in ("every finger", "the thumb", "the wrist", "forearm roll"):
+        assert part in rm_teleop, (part, rm_teleop)
+
+
+def test_decisions_a3_arm_servo_counts_match_mapping():  # Council R34, OPUS-R33-3
+    """docs/decisions.md A3 must match app/mapping.py _ARM_BLOCKS (3 currents per finger arm, 4 on the thumb)
+    and cite app/mapping.servo_currents."""
+    from app.mapping import _ARM_BLOCKS
+
+    finger_counts = [blk.stop - blk.start for blk in _ARM_BLOCKS[:-1]]
+    thumb_count = _ARM_BLOCKS[-1].stop - _ARM_BLOCKS[-1].start
+    assert len(finger_counts) == len(P.FINGERS) == 3 and set(finger_counts) == {3}
+    assert thumb_count == 4
+
+    a3_line = next(line for line in DOCS["decisions"].splitlines() if line.startswith("| A3 |"))
+    assert "each arm's three currents" not in a3_line.lower(), a3_line
+    assert "three per finger arm, four on the thumb" in a3_line.lower(), a3_line
+    assert "`app/mapping.servo_currents`" in a3_line, a3_line

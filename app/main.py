@@ -71,6 +71,8 @@ def _validate_home_output_path(path: str | Path) -> Path:
             raise ValueError(f"home path {p} is not a regular file")
         if not os.access(p, os.W_OK):
             raise PermissionError(f"home path {p} is not writable")
+        if not os.access(p.parent, os.W_OK | os.X_OK):
+            raise PermissionError(f"home path {p}: directory {p.parent} is not writable")
         return p
     if p.is_symlink():
         raise ValueError(f"home path {p} is a broken symlink")
@@ -86,6 +88,31 @@ def _validate_home_output_path(path: str | Path) -> Path:
     if ancestor is None or not os.access(ancestor, os.W_OK | os.X_OK):
         raise PermissionError(f"home path {p}: directory {ancestor} is not writable")
     return p
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically via a sibling temp file, fsync, and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_raw = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_raw)
+    fh = None
+    try:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        with fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fh.close()
+        else:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def demo_operator(t: float) -> dict[str, float]:
@@ -225,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
                 home_path.parent.mkdir(parents=True, exist_ok=True)
                 counts = glove.set_home()
             try:
-                home_path.write_text(json.dumps(counts))
+                _atomic_write_text(home_path, json.dumps(counts))
             except OSError as exc:
                 print(
                     f"warning: failed to write home file {home_path} ({exc}); captured home counts: {json.dumps(counts)}",

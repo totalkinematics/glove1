@@ -12,8 +12,10 @@ neither has been run against hardware yet (README: what is left).
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -208,6 +210,8 @@ def validate_episode_output_path(path: str | Path) -> Path:
             raise ValueError(f"episode output path {out} is not a regular file")
         if not os.access(out, os.W_OK):
             raise PermissionError(f"episode output path {out} is not writable")
+        if not os.access(out.parent, os.W_OK | os.X_OK):
+            raise PermissionError(f"episode output path {out}: directory {out.parent} is not writable")
         return out
     if out.is_symlink():
         raise ValueError(f"episode output path {out} is a broken symlink")
@@ -557,13 +561,32 @@ class Recorder:
         current_ma = np.array([r[4] for r in self.joint], float) if self.joint else np.empty((0, len(P.JOINTS)), float)
         frames = np.array([f[1] for f in self.frames], np.uint8) if self.frames else np.empty((0, 0, 0, 3), np.uint8)
         pose = np.array([p[1] for p in self.poses], float) if self.poses else np.empty((0, 7), float)
-        np.savez_compressed(
-            out,
-            t_joint=np.array([r[0] for r in self.joint], np.int64), glove_ms=np.array([r[1] for r in self.joint], np.int64),
-            servo_deg=servo_deg, hand_deg=hand_deg, current_ma=current_ma,
-            t_camera=np.array([f[0] for f in self.frames], np.int64), frames=frames,
-            t_tracker=np.array([p[0] for p in self.poses], np.int64), pose=pose,
-            joint_names=np.array(P.JOINT_NAMES), hand_names=np.array(K.HAND_NAMES), size=np.array(self.size),
-            rates=np.array([JOINT_HZ, CAMERA_HZ, TRACKER_HZ]),
-        )  # fmt: skip
+        fd, tmp_raw = tempfile.mkstemp(dir=out.parent, prefix=f".{out.name}.", suffix=".tmp.npz")
+        tmp = Path(tmp_raw)
+        fh = None
+        try:
+            fh = os.fdopen(fd, "wb")
+            with fh:
+                np.savez_compressed(
+                    fh,
+                    t_joint=np.array([r[0] for r in self.joint], np.int64), glove_ms=np.array([r[1] for r in self.joint], np.int64),
+                    servo_deg=servo_deg, hand_deg=hand_deg, current_ma=current_ma,
+                    t_camera=np.array([f[0] for f in self.frames], np.int64), frames=frames,
+                    t_tracker=np.array([p[0] for p in self.poses], np.int64), pose=pose,
+                    joint_names=np.array(P.JOINT_NAMES), hand_names=np.array(K.HAND_NAMES), size=np.array(self.size),
+                    rates=np.array([JOINT_HZ, CAMERA_HZ, TRACKER_HZ]),
+                )  # fmt: skip
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, out)
+        except BaseException:
+            if fh is not None:
+                with contextlib.suppress(OSError):
+                    fh.close()
+            else:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
         return out

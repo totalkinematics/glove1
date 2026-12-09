@@ -6128,17 +6128,17 @@ def test_r17_opus3_pre_link_writability_and_save_fallbacks(tmp_path, monkeypatch
         pol = ReplayPolicy(fallback_created)
         assert len(pol.t) >= 1
 
-        # 5. Runtime write-failure guard for `home`: prints the 13 captured counts as JSON to stderr.
+        # 5. Runtime write-failure guard for `home`: prints the 13 captured counts as JSON to stderr and leaves no temp file.
         _patch_cli_clock(monkeypatch)
         out_home = rw_dir / "runtime_fail_home.json"
-        real_write_text = Path.write_text
+        real_replace = os.replace
 
-        def _fail_home_write(self: Path, data: str, *args, **kwargs):
-            if self == out_home:
+        def _fail_home_replace(src, dst):
+            if Path(dst) == out_home:
                 raise PermissionError("simulated read-only mount")
-            return real_write_text(self, data, *args, **kwargs)
+            return real_replace(src, dst)
 
-        monkeypatch.setattr(Path, "write_text", _fail_home_write)
+        monkeypatch.setattr(cli.os, "replace", _fail_home_replace)
         with pytest.raises(PermissionError, match="simulated read-only mount"):
             cli.main(["home", "--sim", "--home", str(out_home)])
         err_home = capsys.readouterr().err
@@ -6146,6 +6146,8 @@ def test_r17_opus3_pre_link_writability_and_save_fallbacks(tmp_path, monkeypatch
         assert m_counts, err_home
         captured = json.loads(m_counts.group(1))
         assert len(captured) == N and all(isinstance(c, int) for c in captured)
+        assert not out_home.exists()
+        assert not any(p.name.startswith(f".{out_home.name}.") for p in rw_dir.iterdir())
     finally:
         ro_dir.chmod(0o700)
         no_exec_dir.chmod(0o700)
@@ -13117,11 +13119,12 @@ def test_r31_carbon_r30_2_servo_currents_ulp_cap_clamp():
 
 # --- Round 32 (NEON-R31-1, CARBON-R31-2, OPUS-R31-1/2/3): pin all 8 remaining safety/teardown/scheduling branches ---
 def test_r32_pin_bridge_pre_enable_bus_down_and_fault_isolated_stop():
-    """NEON-R31-1 / CARBON-R31-2 / OPUS-R31-1:
-    1. P08 (app/teleop.py:455-456): Bridge.start() pre-E `pre_en.get('bus') != 'ok'` guard aborts before sending E
-       when servo bus drops during hand1.command() (`P `), under both persistent and transient-recovering bus drops.
-    2. teleop_stop (app/teleop.py:496-510): Bridge.stop() still stops hand1 (`X`) and clears enable flags even when
-       glove.stop() raises LinkError, GloveError, or KeyboardInterrupt, and re-raises the glove error unmasked."""
+    """NEON-R31-1 / CARBON-R31-2 / OPUS-R31-1 / OPUS-R33-4:
+    1. P08: Bridge.start() pre-E `pre_en.get('bus') != 'ok'` guard aborts before sending E when servo bus drops
+       during hand1.command() (`P `), under both persistent and transient-recovering bus drops.
+    2. teleop_stop: Bridge.stop() still stops hand1 (`X`) and clears enable flags even when glove.stop() raises
+       LinkError, GloveError, or KeyboardInterrupt (including when hand1.stop() also raises Exception or
+       KeyboardInterrupt), and re-raises the glove error unmasked."""
     from app.link import LinkError
     from app.teleop import Bridge, Hand1, SimHand1
     from cad import kinematics as K
@@ -13178,12 +13181,15 @@ def test_r32_pin_bridge_pre_enable_bus_down_and_fault_isolated_stop():
         assert not h1.enabled, recover_after_q
         assert sum(1 for s in sim.bus.servo if s.torque) == 0, recover_after_q
 
-    # 2. teleop_stop (app/teleop.py:496-510): glove.stop() raising MUST still stop hand1 and re-raise glove_err.
+    # 2. teleop_stop (Bridge.stop): glove.stop() raising MUST still stop hand1 and re-raise glove_err
+    # (even when hand1.stop() also raises Exception or BaseException/KeyboardInterrupt; OPUS-R33-4).
     for case_name, glove_exc, hand1_exc in (
         ("glove_link_err", LinkError("glove USB unplugged"), None),
         ("glove_and_hand1_err", GloveError("X: ERR fault"), RuntimeError("hand1 serial timeout")),
         ("glove_kbint", KeyboardInterrupt("Ctrl-C during glove X"), None),
+        ("glove_err_hand1_kbint", LinkError("glove X lost"), KeyboardInterrupt("Ctrl-C during hand1 X")),
         ("hand1_only_err", None, LinkError("hand1 dead on X")),
+        ("hand1_only_kbint", None, KeyboardInterrupt("Ctrl-C during hand1 X only")),
     ):
         clock, sim, link, glove = _rig(lambda _t: K.HAND_HOME)
         h1 = SimHand1(lambda _c=clock: _c() // 1_000_000)
@@ -14260,4 +14266,231 @@ def test_r33_pin_vivetracker_nonfinite_and_record_fallback_unlink(monkeypatch, t
         assert save_calls[0] == 2, case_name
         assert len(created_fallbacks) == 1, case_name
         assert not created_fallbacks[0].exists(), f"{case_name}: leaked fallback file {created_fallbacks[0]}"
+
+
+# --- Round 34 (OPUS-R33-1): atomic Recorder.save() and home.json writes under ENOSPC & KeyboardInterrupt ---
+def test_r34_pin_atomic_episode_and_home_saves(tmp_path, monkeypatch, capsys):
+    """OPUS-R33-1:
+    1. Recorder.save() writes via a sibling temp file, flushes + os.fsync()s, and commits via os.replace(),
+       cleaning up the temp file on any BaseException so ENOSPC or KeyboardInterrupt mid-write/fsync/replace
+       leaves any pre-existing episode byte-for-byte intact with zero stray temp files.
+    2. CLI `record` integrates cleanly with atomic Recorder.save(): on ENOSPC during overwrite, the pre-existing
+       episode stays intact while the new recording is salvaged to a valid fallback .npz in TMPDIR with zero stray
+       temp files in either directory; on KeyboardInterrupt, the pre-existing episode stays intact with zero
+       stray temp or fallback files.
+    3. CLI `home` writes home.json atomically (sibling temp file + fsync + os.replace) so ENOSPC or
+       KeyboardInterrupt leaves any pre-existing home.json byte-for-byte intact with zero stray temp files, while
+       still echoing captured counts to stderr on OSError.
+    4. Pre-link output validators reject an existing writable file inside a read-only parent directory."""
+    import errno
+    import hashlib
+    import os
+    import re
+    import zipfile
+    from pathlib import Path
+
+    import numpy as np
+
+    from app.link import HOME_COUNTS
+    from app.policy import ReplayPolicy
+    from app.recorder import Recorder, validate_episode_output_path
+
+    def _sha256(p: Path) -> str:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    # 1. Establish a valid initial episode and verify os.fsync() runs on successful Recorder.save().
+    ep_dir = tmp_path / "episodes"
+    ep_dir.mkdir()
+    ep_path = ep_dir / "ep.npz"
+    fallback_tmp = tmp_path / "tmpdir"
+    fallback_tmp.mkdir()
+
+    fsync_calls: list[int] = []
+    real_fsync = os.fsync
+
+    def _spy_fsync(fd: int) -> None:
+        fsync_calls.append(fd)
+        real_fsync(fd)
+
+    _patch_cli_clock(monkeypatch)
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+    assert cli.main(["record", str(ep_path), "--sim", "--seconds", "0.05"]) == 0
+    monkeypatch.undo()
+    capsys.readouterr()
+
+    assert len(fsync_calls) >= 1, "Recorder.save() must fsync before os.replace"
+    orig_sha = _sha256(ep_path)
+    with zipfile.ZipFile(ep_path) as zf:
+        orig_members = sorted(zf.namelist())
+    assert len(orig_members) == 13, orig_members
+    assert [p.name for p in ep_dir.iterdir()] == ["ep.npz"]
+
+    # 2. CLI `record` overwrite failing mid-zip (3rd write_array call) under ENOSPC and KeyboardInterrupt.
+    real_write_array = np.lib.format.write_array
+    real_mkstemp = cli.tempfile.mkstemp
+
+    for case_name, exc_to_raise, expect_fallback in (
+        ("enospc_mid_zip", OSError(errno.ENOSPC, "No space left on device (injected)"), True),
+        ("kbint_mid_zip", KeyboardInterrupt("Ctrl-C mid-zip"), False),
+    ):
+        _patch_cli_clock(monkeypatch)
+        monkeypatch.setenv("TMPDIR", str(fallback_tmp))
+        # Direct cli.tempfile.mkstemp (without dir=) to our isolated fallback_tmp so fallback files stay hermetic.
+        def _isolated_mkstemp(*args, _real=real_mkstemp, _dir=fallback_tmp, **kwargs):
+            if "dir" not in kwargs or kwargs["dir"] is None:
+                kwargs = {**kwargs, "dir": str(_dir)}
+            return _real(*args, **kwargs)
+
+        write_calls = [0]
+        failed_once = [False]
+
+        def _fail_3rd_write(fp, array, *args, _real=real_write_array, _cnt=write_calls, _done=failed_once, _exc=exc_to_raise, **kwargs):
+            _cnt[0] += 1
+            if not _done[0] and _cnt[0] == 3:
+                _done[0] = True
+                raise _exc
+            return _real(fp, array, *args, **kwargs)
+
+        monkeypatch.setattr(cli.tempfile, "mkstemp", _isolated_mkstemp)
+        monkeypatch.setattr(np.lib.format, "write_array", _fail_3rd_write)
+        try:
+            with pytest.raises(type(exc_to_raise)):
+                cli.main(["record", str(ep_path), "--sim", "--seconds", "0.05"])
+        finally:
+            monkeypatch.undo()
+
+        # Pre-existing episode must be 100% intact with zero stray temp files in ep_dir.
+        assert _sha256(ep_path) == orig_sha, case_name
+        with zipfile.ZipFile(ep_path) as zf:
+            assert sorted(zf.namelist()) == orig_members, case_name
+        assert [p.name for p in ep_dir.iterdir()] == ["ep.npz"], (case_name, list(ep_dir.iterdir()))
+
+        err_text = capsys.readouterr().err
+        tmp_entries = sorted(fallback_tmp.iterdir())
+        assert not any(p.name.endswith(".tmp.npz") for p in tmp_entries), (case_name, tmp_entries)
+        if expect_fallback:
+            m = re.search(r"saved fallback copy to (\S+\.npz)", err_text)
+            assert m, (case_name, err_text)
+            fb_path = Path(m.group(1))
+            assert fb_path.exists() and fb_path.parent == fallback_tmp
+            pol = ReplayPolicy(fb_path)
+            assert len(pol.t) >= 1
+            with zipfile.ZipFile(fb_path) as zf:
+                assert sorted(zf.namelist()) == orig_members
+            fb_path.unlink()
+            assert list(fallback_tmp.iterdir()) == []
+        else:
+            assert tmp_entries == [], (case_name, tmp_entries)
+
+    # 3. Direct Recorder.save() failure during os.fsync() and os.replace() (ENOSPC + KeyboardInterrupt).
+    clock, sim, link, glove = _rig()
+    rec = Recorder(glove, clock=clock, sleep=lambda s: (clock.advance_ms(s * 1000), link.poll()), require_home=False)
+    rec.record(0.03)
+    for fail_hook, exc in (
+        ("fsync", OSError(errno.ENOSPC, "fsync ENOSPC")),
+        ("fsync", KeyboardInterrupt("Ctrl-C during fsync")),
+        ("replace", OSError(errno.ENOSPC, "replace ENOSPC")),
+        ("replace", KeyboardInterrupt("Ctrl-C during replace")),
+    ):
+        if fail_hook == "fsync":
+            monkeypatch.setattr(os, "fsync", lambda _fd, _e=exc: (_ for _ in ()).throw(_e))
+        else:
+            monkeypatch.setattr(os, "replace", lambda _s, _d, _e=exc: (_ for _ in ()).throw(_e))
+        try:
+            with pytest.raises(type(exc)):
+                rec.save(ep_path)
+        finally:
+            monkeypatch.undo()
+        assert _sha256(ep_path) == orig_sha, (fail_hook, exc)
+        assert [p.name for p in ep_dir.iterdir()] == ["ep.npz"], (fail_hook, list(ep_dir.iterdir()))
+
+    # 4. Atomic home.json writes: fsync on success, and pre-existing home.json survives ENOSPC & KeyboardInterrupt
+    # whether failure strikes mid-write, during fsync, or during os.replace.
+    home_dir = tmp_path / "homes"
+    home_dir.mkdir()
+    home_path = home_dir / "home.json"
+    initial_counts = [HOME_COUNTS + (i - 6) * 5 for i in range(N)]
+    home_path.write_text(json.dumps(initial_counts), encoding="utf-8")
+    orig_home_sha = _sha256(home_path)
+    real_fdopen = os.fdopen
+
+    for fail_hook, exc in (
+        ("write", OSError(errno.ENOSPC, "home write ENOSPC")),
+        ("write", KeyboardInterrupt("Ctrl-C during home write")),
+        ("fsync", OSError(errno.ENOSPC, "home fsync ENOSPC")),
+        ("fsync", KeyboardInterrupt("Ctrl-C during home fsync")),
+        ("replace", OSError(errno.ENOSPC, "home replace ENOSPC")),
+        ("replace", KeyboardInterrupt("Ctrl-C during home replace")),
+    ):
+        _patch_cli_clock(monkeypatch)
+        if fail_hook == "write":
+            def _partial_fail_fdopen(fd, *args, _real=real_fdopen, _e=exc, **kwargs):
+                fh = _real(fd, *args, **kwargs)
+
+                class _PartialFailWriter:
+                    def __enter__(self):
+                        fh.__enter__()
+                        return self
+
+                    def __exit__(self, *exc_info):
+                        return fh.__exit__(*exc_info)
+
+                    def write(self, s: str) -> int:
+                        fh.write(s[:4])
+                        fh.flush()
+                        raise _e
+
+                    def close(self) -> None:
+                        fh.close()
+
+                return _PartialFailWriter()
+
+            monkeypatch.setattr(os, "fdopen", _partial_fail_fdopen)
+        elif fail_hook == "fsync":
+            monkeypatch.setattr(os, "fsync", lambda _fd, _e=exc: (_ for _ in ()).throw(_e))
+        else:
+            monkeypatch.setattr(os, "replace", lambda _s, _d, _e=exc: (_ for _ in ()).throw(_e))
+        try:
+            with pytest.raises(type(exc)):
+                cli.main(["home", "--sim", "--home", str(home_path)])
+        finally:
+            monkeypatch.undo()
+        assert _sha256(home_path) == orig_home_sha, (fail_hook, exc)
+        assert json.loads(home_path.read_text(encoding="utf-8")) == initial_counts
+        assert [p.name for p in home_dir.iterdir()] == ["home.json"], (fail_hook, list(home_dir.iterdir()))
+        err_home = capsys.readouterr().err
+        if isinstance(exc, OSError):
+            m_counts = re.search(r"captured home counts: (\[[^\]]+\])", err_home)
+            assert m_counts, (fail_hook, err_home)
+            captured = json.loads(m_counts.group(1))
+            assert len(captured) == N and all(isinstance(c, int) for c in captured)
+
+    # Successful home overwrite invokes os.fsync(), updates home.json, and leaves zero stray temp files.
+    home_fsyncs: list[int] = []
+    _patch_cli_clock(monkeypatch)
+    monkeypatch.setattr(os, "fsync", lambda fd: (home_fsyncs.append(fd), real_fsync(fd)))
+    assert cli.main(["home", "--sim", "--home", str(home_path)]) == 0
+    monkeypatch.undo()
+    capsys.readouterr()
+    assert len(home_fsyncs) >= 1, "home.json atomic write must fsync before os.replace"
+    assert [p.name for p in home_dir.iterdir()] == ["home.json"]
+    updated_counts = json.loads(home_path.read_text(encoding="utf-8"))
+    assert len(updated_counts) == N and updated_counts != initial_counts
+
+    # 5. Pre-link validators reject existing writable files inside a read-only parent directory (sibling temp cannot be created).
+    if os.geteuid() != 0:
+        locked_parent = tmp_path / "locked_parent"
+        locked_parent.mkdir()
+        existing_ep = locked_parent / "existing.npz"
+        existing_ep.write_bytes(b"ok")
+        existing_home = locked_parent / "existing_home.json"
+        existing_home.write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+        locked_parent.chmod(0o500)
+        try:
+            with pytest.raises(PermissionError, match="not writable"):
+                validate_episode_output_path(existing_ep)
+            with pytest.raises(PermissionError, match="not writable"):
+                cli._validate_home_output_path(existing_home)
+        finally:
+            locked_parent.chmod(0o700)
 
