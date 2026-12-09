@@ -152,8 +152,10 @@ THUMB_PLANE0_DEG = -20.0  # heading of the thumb plane at opp = 0, from +X towar
 
 # --- Deck: the plate on the back of the hand (decisions M4, M6) ----------------------------
 PLATE_Y, PLATE_T = 15.0, 3.0  # underside height above the MCP axis (3 mm of padding on a medium hand); thickness
-PLATE_X, PLATE_Z = (-68.5, 70.0), (-89.0, 3.0)  # ulnar edge 5 mm past the ulnar strap slots (STRAP_BAR)
+PLATE_X, PLATE_Z = (-68.5, 70.0), (-90.5, 3.0)  # ulnar edge 5 mm past ulnar strap slots; rear edge 4.5 mm past cover posts for counterbores
 PLATE_CORNER_R = 5.0
+DECK_CBORE_DEPTH = 1.5  # underside counterbore depth (leaves 1.5 mm >= MIN_WALL seat; keeps M2/M3 heads inside 3 mm foam)
+M2_CBORE_D, M3_CBORE_D = 4.4, 6.0  # ISO 4762 M2 (3.8 mm) and M3 (5.5 mm) socket-head counterbore diameters
 PAD_T = 3.0  # self-adhesive foam under the plate
 LANE_X = {"index": 22.0, "middle": 0.0, "ring": -22.0}  # abduction axes on the deck
 LANE_Z = {"index": -11.0, "middle": -8.0, "ring": -13.0}  # 8 mm behind the knuckle: the ball never nears the axis
@@ -206,16 +208,15 @@ TRACKER_SCREW_D, TRACKER_PIN_D, TRACKER_PIN_OFFSET = 6.6, 4.2, 14.0  # 1/4-20 cl
 
 # --- Saddles (decisions M7) ----------------------------------------------------------------
 SADDLE_RHO, SADDLE_ETA_DEG = 24.0, 120.0  # ball centre from the PIP axis, in the middle phalanx frame
-SADDLE_START, SADDLE_LEN, SADDLE_WALL = 5.0, 14.0, 2.4  # cradle along the middle phalanx
+SADDLE_START, SADDLE_LEN = 5.0, 14.0  # cap along the middle phalanx
 SADDLE_PAD = 1.0  # foam lining
 CAP_WALL = 2.0  # finger cap shell
-SADDLE_ARC_DEG = 200.0  # the thumb cradle wraps this much; its strap closes the rest
 
 # --- Thumb arm: direct drive (decisions M8) -------------------------------------------------
 THUMB_HORN = (72.0, 28.0, -14.0)  # horn face of the thumb swing servo; its axis is parallel to +X
 THUMB_FORWARD_DEG = -110.0  # heading of the thumb arm at zero swing, in the YZ plane from +Z towards +Y
 THUMB_ELBOW = 1  # the thumb arm's elbow bends outwards (+X)
-THUMB_LINK1_X, THUMB_T2_FACE_X, THUMB_T3_FACE_X = 2.5, 3.75, 1.25  # link 1 plane; horn faces of the shoulder and elbow servos
+THUMB_LINK1_X, THUMB_T2_FACE_X, THUMB_T3_FACE_X = 3.0, 4.25, 1.25  # link 1 plane (0.5 mm clear of link 2); horn faces of shoulder and elbow servos
 THUMB_BED_T = 3.0
 THUMB_SHOULDER = (22.0, 14.0)  # shoulder axis: (forward of the swing axis, out along it from the horn face)
 THUMB_LINK1, THUMB_LINK2 = 66.0, 64.0
@@ -232,9 +233,12 @@ THUMB_TIP_TAB_Z = (11.0, 23.0)  # the tip link's strap tab along the distal phal
 
 # --- Accessories -------------------------------------------------------------------------------
 ARM_FLANGE_PCD, ARM_FLANGE_BOLT_D, ARM_FLANGE_D = 50.0, 6.6, 63.0  # ISO 9409-1-50-4-M6
-CUFF_SIZE = (86.0, 70.0, 3.0)
-OPENRB_HOLES = (60.0, 19.5)  # controller mounting holes, nominal
-PHB_HOLES = (42.0, 30.0)  # U2D2 power hub board mounting holes, nominal
+CUFF_SIZE = (86.0, 100.0, 3.0)
+OPENRB_SIZE, PHB_SIZE = (66.0, 25.0), (57.0, 48.0)  # published board envelopes (OpenRB-150, U2D2 Power Hub Board)
+CUFF_OPENRB_Z, CUFF_PHB_Z = -31.0, 18.0  # board centres along Z on the cuff (>= 12.5 mm apart, clear of edges)
+CUFF_STRAP_Z = (-6.0, 36.0)  # forearm cinch-strap slot centres along Z, clear of OpenRB-150's USB-C ends (Z=[-43.5, -18.5])
+OPENRB_HOLES = (60.0, 19.5)  # controller mounting holes, nominal (M2)
+PHB_HOLES = (42.0, 30.0)  # U2D2 power hub board mounting holes, nominal (M3)
 CAMERA_BOLT_SPACING = 20.0  # two M3 on the camera boss
 
 

@@ -75,6 +75,20 @@ def test_only_the_parts_strapped_to_the_skin_are_left_out_of_the_pinch_check(sce
 
 def test_home_pose_is_clear(scene):
     assert scene.feasible() and clean(scene, None) == []
+    assert scene.bore_intrusions() == []
+    assert scene.self_digit_clashes() == []
+
+
+def test_strapped_parts_clear_their_own_bore_and_adjacent_phalanges(scene):
+    """Audit 2026-12-07 (GLOVE1-CAD-2): strapped parts must not intrude inside their phalanx's foam bore
+    or hit an adjacent phalanx of the same digit across flexion sweeps."""
+    assert scene.bore_intrusions() == []
+    for f in P.FINGERS:
+        for pip in np.linspace(*P.FINGER_PIP, SAMPLES):
+            assert scene.self_digit_clashes({f"{f}_pip": float(pip)}) == [], (scene.size, f, pip)
+    for mcp in np.linspace(*P.THUMB_MCP, 5):
+        for ip in np.linspace(*P.THUMB_IP, 5):
+            assert scene.self_digit_clashes({"thumb_mcp": float(mcp), "thumb_ip": float(ip)}) == [], (scene.size, mcp, ip)
 
 
 def sweep_pose(joint: str, value: float) -> dict[str, float]:
@@ -155,6 +169,31 @@ def test_finger_range_corners_inside_the_firmware_limits_are_clear(scene, finger
         if hits := clean(scene, q):
             bad[tuple(round(q[f"{finger}_{j}"], 1) for j in ("abd", "mcp", "pip"))] = hits
     assert kept >= 30 and not bad, (kept, bad)
+
+
+def test_multi_finger_antagonistic_corners_are_clear(scene):
+    """Audit 2026-12-07 (GLOVE1-CAD-14): simultaneous opposing multi-finger + thumb corners (not just single-finger)."""
+    poses = [
+        {"index_mcp": 90, "index_pip": 100, "middle_mcp": -10, "middle_pip": 0, "ring_mcp": 90, "ring_pip": 100},
+        {"index_mcp": -10, "index_pip": 0, "middle_mcp": 90, "middle_pip": 100, "ring_mcp": -10, "ring_pip": 0},
+        {"index_abd": 15, "index_mcp": 0, "index_pip": 100, "middle_mcp": 90, "middle_pip": 0, "ring_abd": -15, "ring_mcp": 0, "ring_pip": 100},
+        {"index_mcp": 90, "index_pip": 100, "middle_mcp": 45, "middle_pip": 50, "ring_mcp": -10, "ring_pip": 0, "thumb_opp": 80, "thumb_abd": 50, "thumb_mcp": 60, "thumb_ip": 80},
+        {"index_abd": 15, "index_mcp": -10, "index_pip": 0, "middle_abd": 0, "middle_mcp": 90, "middle_pip": 100, "ring_abd": -15, "ring_mcp": -10, "ring_pip": 0, "thumb_opp": 15, "thumb_abd": 50, "thumb_mcp": 0, "thumb_ip": 0},
+        {"index_mcp": 0, "index_pip": 100, "middle_mcp": 0, "middle_pip": 0, "ring_mcp": 90, "ring_pip": 100, "thumb_opp": 60, "thumb_abd": 30, "thumb_mcp": 40, "thumb_ip": 60},
+    ]
+    kept, bad = 0, {}
+    for i, q in enumerate(poses):
+        if not scene.feasible(q) or not in_firmware_limits(scene.size, q):
+            continue
+        kept += 1
+        if hits := clean(scene, q):
+            bad[i] = hits
+    assert kept >= 4 and not bad, (kept, bad)
+
+
+def test_no_intra_link_mesh_overlaps(scene):
+    """Audit 2026-12-07 (GLOVE1-CAD-14): parts mounted on the same rigid link must not overlap in volume."""
+    assert scene.intra_link_overlaps() == []
 
 
 @pytest.mark.parametrize("finger", P.FINGERS)
@@ -249,22 +288,3 @@ def test_only_what_is_strapped_rides_with_the_thumb():
     scene = check.Scene("M")
     thumb = {name for name, on in scene.rider_of.items() if on == "thumb"}
     assert thumb == {"thumb_saddle", "thumb_ip_link"}
-
-
-def test_the_crank_near_test_covers_the_horn_boss():
-    """pinch()'s pushrod check asks the crank's mesh only when a rod comes near the capsule round the crank's arm; the
-    crank reaches past that capsule by its horn boss, so the near test must allow for it (Neon re-check 2026-12-02,
-    glove1-hardware-3 F4)."""
-    scene = check.Scene("M")
-    q = K.full({})
-    cranks = K.crank_angles(K.arm_angles(P.HANDS["M"], q))
-    worst = 0.0
-    for finger in P.FINGERS:
-        for row in "BC":
-            x_h, s = K.rack_slot(finger, row)
-            m = K.trans(x_h, P.RACK_SHAFT_Y, P.ROW_Z[row]) @ K.plane(cranks[finger, row])
-            axis = (K.point(m, s * P.CRANK_T / 2), K.point(m, s * P.CRANK_T / 2, 0, K.RODS[finger, row].radius), P.LINK_W / 2)
-            mesh = scene.meshes[f"{finger}_crank_{row.lower()}"].copy()
-            mesh.apply_transform(m @ A._crank_local(s))
-            worst = max(worst, max(check.point_gap(v, axis) for v in mesh.vertices))
-    assert worst <= check.CRANK_BOSS_MM + 1e-6, worst

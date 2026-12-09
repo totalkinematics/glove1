@@ -48,11 +48,6 @@ THUMB_RIDERS = ("thumb_saddle", "servo_thumb_ip", "thumb_ip_crank", "thumb_ip_co
 STRAPPED = ("saddle", "thumb_saddle", "thumb_ip_link")
 
 
-# How far a crank reaches past the capsule round its arm: the horn boss's rim edges, horn_d across and CRANK_T
-# thick, against the arm's LINK_W (Neon re-check 2026-12-02, glove1-hardware-3 F4: the near test used the arm alone).
-CRANK_BOSS_MM = math.hypot(P.XL330.horn_d / 2, P.CRANK_T / 2) - P.LINK_W / 2
-
-
 def strapped(name: str) -> bool:
     """True for a glove part strapped to the skin of a digit."""
     return name in STRAPPED or name.split("_", 1)[-1] in STRAPPED
@@ -120,6 +115,37 @@ def _servo() -> trimesh.Trimesh:
     return trimesh.util.concatenate([_box(A.SERVO_BOX), horn])
 
 
+def _circumscribed_ball(radius: float, subdivisions: int = 2) -> trimesh.Trimesh:
+    """Icosphere scaled so its inscribed sphere has `radius` (faces never under-report a sphere collision)."""
+    ball = trimesh.creation.icosphere(subdivisions=subdivisions, radius=1.0)
+    inradius = float(np.min(np.abs(np.einsum("ij,ij->i", ball.triangles_center, ball.face_normals))))
+    ball.apply_scale(radius / inradius)
+    return ball
+
+
+def _min_xy_distance_to_origin(mesh: trimesh.Trimesh) -> float:
+    """Exact minimum 2D distance from any triangle of `mesh` (projected onto XY) to the Z axis (0, 0)."""
+    tris = mesh.triangles[:, :, :2]  # (N, 3, 2)
+    a, b, c = tris[:, 0, :], tris[:, 1, :], tris[:, 2, :]
+    # 1. Check if (0, 0) lies inside any projected triangle via 2D signed cross products
+    c0 = (b[:, 0] - a[:, 0]) * (-a[:, 1]) - (b[:, 1] - a[:, 1]) * (-a[:, 0])
+    c1 = (c[:, 0] - b[:, 0]) * (-b[:, 1]) - (c[:, 1] - b[:, 1]) * (-b[:, 0])
+    c2 = (a[:, 0] - c[:, 0]) * (-c[:, 1]) - (a[:, 1] - c[:, 1]) * (-c[:, 0])
+    area = np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]))
+    inside = (area > 1e-12) & (((c0 >= 0.0) & (c1 >= 0.0) & (c2 >= 0.0)) | ((c0 <= 0.0) & (c1 <= 0.0) & (c2 <= 0.0)))
+    if np.any(inside):
+        return 0.0
+    # 2. Otherwise closest point lies on one of the three edges
+    best_sq = math.inf
+    for p, q in ((a, b), (b, c), (c, a)):
+        d = q - p
+        dd = np.einsum("ij,ij->i", d, d)
+        t = np.where(dd > 1e-12, np.clip(-np.einsum("ij,ij->i", p, d) / np.where(dd > 1e-12, dd, 1.0), 0.0, 1.0), 0.0)
+        closest = p + t[:, None] * d
+        best_sq = min(best_sq, float(np.min(np.einsum("ij,ij->i", closest, closest))))
+    return math.sqrt(best_sq)
+
+
 def _capsule(p0: np.ndarray, p1: np.ndarray, r: float) -> trimesh.Trimesh:
     axis = p1 - p0
     length = float(np.linalg.norm(axis))
@@ -169,7 +195,7 @@ class Scene:
         for i in self.instances:
             self.manager.add_object(i.name, self.meshes[i.name])
         self.palm = _box(A.palm_box(size))
-        self.ball = trimesh.creation.icosphere(subdivisions=2, radius=P.BALL_LINK_D / 2)
+        self.ball = _circumscribed_ball(P.BALL_LINK_D / 2)
         self.rider_of = {}  # glove part -> the digit it rides on
         for i in self.instances:
             if i.name in THUMB_RIDERS and strapped(i.name):
@@ -191,6 +217,17 @@ class Scene:
         for name in self.rider_of:
             self.riders[name] = trimesh.collision.CollisionManager()
             self.riders[name].add_object(name, self.meshes[name])
+        self.crank_mgrs: dict[tuple[str, str], trimesh.collision.CollisionManager] = {}
+        for f in P.FINGERS:
+            for row in "BC":
+                cname = f"{f}_crank_{row.lower()}"
+                mgr = trimesh.collision.CollisionManager()
+                mgr.add_object(cname, self.meshes[cname])
+                self.crank_mgrs[f, row] = mgr
+
+    def saddle_balls(self, q: Mapping[str, float] | None = None) -> dict[str, np.ndarray]:
+        """Centres of the four ØBALL_LINK_D saddle ball links (link2 / thumb_link2 tips)."""
+        return K.hand_balls(P.HANDS[self.size], K.full(q))
 
     def pose(self, q: Mapping[str, float] | None) -> dict[str, np.ndarray]:
         frames = A.link_frames(self.size, q)
@@ -204,21 +241,54 @@ class Scene:
         _, names = self.manager.in_collision_internal(return_names=True)
         hits = {tuple(sorted(p)) for p in names if self.link[p[0]] != self.link[p[1]] and not joined(*p)}
         rods = trimesh.collision.CollisionManager()
-        for name, (p0, p1) in A.rods(self.size, q).items():
+        rod_ends = A.rods(self.size, q)
+        rod_caps = {}
+        for name, (p0, p1) in rod_ends.items():
             # the rod between its two ball links, and each ball link's body (a sphere of BALL_LINK_D on its ball),
             # which sits on the crank or the arm it is snapped to
-            rods.add_object(name, _capsule(*rod_capsule(p0, p1)))
+            rod_caps[name] = rod_capsule(p0, p1)
+            rods.add_object(name, _capsule(*rod_caps[name]))
             for end, p in (("crank", p0), ("arm", p1)):
                 rods.add_object(f"{name}_{end}", self.ball, K.trans(*p))
         _, names = self.manager.in_collision_other(rods, return_names=True)
         hits |= {tuple(sorted(p)) for p in names if not rod_joined(*p)}
-        _, names = rods.in_collision_internal(return_names=True)
-        return sorted(hits | {tuple(sorted(p)) for p in names if rod_of(p[0]) != rod_of(p[1])})
+        # Exact analytical rod-rod, rod-ball, and ball-ball checks between distinct pushrods (zero polygon error:
+        # catches any true < 0 penetration without inscribed blind spots or circumscribed vertex overshoot on tangent balls).
+        r_ball = P.BALL_LINK_D / 2
+        rnames = sorted(rod_ends)
+        for i, a in enumerate(rnames):
+            pa0, pa1 = rod_ends[a]
+            for b in rnames[i + 1:]:
+                pb0, pb1 = rod_ends[b]
+                if segment_gap(rod_caps[a], rod_caps[b]) < -1e-9:
+                    hits.add(tuple(sorted((a, b))))
+                for ea, pa in (("crank", pa0), ("arm", pa1)):
+                    if point_gap(pa, rod_caps[b]) - r_ball < -1e-9:
+                        hits.add(tuple(sorted((f"{a}_{ea}", b))))
+                for eb, pb in (("crank", pb0), ("arm", pb1)):
+                    if point_gap(pb, rod_caps[a]) - r_ball < -1e-9:
+                        hits.add(tuple(sorted((a, f"{b}_{eb}"))))
+                for ea, pa in (("crank", pa0), ("arm", pa1)):
+                    for eb, pb in (("crank", pb0), ("arm", pb1)):
+                        if float(np.linalg.norm(pa - pb)) - 2 * r_ball < -1e-9:
+                            hits.add(tuple(sorted((f"{a}_{ea}", f"{b}_{eb}"))))
+        sballs = trimesh.collision.CollisionManager()
+        for arm, pos in self.saddle_balls(q).items():
+            sballs.add_object(f"{arm}_saddle_ball", self.ball, K.trans(*pos))
+        _, names = self.manager.in_collision_other(sballs, return_names=True)
+        for part, ball_name in names:
+            arm = ball_name.removesuffix("_saddle_ball")
+            if part not in (f"{arm}_link2", f"{arm}_saddle"):
+                hits.add(tuple(sorted((part, ball_name))))
+        _, names = rods.in_collision_other(sballs, return_names=True)
+        hits |= {tuple(sorted(p)) for p in names}
+        _, names = sballs.in_collision_internal(return_names=True)
+        hits |= {tuple(sorted(p)) for p in names}
+        return sorted(hits)
 
     def rod_gaps(self, finger: str, q: Mapping[str, float] | None = None) -> dict[str, float]:
         """Clearances (mm) between one finger's two pushrods, their four ball links and the crank of the other row.
-        clashes() holds these bodies to no contact over the sweeps; this gives the margin, cheaply enough for a
-        dense sweep of the finger's whole range (tests/test_clash.py)."""
+        Always queries the crank's real mesh so the reported gap never diverges from FCL."""
         q = K.full(q)
         angles = K.arm_angles(P.HANDS[self.size], q)
         cranks = K.crank_angles(angles)
@@ -236,17 +306,81 @@ class Scene:
         for row, other in (("B", "C"), ("C", "B")):
             x_h, s = K.rack_slot(finger, row)
             m = K.trans(x_h, P.RACK_SHAFT_Y, P.ROW_Z[row]) @ K.plane(cranks[finger, row])
-            axis = (K.point(m, s * P.CRANK_T / 2), K.point(m, s * P.CRANK_T / 2, 0, K.RODS[finger, row].radius), P.LINK_W / 2)
-            near = [segment_gap(axis, caps[other]), *(point_gap(p, axis) - r for p in ends[other])]
-            if min(near) < 2.0 + CRANK_BOSS_MM:  # close enough to need the crank's real shape
-                name = f"{finger}_crank_{row.lower()}"
-                crank = trimesh.collision.CollisionManager()
-                crank.add_object(name, self.meshes[name], m @ A._crank_local(s))
-                near = [crank.min_distance_single(_capsule(*caps[other])),
-                        *(crank.min_distance_single(self.ball, K.trans(*p)) for p in ends[other])]
+            cname = f"{finger}_crank_{row.lower()}"
+            crank = self.crank_mgrs[finger, row]
+            crank.set_transform(cname, m @ A._crank_local(s))
+            near = [crank.min_distance_single(_capsule(*caps[other])),
+                    *(crank.min_distance_single(self.ball, K.trans(*p)) for p in ends[other])]
             crank_gap = min(crank_gap, *near)
         out["crank-rod or link"] = crank_gap
         return out
+
+    def inter_finger_rod_gaps(self, q: Mapping[str, float] | None = None) -> dict[tuple[str, str], float]:
+        """Exact analytical clearances (mm) across DIFFERENT fingers: pushrods, ØBALL_LINK_D ball links,
+        and crank ball links against non-parent rack servo bodies (Audit 2026-12-07, GLOVE1-CAD-4)."""
+        r = P.BALL_LINK_D / 2
+        rod_ends = A.rods(self.size, q)
+        rod_caps = {name: rod_capsule(p0, p1) for name, (p0, p1) in rod_ends.items()}
+        balls = {f"{name}_{end}": p for name, (p0, p1) in rod_ends.items() for end, p in (("crank", p0), ("arm", p1))}
+        out: dict[tuple[str, str], float] = {}
+        rnames = sorted(rod_ends)
+        for i, a in enumerate(rnames):
+            fa = digit(a)
+            for b in rnames[i + 1:]:
+                if digit(b) == fa:
+                    continue
+                out[(a, b)] = round(segment_gap(rod_caps[a], rod_caps[b]), 4)
+                for ea, pa in (("crank", rod_ends[a][0]), ("arm", rod_ends[a][1])):
+                    out[(f"{a}_{ea}", b)] = round(point_gap(pa, rod_caps[b]) - r, 4)
+                for eb, pb in (("crank", rod_ends[b][0]), ("arm", rod_ends[b][1])):
+                    out[(a, f"{b}_{eb}")] = round(point_gap(pb, rod_caps[a]) - r, 4)
+                for ea, pa in (("crank", rod_ends[a][0]), ("arm", rod_ends[a][1])):
+                    for eb, pb in (("crank", rod_ends[b][0]), ("arm", rod_ends[b][1])):
+                        out[(f"{a}_{ea}", f"{b}_{eb}")] = round(float(np.linalg.norm(pa - pb)) - 2 * r, 4)
+        # Crank balls against all rack/abduction servo boxes on other fingers (or other row of same finger)
+        poses = self.pose(q)
+        (bx0, bx1), (by0, by1), (bz0, bz1) = A.SERVO_BOX
+        for inst in self.instances:
+            if inst.shape != "servo" or not inst.name.startswith("servo_"):
+                continue
+            inv_m = np.linalg.inv(poses[inst.name])
+            for bname, p in balls.items():
+                f_b, _, rest = bname.partition("_rod_")
+                row_b, _, end_b = rest.partition("_")
+                parent = f"servo_{f_b}_{'mcp' if row_b == 'B' else 'pip'}"
+                if end_b == "crank" and inst.name == parent:
+                    continue
+                lp = (inv_m @ np.append(p, 1.0))[:3]
+                dx = max(bx0 - lp[0], 0.0, lp[0] - bx1)
+                dy = max(by0 - lp[1], 0.0, lp[1] - by1)
+                dz = max(bz0 - lp[2], 0.0, lp[2] - bz1)
+                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                out[(bname, inst.name)] = round(dist - r, 4)
+        return out
+
+    def intra_link_overlaps(self, q: Mapping[str, float] | None = None, tol_mm3: float = 0.05) -> list[tuple[str, str, float]]:
+        """(part_a, part_b, overlap_mm3) wherever two bodies mounted on the same rigid link intersect in volume."""
+        poses = self.pose(q)
+        by_link: dict[str, list[str]] = {}
+        for inst in self.instances:
+            by_link.setdefault(inst.link, []).append(inst.name)
+        bad = []
+        for names in by_link.values():
+            for i, a in enumerate(names):
+                ma = self.meshes[a].copy()
+                ma.apply_transform(poses[a])
+                for b in names[i + 1:]:
+                    mb = self.meshes[b].copy()
+                    mb.apply_transform(poses[b])
+                    mgr = trimesh.collision.CollisionManager()
+                    mgr.add_object(a, ma)
+                    if mgr.in_collision_single(mb):
+                        inter = trimesh.boolean.intersection([ma, mb], engine="manifold")
+                        with np.errstate(divide="ignore", invalid="ignore"):
+                            vol = float(inter.volume) if (inter is not None and not inter.is_empty) else 0.0
+                        if vol > tol_mm3:
+                            bad.append((a, b, round(vol, 3)))
+        return bad
 
     def feasible(self, q: Mapping[str, float] | None = None) -> bool:
         """True if the hand can make the pose with the glove on: no digit, and nothing strapped to a digit,
@@ -271,12 +405,49 @@ class Scene:
             for name in manager._objs:
                 manager.set_transform(name, poses[name])
         body = {"palm": self.palm, **{n: _capsule(*c) for n, c in A.hand_capsules(self.size, q).items()}}
+        sballs = trimesh.collision.CollisionManager()
+        for arm, pos in self.saddle_balls(q).items():
+            sballs.add_object(f"{arm}_saddle_ball", self.ball, K.trans(*pos))
         out = []
         for hand_part, mesh in body.items():
             manager = self.fixed_no_deck if hand_part == "palm" else self.fixed
             gap, name = manager.min_distance_single(mesh, return_name=True)
+            bgap, bname = sballs.min_distance_single(mesh, return_name=True)
+            if bgap < gap:
+                gap, name = bgap, bname
             if gap < P.PINCH_CLEARANCE:
                 out.append((name, hand_part, round(float(gap), 2)))
+        return out
+
+    def bore_intrusions(self, tol: float = 0.05) -> list[tuple[str, float]]:
+        """(part, intrusion in mm) wherever a strapped part protrudes inside its phalanx's foam-lined bore
+        over its full Z extent, measured by exact 2D triangle-to-Z-axis distance (Audit 2026-12-07, CARBON-2)."""
+        hand = P.HANDS[self.size]
+        bores = {
+            **{f"{f}_saddle": hand.radii["index"][1] + P.SADDLE_PAD for f in P.FINGERS},
+            "thumb_saddle": hand.radii["thumb"][1] + P.SADDLE_PAD,
+            "thumb_ip_link": hand.radii["thumb"][2] + P.SADDLE_PAD,
+        }
+        out = []
+        for name, r_in in bores.items():
+            min_r = _min_xy_distance_to_origin(self.meshes[name])
+            if min_r < r_in - tol:
+                out.append((name, round(r_in - min_r, 2)))
+        return out
+
+    def self_digit_clashes(self, q: Mapping[str, float] | None = None) -> list[tuple[str, str, float]]:
+        """(rider, own-digit phalanx, gap in mm) wherever a strapped part hits an adjacent phalanx of its own digit."""
+        poses = self.pose(q)
+        caps = A.hand_capsules(self.size, q)
+        out = []
+        for rider, on in self.rider_of.items():
+            self.riders[rider].set_transform(rider, poses[rider])
+            own = self.link[rider]
+            for seg, cap_data in caps.items():
+                if digit(seg) == on and seg != own:
+                    gap = float(self.riders[rider].min_distance_single(_capsule(*cap_data)))
+                    if gap <= 0.0:
+                        out.append((rider, seg, round(gap, 2)))
         return out
 
 
@@ -284,11 +455,14 @@ def main() -> int:
     bad = 0
     for size in P.SIZES:
         scene = Scene(size)
-        hits, pinches = scene.clashes(), scene.pinch()
-        print(f"size {size} home: {len(hits)} clashes, {len(pinches)} pinch gaps under {P.PINCH_CLEARANCE} mm")
-        for h in (*hits, *pinches):
+        hits, pinches, bores, self_hits = scene.clashes(), scene.pinch(), scene.bore_intrusions(), scene.self_digit_clashes()
+        print(
+            f"size {size} home: {len(hits)} clashes, {len(pinches)} pinch gaps under {P.PINCH_CLEARANCE} mm, "
+            f"{len(bores)} bore intrusions, {len(self_hits)} own-digit clashes"
+        )
+        for h in (*hits, *pinches, *bores, *self_hits):
             print("  ", h)
-        bad += len(hits) + len(pinches)
+        bad += len(hits) + len(pinches) + len(bores) + len(self_hits)
     return 1 if bad else 0
 
 
