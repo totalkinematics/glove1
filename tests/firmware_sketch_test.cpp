@@ -3,8 +3,10 @@
 // Models OpenRB-150 / SAMD21 hardware preconditions faithfully (DS40001882):
 //   - PORT PINCFG.INEN == 0 reads LOW until pinMode(MODE_PIN, INPUT_PULLUP), and consecutive MODE_PIN
 //     samples must be debounced by >= 1 ms via delay(1);
-//   - Per-ID GCLK GENDIV/GENCTRL/CLKCTRL tracking forbidding clobber of GCLK0/1 or non-WDT channels and
-//     requiring GENDIV -> GENCTRL(GENEN) -> CLKCTRL(ID_WDT|CLKEN) + SYNCBUSY before any WDT register access;
+//   - Per-ID GCLK GENDIV/GENCTRL/CLKCTRL tracking forbidding clobber of GCLK0/1/3 (OpenRB-150 startup.c
+//     configures GCLK0=DFLL48M, GCLK1=XOSC32K, GCLK3=OSC8M) or non-WDT channels, enforcing exact GCLK/WDT
+//     register fields (rejecting DFLL48M clock source and WDT_CTRL_WEN/ALWAYSON), and requiring
+//     GENDIV -> GENCTRL(GENEN) -> CLKCTRL(ID_WDT|CLKEN) + SYNCBUSY before any WDT register access;
 //   - Enable-Protected WDT->CONFIG (writes while WDT->CTRL.ENABLE == 1 are ignored, keeping reset PER_16K = 16 s)
 //     and unclocked WDT->STATUS.SYNCBUSY deadlock;
 //   - Warm-reset pre-watchdog_begin() guard (watchdog_started must start false) and exact WDT->CLEAR upper bounds;
@@ -71,6 +73,7 @@ static inline uint32_t GCLK_GENDIV_DIV(uint32_t v) { return (v & 0xFFFFu) << 8; 
 static inline uint32_t GCLK_GENCTRL_ID(uint32_t v) { return v & 0xFu; }
 enum : uint32_t {
   GCLK_GENCTRL_SRC_OSCULP32K = 0x3u << 8,
+  GCLK_GENCTRL_SRC_DFLL48M = 0x7u << 8,
   GCLK_GENCTRL_GENEN = 1u << 16,
   GCLK_GENCTRL_DIVSEL = 1u << 20,
   GCLK_CLKCTRL_ID_WDT = 0x03u,
@@ -84,7 +87,7 @@ enum : uint8_t {
   WDT_CONFIG_PER_8 = 0x0u, WDT_CONFIG_PER_16 = 0x1u, WDT_CONFIG_PER_32 = 0x2u, WDT_CONFIG_PER_64 = 0x3u,
   WDT_CONFIG_PER_128 = 0x4u, WDT_CONFIG_PER_256 = 0x5u, WDT_CONFIG_PER_512 = 0x6u, WDT_CONFIG_PER_1K = 0x7u,
   WDT_CONFIG_PER_2K = 0x8u, WDT_CONFIG_PER_4K = 0x9u, WDT_CONFIG_PER_8K = 0xAu, WDT_CONFIG_PER_16K = 0xBu,
-  WDT_CTRL_ENABLE = 0x02u, WDT_CLEAR_CLEAR_KEY = 0xA5u,
+  WDT_CTRL_ENABLE = 0x02u, WDT_CTRL_WEN = 0x04u, WDT_CTRL_ALWAYSON = 0x80u, WDT_CLEAR_CLEAR_KEY = 0xA5u,
 };
 
 namespace sketch_mock {
@@ -118,7 +121,7 @@ struct State {
   // SAMD21 hardware reset default for WDT->CONFIG is PER_16K (0x0B = 16 s; DS40001882 18.8.2).
   uint32_t wdt_config = WDT_CONFIG_PER_16K, wdt_config_writes = 0, wdt_ctrl = 0, wdt_clear_count = 0;
   uint32_t wdt_sync_violations = 0, wdt_unclocked_violations = 0, wdt_enable_protected_violations = 0;
-  uint32_t wdt_clear_before_enable = 0, wdt_clear_while_syncbusy = 0;
+  uint32_t wdt_clear_before_enable = 0, wdt_clear_while_syncbusy = 0, wdt_window_mode_violations = 0;
   uint32_t wdt_bad_clear_key = 0, wdt_disabled_after_setup = 0, post_setup_clock_tamper = 0;
   uint32_t wdt_enabled_at_dxl_tx = 0;
 
@@ -139,13 +142,19 @@ static void bump_budget(const char *where) {
   }
 }
 
+// OpenRB-150 startup.c configures GCLK0 (48 MHz DFLL48M), GCLK1 (32.768 kHz XOSC32K DFLL ref),
+// and GCLK3 (8 MHz OSC8M, startup.c:258-265); only GCLK2 and GCLK4..8 are free for WDT.
+static bool gclk_gen_allowed(uint32_t gen) {
+  return gen >= 2u && gen <= 8u && gen != 3u;
+}
+
 static bool wdt_clock_ready() {
   const auto &st = g_st;
   if (!st.gclk_clkctrl_written[GCLK_CLKCTRL_ID_WDT]) return false;
   const uint32_t clk = st.gclk_clkctrl[GCLK_CLKCTRL_ID_WDT];
   if ((clk & GCLK_CLKCTRL_CLKEN) == 0) return false;
   const uint32_t gen = (clk >> 8) & 0xFu;
-  if (gen < 2u || gen > 8u) return false;
+  if (!gclk_gen_allowed(gen)) return false;
   if (!st.gclk_gendiv_written[gen] || !st.gclk_genctrl_written[gen]) return false;
   if ((st.gclk_genctrl[gen] & GCLK_GENCTRL_GENEN) == 0) return false;
   return !st.gclk_syncbusy && st.gclk_synced;
@@ -175,9 +184,9 @@ struct MockGclk {
       if (st.setup_done) st.post_setup_clock_tamper++;
       if (!st.gclk_synced || st.gclk_syncbusy) st.wdt_sync_violations++;
       if (which == 0) {
-        // GENDIV: never clobber GCLK0 (48 MHz CPU) / GCLK1 (DFLL ref); must precede GENCTRL & CLKCTRL.
+        // GENDIV: never clobber GCLK0 (48 MHz CPU) / GCLK1 (DFLL ref) / GCLK3 (8 MHz OSC8M); must precede GENCTRL & CLKCTRL.
         const uint32_t gen = v & 0xFu;
-        if (gen < 2u || gen > 8u) {
+        if (!sketch_mock::gclk_gen_allowed(gen)) {
           st.gclk_clobber_violations++;
         } else {
           if (st.gclk_genctrl_written[gen] && (st.gclk_genctrl[gen] & GCLK_GENCTRL_GENEN)) st.gclk_order_violations++;
@@ -190,9 +199,9 @@ struct MockGclk {
           st.gclk_gendiv_written[gen] = true;
         }
       } else if (which == 1) {
-        // GENCTRL: never clobber GCLK0/1; GENDIV for this generator must already be configured.
+        // GENCTRL: never clobber GCLK0/1/3; GENDIV for this generator must already be configured.
         const uint32_t gen = v & 0xFu;
-        if (gen < 2u || gen > 8u) {
+        if (!sketch_mock::gclk_gen_allowed(gen)) {
           st.gclk_clobber_violations++;
         } else {
           if (!st.gclk_gendiv_written[gen]) st.gclk_order_violations++;
@@ -200,10 +209,10 @@ struct MockGclk {
           st.gclk_genctrl_written[gen] = true;
         }
       } else {
-        // CLKCTRL: only GCLK_CLKCTRL_ID_WDT routed from an already-configured generator 2..8.
+        // CLKCTRL: only GCLK_CLKCTRL_ID_WDT routed from an already-configured non-reserved generator (2 or 4..8).
         const uint32_t id = v & 0x3Fu;
         const uint32_t gen = (v >> 8) & 0xFu;
-        if (id != GCLK_CLKCTRL_ID_WDT || gen < 2u || gen > 8u) {
+        if (id != GCLK_CLKCTRL_ID_WDT || !sketch_mock::gclk_gen_allowed(gen)) {
           st.gclk_clobber_violations++;
         } else {
           if (!st.gclk_gendiv_written[gen] || !st.gclk_genctrl_written[gen] ||
@@ -265,7 +274,7 @@ struct MockWdt {
   struct CtrlReg {
     CtrlReg &operator=(uint32_t v) {
       auto &st = sketch_mock::g_st;
-      if (st.setup_done && !(v & WDT_CTRL_ENABLE)) st.wdt_disabled_after_setup++;
+      if (st.setup_done && v != WDT_CTRL_ENABLE) st.wdt_disabled_after_setup++;
       if (!sketch_mock::wdt_clock_ready()) st.wdt_unclocked_violations++;
       if (!st.setup_done && (!st.wdt_synced || st.wdt_syncbusy)) st.wdt_sync_violations++;
       if ((v & WDT_CTRL_ENABLE) && !(st.wdt_ctrl & WDT_CTRL_ENABLE)) st.wdt_enabled_at_dxl_tx = st.dxl_tx_packets;
@@ -279,6 +288,8 @@ struct MockWdt {
     ClearReg &operator=(uint32_t v) {
       auto &st = sketch_mock::g_st;
       if (!(st.wdt_ctrl & WDT_CTRL_ENABLE) || !sketch_mock::wdt_clock_ready()) st.wdt_clear_before_enable++;
+      // DS40001882 18.6.2.2: In Window Mode (WEN=1), an early WDT->CLEAR resets the MCU immediately.
+      if ((st.wdt_ctrl & WDT_CTRL_WEN) != 0) st.wdt_window_mode_violations++;
       if (st.wdt_syncbusy || st.wdt_force_syncbusy) st.wdt_clear_while_syncbusy++;
       if (v != WDT_CLEAR_CLEAR_KEY) st.wdt_bad_clear_key++;
       else st.wdt_clear_count++;
@@ -675,7 +686,7 @@ static int run_single_mode(const std::string &mode) {
   }
 
   // SAMD21 GCLK2 (OSCULP32K / 32 = 1.024 kHz) + WDT (PER_512 = 500 ms) + SYNCBUSY + hardware preconditions.
-  CHECK(st.gclk_clobber_violations == 0, "GCLK wrote reserved generator (<2) or non-WDT peripheral channel");
+  CHECK(st.gclk_clobber_violations == 0, "GCLK wrote reserved generator (0/1/3) or non-WDT peripheral channel");
   CHECK(st.gclk_order_violations == 0, "GCLK GENDIV/GENCTRL/CLKCTRL configured out of order");
   CHECK(st.wdt_unclocked_violations == 0, "WDT accessed before GCLK_WDT was clocked and synced");
   CHECK(st.wdt_enable_protected_violations == 0, "Enable-Protected WDT->CONFIG written while WDT->CTRL.ENABLE == 1");
@@ -683,18 +694,23 @@ static int run_single_mode(const std::string &mode) {
   CHECK(st.gclk_clkctrl_written[GCLK_CLKCTRL_ID_WDT], "GCLK CLKCTRL for WDT was not written");
   const uint32_t clkctrl = st.gclk_clkctrl[GCLK_CLKCTRL_ID_WDT];
   const uint32_t gen = (clkctrl >> 8) & 0xFu;
-  CHECK(gen >= 2u && gen <= 8u && st.gclk_gendiv_written[gen] && st.gclk_genctrl_written[gen],
-        "GCLK generator for WDT missing GENDIV/GENCTRL");
-  const uint32_t div_val = (gen <= 8u) ? ((st.gclk_gendiv[gen] >> 8) & 0xFFFFu) : 0u;
-  const uint32_t req_gen = GCLK_GENCTRL_GENEN | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_DIVSEL;
-  CHECK(div_val == 4u && gen <= 8u && (st.gclk_genctrl[gen] & req_gen) == req_gen,
-        "GCLK generator missing DIV=4 / GENEN / OSCULP32K / DIVSEL");
-  CHECK((clkctrl & (GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN)) == (GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN),
-        "GCLK CLKCTRL missing ID_WDT/CLKEN");
+  CHECK(sketch_mock::gclk_gen_allowed(gen) && st.gclk_gendiv_written[gen] && st.gclk_genctrl_written[gen],
+        "GCLK generator for WDT missing/reserved GENDIV/GENCTRL");
+  const uint32_t want_gendiv = GCLK_GENDIV_ID(gen) | GCLK_GENDIV_DIV(4);
+  const uint32_t want_genctrl =
+      GCLK_GENCTRL_ID(gen) | GCLK_GENCTRL_GENEN | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_DIVSEL;
+  const uint32_t want_clkctrl = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN | (gen << 8);
+  CHECK(sketch_mock::gclk_gen_allowed(gen) && st.gclk_gendiv[gen] == want_gendiv,
+        "GCLK GENDIV must match exact ID|DIV(4) with zero unexpected bits");
+  CHECK(sketch_mock::gclk_gen_allowed(gen) && st.gclk_genctrl[gen] == want_genctrl,
+        "GCLK GENCTRL must match exact ID|GENEN|SRC_OSCULP32K|DIVSEL (rejects DFLL48M/wrong SRC or flags)");
+  CHECK(clkctrl == want_clkctrl, "GCLK CLKCTRL must match exact ID_WDT|CLKEN|GEN with zero unexpected bits");
   CHECK(st.wdt_config == WDT_CONFIG_PER_512 && st.wdt_config_writes == 1, "WDT CONFIG must be PER_512 once");
-  CHECK((st.wdt_ctrl & WDT_CTRL_ENABLE) != 0 && st.wdt_enabled_at_dxl_tx > 0, "WDT must arm after controller->begin()");
-  CHECK(st.wdt_clear_count == 0 && st.wdt_clear_before_enable == 0 && st.wdt_bad_clear_key == 0,
-        "invalid/early WDT->CLEAR write during setup()");
+  CHECK(st.wdt_ctrl == WDT_CTRL_ENABLE && st.wdt_enabled_at_dxl_tx > 0,
+        "WDT CTRL must equal exact WDT_CTRL_ENABLE (no WEN/ALWAYSON) and arm after controller->begin()");
+  CHECK(st.wdt_clear_count == 0 && st.wdt_clear_before_enable == 0 && st.wdt_bad_clear_key == 0 &&
+            st.wdt_window_mode_violations == 0,
+        "invalid/early/window-mode WDT->CLEAR write during setup()");
 
   CHECK(Serial1.bad_crc_count == 0, "DxlBus emitted bad Protocol 2.0 CRC");
   for (int id = 1; id <= NUM_JOINTS; ++id) {
@@ -727,7 +743,8 @@ static int run_single_mode(const std::string &mode) {
   for (int i = 0; i < 60; ++i) { st.now_us += 2000ULL; st.phase_calls = 0; loop(); }
   CHECK(st.wdt_clear_count == c_p3 + 60, "loop() WDT feed count mismatch during disconnected USB passes");
   CHECK(Serial1.sync_read_count >= sr_p3 + 10, "Controller::tick() starved while USB disconnected");
-  CHECK((st.wdt_ctrl & WDT_CTRL_ENABLE) != 0 && st.wdt_disabled_after_setup == 0 && st.post_setup_clock_tamper == 0,
+  CHECK(st.wdt_ctrl == WDT_CTRL_ENABLE && st.wdt_disabled_after_setup == 0 &&
+            st.wdt_window_mode_violations == 0 && st.post_setup_clock_tamper == 0,
         "WDT/GCLK/PM/SYSCTRL tampered during loop()");
   CHECK(st.serial_write_while_stalled == 0 && st.delay_in_loop_ms == 0, "blocking USB write or delay() in loop()");
 
@@ -886,8 +903,9 @@ static int run_single_mode(const std::string &mode) {
   USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY = 0;
   const std::string want_q = "OK en=0 reason=link mode=" + expected_mode_str + " cap_ma=" + std::to_string(expected_cap) + " ";
   CHECK(send_cmd_and_collect_line("Q\n").rfind(want_q, 0) == 0, "unexpected Q reply after link loss");
-  CHECK((st.wdt_ctrl & WDT_CTRL_ENABLE) != 0 && st.wdt_disabled_after_setup == 0 &&
-            st.post_setup_clock_tamper == 0 && st.serial_write_while_stalled == 0 && st.delay_in_loop_ms == 0,
+  CHECK(st.wdt_ctrl == WDT_CTRL_ENABLE && st.wdt_disabled_after_setup == 0 &&
+            st.wdt_window_mode_violations == 0 && st.post_setup_clock_tamper == 0 &&
+            st.serial_write_while_stalled == 0 && st.delay_in_loop_ms == 0,
         "end-of-test hardware/USB invariant violated");
 
   // Phase 6: Direct DxlBus per-operation wire timeout verification (RAM write/read = 5 ms, EEPROM write = 50 ms,

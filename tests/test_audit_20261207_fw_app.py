@@ -15437,6 +15437,31 @@ def test_r37_name_max_255_byte_filenames_succeed_and_overlong_rejected_pre_link(
 # --- R38 (OPUS-R37-1): PC_PATH_MAX preflight for destination and sibling atomic temp paths ---
 
 
+def _make_dir_of_byte_len(base: Path, target_len: int, tag: str, *, pad_char: str = "p") -> Path:
+    """Create a nested directory under `base / tag` with exact encoded byte length `target_len`.
+
+    Uses `divmod(need - 2, 50)` so the final component length `rem` is always in `[1, 50]` for every
+    starting path length mod 50 (never hitting `rem == 0`; OPUS-R47-2).
+    """
+    import os
+
+    cur = base / tag
+    cur.mkdir(parents=True, exist_ok=True)
+    start_len = len(os.fsencode(str(cur)))
+    need = target_len - start_len
+    assert need >= 2, (start_len, target_len)
+    k, r0 = divmod(need - 2, 50)
+    rem = r0 + 1
+    assert 1 <= rem <= 50, (start_len, target_len, k, rem)
+    for _ in range(k):
+        cur = cur / ("d" * 49)
+        cur.mkdir()
+    cur = cur / (pad_char * rem)
+    cur.mkdir()
+    assert len(os.fsencode(str(cur))) == target_len
+    return cur
+
+
 def test_r38_path_max_preflight_validates_destination_and_sibling_temp(tmp_path, monkeypatch, capsys):
     """OPUS-R37-1: Output path preflight must enforce PC_PATH_MAX (with safe OS fallback) for BOTH the resolved
     destination path AND the sibling atomic temp path (including missing ancestor tails, normalized .npz suffix,
@@ -15456,19 +15481,6 @@ def test_r38_path_max_preflight_validates_destination_and_sibling_temp(tmp_path,
     tmp_home_len = len(os.fsencode(io_utils._sample_temp_name(".tmp")))  # 25 B
     tmp_ep_len = len(os.fsencode(io_utils._sample_temp_name(".tmp.npz")))  # 29 B
     assert (tmp_home_len, tmp_ep_len) == (25, 29)
-
-    def _make_dir_of_byte_len(base: Path, target_len: int, tag: str) -> Path:
-        cur = base / tag
-        cur.mkdir(parents=True, exist_ok=True)
-        while len(os.fsencode(str(cur))) + 50 < target_len:
-            cur = cur / ("d" * 49)
-            cur.mkdir()
-        rem = target_len - len(os.fsencode(str(cur))) - 1  # -1 for '/'
-        assert 1 <= rem <= 200, (len(os.fsencode(str(cur))), target_len, rem)
-        cur = cur / ("p" * rem)
-        cur.mkdir()
-        assert len(os.fsencode(str(cur))) == target_len
-        return cur
 
     # 1. Positive boundary: sibling temp at exact path_max - 1 succeeds end-to-end for both `record` and `home`,
     #    and a long leaf destination at exact path_max - 1 (with shorter temp) also succeeds end-to-end.
@@ -15677,19 +15689,6 @@ def test_r39_io_utils_kernel_exact_preflight_relative_long_symlink_and_error_typ
     tmp_ep_name = io_utils._sample_temp_name(".tmp.npz")
     tmp_home_len = len(os.fsencode(tmp_home_name))  # 25 B
     tmp_ep_len = len(os.fsencode(tmp_ep_name))  # 29 B
-
-    def _make_dir_of_byte_len(base: Path, target_len: int, tag: str) -> Path:
-        cur = base / tag
-        cur.mkdir(parents=True, exist_ok=True)
-        while len(os.fsencode(str(cur))) + 50 < target_len:
-            cur = cur / ("d" * 49)
-            cur.mkdir()
-        rem = target_len - len(os.fsencode(str(cur))) - 1
-        assert 1 <= rem <= 200, (len(os.fsencode(str(cur))), target_len, rem)
-        cur = cur / ("p" * rem)
-        cur.mkdir()
-        assert len(os.fsencode(str(cur))) == target_len
-        return cur
 
     def _rel_dir_of_byte_len(target_len: int) -> Path:
         parts: list[str] = []
@@ -16027,17 +16026,8 @@ def test_r39_home_arm_relative_path_in_deep_cwd(tmp_path, monkeypatch, capsys):
     real_root = Path(os.path.realpath(tmp_path))
     path_max = io_utils._dir_path_max(real_root)
 
-    cur = real_root / "deep_cwd"
-    cur.mkdir()
     target_len = path_max - 15  # e.g. 1009 B on macOS (< 1024)
-    while len(os.fsencode(str(cur))) + 50 < target_len:
-        cur = cur / ("d" * 49)
-        cur.mkdir()
-    rem = target_len - len(os.fsencode(str(cur))) - 1
-    assert 1 <= rem <= 200
-    deep_dir = cur / ("c" * rem)
-    deep_dir.mkdir()
-    assert len(os.fsencode(str(deep_dir))) == target_len
+    deep_dir = _make_dir_of_byte_len(real_root, target_len, "deep_cwd", pad_char="c")
 
     rel_home = "my_calibrated_home.json"  # 23 B -> len(realpath) == path_max + 9 >= path_max
     assert len(os.fsencode(str(deep_dir / rel_home))) >= path_max
@@ -16130,17 +16120,8 @@ def test_r40_deep_cwd_relative_dotdot_and_ancestor_symlink_paths(tmp_path, monke
     real_root = Path(os.path.realpath(tmp_path))
     path_max = io_utils._dir_path_max(real_root)
 
-    cur = real_root / "deep_r40"
-    cur.mkdir()
     target_len = path_max - 15
-    while len(os.fsencode(str(cur))) + 52 < target_len:
-        cur = cur / ("d" * 49)
-        cur.mkdir()
-    rem = target_len - len(os.fsencode(str(cur))) - 1
-    assert 1 <= rem <= 200
-    deep_dir = cur / ("c" * rem)
-    deep_dir.mkdir()
-    assert len(os.fsencode(str(deep_dir))) == target_len
+    deep_dir = _make_dir_of_byte_len(real_root, target_len, "deep_r40", pad_char="c")
 
     sub_dir = deep_dir / "sub"
     sub_dir.mkdir()
@@ -17285,17 +17266,8 @@ def test_r47_deep_cwd_relative_leaf_symlinks_succeed_and_kill_realpath_mutant(tm
     real_root = Path(os.path.realpath(tmp_path))
     path_max = io_utils._dir_path_max(real_root)
 
-    cur = real_root / "deep_r47_leaf"
-    cur.mkdir()
     target_len = path_max - 15
-    while len(os.fsencode(str(cur))) + 52 < target_len:
-        cur = cur / ("d" * 49)
-        cur.mkdir()
-    rem = target_len - len(os.fsencode(str(cur))) - 1
-    assert 1 <= rem <= 200
-    deep_dir = cur / ("c" * rem)
-    deep_dir.mkdir()
-    assert len(os.fsencode(str(deep_dir))) == target_len
+    deep_dir = _make_dir_of_byte_len(real_root, target_len, "deep_r47_leaf", pad_char="c")
 
     (deep_dir / "real").mkdir()
     (deep_dir / "sub").mkdir()
@@ -17349,7 +17321,7 @@ def test_r47_deep_cwd_relative_leaf_symlinks_succeed_and_kill_realpath_mutant(tm
         )
         assert io_utils.resolve_output_path("via_up.json", label="home path", temp_suffix=".tmp") == (
             Path("via_up.json"),
-            Path("sub/../real/h.json"),
+            Path("real/h.json"),
         )
         assert io_utils.resolve_output_path("same_sym.json", label="home path", temp_suffix=".tmp") == (
             Path("same_sym.json"),
@@ -17405,6 +17377,206 @@ def test_r47_deep_cwd_relative_leaf_symlinks_succeed_and_kill_realpath_mutant(tm
                 ro_file.chmod(0o644)
     finally:
         monkeypatch.undo()
+
+
+# --- R48 (CARBON-R47-3, OPUS-R47-2): multi-hop relative leaf symlink dotdot collapse & 50-length basetemp helper ---
+
+
+def test_r48_leaf_symlink_multihop_dotdot_collapse_and_guards(tmp_path, monkeypatch, capsys):
+    """CARBON-R47-3: `_resolve_leaf_symlink()` must collapse verified non-symlink `dir/..` segments so valid
+    multi-hop relative leaf symlink chains across sibling directories (both absolute and relative, including
+    in a deep cwd) succeed cleanly without false `PATH_MAX` failures, while still preserving POSIX
+    `symlink_dir/..` resolution and rejecting real `PATH_MAX` violations, symlink loops, broken `dir/..`,
+    and unsearchable directories."""
+    import os
+    import shutil
+    import stat
+    from pathlib import Path
+
+    from app import io_utils
+    from app.link import HOME_COUNTS
+
+    real_root = Path(os.path.realpath(tmp_path))
+    path_max = io_utils._dir_path_max(real_root)
+
+    # 1. Exact CARBON-R47-3 repro: 22-hop relative leaf symlink chain across two 45-byte sibling directories
+    #    (realpath ~111 B, relative input 57 B; uncollapsed raw concatenation would exceed 1024 B PATH_MAX!).
+    def _build_22hop_chain(parent: Path) -> tuple[Path, Path, Path]:
+        dir_a = parent / ("dir_alpha_" + "a" * 35)
+        dir_b = parent / ("dir_bravo_" + "b" * 35)
+        dir_a.mkdir()
+        dir_b.mkdir()
+        target = dir_a / "target.json"
+        target.write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+        target.chmod(0o640)
+        # Build chain backwards from hop_21 -> target.json up to hop_00.
+        next_dir, next_name = dir_a, "target.json"
+        for idx in range(21, -1, -1):
+            cur_dir = dir_a if idx % 2 == 0 else dir_b
+            hop = cur_dir / f"hop_{idx:02d}.json"
+            if cur_dir == next_dir:
+                hop.symlink_to(next_name)
+            else:
+                hop.symlink_to(f"../{next_dir.name}/{next_name}")
+            next_dir, next_name = cur_dir, hop.name
+        return dir_a, dir_a / "hop_00.json", target
+
+    shallow = real_root / "chain_shallow"
+    shallow.mkdir()
+    dir_a, entry_abs, target_abs = _build_22hop_chain(shallow)
+    assert os.stat(entry_abs).st_size > 0
+    assert len(os.fsencode(os.path.realpath(entry_abs))) < path_max
+
+    # Absolute 22-hop chain resolves cleanly to the collapsed target without false PATH_MAX rejection.
+    assert io_utils.resolve_output_path(entry_abs, label="home path", temp_suffix=".tmp") == (
+        entry_abs,
+        target_abs,
+    )
+    _patch_cli_clock(monkeypatch)
+    try:
+        assert cli.main(["home", "--sim", "--home", str(entry_abs)]) == 0
+        capsys.readouterr()
+    finally:
+        monkeypatch.undo()
+    assert entry_abs.is_symlink()
+    assert stat.S_IMODE(os.stat(target_abs).st_mode) == 0o640
+
+    # Relative 22-hop chain from shallow cwd resolves cleanly to `dir_alpha_.../target.json`.
+    rel_entry = Path(dir_a.name) / "hop_00.json"
+    rel_target = Path(dir_a.name) / "target.json"
+    monkeypatch.chdir(shallow)
+    _patch_cli_clock(monkeypatch)
+    try:
+        assert io_utils.resolve_output_path(rel_entry, label="home path", temp_suffix=".tmp") == (
+            rel_entry,
+            rel_target,
+        )
+        assert cli.main(["home", "--sim", "--home", str(rel_entry)]) == 0
+        capsys.readouterr()
+        assert rel_entry.is_symlink()
+        assert len(json.loads(rel_target.read_text(encoding="utf-8"))) == N
+    finally:
+        monkeypatch.undo()
+
+    # 2. Same 22-hop relative leaf symlink chain inside a deep cwd (len(cwd) == path_max - 15).
+    deep_cwd = _make_dir_of_byte_len(real_root, path_max - 15, "r48_deep_chain", pad_char="c")
+    monkeypatch.chdir(deep_cwd)
+    _patch_cli_clock(monkeypatch)
+    try:
+        deep_dir_a, _, _ = _build_22hop_chain(Path("."))
+        deep_rel_entry = Path(deep_dir_a.name) / "hop_00.json"
+        deep_rel_target = Path(deep_dir_a.name) / "target.json"
+        assert len(os.fsencode(os.path.realpath(deep_rel_entry))) >= path_max
+        assert io_utils.resolve_output_path(deep_rel_entry, label="home path", temp_suffix=".tmp") == (
+            deep_rel_entry,
+            deep_rel_target,
+        )
+        io_utils.atomic_write(deep_rel_entry, lambda fh: fh.write(b"[99]"), label="home path")
+        assert deep_rel_entry.is_symlink()
+        assert deep_rel_target.read_bytes() == b"[99]"
+        assert stat.S_IMODE(os.stat(deep_rel_target).st_mode) == 0o640
+    finally:
+        monkeypatch.undo()
+
+    # 3. Directory-symlink `..` MUST NOT collapse (preserves POSIX symlink-parent resolution, no escape to wrong dir).
+    sym_case = real_root / "sym_dotdot_case"
+    (sym_case / "nested" / "rs2").mkdir(parents=True)
+    wrong_target = sym_case / "target.json"
+    right_target = sym_case / "nested" / "target.json"
+    wrong_target.write_text("WRONG", encoding="utf-8")
+    right_target.write_text("RIGHT", encoding="utf-8")
+    (sym_case / "dir_sym").symlink_to("nested/rs2")
+    (sym_case / "via_dir_sym_up.json").symlink_to("dir_sym/../target.json")
+
+    monkeypatch.chdir(sym_case)
+    try:
+        out_p, dest_p = io_utils.resolve_output_path("via_dir_sym_up.json", label="home path", temp_suffix=".tmp")
+        assert out_p == Path("via_dir_sym_up.json")
+        assert dest_p == Path("dir_sym/../target.json")
+        io_utils.atomic_write("via_dir_sym_up.json", lambda fh: fh.write(b"UPDATED"), label="home path")
+        assert Path("via_dir_sym_up.json").is_symlink()
+        assert right_target.read_bytes() == b"UPDATED"
+        assert wrong_target.read_bytes() == b"WRONG"
+
+        # 4. Broken `missing/../`, regular-file `reg/../`, unsearchable `locked/../`, and cross-dir symlink loop.
+        (sym_case / "reg.txt").write_text("x", encoding="utf-8")
+        (sym_case / "bad_missing.json").symlink_to("no_such_dir/../target.json")
+        (sym_case / "bad_notdir.json").symlink_to("reg.txt/../target.json")
+        with pytest.raises(ValueError, match="broken symlink"):
+            io_utils.resolve_output_path("bad_missing.json", label="home path")
+        with pytest.raises(ValueError, match="broken symlink"):
+            io_utils.resolve_output_path("bad_notdir.json", label="home path")
+
+        (sym_case / "loop_d1").mkdir()
+        (sym_case / "loop_d2").mkdir()
+        (sym_case / "loop_d1" / "a.json").symlink_to("../loop_d2/b.json")
+        (sym_case / "loop_d2" / "b.json").symlink_to("../loop_d1/a.json")
+        with pytest.raises(ValueError, match="symlink loop"):
+            io_utils.resolve_output_path("loop_d1/a.json", label="home path")
+
+        if os.geteuid() != 0:
+            locked = sym_case / "locked_dir"
+            locked.mkdir()
+            (sym_case / "bad_locked.json").symlink_to("locked_dir/../target.json")
+            locked.chmod(0o000)
+            try:
+                with pytest.raises(PermissionError, match="not accessible"):
+                    io_utils.resolve_output_path("bad_locked.json", label="home path")
+            finally:
+                locked.chmod(0o755)
+    finally:
+        monkeypatch.undo()
+
+    # 5. Real PATH_MAX violation at the end of a `../` relative chain is still rejected pre-link with `path limit`.
+    over_base = real_root / "over_chain_base"
+    (over_base / "hop_dir").mkdir(parents=True)
+    # Build a relative directory whose symlink target (`../<dir>/h.json`) fits < path_max (1024),
+    # while the collapsed final target (`<dir>/over_target_long_24.json`) >= path_max.
+    rel_parts: list[str] = []
+    tot = 0
+    over_dir_len = path_max - 20
+    while tot + 50 < over_dir_len:
+        rel_parts.append("z" * 49)
+        tot += 50
+    rel_parts.append("w" * (over_dir_len - tot))
+    long_rel_dir = Path(*rel_parts)
+    assert len(os.fsencode(str(long_rel_dir))) == over_dir_len
+    monkeypatch.chdir(over_base)
+    try:
+        long_rel_dir.mkdir(parents=True)
+        old_cwd = Path.cwd()
+        os.chdir(long_rel_dir)
+        try:
+            Path("over_target_long_24.json").write_text("[]", encoding="utf-8")
+            Path("h.json").symlink_to("over_target_long_24.json")
+        finally:
+            os.chdir(old_cwd)
+        Path("hop_dir/start.json").symlink_to(Path("..") / long_rel_dir / "h.json")
+        assert len(os.fsencode(str(long_rel_dir / "over_target_long_24.json"))) >= path_max
+        assert os.stat("hop_dir/start.json").st_size > 0
+        with pytest.raises(ValueError, match="path limit"):
+            io_utils.resolve_output_path("hop_dir/start.json", label="home path")
+    finally:
+        shutil.rmtree(long_rel_dir.parts[0], ignore_errors=True)
+        monkeypatch.undo()
+
+
+def test_r48_make_dir_of_byte_len_handles_all_50_remainders(tmp_path):
+    """OPUS-R47-2: `_make_dir_of_byte_len` must succeed deterministically for all 50 start-length remainders mod 50."""
+    import os
+    from pathlib import Path
+
+    from app import io_utils
+
+    real_root = Path(os.path.realpath(tmp_path))
+    path_max = io_utils._dir_path_max(real_root)
+    target_len = path_max - 15
+    for k in range(1, 51):
+        prefix = real_root / ("x" * k)
+        prefix.mkdir()
+        built = _make_dir_of_byte_len(prefix, target_len, "t", pad_char="c")
+        assert len(os.fsencode(str(built))) == target_len
+        assert built.is_dir()
 
 
 

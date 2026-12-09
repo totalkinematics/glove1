@@ -93,11 +93,46 @@ def _check_dest_and_temp_paths(
                 raise ValueError(f"{label} {out}: path exceeds filesystem path limit ({path_max} bytes)") from exc
 
 
+def _join_collapsing_dotdot(base: Path, target: Path) -> Path:
+    """Join `target` onto `base` component-by-component without calling `os.getcwd()`.
+
+    Collapses `dir/..` ONLY when `dir` is a verified existing, searchable, non-symlink directory
+    (`stat.S_ISDIR` on `os.lstat` and `os.access(..., os.X_OK)`), keeping valid multi-hop relative
+    leaf symlink chains within `PATH_MAX` while preserving POSIX `symlink_dir/..` semantics and
+    broken/inaccessible traversal errors.
+    """
+    if target.is_absolute():
+        cur = Path(target.anchor)
+        parts = target.parts[1:]
+    else:
+        cur = base
+        parts = target.parts
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if cur.name not in ("", ".", ".."):
+                try:
+                    st = os.lstat(cur)
+                except OSError:
+                    st = None
+                if st is not None and stat.S_ISDIR(st.st_mode) and os.access(cur, os.X_OK):
+                    cur = cur.parent
+                    continue
+            elif cur.is_absolute() and cur == Path(cur.anchor):
+                continue
+            cur = cur / ".."
+        else:
+            cur = cur / part
+    return cur
+
+
 def _resolve_leaf_symlink(leaf: Path, *, path_max: int, label: str, out: Path) -> tuple[Path, os.stat_result]:
     """Resolve a live leaf symlink chain via bounded iterative `os.readlink` without prepending `os.getcwd()`.
 
-    Absolute symlink targets switch directly to the target; relative targets resolve relative to the symlink's
-    parent directory without collapsing `..`, preserving valid relative paths in deep working directories.
+    Joins each target component-by-component, collapsing verified non-symlink `dir/..` parent segments so
+    valid multi-hop relative leaf symlink chains do not accumulate spurious `dir/..` growth into false
+    `PATH_MAX` failures, while preserving POSIX `symlink_dir/..` semantics and deep working directories.
     """
     cur_leaf = leaf
     for _ in range(_MAX_SYMLINK_HOPS + 1):
@@ -127,7 +162,7 @@ def _resolve_leaf_symlink(leaf: Path, *, path_max: int, label: str, out: Path) -
             if exc.errno == errno.ENAMETOOLONG:
                 raise ValueError(f"{label} {out}: path exceeds filesystem path limit ({path_max} bytes)") from exc
             raise
-        cur_leaf = raw_target if raw_target.is_absolute() else cur_leaf.parent / raw_target
+        cur_leaf = _join_collapsing_dotdot(cur_leaf.parent, raw_target)
     raise ValueError(f"{label} {out} is a broken symlink (symlink loop)")
 
 
