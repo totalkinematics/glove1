@@ -21,7 +21,11 @@ const uint32_t DXL_SYNC_READ_TIMEOUT_MS = 3;
 
 // The SAMD21's own watchdog. A loop that stops for WATCHDOG_MS resets the controller, and setup() then switches
 // every servo's torque off: a hung controller lets go by itself, not only through the servos' bus watchdog.
-const uint32_t WATCHDOG_MS = 500;  // the slowest pass, E with no servo answering, takes about 130 ms
+// Whole E takes ~2.1-3.6 s when all 13 servos rewrite 4 EEPROM registers and survives via per-servo feeds in
+// configure(), E's enable loop, and release(). Longest inter-feed gap: last configure() (13 RAM x 5 ms + 4 EEPROM
+// x 50 ms = 265 ms) + Sync Read (13 x 3 ms = 39 ms) = 304 ms at the deadlines (~307 ms with 1 Mbps TX; ~206 ms
+// with 50 ms EEPROM and fast RAM), vs 474-524 ms actual WDT period over SAM D21 OSCULP32K (31.293-34.570 kHz).
+const uint32_t WATCHDOG_MS = 500;
 
 static void watchdog_begin() {
   // GCLK2 from the 32.768 kHz ultra-low-power oscillator, divided by 2^(4+1): 1.024 kHz for the WDT.

@@ -191,8 +191,8 @@ _MAX_CLOCK_SKEW_MS = 100.0
 
 def validate_episode_output_path(path: str | Path) -> Path:
     """Validate and normalize an episode output path to `.npz`, rejecting directories, non-regular files,
-    broken symlinks, invalid ancestors, and unwritable targets or parent directories."""
-    return validate_output_path(path, label="episode output path", suffix=".npz")
+    broken symlinks, invalid ancestors, overlong names/paths, and unwritable targets or parent directories."""
+    return validate_output_path(path, label="episode output path", suffix=".npz", temp_suffix=".tmp.npz")
 
 
 class Recorder:

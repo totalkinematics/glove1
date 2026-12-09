@@ -152,6 +152,26 @@ def test_the_board_watchdog_and_the_mode_jumper_are_set_up_safely():  # Neon rev
     assert "digitalWrite(BDPIN_DXL_PWR_EN, LOW)" in sketch and "delay(500)" not in sketch and "dxl.begin" not in sketch
 
 
+def test_r38_watchdog_comment_and_deadline_constants_match_host_test():  # Council R37, OPUS-R37-2
+    """firmware.ino's WATCHDOG_MS justification must reflect the real multi-second E + per-servo feed budget
+    (configure(), E enable loop, and release()), and its deadline constants must match tests/firmware_host_test.cpp."""
+    sketch = (FW / "firmware.ino").read_text()
+    core = (FW / "src" / "controller.cpp").read_text()
+    host_test = (ROOT / "tests" / "firmware_host_test.cpp").read_text()
+
+    assert "about 130 ms" not in sketch
+    assert "304 ms" in sketch and "474-524 ms" in sketch and "OSCULP32K" in sketch
+    assert core.count("bus_.pet_watchdog();") >= 3
+    rel_body = core[core.index("void Controller::release(") : core.index("bool Controller::read_angles(")]
+    assert "bus_.pet_watchdog();" in rel_body
+
+    for name in ("DXL_TIMEOUT_MS", "DXL_EEPROM_TIMEOUT_MS", "DXL_EEPROM_END_ADDR", "DXL_SYNC_READ_TIMEOUT_MS", "WATCHDOG_MS"):
+        m_sketch = re.search(rf"\b{name}\s*=\s*(\d+)\s*;", sketch)
+        m_host = re.search(rf"\bSKETCH_{name}\s*=\s*(\d+)\s*;", host_test)
+        assert m_sketch and m_host, name
+        assert int(m_sketch.group(1)) == int(m_host.group(1)), (name, m_sketch.group(1), m_host.group(1))
+
+
 def test_sketch_uses_nonblocking_usb_reply_tx():  # Council R6, NEON-R6-1
     """SAMD21 Serial.println() blocks up to 70 ms per stalled Bulk IN packet in USBCore.cpp, breaching RELEASE_TIME_MS.
     firmware.ino must route every reply through non-blocking ReplyTx gated on USBDevice.configured() and BK1RDY."""

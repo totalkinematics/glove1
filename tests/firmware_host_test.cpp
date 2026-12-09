@@ -3254,7 +3254,225 @@ static void test_r25_controller_safety_mutants_and_parser_strictness() {  // Cou
   }
 }
 
+static void test_r38_watchdog_inter_feed_gap_budget() {  // Council R37, OPUS-R37-2
+  // Mirror firmware/firmware.ino's exact deadline constants (pinned equal by tests/test_firmware.py).
+  const uint32_t SKETCH_DXL_TIMEOUT_MS = 5;
+  const uint32_t SKETCH_DXL_EEPROM_TIMEOUT_MS = 50;
+  const uint16_t SKETCH_DXL_EEPROM_END_ADDR = 64;
+  const uint32_t SKETCH_DXL_SYNC_READ_TIMEOUT_MS = 3;
+  const uint32_t SKETCH_WATCHDOG_MS = 500;
+  // SAM D21 OSCULP32K worst-case fast oscillator (34.570 kHz vs 32.768 kHz nominal -> 473.936 ms).
+  const uint64_t WDT_MIN_PERIOD_US = (uint64_t)SKETCH_WATCHDOG_MS * 1000ULL * 32768ULL / 34570ULL;
+  CHECK(WDT_MIN_PERIOD_US == 473936ULL);
+
+  auto force_all_four_eeprom_dirty = [](FakeBus &bus) {
+    for (auto &s : bus.servo) {
+      s.return_delay = 250;
+      s.drive = 1;
+      s.mode = 3;
+      s.current_limit = 1750;
+    }
+  };
+  auto run_loop_pass = [](FakeBus &bus, Controller &c, uint64_t &now_us, const char *cmd) -> bool {
+    bus.record_wdt_pet();  // firmware.ino:174 loop() top
+    c.tick((uint32_t)(now_us / 1000ULL));
+    const bool ok = c.handle(cmd, (uint32_t)(now_us / 1000ULL), reply, sizeof reply);
+    bus.record_wdt_pet();  // next loop() top
+    return ok;
+  };
+
+  // 1. Exact sketch deadlines, all 4 EEPROM registers dirty, last Sync Read packet lost -> release("bus").
+  //    With pet_watchdog() in release(), worst gap is last configure() (265 ms) + Sync Read (39 ms) = 304.0 ms
+  //    (without release()'s feed this would be 369.3 ms).
+  {
+    FakeBus bus;
+    Controller c(bus, false);
+    CHECK(c.begin(1000));
+    force_all_four_eeprom_dirty(bus);
+    uint64_t now_us = 1000000ULL;
+    bus.virtual_us = &now_us;
+    bus.eeprom_end_addr = SKETCH_DXL_EEPROM_END_ADDR;
+    bus.ram_op_us = SKETCH_DXL_TIMEOUT_MS * 1000U;
+    bus.ram_timeout_us = SKETCH_DXL_TIMEOUT_MS * 1000U;
+    bus.eeprom_write_us = SKETCH_DXL_EEPROM_TIMEOUT_MS * 1000U;
+    bus.eeprom_timeout_us = SKETCH_DXL_EEPROM_TIMEOUT_MS * 1000U;
+    bus.sync_read_ok_us = SKETCH_DXL_SYNC_READ_TIMEOUT_MS * 1000U;
+    bus.sync_read_timeout_us = SKETCH_DXL_SYNC_READ_TIMEOUT_MS * 1000U;
+    bus.bus_idle_guard_us = dxl2::BUS_IDLE_US;
+    bus.eeprom_writes = 0;
+    bus.watchdog_pets = 0;
+    bus.fail_reads = 2;  // 1st consumed by tick(), 2nd fails E's Sync Read -> release("bus")
+
+    const uint64_t t0 = now_us;
+    CHECK(!run_loop_pass(bus, c, now_us, "E"));
+    CHECK(!c.enabled() && !strcmp(c.reason(), "bus"));
+    CHECK(bus.eeprom_writes == 4 * NUM_JOINTS);
+    CHECK(bus.watchdog_pets == 2 + NUM_JOINTS + 1);  // 2 loop tops + 13 configure() + 1 release()
+    CHECK(now_us - t0 > 3500000ULL);                 // whole E pass > 3.5 s (>> WATCHDOG_MS)
+    const uint64_t expected_gap_us =
+        (uint64_t)(13 * SKETCH_DXL_TIMEOUT_MS + 4 * SKETCH_DXL_EEPROM_TIMEOUT_MS +
+                   NUM_JOINTS * SKETCH_DXL_SYNC_READ_TIMEOUT_MS) *
+        1000ULL;
+    CHECK(expected_gap_us == 304000ULL);
+    CHECK(bus.max_wdt_gap_us == expected_gap_us);
+    CHECK(bus.max_wdt_gap_us < WDT_MIN_PERIOD_US);
+  }
+
+  // 2. Worst-case deadlines + 1 Mbps TX wire time + adversarial BUS_DRAIN_MAX_US (5 ms) noisy bus
+  //    where power drops during E's Sync Read so all 13 release() writes time out and drain 5 ms each.
+  {
+    struct DropOnSecondReadBus : FakeBus {
+      int reads = 0;
+      bool read_state(int32_t *position, int16_t *current_ma) override {
+        reads++;
+        if (reads == 2) {
+          fail_reads = 1;
+          const bool ok = FakeBus::read_state(position, current_ma);
+          power = false;  // bus goes dead right after E's failed Sync Read, so all 13 release() writes time out
+          return ok;
+        }
+        return FakeBus::read_state(position, current_ma);
+      }
+    };
+    DropOnSecondReadBus bus;
+    Controller c(bus, false);
+    CHECK(c.begin(1000));
+    force_all_four_eeprom_dirty(bus);
+    uint64_t now_us = 1000000ULL;
+    bus.virtual_us = &now_us;
+    bus.eeprom_end_addr = SKETCH_DXL_EEPROM_END_ADDR;
+    bus.ram_op_us = SKETCH_DXL_TIMEOUT_MS * 1000U + 140U;
+    bus.ram_timeout_us = SKETCH_DXL_TIMEOUT_MS * 1000U + 140U;
+    bus.eeprom_write_us = SKETCH_DXL_EEPROM_TIMEOUT_MS * 1000U + 140U;
+    bus.eeprom_timeout_us = SKETCH_DXL_EEPROM_TIMEOUT_MS * 1000U + 140U;
+    bus.sync_read_tx_us = 270U;
+    bus.sync_read_ok_us = SKETCH_DXL_SYNC_READ_TIMEOUT_MS * 1000U;
+    bus.sync_read_timeout_us = SKETCH_DXL_SYNC_READ_TIMEOUT_MS * 1000U;
+    bus.sync_write_us = 530U;
+    bus.bus_idle_guard_us = dxl2::BUS_DRAIN_MAX_US;  // 5000 us adversarial continuous noise
+    bus.reads = 0;
+    bus.eeprom_writes = 0;
+    bus.watchdog_pets = 0;
+
+    CHECK(!run_loop_pass(bus, c, now_us, "E"));
+    CHECK(!c.enabled() && !strcmp(c.reason(), "bus"));
+    CHECK(bus.eeprom_writes == 4 * NUM_JOINTS);
+    // Gap 1 = last configure() (13*5140 + 4*50140 = 267380) + failed Sync Read (270 + 13*3000 = 39270) = 306650 us.
+    // Gap 2 = release() with 5 ms noisy-bus drain per timeout = 132350 us (isolated by release()'s feed!).
+    CHECK(bus.max_wdt_gap_us == 306650ULL);
+    CHECK(bus.max_wdt_gap_us < WDT_MIN_PERIOD_US);
+  }
+
+  // 3. All-deadline worst case, E succeeds (enabled): same 306.65 ms peak before enable loop's per-servo feeds.
+  {
+    FakeBus bus;
+    Controller c(bus, false);
+    CHECK(c.begin(1000));
+    force_all_four_eeprom_dirty(bus);
+    uint64_t now_us = 1000000ULL;
+    bus.virtual_us = &now_us;
+    bus.eeprom_end_addr = SKETCH_DXL_EEPROM_END_ADDR;
+    bus.ram_op_us = SKETCH_DXL_TIMEOUT_MS * 1000U + 140U;
+    bus.ram_timeout_us = SKETCH_DXL_TIMEOUT_MS * 1000U + 140U;
+    bus.eeprom_write_us = SKETCH_DXL_EEPROM_TIMEOUT_MS * 1000U + 140U;
+    bus.eeprom_timeout_us = SKETCH_DXL_EEPROM_TIMEOUT_MS * 1000U + 140U;
+    bus.sync_read_tx_us = 270U;
+    bus.sync_read_ok_us = SKETCH_DXL_SYNC_READ_TIMEOUT_MS * 1000U;
+    bus.sync_read_timeout_us = SKETCH_DXL_SYNC_READ_TIMEOUT_MS * 1000U;
+    bus.sync_write_us = 530U;
+    bus.bus_idle_guard_us = dxl2::BUS_IDLE_US;
+    bus.eeprom_writes = 0;
+    bus.watchdog_pets = 0;
+
+    const uint64_t t0 = now_us;
+    CHECK(run_loop_pass(bus, c, now_us, "E") && c.enabled());
+    CHECK(bus.eeprom_writes == 4 * NUM_JOINTS);
+    CHECK(bus.watchdog_pets == 2 + 2 * NUM_JOINTS);
+    CHECK(now_us - t0 > 3600000ULL);
+    CHECK(bus.max_wdt_gap_us == 306650ULL);
+    CHECK(bus.max_wdt_gap_us < WDT_MIN_PERIOD_US);
+  }
+
+  // 4. Realistic 50 ms EEPROM + fast RAM model (app/link.py:27): whole E ~2.66 s, max gap ~207 ms.
+  {
+    FakeBus bus;
+    Controller c(bus, false);
+    CHECK(c.begin(1000));
+    force_all_four_eeprom_dirty(bus);
+    uint64_t now_us = 1000000ULL;
+    bus.virtual_us = &now_us;
+    bus.eeprom_end_addr = SKETCH_DXL_EEPROM_END_ADDR;
+    bus.ram_op_us = 260U;  // 1 Mbps TX + 10 us return delay + status RX
+    bus.ram_timeout_us = SKETCH_DXL_TIMEOUT_MS * 1000U + 140U;
+    bus.eeprom_write_us = SKETCH_DXL_EEPROM_TIMEOUT_MS * 1000U;
+    bus.eeprom_timeout_us = SKETCH_DXL_EEPROM_TIMEOUT_MS * 1000U + 140U;
+    bus.sync_read_tx_us = 270U;
+    bus.sync_read_ok_us = 260U;
+    bus.sync_read_timeout_us = SKETCH_DXL_SYNC_READ_TIMEOUT_MS * 1000U;
+    bus.sync_write_us = 530U;
+    bus.bus_idle_guard_us = dxl2::BUS_IDLE_US;
+    bus.eeprom_writes = 0;
+    bus.watchdog_pets = 0;
+
+    const uint64_t t0 = now_us;
+    CHECK(run_loop_pass(bus, c, now_us, "E") && c.enabled());
+    CHECK(bus.eeprom_writes == 4 * NUM_JOINTS);
+    CHECK(now_us - t0 > 2600000ULL && now_us - t0 < 2800000ULL);
+    CHECK(bus.max_wdt_gap_us == 207030ULL);
+    CHECK(bus.max_wdt_gap_us < WDT_MIN_PERIOD_US);
+  }
+
+  // 5. No-servo-answering E, dead-bus tick()+link-timeout+X, and deadline tick()+bare Z stay far below WDT_MIN_PERIOD_US.
+  {
+    // 5a. E with no servo answering (power off).
+    FakeBus bus;
+    Controller c(bus, false);
+    bus.power = false;
+    CHECK(!c.begin(1000));
+    uint64_t now_us = 1000000ULL;
+    bus.virtual_us = &now_us;
+    bus.ram_op_us = bus.ram_timeout_us = SKETCH_DXL_TIMEOUT_MS * 1000U + 140U;
+    bus.sync_write_us = 530U;
+    bus.bus_idle_guard_us = dxl2::BUS_IDLE_US;
+    bus.watchdog_pets = 0;
+    CHECK(!run_loop_pass(bus, c, now_us, "E") && !strcmp(c.reason(), "fault"));
+    CHECK(bus.max_wdt_gap_us < 80000ULL);
+    CHECK(bus.max_wdt_gap_us < WDT_MIN_PERIOD_US);
+
+    // 5b. Link-timeout release("link") + pending retry in tick() + X release("stop") on dead bus in one loop() pass.
+    FakeBus bus2;
+    Controller c2(bus2, false);
+    CHECK(c2.begin(1000) && c2.handle("E", 1000, reply, sizeof reply) && c2.enabled());
+    uint64_t now2_us = (1000ULL + LINK_TIMEOUT_MS + 10ULL) * 1000ULL;
+    bus2.power = false;
+    bus2.virtual_us = &now2_us;
+    bus2.ram_op_us = bus2.ram_timeout_us = SKETCH_DXL_TIMEOUT_MS * 1000U + 140U;
+    bus2.sync_write_us = 530U;
+    bus2.bus_idle_guard_us = dxl2::BUS_IDLE_US;
+    bus2.watchdog_pets = 0;
+    CHECK(run_loop_pass(bus2, c2, now2_us, "X") && !c2.enabled() && !strcmp(c2.reason(), "stop"));
+    CHECK(bus2.watchdog_pets == 4);  // 2 loop tops + release("link") + release("stop")
+    CHECK(bus2.max_wdt_gap_us < 150000ULL);
+    CHECK(bus2.max_wdt_gap_us < WDT_MIN_PERIOD_US);
+
+    // 5c. Healthy disabled tick() at Sync Read deadline + bare Z at RAM read deadline.
+    FakeBus bus3;
+    Controller c3(bus3, false);
+    CHECK(c3.begin(1000));
+    uint64_t now3_us = 1010000ULL;
+    bus3.virtual_us = &now3_us;
+    bus3.ram_op_us = bus3.ram_timeout_us = SKETCH_DXL_TIMEOUT_MS * 1000U + 140U;
+    bus3.sync_read_tx_us = 270U;
+    bus3.sync_read_ok_us = bus3.sync_read_timeout_us = SKETCH_DXL_SYNC_READ_TIMEOUT_MS * 1000U;
+    bus3.watchdog_pets = 0;
+    CHECK(run_loop_pass(bus3, c3, now3_us, "Z") && c3.homed());
+    CHECK(bus3.max_wdt_gap_us == 270ULL + NUM_JOINTS * 3000ULL + NUM_JOINTS * 5140ULL);  // 106.09 ms
+    CHECK(bus3.max_wdt_gap_us < WDT_MIN_PERIOD_US);
+  }
+}
+
 int main() {
+  test_r38_watchdog_inter_feed_gap_budget();
   test_r25_controller_safety_mutants_and_parser_strictness();
   test_r19_carbon2_handle_enforces_line_length_cap();
   test_r18_carbon3_begin_resets_zero_bus_errors_pd_and_feed_state();

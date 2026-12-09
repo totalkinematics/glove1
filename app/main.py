@@ -56,8 +56,8 @@ def _load_home_counts(path: Path) -> list[int]:
 
 
 def _validate_home_output_path(path: str | Path) -> Path:
-    """Validate a `home --home` output path (structure, symlink target, and writability) before opening hardware links."""
-    return validate_output_path(path, label="home path")
+    """Validate a `home --home` output path (structure, name/path length, symlink target, and writability) before opening hardware links."""
+    return validate_output_path(path, label="home path", temp_suffix=".tmp")
 
 
 def _atomic_write_text(path: str | Path, text: str) -> None:

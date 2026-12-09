@@ -69,7 +69,7 @@ class Bus {
   virtual uint32_t read_us() const { return 0; }
   // Live millisecond clock for stamping completion of slow commands (E); returns fallback_ms on host fakes without one.
   virtual uint32_t now_ms(uint32_t fallback_ms) const { return fallback_ms; }
-  // Feed the hardware watchdog during multi-servo configuration loops.
+  // Feed the hardware watchdog during multi-servo configuration, enable, and release loops.
   virtual void pet_watchdog() {}
 };
 

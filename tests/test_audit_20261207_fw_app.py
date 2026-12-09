@@ -15427,3 +15427,224 @@ def test_r37_name_max_255_byte_filenames_succeed_and_overlong_rejected_pre_link(
     assert not (tmp_path / "new_parent").exists()
 
 
+# --- R38 (OPUS-R37-1): PC_PATH_MAX preflight for destination and sibling atomic temp paths ---
+
+
+def test_r38_path_max_preflight_validates_destination_and_sibling_temp(tmp_path, monkeypatch, capsys):
+    """OPUS-R37-1: Output path preflight must enforce PC_PATH_MAX (with safe OS fallback) for BOTH the resolved
+    destination path AND the sibling atomic temp path (including missing ancestor tails, normalized .npz suffix,
+    and symlink expansion), rejecting overlong paths pre-link with exit 2 and zero hardware link opens."""
+    import os
+    from pathlib import Path
+
+    from app import io_utils
+    from app.link import HOME_COUNTS
+    from app.policy import ReplayPolicy
+    from app.recorder import validate_episode_output_path
+
+    real_root = Path(os.path.realpath(tmp_path))
+    path_max = io_utils._dir_path_max(real_root)
+    assert path_max >= 256
+
+    tmp_home_len = len(os.fsencode(io_utils._sample_temp_name(".tmp")))  # 25 B
+    tmp_ep_len = len(os.fsencode(io_utils._sample_temp_name(".tmp.npz")))  # 29 B
+    assert (tmp_home_len, tmp_ep_len) == (25, 29)
+
+    def _make_dir_of_byte_len(base: Path, target_len: int, tag: str) -> Path:
+        cur = base / tag
+        cur.mkdir(parents=True, exist_ok=True)
+        while len(os.fsencode(str(cur))) + 50 < target_len:
+            cur = cur / ("d" * 49)
+            cur.mkdir()
+        rem = target_len - len(os.fsencode(str(cur))) - 1  # -1 for '/'
+        assert 1 <= rem <= 200, (len(os.fsencode(str(cur))), target_len, rem)
+        cur = cur / ("p" * rem)
+        cur.mkdir()
+        assert len(os.fsencode(str(cur))) == target_len
+        return cur
+
+    # 1. Positive boundary: sibling temp at exact path_max - 1 succeeds end-to-end for both `record` and `home`,
+    #    and a long leaf destination at exact path_max - 1 (with shorter temp) also succeeds end-to-end.
+    ep_fit_dir = _make_dir_of_byte_len(real_root, path_max - 1 - 1 - tmp_ep_len, "ep_fit")
+    ep_fit = ep_fit_dir / "e.npz"
+    assert len(os.fsencode(str(ep_fit_dir / io_utils._sample_temp_name(".tmp.npz")))) == path_max - 1
+
+    home_fit_dir = _make_dir_of_byte_len(real_root, path_max - 1 - 1 - tmp_home_len, "hm_fit")
+    home_fit = home_fit_dir / "h.json"
+    assert len(os.fsencode(str(home_fit_dir / io_utils._sample_temp_name(".tmp")))) == path_max - 1
+
+    long_leaf_dir = _make_dir_of_byte_len(real_root, path_max - 1 - 1 - 80, "ll_fit")
+    long_leaf_home = long_leaf_dir / ("a" * 75 + ".json")  # 80 B leaf -> dest == path_max - 1, tmp << path_max
+    assert len(os.fsencode(str(long_leaf_home))) == path_max - 1
+
+    assert validate_episode_output_path(ep_fit) == ep_fit
+    assert cli._validate_home_output_path(home_fit) == home_fit
+    assert cli._validate_home_output_path(long_leaf_home) == long_leaf_home
+
+    _patch_cli_clock(monkeypatch)
+    try:
+        assert cli.main(["record", str(ep_fit), "--sim", "--seconds", "0.05"]) == 0
+        assert cli.main(["home", "--sim", "--home", str(home_fit)]) == 0
+        assert cli.main(["home", "--sim", "--home", str(long_leaf_home)]) == 0
+    finally:
+        monkeypatch.undo()
+    capsys.readouterr()
+    assert len(ReplayPolicy(ep_fit).t) >= 1
+    assert len(json.loads(home_fit.read_text(encoding="utf-8"))) == N
+    assert len(json.loads(long_leaf_home.read_text(encoding="utf-8"))) == N
+
+    # 2. Negative: destination fits (< path_max) but sibling atomic temp hits path_max (existing & non-existing).
+    ep_tmp_over_dir = _make_dir_of_byte_len(real_root, path_max - 1 - tmp_ep_len, "ep_ovr")
+    ep_tmp_over = ep_tmp_over_dir / "e.npz"
+    assert len(os.fsencode(str(ep_tmp_over))) < path_max
+    assert len(os.fsencode(str(ep_tmp_over_dir / io_utils._sample_temp_name(".tmp.npz")))) == path_max
+
+    home_tmp_over_dir = _make_dir_of_byte_len(real_root, path_max - 1 - tmp_home_len, "hm_ovr")
+    home_tmp_over_new = home_tmp_over_dir / "h.json"
+    home_tmp_over_existing = home_tmp_over_dir / "ex.json"
+    home_tmp_over_existing.write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+    assert len(os.fsencode(str(home_tmp_over_new))) < path_max
+    assert len(os.fsencode(str(home_tmp_over_dir / io_utils._sample_temp_name(".tmp")))) == path_max
+
+    # 3. Negative: destination itself >= path_max while sibling temp < path_max (both existing and missing parents,
+    #    plus stem normalization adding ".npz"). Must report "path limit", NOT misleading "name limit".
+    dest_over_exist_dir = _make_dir_of_byte_len(real_root, path_max - 1 - 80, "de_ovr")
+    dest_over_exist_home = dest_over_exist_dir / ("b" * 75 + ".json")  # 80 B <= NAME_MAX, dest == path_max
+    assert len(os.fsencode(str(dest_over_exist_home))) == path_max
+    assert len(os.fsencode(str(dest_over_exist_dir / io_utils._sample_temp_name(".tmp")))) < path_max
+
+    # Multibyte UTF-8 filename: character count < path_max, UTF-8 byte length >= path_max (kills len(str) mutant).
+    utf8_dir = _make_dir_of_byte_len(real_root, path_max - 1 - 50, "u8_ovr")
+    utf8_name = "é" * 23 + ".json"  # 28 chars, 51 UTF-8 bytes -> chars < path_max, bytes == path_max + 1
+    utf8_dest_over = utf8_dir / utf8_name
+    assert len(str(utf8_dest_over)) < path_max and len(os.fsencode(str(utf8_dest_over))) == path_max + 1
+
+    # Missing parent component <= NAME_MAX whose lstat(cur/part) hits ENAMETOOLONG via PATH_MAX.
+    lstat_parent_over = dest_over_exist_dir / ("q" * 80) / "h.json"
+    assert len(os.fsencode("q" * 80)) <= 255 and len(os.fsencode(str(dest_over_exist_dir / ("q" * 80)))) == path_max
+
+    ep_stem_over_dir = _make_dir_of_byte_len(real_root, path_max - 1 - 79, "st_ovr")
+    ep_stem_over = ep_stem_over_dir / ("s" * 76)  # raw < path_max, + ".npz" == path_max + 1
+    assert len(os.fsencode(str(ep_stem_over))) < path_max
+    assert len(os.fsencode(str(ep_stem_over) + ".npz")) == path_max + 1
+
+    missing_base = _make_dir_of_byte_len(real_root, path_max - 60, "ms_ovr")
+    missing_tail_dest_over = missing_base / "miss_a" / "miss_b" / ("m" * 75 + ".json")
+    missing_tail_ep_over = missing_base / "miss_c" / "miss_d" / ("m" * 50) / "ep.npz"
+    missing_tail_tmp_over_dir = _make_dir_of_byte_len(real_root, path_max - 1 - tmp_home_len - 5, "mt_ovr")
+    missing_tail_tmp_over = missing_tail_tmp_over_dir / "abcd" / "h.json"  # dest < path_max, tmp == path_max
+    assert len(os.fsencode(str(missing_tail_tmp_over))) < path_max
+    assert len(os.fsencode(str(missing_tail_tmp_over.parent / io_utils._sample_temp_name(".tmp")))) == path_max
+
+    # 4. Symlinks:
+    #    (a) Short live leaf symlink -> deep regular file whose sibling temp == path_max: rejected pre-link.
+    short_link_to_deep_file = real_root / "short_to_deep.json"
+    short_link_to_deep_file.symlink_to(home_tmp_over_existing)
+    #    (b) Short directory symlink -> deep existing dir whose sibling temp == path_max: rejected pre-link.
+    short_link_to_deep_dir = real_root / "short_dir_lnk"
+    short_link_to_deep_dir.symlink_to(ep_tmp_over_dir)
+    ep_via_dir_symlink = short_link_to_deep_dir / "e.npz"
+    assert len(os.fsencode(str(ep_via_dir_symlink))) < path_max
+    #    (c) Deep live leaf symlink (< path_max) -> short regular file: allowed and saves cleanly!
+    short_real_home = real_root / "short_real.json"
+    short_real_home.write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+    deep_link_to_short_file = home_tmp_over_dir / "ok.json"
+    deep_link_to_short_file.symlink_to(short_real_home)
+    assert cli._validate_home_output_path(deep_link_to_short_file) == deep_link_to_short_file
+    _patch_cli_clock(monkeypatch)
+    try:
+        assert cli.main(["home", "--sim", "--home", str(deep_link_to_short_file)]) == 0
+    finally:
+        monkeypatch.undo()
+    capsys.readouterr()
+    assert deep_link_to_short_file.is_symlink()
+
+    # Verify direct validator and direct atomic_write reject every over-PATH_MAX case with "path limit".
+    for bad_home in (
+        home_tmp_over_new,
+        home_tmp_over_existing,
+        dest_over_exist_home,
+        utf8_dest_over,
+        lstat_parent_over,
+        missing_tail_dest_over,
+        missing_tail_tmp_over,
+        short_link_to_deep_file,
+    ):
+        with pytest.raises(ValueError, match="path limit"):
+            cli._validate_home_output_path(bad_home)
+        with pytest.raises(ValueError, match="path limit"):
+            cli._atomic_write_text(bad_home, "[]")
+
+    for bad_ep in (ep_tmp_over, ep_stem_over, missing_tail_ep_over, ep_via_dir_symlink):
+        with pytest.raises(ValueError, match="path limit"):
+            validate_episode_output_path(bad_ep)
+    with pytest.raises(ValueError, match="path limit"):
+        io_utils.atomic_write(ep_tmp_over, lambda fh: fh.write(b"x"), suffix=".tmp.npz", label="episode output path")
+
+    # Verify CLI rejects EVERY case pre-link with exit 2 and ZERO hardware link opens.
+    opens: list[str] = []
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+    try:
+        for argv in (
+            ["home", "--sim", "--home", str(home_tmp_over_new)],
+            ["home", "--sim", "--home", str(home_tmp_over_existing)],
+            ["home", "--sim", "--home", str(dest_over_exist_home)],
+            ["home", "--sim", "--home", str(utf8_dest_over)],
+            ["home", "--sim", "--home", str(lstat_parent_over)],
+            ["home", "--sim", "--home", str(missing_tail_dest_over)],
+            ["home", "--sim", "--home", str(missing_tail_tmp_over)],
+            ["home", "--sim", "--home", str(short_link_to_deep_file)],
+            ["record", str(ep_tmp_over), "--sim", "--seconds", "0.05"],
+            ["record", str(ep_stem_over), "--sim", "--seconds", "0.05"],
+            ["record", str(missing_tail_ep_over), "--sim", "--seconds", "0.05"],
+            ["record", str(ep_via_dir_symlink), "--sim", "--seconds", "0.05"],
+        ):
+            with pytest.raises(SystemExit) as exc_info:
+                cli.main(argv)
+            assert exc_info.value.code == 2, (argv, exc_info.value.code)
+            err_text = capsys.readouterr().err
+            assert "Traceback" not in err_text
+            assert "path limit" in err_text, (argv, err_text)
+        assert opens == [], opens
+    finally:
+        monkeypatch.undo()
+
+    # Zero missing directories were created and existing targets remain intact.
+    assert not (missing_base / "miss_a").exists()
+    assert not (missing_base / "miss_c").exists()
+    assert not (missing_tail_tmp_over_dir / "abcd").exists()
+    assert json.loads(home_tmp_over_existing.read_text(encoding="utf-8")) == [HOME_COUNTS] * N
+
+    # 5. Safe OS fallback when os.pathconf raises OSError, plus custom queried PC_PATH_MAX limit.
+    real_pathconf = os.pathconf
+
+    def _failing_pathconf(path, name):
+        if name == "PC_PATH_MAX":
+            raise OSError("pathconf unavailable")
+        return real_pathconf(path, name)
+
+    monkeypatch.setattr(os, "pathconf", _failing_pathconf)
+    try:
+        assert io_utils._dir_path_max(real_root) == io_utils._DEFAULT_PATH_MAX
+    finally:
+        monkeypatch.undo()
+
+    tight_limit = len(os.fsencode(str(real_root))) + 1 + tmp_ep_len  # exact fit for temp? No, == tight_limit -> reject!
+
+    def _tight_pathconf(path, name):
+        if name == "PC_PATH_MAX":
+            return tight_limit
+        return real_pathconf(path, name)
+
+    monkeypatch.setattr(os, "pathconf", _tight_pathconf)
+    try:
+        # home temp (25 B) fits (< tight_limit), episode temp (29 B) hits == tight_limit!
+        assert cli._validate_home_output_path(real_root / "h.json") == real_root / "h.json"
+        with pytest.raises(ValueError, match=rf"path limit \({tight_limit} bytes\)"):
+            validate_episode_output_path(real_root / "e.npz")
+    finally:
+        monkeypatch.undo()
+
+
+

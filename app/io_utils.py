@@ -7,11 +7,15 @@ import errno
 import os
 import secrets
 import stat
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import IO, Any
 
 _DEFAULT_NAME_MAX = 255
+_DEFAULT_PATH_MAX = 4096 if sys.platform.startswith("linux") else 1024
+_TEMP_PREFIX = ".tmp-"
+_TEMP_TOKEN_BYTES = 8
 _TEMP_CREATE_ATTEMPTS = 64
 
 
@@ -24,12 +28,68 @@ def _dir_name_max(directory: Path) -> int:
     return limit if limit > 0 else _DEFAULT_NAME_MAX
 
 
+def _dir_path_max(directory: Path) -> int:
+    """Return the filesystem PATH_MAX (including NUL terminator) for an existing directory."""
+    try:
+        limit = os.pathconf(directory, "PC_PATH_MAX")
+    except (AttributeError, OSError, ValueError):
+        return _DEFAULT_PATH_MAX
+    return limit if limit > 0 else _DEFAULT_PATH_MAX
+
+
 def _check_name_length(name: str, *, name_max: int, label: str, out: Path) -> None:
     if len(os.fsencode(name)) > name_max:
         raise ValueError(f"{label} {out}: path component {name!r} exceeds filesystem name limit ({name_max} bytes)")
 
 
-def _validate_and_resolve(path: str | Path, *, label: str, suffix: str | None = None) -> tuple[Path, Path, int | None]:
+def _check_path_length(candidate: Path, *, path_max: int, label: str, out: Path) -> None:
+    # POSIX PATH_MAX includes the trailing NUL terminator, so valid paths are strictly < path_max bytes.
+    if len(os.fsencode(str(candidate))) >= path_max:
+        raise ValueError(f"{label} {out}: path exceeds filesystem path limit ({path_max} bytes)")
+
+
+def _effective_temp_suffix(suffix: str | None, temp_suffix: str | None) -> str:
+    if temp_suffix is not None:
+        return temp_suffix
+    return f".tmp{suffix}" if suffix is not None else ".tmp"
+
+
+def _sample_temp_name(temp_suffix: str) -> str:
+    return f"{_TEMP_PREFIX}{'0' * (2 * _TEMP_TOKEN_BYTES)}{temp_suffix}"
+
+
+def _check_dest_and_temp_paths(
+    dest: Path,
+    *,
+    probe_dir: Path,
+    missing_tail: list[str],
+    temp_suffix: str,
+    saw_symlink: bool,
+    label: str,
+    out: Path,
+) -> None:
+    name_max = _dir_name_max(probe_dir)
+    path_max = _dir_path_max(probe_dir)
+    temp_name = _sample_temp_name(temp_suffix)
+    _check_name_length(temp_name, name_max=name_max, label=label, out=out)
+    tmp_dest = dest.parent / temp_name
+    _check_path_length(dest, path_max=path_max, label=label, out=out)
+    _check_path_length(tmp_dest, path_max=path_max, label=label, out=out)
+    if dest.is_absolute() or saw_symlink:
+        real_probe = Path(os.path.realpath(probe_dir))
+        real_dest = real_probe.joinpath(*missing_tail, dest.name)
+        real_tmp = real_dest.parent / temp_name
+        _check_path_length(real_dest, path_max=path_max, label=label, out=out)
+        _check_path_length(real_tmp, path_max=path_max, label=label, out=out)
+
+
+def _validate_and_resolve(
+    path: str | Path,
+    *,
+    label: str,
+    suffix: str | None = None,
+    temp_suffix: str | None = None,
+) -> tuple[Path, Path, int | None]:
     """Validate an output file path in POSIX component order and resolve its write destination.
 
     Returns `(normalized_out, resolved_dest, existing_mode)` where `normalized_out` preserves the caller's
@@ -55,6 +115,7 @@ def _validate_and_resolve(path: str | Path, *, label: str, suffix: str | None = 
 
     missing_dir: Path | None = None
     missing_tail: list[str] = []
+    saw_symlink = False
     for part in parent_parts:
         if missing_dir is not None:
             if part == "..":
@@ -71,6 +132,9 @@ def _validate_and_resolve(path: str | Path, *, label: str, suffix: str | None = 
             except OSError as exc:
                 if exc.errno in (errno.EACCES, errno.EPERM):
                     raise PermissionError(f"{label} {p}: directory {cur} is not accessible") from exc
+                if exc.errno == errno.ENAMETOOLONG:
+                    path_max = _dir_path_max(cur)
+                    raise ValueError(f"{label} {p}: path exceeds filesystem path limit ({path_max} bytes)") from exc
                 raise
             if not stat.S_ISDIR(st_up.st_mode):
                 raise ValueError(f"{label} {p} has non-directory ancestor {nxt}")
@@ -91,9 +155,16 @@ def _validate_and_resolve(path: str | Path, *, label: str, suffix: str | None = 
             if exc.errno == errno.ELOOP:
                 raise ValueError(f"{label} {p} has symlink loop ancestor {nxt}") from exc
             if exc.errno == errno.ENAMETOOLONG:
-                raise ValueError(f"{label} {p}: path component {part!r} exceeds filesystem name limit") from exc
+                name_max = _dir_name_max(cur)
+                if len(os.fsencode(part)) > name_max:
+                    raise ValueError(
+                        f"{label} {p}: path component {part!r} exceeds filesystem name limit ({name_max} bytes)"
+                    ) from exc
+                path_max = _dir_path_max(cur)
+                raise ValueError(f"{label} {p}: path exceeds filesystem path limit ({path_max} bytes)") from exc
             raise
         if stat.S_ISLNK(lst.st_mode):
+            saw_symlink = True
             try:
                 st_dir = os.stat(nxt)
             except FileNotFoundError:
@@ -106,7 +177,7 @@ def _validate_and_resolve(path: str | Path, *, label: str, suffix: str | None = 
                 if exc.errno in (errno.EACCES, errno.EPERM):
                     raise PermissionError(f"{label} {p}: directory {nxt} is not accessible") from exc
                 if exc.errno == errno.ENAMETOOLONG:
-                    raise ValueError(f"{label} {p}: symlink target exceeds filesystem name limit") from exc
+                    raise ValueError(f"{label} {p}: symlink target exceeds filesystem path/name limit") from exc
                 raise
             if not stat.S_ISDIR(st_dir.st_mode):
                 raise ValueError(f"{label} {p} has non-directory ancestor {nxt}")
@@ -130,20 +201,44 @@ def _validate_and_resolve(path: str | Path, *, label: str, suffix: str | None = 
     else:
         out = p
 
+    eff_temp_suffix = _effective_temp_suffix(suffix, temp_suffix)
     name_max = _dir_name_max(cur)
     for part in missing_tail:
         _check_name_length(part, name_max=name_max, label=label, out=out)
     _check_name_length(out.name, name_max=name_max, label=label, out=out)
 
     if missing_dir is not None:
+        dest = cur.joinpath(*missing_tail, out.name)
+        _check_dest_and_temp_paths(
+            dest,
+            probe_dir=cur,
+            missing_tail=missing_tail,
+            temp_suffix=eff_temp_suffix,
+            saw_symlink=saw_symlink,
+            label=label,
+            out=out,
+        )
         if not os.access(cur, os.W_OK | os.X_OK):
             raise PermissionError(f"{label} {out}: directory {cur} is not writable")
-        return out, cur.joinpath(*missing_tail, out.name), None
+        return out, dest, None
 
     leaf = cur / out.name
+    path_max = _dir_path_max(cur)
+    _check_path_length(leaf, path_max=path_max, label=label, out=out)
+    if leaf.is_absolute() or saw_symlink:
+        _check_path_length(Path(os.path.realpath(cur)) / out.name, path_max=path_max, label=label, out=out)
     try:
         lst_leaf = os.lstat(leaf)
     except FileNotFoundError:
+        _check_dest_and_temp_paths(
+            leaf,
+            probe_dir=cur,
+            missing_tail=[],
+            temp_suffix=eff_temp_suffix,
+            saw_symlink=saw_symlink,
+            label=label,
+            out=out,
+        )
         if not os.access(cur, os.W_OK | os.X_OK):
             raise PermissionError(f"{label} {out}: directory {cur} is not writable")
         return out, leaf, None
@@ -151,10 +246,11 @@ def _validate_and_resolve(path: str | Path, *, label: str, suffix: str | None = 
         if exc.errno in (errno.EACCES, errno.EPERM):
             raise PermissionError(f"{label} {out}: directory {cur} is not accessible") from exc
         if exc.errno == errno.ENAMETOOLONG:
-            raise ValueError(f"{label} {out}: filename exceeds filesystem name limit") from exc
+            raise ValueError(f"{label} {out}: path exceeds filesystem path limit ({path_max} bytes)") from exc
         raise
 
-    if stat.S_ISLNK(lst_leaf.st_mode):
+    is_leaf_symlink = stat.S_ISLNK(lst_leaf.st_mode)
+    if is_leaf_symlink:
         try:
             st = os.stat(leaf)
         except FileNotFoundError:
@@ -167,7 +263,7 @@ def _validate_and_resolve(path: str | Path, *, label: str, suffix: str | None = 
             if exc.errno in (errno.EACCES, errno.EPERM):
                 raise PermissionError(f"{label} {out} is not accessible") from exc
             if exc.errno == errno.ENAMETOOLONG:
-                raise ValueError(f"{label} {out}: symlink target exceeds filesystem name limit") from exc
+                raise ValueError(f"{label} {out}: symlink target exceeds filesystem path/name limit") from exc
             raise
         dest = Path(os.path.realpath(leaf))
     else:
@@ -182,6 +278,15 @@ def _validate_and_resolve(path: str | Path, *, label: str, suffix: str | None = 
         raise PermissionError(f"{label} {out} is not writable")
     if not os.access(dest.parent, os.W_OK | os.X_OK):
         raise PermissionError(f"{label} {out}: directory {dest.parent} is not writable")
+    _check_dest_and_temp_paths(
+        dest,
+        probe_dir=dest.parent,
+        missing_tail=[],
+        temp_suffix=eff_temp_suffix,
+        saw_symlink=saw_symlink and not is_leaf_symlink,
+        label=label,
+        out=out,
+    )
     return out, dest, stat.S_IMODE(st.st_mode)
 
 
@@ -191,7 +296,7 @@ def _open_sibling_temp(directory: Path, *, suffix: str, mode: int) -> tuple[int,
     for flag_name in ("O_NOFOLLOW", "O_CLOEXEC"):
         flags |= getattr(os, flag_name, 0)
     for _ in range(_TEMP_CREATE_ATTEMPTS):
-        candidate = directory / f".tmp-{secrets.token_hex(8)}{suffix}"
+        candidate = directory / f"{_TEMP_PREFIX}{secrets.token_hex(_TEMP_TOKEN_BYTES)}{suffix}"
         try:
             fd = os.open(candidate, flags, mode)
         except FileExistsError:
@@ -200,11 +305,17 @@ def _open_sibling_temp(directory: Path, *, suffix: str, mode: int) -> tuple[int,
     raise FileExistsError(f"could not create unique temporary file in {directory}")
 
 
-def validate_output_path(path: str | Path, *, label: str, suffix: str | None = None) -> Path:
-    """Validate an output file path (structure, POSIX traversal, name length, regular-file type, symlink target,
-    and writability) before opening any hardware link. When `suffix` is given, normalize the returned path to end
-    with it."""
-    out, _, _ = _validate_and_resolve(path, label=label, suffix=suffix)
+def validate_output_path(
+    path: str | Path,
+    *,
+    label: str,
+    suffix: str | None = None,
+    temp_suffix: str | None = None,
+) -> Path:
+    """Validate an output file path (structure, POSIX traversal, name and total path length including sibling temp,
+    regular-file type, symlink target, and writability) before opening any hardware link. When `suffix` is given,
+    normalize the returned path to end with it."""
+    out, _, _ = _validate_and_resolve(path, label=label, suffix=suffix, temp_suffix=temp_suffix)
     return out
 
 
@@ -220,7 +331,7 @@ def atomic_write(
     """Validate `path` and write atomically via a short-named sibling temp file, preserving an existing target's
     mode or letting the kernel apply the process umask atomically for new files, writing through live symlinks
     to their canonical target, fsyncing, and committing with `os.replace`. Cleans up on any `BaseException`."""
-    _, dest, existing_mode = _validate_and_resolve(path, label=label)
+    _, dest, existing_mode = _validate_and_resolve(path, label=label, temp_suffix=suffix)
     if not dest.parent.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
     # Keep existing-target temps private (0o600) until fchmod restores existing_mode; for new files, let the

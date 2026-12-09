@@ -224,6 +224,7 @@ void Controller::check_link_timeout(uint32_t now_ms) {
 }
 
 void Controller::release(const char *reason) {
+  bus_.pet_watchdog();
   bus_.write_currents(ZERO_MA);  // one frame, no reply: every goal to zero whatever becomes of the writes below
   bool pending = false;
   for (int j = 0; j < NUM_JOINTS; j++) {
