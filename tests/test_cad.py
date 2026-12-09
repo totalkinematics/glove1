@@ -15,6 +15,7 @@ import trimesh
 
 from cad import assembly as A
 from cad import build_all
+from cad import check
 from cad import kinematics as K
 from cad import parameters as P
 from cad import parts
@@ -183,7 +184,7 @@ def test_linkages_stay_clear_of_their_dead_points(size):
             assert P.SCISSOR_MIN_DEG <= fold <= 165.0, (name, q, fold)
             if name != "thumb":
                 lead = (beta + P.COUPLER_PHASE_DEG - alpha) % 360.0  # coupler arm against link 1
-                assert 33.0 <= lead <= 145.0, (name, q, lead)  # matches parameters.py:207 (OPUS-R11-4)
+                assert 33.0 <= lead <= 145.0, (name, q, lead)  # matches the P.COUPLER_PHASE_DEG comment (33..145 deg; OPUS-R11-4, OPUS-R12-4)
                 lead_min, lead_max = min(lead_min, lead), max(lead_max, lead)
         for (f, row), crank in cranks.items():
             assert abs(crank - 90.0) <= 65.0, (f, row, q, crank)  # rack cranks stay near upright
@@ -219,7 +220,8 @@ def saddle_force_per_torque(hand: P.Hand, q: dict, arm: str) -> float:
 
 
 def test_the_stud_proof_pull_covers_what_reaches_a_link_tip():
-    """Neon review 2026-12-02, C24: assembly step 3.3 proof-pulls each link 2 tip at twice what a stalled arm can
+    """Neon review 2026-12-02, C24 & CARBON-R12-2: assembly step 3.3 proof-pulls each link 2 tip along its true
+    tapped M2 stud bore axis (including link2_ring's +8.0 deg tilted tip frame) at twice what a stalled arm can
     put along the link, and at the most the worn cap can put across its face, where the stud's thin walls are."""
     along = face = 0.0
     for hand in P.HANDS.values():
@@ -227,10 +229,14 @@ def test_the_stud_proof_pull_covers_what_reaches_a_link_tip():
             for q in poses:
                 m = force_matrix(hand, q, arm)
                 link2 = K.arm_frames(K.ARMS[arm], *K.arm_angles(hand, K.full(q))[arm])["link2"]
+                tip = link2 @ check.finger_link2_barrel_local(arm) if arm != "thumb" else link2
                 for c in itertools.product((-1, 1), repeat=3):
                     force = m @ np.array(c)
-                    along, face = max(along, abs(force @ link2[:3, 2])), max(face, abs(force @ link2[:3, 0]))
+                    along, face = max(along, abs(force @ tip[:3, 2])), max(face, abs(force @ tip[:3, 0]))
+    # CARBON-R12-2: ring's +8 deg tilted stud couples lateral abduction force into axial pullout (30.85 N on n=7, 31.48 N on n=25 -> 35 N)
+    assert 2 * along * P.SERVO_STALL_TORQUE_NM > 30.0
     pull, push = math.ceil(2 * along * P.SERVO_STALL_TORQUE_NM / 5) * 5, math.ceil(face * P.WORN_TORQUE_CAP_NM)
+    assert pull == 35
     assembly = (ROOT / "docs" / "assembly.md").read_text()
     assert f"pull {pull} N along the link and push {push} N across its face" in assembly
     # OPUS-R3-3: pin worn-cap, execution-cap, and stall face forces in step 3.3 and README to the same `face` value
@@ -341,7 +347,7 @@ def horn_screws(part: str):
     holes = [parts.polar(S.horn_pcd / 2, phase + 90 * k) for k in range(4)]  # (y, z) or, on a Y-axis part, (z, x)
     if part == "carriage":
         y0 = P.HORN_TOP_Y
-        return parts.carriage(), "y", (y0, y0 + P.CARRIAGE_T), 1, [(x, z) for z, x in holes if abs(x) > P.PLATE_LINK_T / 2 + 1.5]
+        return parts.carriage(), "y", (y0, y0 + P.CARRIAGE_SCREW_SEAT_T), 1, [(x, z) for z, x in holes if abs(x) > P.PLATE_LINK_T / 2 + 1.5]
     if part == "thumb_carriage":
         return parts.thumb_carriage(), "y", (0.0, P.THUMB_BED_T), 1, [(x, z) for z, x in holes]
     is_crank = part in ("crank_b", "crank_c", "crank_ip")
@@ -367,9 +373,10 @@ def test_every_horn_screw_has_a_full_seat_and_room_for_its_head(part):
     cyl = parts.cyl_y if axis == "y" else parts.cyl_x
     face = a1 if head > 0 else a0
     seat_r = max(WASHER_OD / 2, P.M2_CLEAR / 2 + P.MIN_WALL)  # full DIN 125 washer seat & >= MIN_WALL edge ligament (CARBON-R3-5)
+    head_h = (P.CARRIAGE_HORN_HEAD_H + P.HORN_WASHER_T) if part == "carriage" else HEAD_H
     for u, v in centres:
         seat = cyl(seat_r, a0, a1, u, v).cut(cyl(P.M2_CLEAR / 2, a0 - 1, a1 + 1, u, v))
-        lo, hi = sorted((face, face + head * HEAD_H))
+        lo, hi = sorted((face, face + head * head_h))
         room = cyl(WASHER_OD / 2, lo + (0.01 if head > 0 else 0.0), hi - (0.01 if head < 0 else 0.0), u, v)  # off the seat face
         assert solid.intersect(seat).val().Volume() == pytest.approx(seat.val().Volume(), rel=1e-3), (part, u, v)
         assert solid.intersect(room).val().Volume() < 1e-6, (part, u, v)

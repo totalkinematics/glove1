@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from bom import total as T
+from cad import check
 from cad import kinematics as K
 from cad import parameters as P
 from tests.test_cad import worst_force_per_torque  # noqa: F401  (fixture)
@@ -99,14 +100,19 @@ def test_servo_ids_are_set_through_the_controller_before_its_sketch():
 
 
 def test_horn_screws_stop_inside_the_horn():
-    """The servo's M2x6 horn screws pass through the part into the horn; washers make up a part thinner than
-    6 mm less the horn, or the screw reaches the case. A crank is as thick as 6 mm less the horn, so a bare screw
-    would end on the case (Neon review 2026-12-02, C25): it gets one washer."""
-    for thickness, washers in ((P.CARRIAGE_T, 2), (P.PLATE_LINK_T, 2), (P.CRANK_T, 1), (P.THUMB_BED_T, 1)):
-        into_horn = 6.0 - thickness - washers * 0.3
-        assert 2.5 <= into_horn <= P.XL330.horn_t - 0.1, thickness
+    """The servo horn screws pass through the part into the horn; washers (and finger carriage's recessed 1.2 mm
+    seat + M2x4 SHCS, OPUS-R12-5) keep every screw safely inside the 3.0 mm horn without touching the servo case."""
+    for screw_len, thickness, washers in (
+        (P.CARRIAGE_HORN_SCREW_LEN, P.CARRIAGE_SCREW_SEAT_T, 1),
+        (6.0, P.PLATE_LINK_T, 2),
+        (6.0, P.CRANK_T, 1),
+        (6.0, P.THUMB_BED_T, 1),
+    ):
+        into_horn = screw_len - thickness - washers * 0.3
+        assert 2.5 <= into_horn <= P.XL330.horn_t - 0.1, (screw_len, thickness, washers, into_horn)
     assert "two M2 flat washers (0.3 mm each) under each head" in DOCS["assembly"]
     assert DOCS["assembly"].count("one M2 flat washer (0.3 mm) under each head") >= 1 and "washer as in step 4" in DOCS["assembly"]
+    assert "1.2 mm recessed seat" in DOCS["assembly"] and "M2x4" in DOCS["assembly"]
     assert f"one washer under each head as in step 4: its bed is {P.THUMB_BED_T:g} mm thick" in DOCS["assembly"]
 
 
@@ -450,8 +456,9 @@ def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
             for q in poses:
                 m_arm = force_matrix(h, q, arm)
                 l2 = K.arm_frames(K.ARMS[arm], *K.arm_angles(h, K.full(q))[arm])["link2"]
+                tip = l2 @ check.finger_link2_barrel_local(arm) if arm != "thumb" else l2
                 for c in itertools.product((-1, 1), repeat=3):
-                    face = max(face, abs(float((m_arm @ np.array(c)) @ l2[:3, 0])))
+                    face = max(face, abs(float((m_arm @ np.array(c)) @ tip[:3, 0])))
     sig2_all3 = face * P.WORN_TORQUE_CAP_NM * (P.LINK2 - P.HUB_R) / (P.LINK_W * P.PLATE_LINK_T**2 / 6.0)
     for text, label in ((README, "README"), (DOCS["safety"], "safety"), (DOCS["calibration"], "calibration")):
         assert f"{round(vm_abd)}–{round(vm_all3)} MPa" in text or (f"**{round(vm_abd)} MPa**" in text and f"**{round(vm_all3)} MPa**" in text), label
@@ -571,13 +578,24 @@ def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
     assert "about a minute" not in README
     assert "several minutes" in README
 
-    # 6. CARBON-R11-1 / OPUS-R11-2 / OPUS-R11-5: single-constant doc pins for neighbor-finger arm/link clearances & truthful docstrings
+    # 6. CARBON-R11-1 / OPUS-R11-2 / OPUS-R11-5 / NEON-R12-2 / NEON-R12-3 / OPUS-R12-2 / OPUS-R12-5:
+    #    single-constant doc pins for neighbor-finger clearances, ring_link2_barrel, carriage horn screws & truthful rounding
     nl_m, nl_l = P.NEIGHBOR_LINK_MIN_CLEARANCE_MM["M"], P.NEIGHBOR_LINK_MIN_CLEARANCE_MM["L"]
     na_m, na_l = P.NEIGHBOR_ARM_MIN_CLEARANCE_MM["M"], P.NEIGHBOR_ARM_MIN_CLEARANCE_MM["L"]
+    rbar = P.RING_LINK2_BARREL_MIN_CLEARANCE_MM
+    cscr = P.CARRIAGE_SCREW_ROD_MIN_CLEARANCE_MM
     assert f"`>= {nl_m:.2f} mm` M / `>= {nl_l:.2f} mm` L" in DOCS["assembly"]
     assert f"`>= {nl_m:.2f} mm` (M) / `>= {nl_l:.2f} mm` (L)" in DOCS["decisions"]
     assert f"`>= {na_m:.2f} mm` (M) / `>= {na_l:.2f} mm` (L)" in DOCS["decisions"]
     assert f"`>= {nl_m:.2f} mm` M / `>= {nl_l:.2f} mm` L" in DOCS["safety"]
     assert f"`>= {na_m:.2f} mm` M / `>= {na_l:.2f} mm` L" in DOCS["safety"]
+    assert f"({rbar:.2f} mm)" in params_text and f"ring_link2_barrel >= {rbar:.2f} mm" in parts_text
+    assert f"clears `middle_middle` by `>= {rbar:.2f} mm`" in DOCS["assembly"]
+    assert f"`ring_link2_barrel >= {rbar:.2f} mm`" in DOCS["decisions"]
+    assert f"`>= {cscr:.2f} mm`" in DOCS["assembly"]
+    assert f"{cscr:.2f}" in params_text and f"{cscr:.2f}" in parts_text
+    for label, text in (("parameters.py", params_text), ("parts.py", parts_text), ("assembly.md", DOCS["assembly"]), ("decisions.md", DOCS["decisions"])):
+        for stale in ("3.24 mm", "0.94 mm", "<= 11.8 deg", "h <= 2.75 mm", "r <= 20.5 mm", "r <= 28.0 mm"):
+            assert stale not in text, (label, stale)
     assert "zero X-overlap between step bridges" not in parts_text
     assert "1.86–1.87 mm" not in DOCS["safety"]

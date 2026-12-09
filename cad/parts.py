@@ -188,9 +188,20 @@ def rack_cover() -> cq.Workplane:
 
 # --- Finger arm ---------------------------------------------------------------------------
 def carriage() -> cq.Workplane:
-    """On the abduction horn: a plate, and a mast running forward to the shoulder pin. Frame: the yawed arm base."""
+    """On the abduction horn: a plate, and a mast running forward to the shoulder pin. Frame: the yawed arm base.
+    Both horn-screw seat lanes (|x| in CARRIAGE_SCREW_LANE_X = [1.25, 6.65]) step down to CARRIAGE_SCREW_SEAT_T
+    (1.2 mm = MIN_WALL) while keeping the outer bed rims (|x| in [6.65, 9.5]) at full CARRIAGE_T (2.5 mm, 34.5 mm^2
+    flat bed adhesion) so M2x4 SHCS + 1x 0.3 mm DIN 125 washer engage 2.5 mm into the 3.0 mm horn and keep head tops
+    at y = 50.50 mm (>= CARRIAGE_SCREW_ROD_MIN_CLEARANCE_MM = 1.25 mm > ROD_CLEARANCE clear of rod_B at full fist on
+    both M and L; OPUS-R12-5)."""
     y0, top = P.HORN_TOP_Y, P.SHOULDER_Y + P.MAST_TOP
     out = box(-P.CARRIAGE_HALF_W, P.CARRIAGE_HALF_W, y0, y0 + P.CARRIAGE_T, *P.CARRIAGE_PLATE_Z)
+    x_in, x_out = P.CARRIAGE_SCREW_LANE_X
+    for side in (-1, 1):
+        xa, xb = sorted((side * x_in, side * x_out))
+        out = out.cut(
+            box(xa, xb, y0 + P.CARRIAGE_SCREW_SEAT_T, y0 + P.CARRIAGE_T + 0.1, P.CARRIAGE_PLATE_Z[0] - 0.1, P.CARRIAGE_PLATE_Z[1] + 0.1)
+        )
     out = out.union(box(-T / 2, T / 2, y0, top, P.CARRIAGE_PLATE_Z[0], P.SHOULDER_Z))  # rib over the servo
     # Local +0.5 mm rib crown over the center horn-screw relief keeps a 1.49 mm >= MIN_WALL bridge at z=0 (NEON-R6-5)
     out = out.union(box(-T / 2, T / 2, top, top + 0.5, P.CARRIAGE_PLATE_Z[0], 3.5))
@@ -315,9 +326,10 @@ def link2_index() -> cq.Workplane:
     18 mm) and full-thickness 2.5 mm coupler arm both sit outboard (+X, away from middle) of coupler at
     x=[+1.75, +4.25] (0.50 mm running gap to coupler [-1.25, +1.25] and 0.50 mm running gap to link1_index distal
     [+4.75, +7.25]; 5.50 mm flush elbow & coupler stacks for 5 mm dowels). Inside the shared X band [+1.75, +4.25],
-    link2_index proximal + bridge stays within r <= 20.5 mm of the elbow pin (coupler arm r <= 17.5 mm) while
-    link1_index proximal + bridge stays beyond r >= 23.0 mm (2.5 mm radial margin, 0.50 mm clearance across
-    0..360 deg fold); distal blade (z >= 18 mm) sits at [-1.25, +1.25] (0.50 mm X-gap to all of link1_index).
+    link2_index proximal + bridge stays within true 3D radius r <= 20.8 mm (corner hypot(3.5, 20.5) = 20.797 mm;
+    coupler arm r <= 17.5 mm) of the elbow pin while link1_index proximal + bridge stays beyond r >= 23.0 mm
+    (>= 2.2 mm true radial margin, 2.203 mm exact, 0.50 mm clearance across 0..360 deg fold; OPUS-R12-2, NEON-R12-3);
+    distal blade (z >= 18 mm) sits at [-1.25, +1.25] (0.50 mm X-gap to all of link1_index).
     Prints flat on its +X face (x=+4.25) so neither running face touches bed supports."""
     x0 = P.LINK2_X - T / 2
     x0_p = P.LINK1_X - T / 2
@@ -337,12 +349,17 @@ def link2_ring() -> cq.Workplane:
     coupler arm sit outboard (-X, away from middle) at x=[-5.75, -3.25] (0.50 mm running gap to link1_ring distal
     [-2.75, -0.25], exact 5.50 mm elbow stack for a 5 mm dowel), with an r=3.0 mm +X pin boss at the coupler-arm
     tip reaching x=-1.75 (0.50 mm running gap to coupler [-1.25, +1.25], exact 7.00 mm flush stack for a 7 mm
-    dowel). At z_bend = 34.0 mm (well beyond link1_ring's bridge r <= 28.0 mm), the 2.5 mm blade bends smoothly at
-    RING_LINK2_TIP_TILT_DEG (+8.0 deg) toward +X to a square tip perpendicular to the stem axis at exact distance
-    BALL_LINK_STEM_LEN (12.5 mm) from the kinematic ball center (0, 0, LINK2): keeps ring_link2_barrel >= 3.24 mm
-    clear of middle_middle, improves own-saddle clearance to 0.94 mm, stays <= 11.8 deg inside the 22 deg radial
-    cone, keeps >= 2.25 mm X-gap to link1_ring proximal, and prints flat on -X (x=-5.75) with zero supports on
-    either running face."""
+    dowel; overlaps link1_ring distal [-2.75, -0.25] in X by 1.00 mm, keeping >= 0.50 mm clearance across all of
+    HAND_RANGE alpha-beta in [57.56, 161.02] deg / interior elbow angle [18.98, 122.44] deg and touching on the
+    physical elbow=+1 branch only at unworn extension alpha-beta <= 42.16 deg / interior angle >= 137.84 deg,
+    beyond stepped link1<->coupler contact at alpha-beta <= 44.50 deg; NEON-R12-1, CARBON-R12-1, OPUS-R12-1). At
+    z_bend = 34.0 mm (well beyond link1_ring's bridge corner radius hypot(3.5, 28.0) = 28.218 <= 28.3 mm; OPUS-R12-2),
+    the 2.5 mm blade bends smoothly at RING_LINK2_TIP_TILT_DEG (+8.0 deg) toward +X to a square tip perpendicular
+    to the stem axis at exact distance BALL_LINK_STEM_LEN (12.5 mm) from the kinematic ball center (0, 0, LINK2):
+    keeps ring_link2_barrel >= 2.85 mm (ES upper bound <= 2.92 mm) clear of middle_middle, improves own-saddle
+    clearance to >= 0.93 mm (live 0.9393 mm), stays <= 11.9 deg (live 11.8051 deg) inside the 22 deg radial cone,
+    keeps >= 2.25 mm X-gap to link1_ring proximal, and prints flat on -X (x=-5.75) with zero supports on either
+    running face (NEON-R12-2, NEON-R12-3)."""
     x0_p = (P.LINK1_X - T / 2) + P.RING_ELBOW_X_STEP - 0.5 - T
     th = math.radians(P.RING_LINK2_TIP_TILT_DEG)
     s_tip = P.BALL_LINK_STEM_LEN

@@ -1810,13 +1810,19 @@ def test_finger_coupler_dowels_clear_link1_regardless_of_seating_side():
 
 
 def test_stepped_elbows_intra_arm_fold_clearance_and_joined_hygiene():
-    """NEON-R11-2 / OPUS-R11-2 / OPUS-R11-3:
+    """NEON-R11-2 / OPUS-R11-2 / OPUS-R11-3 / NEON-R12-1 / CARBON-R12-1 / OPUS-R12-1 / OPUS-R12-2:
     1) Non-touching 0.50 mm running-gap pin-joint pairs are NOT exempted in JOINED / THUMB_JOINED;
-    2) Stepped elbow radial separation holds on all 3 finger variants (and parts.py drops the false 'zero X-overlap' claim);
-    3) Unexempted 3D FCL intra-arm fold sweep keeps >= 0.49 mm across 0.1..179.9 deg on middle & index and across HAND_RANGE
-       on all 3 fingers (>= 0.35 mm across SCISSOR_MIN_DEG..165 deg on ring);
+    2) True 2D Euclidean YZ radial separation holds on all 3 finger variants' shared X bands (middle >= 2.0 mm,
+       index >= 2.2 mm with true corner r = 20.797 <= 20.8 mm, ring bridge r = 28.218 <= 28.3 mm vs distal blade);
+    3) Unexempted 3D FCL intra-arm sweep on the TRUE physical elbow=+1 branch (beta - alpha = -(alpha - beta) < 0,
+       matching cad/kinematics.py arm_frames & _arm_from_servos) keeps link1<->link2 >= 0.49 mm across
+       alpha-beta in [0.1, 179.9] deg on middle & index and across [45.0, 165.0] deg on ring (strictly covering
+       HAND_RANGE [57.56, 161.02] deg with >= 15 deg margin above ring's unworn physical stop at alpha-beta = 42.16 deg),
+       and keeps link1<->coupler >= 0.49 mm across all of HAND_RANGE (unworn stop at alpha-beta = 44.50 deg on middle/ring);
     4) Mutating LINK2_STEP_Z = 16.0 triggers ('middle_link1', 'middle_link2') directly in Scene.clashes();
     5) docs/assembly.md documents support removal, flat-sanding supported running faces, and the free-turn elbow check."""
+    import tempfile
+
     import cadquery as cq
     import trimesh
 
@@ -1827,26 +1833,107 @@ def test_stepped_elbows_intra_arm_fold_clearance_and_joined_hygiene():
         assert pair not in check.THUMB_JOINED and pair[::-1] not in check.THUMB_JOINED, pair
     assert "zero X-overlap between step bridges" not in (ROOT / "cad" / "parts.py").read_text()
 
-    # 2. B-Rep radial separation invariant on shared X bands (OPUS-R11-2)
-    l1_mid_band = parts.link1().intersect(parts.box(0.25, 1.25, -20, 20, -20, 100)).val().BoundingBox()
-    l2_mid_band = parts.link2().intersect(parts.box(0.25, 1.25, -20, 20, -20, 100)).val().BoundingBox()
-    assert l2_mid_band.zmin - (P.LINK1 - l1_mid_band.zmin) >= 1.5, (l1_mid_band.zmin, l2_mid_band.zmin)
+    # 2. True 2D Euclidean YZ radial separation from the elbow axis on shared X bands across all 3 variants (OPUS-R12-2)
+    def _band_mesh(wp: cq.Workplane) -> trimesh.Trimesh:
+        with tempfile.NamedTemporaryFile(suffix=".stl") as tf:
+            cq.exporters.export(wp, tf.name, tolerance=0.005, angularTolerance=0.05)
+            return trimesh.load(tf.name, force="mesh")
 
-    l1_idx_band = parts.link1_index().intersect(parts.box(1.75, 4.25, -20, 20, 10.0, 100)).val().BoundingBox()
-    l2_idx_band = parts.link2_index().intersect(parts.box(1.75, 4.25, -20, 20, -20, 100)).val().BoundingBox()
-    assert (P.LINK1 - l1_idx_band.zmax) - l2_idx_band.zmax >= 2.0, (l1_idx_band.zmax, l2_idx_band.zmax)
+    def _max_yz_r(wp: cq.Workplane, z_elbow: float) -> float:
+        v = _band_mesh(wp).vertices
+        return float(np.max(np.hypot(v[:, 1], v[:, 2] - z_elbow)))
 
-    # 3. Unexempted 3D FCL fold sweeps & HAND_RANGE intra-arm checks
+    def _min_yz_r(wp: cq.Workplane, z_elbow: float) -> float:
+        m = _band_mesh(wp)
+        tris = m.triangles[:, :, 1:].copy()
+        tris[:, :, 1] -= z_elbow
+        a, b, c = tris[:, 0, :], tris[:, 1, :], tris[:, 2, :]
+        c0 = (b[:, 0] - a[:, 0]) * (-a[:, 1]) - (b[:, 1] - a[:, 1]) * (-a[:, 0])
+        c1 = (c[:, 0] - b[:, 0]) * (-b[:, 1]) - (c[:, 1] - b[:, 1]) * (-b[:, 0])
+        c2 = (a[:, 0] - c[:, 0]) * (-c[:, 1]) - (a[:, 1] - c[:, 1]) * (-c[:, 0])
+        area = np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]))
+        if np.any((area > 1e-12) & (((c0 >= 0) & (c1 >= 0) & (c2 >= 0)) | ((c0 <= 0) & (c1 <= 0) & (c2 <= 0)))):
+            return 0.0
+        best_sq = math.inf
+        for p, q in ((a, b), (b, c), (c, a)):
+            d = q - p
+            dd = np.einsum("ij,ij->i", d, d)
+            t = np.where(dd > 1e-12, np.clip(-np.einsum("ij,ij->i", p, d) / np.where(dd > 1e-12, dd, 1.0), 0.0, 1.0), 0.0)
+            cl = p + t[:, None] * d
+            best_sq = min(best_sq, float(np.min(np.einsum("ij,ij->i", cl, cl))))
+        return math.sqrt(best_sq)
+
+    l1_mid_max = _max_yz_r(parts.link1().intersect(parts.box(0.25, 1.25, -20, 20, -20, 100)), P.LINK1)
+    l2_mid_min = _min_yz_r(parts.link2().intersect(parts.box(0.25, 1.25, -20, 20, -20, 100)), 0.0)
+    assert l1_mid_max <= 29.55 and l2_mid_min - l1_mid_max >= 1.99, (l1_mid_max, l2_mid_min)
+
+    l1_idx_min = _min_yz_r(parts.link1_index().intersect(parts.box(1.75, 4.25, -20, 20, 10.0, 100)), P.LINK1)
+    l2_idx_max = _max_yz_r(parts.link2_index().intersect(parts.box(1.75, 4.25, -20, 20, -20, 100)), 0.0)
+    expected_idx_r = math.hypot(P.LINK_W / 2.0, P.INDEX_LINK2_STEP_Z + 2.5)
+    assert l2_idx_max == pytest.approx(expected_idx_r, abs=0.02) and l2_idx_max <= 20.80
+    assert l1_idx_min - l2_idx_max >= 2.20, (l1_idx_min, l2_idx_max)
+
+    l1_rng_max = _max_yz_r(parts.link1_ring().intersect(parts.box(-2.75, -0.25, -20, 20, -20, 100)), P.LINK1)
+    l2_rng_dist_min = _min_yz_r(parts.link2_ring().intersect(parts.box(-2.75, -0.25, -20, 20, 25.0, 100)), 0.0)
+    expected_rng_r = math.hypot(P.LINK_W / 2.0, P.LINK1 - (P.LINK1_STEP_Z - 2.0))
+    assert l1_rng_max == pytest.approx(expected_rng_r, abs=0.02) and l1_rng_max <= 28.30
+    assert l2_rng_dist_min - l1_rng_max >= 9.00, (l1_rng_max, l2_rng_dist_min)
+
+    # 3. Unexempted 3D FCL sweeps on the TRUE physical elbow=+1 branch (kinematics.py:186-188, 314-315)
+    #    Verify sign directly against K.arm_frames(): inv(link1) @ link2 == trans(0, 0, LINK1) @ plane(-(alpha - beta))
+    hr_ab_bounds: dict[str, tuple[float, float]] = {f: (math.inf, -math.inf) for f in P.FINGERS}
+    for sz in P.SIZES:
+        hand = P.HANDS[sz]
+        for f in P.FINGERS:
+            for mcp in np.linspace(*P.FINGER_MCP, 11):
+                alo, ahi = K.abd_range(f, float(mcp))
+                for abd in (alo, 0.0, ahi):
+                    for pip in np.linspace(*P.FINGER_PIP, 11):
+                        yaw, a, b = K.arm_angles(hand, K.full({f"{f}_abd": abd, f"{f}_mcp": float(mcp), f"{f}_pip": float(pip)}))[f]
+                        ab = a - b
+                        assert 0.0 < ab < 180.0
+                        hr_ab_bounds[f] = (min(hr_ab_bounds[f][0], ab), max(hr_ab_bounds[f][1], ab))
+            # Direct transform sign parity check at home
+            yaw, a, b = K.arm_angles(hand, K.HAND_HOME)[f]
+            fr = K.arm_frames(K.ARMS[f], yaw, a, b)
+            rel = np.linalg.inv(fr["link1"]) @ fr["link2"]
+            assert np.allclose(rel, K.trans(0.0, 0.0, P.LINK1) @ K.plane(-(a - b)), atol=1e-10)
+
+    assert hr_ab_bounds["ring"][0] - P.RING_ELBOW_MIN_ALPHA_BETA_DEG >= 10.0, hr_ab_bounds["ring"]
+    assert hr_ab_bounds["middle"][0] - P.STEPPED_COUPLER_MIN_ALPHA_BETA_DEG >= 5.0, hr_ab_bounds["middle"]
+
     sc_m = check.Scene("M")
-    for f, deg_lo, deg_hi, floor_mm in (("middle", 0.1, 179.9, 0.49), ("index", 0.1, 179.9, 0.49), ("ring", P.SCISSOR_MIN_DEG, 165.0, 0.35)):
+    # Physical elbow=+1: relative transform link1 -> link2 is trans(0, 0, LINK1) @ plane(-(alpha - beta))
+    for f, ab_lo, ab_hi, floor_mm in (("middle", 0.1, 179.9, 0.49), ("index", 0.1, 179.9, 0.49), ("ring", 45.0, 165.0, 0.49)):
+        assert ab_lo <= hr_ab_bounds[f][0] and hr_ab_bounds[f][1] <= ab_hi, (f, ab_lo, ab_hi, hr_ab_bounds[f])
         m1 = trimesh.collision.CollisionManager()
         m1.add_object("l1", sc_m.meshes[f"{f}_link1"])
         ml2 = sc_m.meshes[f"{f}_link2"]
         min_d = min(
-            float(m1.min_distance_single(ml2, K.trans(0.0, 0.0, P.LINK1) @ K.plane(float(deg))))
-            for deg in np.linspace(deg_lo, deg_hi, 121)
+            float(m1.min_distance_single(ml2, K.trans(0.0, 0.0, P.LINK1) @ K.plane(-float(ab))))
+            for ab in np.linspace(ab_lo, ab_hi, 121)
         )
-        assert min_d >= floor_mm, (f, deg_lo, deg_hi, min_d, floor_mm)
+        assert min_d >= floor_mm, (f, ab_lo, ab_hi, min_d, floor_mm)
+
+        # Physical elbow=+1 link1 <-> coupler sweep: inv(link1) @ coupler = trans(0, *polar(COUPLER_ARM, COUPLER_PHASE_DEG - (alpha - beta)))
+        mc = sc_m.meshes[f"{f}_coupler"]
+        cp_lo, cp_hi = (0.1, 179.9) if f == "index" else (48.0, 162.0)
+        assert cp_lo <= hr_ab_bounds[f][0] and hr_ab_bounds[f][1] <= cp_hi, (f, cp_lo, cp_hi, hr_ab_bounds[f])
+        min_cp = min(
+            float(m1.min_distance_single(mc, K.trans(0.0, *K.polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG - float(ab)))))
+            for ab in np.linspace(cp_lo, cp_hi, 121)
+        )
+        assert min_cp >= 0.49, (f, "coupler", cp_lo, cp_hi, min_cp)
+
+    # Revert-killer (OPUS-R12-1 / NEON-R12-1): verify physical plane(-40) collides on ring while inverted plane(+40) clears,
+    # and physical link1<->coupler collides below STEPPED_COUPLER_MIN_ALPHA_BETA_DEG on middle & ring
+    m_r1 = trimesh.collision.CollisionManager()
+    m_r1.add_object("l1", sc_m.meshes["ring_link1"])
+    d_phys_40 = float(m_r1.min_distance_single(sc_m.meshes["ring_link2"], K.trans(0.0, 0.0, P.LINK1) @ K.plane(-40.0)))
+    d_inv_40 = float(m_r1.min_distance_single(sc_m.meshes["ring_link2"], K.trans(0.0, 0.0, P.LINK1) @ K.plane(+40.0)))
+    assert d_phys_40 <= 1e-6 and d_inv_40 >= 0.49, (d_phys_40, d_inv_40)
+    d_ring_cp_42 = float(m_r1.min_distance_single(sc_m.meshes["ring_coupler"], K.trans(0.0, *K.polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG - 42.0))))
+    assert d_ring_cp_42 <= 1e-6, d_ring_cp_42
 
     intra_pairs = (("carriage", "link1"), ("carriage", "idler"), ("idler", "coupler"), ("coupler", "link2"), ("link1", "link2"), ("link1", "coupler"))
     for sz in P.SIZES:
@@ -1868,7 +1955,6 @@ def test_stepped_elbows_intra_arm_fold_clearance_and_joined_hygiene():
     try:
         P.LINK2_STEP_Z = 16.0
         mut_wp = parts.link2()
-        import tempfile
         with tempfile.NamedTemporaryFile(suffix=".stl") as tf:
             cq.exporters.export(mut_wp, tf.name, tolerance=P.STL_TOLERANCE, angularTolerance=P.STL_ANGULAR_TOLERANCE)
             mut_mesh = trimesh.load(tf.name, force="mesh")
@@ -1883,11 +1969,12 @@ def test_stepped_elbows_intra_arm_fold_clearance_and_joined_hygiene():
         sc_m.manager.remove_object("middle_link2")
         sc_m.manager.add_object("middle_link2", orig_mesh)
 
-    # 5. OPUS-R11-3: docs/assembly.md covers support removal, flat-sanding running faces, and free-turn elbow check
+    # 5. OPUS-R11-3 / CARBON-R12-1: docs/assembly.md covers support removal, flat-sanding running faces, and free-turn elbow check
     assembly = (ROOT / "docs" / "assembly.md").read_text()
     step3 = assembly.split("## 3. Finger arms", 1)[1].split("## 4.", 1)[0].lower()
     assert "remove all bed supports" in step3 and "flat-sand" in step3
     assert "turn freely" in step3 and "elbow" in step3 and "zero drag or binding" in step3
+    assert "19–130 deg" in step3 and "135.5 deg" in step3 and "137.8 deg" in step3
 
 
 # --- Council R5 / Round 6 fixes: NEON-R5-1..5, CARBON-R5-1..5 ---

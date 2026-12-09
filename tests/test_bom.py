@@ -80,8 +80,8 @@ def test_bom_covers_what_the_design_needs():
                    r"cyanoacrylate", r"M6 x 12", r"socket-head screw kit",
                    r"stainless steel tube 3 mm OD x 2\.2 mm ID"):  # glue, arm-adapter bolts, screw kit, M9 thumb bearing sleeves
         one(needed)
-    # four horn screws each: two washers on carriages & thumb links, one on cranks & thumb carriage; plus 4 thumb spherical-joint thrust washers (2 Axis 1, 2 Axis 3)
-    washers = 4 * (2 * (len(P.FINGERS) + 2) + len(K.RODS) + 1 + 1) + 4
+    # four horn screws each: two washers on thumb links, one on finger carriages, cranks & thumb carriage; plus 4 thumb spherical-joint thrust washers (2 Axis 1, 2 Axis 3)
+    washers = 4 * (2 * 2 + len(P.FINGERS) + len(K.RODS) + 1 + 1) + 4
     assert pieces(one(r"M2 flat washer")) >= washers and f"{washers} needed" in one(r"M2 flat washer").note
 
 
@@ -103,7 +103,7 @@ def test_bom_csvs_are_strict_rfc4180_and_loader_rejects_bad_column_counts(tmp_pa
     assert "It has no USB interface" in one(r"Power Hub").note
     assert "fuse holder" in one(r"fuse holder").part.lower() and "Decisions E3" in one(r"fuse holder").note
     screw_note = one(r"socket-head screw kit").note
-    assert "M2x12" in screw_note and "M2x16" in screw_note and "M3x10" in screw_note
+    assert "M2x4" in screw_note and "M2x12" in screw_note and "M2x16" in screw_note and "M3x10" in screw_note
     d405_note = one(r"D405", lines=EXCLUDED).note
     assert "open decision" in d405_note and "Decisions O3" in d405_note
 

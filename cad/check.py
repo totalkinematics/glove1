@@ -919,18 +919,30 @@ class Scene:
             self.riders[name].add_object(name, self.meshes[name])
         self.crank_mgrs: dict[tuple[str, str], trimesh.collision.CollisionManager] = {}
         self.crank_screw_mgrs: dict[tuple[str, str], trimesh.collision.CollisionManager] = {}
-        # Physical M2x6 pan-head horn screws + DIN 125 0.3 mm washers on all 13 servos (NEON-R6-1, NEON-R6-2)
+        self.carriage_screw_mgrs: dict[str, trimesh.collision.CollisionManager] = {}
+        # Physical horn screws + DIN 125 0.3 mm washers on all 13 servos (NEON-R6-1, NEON-R6-2, OPUS-R12-5)
         eye = np.eye(4)
         cr_b_scr = _horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=P.CRANK_B_HORN_PHASE_DEG)
         cr_c_scr = _horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=45.0)
         cr_ip_scr = _horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=45.0)
-        car_scr = _horn_screws_y(P.HORN_TOP_Y + P.CARRIAGE_T, n_washers=2, sign=1, skip_rib=True)
+        car_scr = _horn_screws_y(
+            P.HORN_TOP_Y + P.CARRIAGE_SCREW_SEAT_T,
+            n_washers=1,
+            sign=1,
+            skip_rib=True,
+            head_h=P.CARRIAGE_HORN_HEAD_H,
+            head_d=P.HORN_HEAD_D,
+        )
         tc_scr = _horn_screws_y(P.THUMB_BED_T, n_washers=1, sign=1)
         tl1_scr = _horn_screws_x(P.THUMB_LINK1_X - P.PLATE_LINK_T / 2.0, n_washers=2, sign=-1, phase_deg=45.0)
         tl2_scr = _horn_screws_x(-P.PLATE_LINK_T / 2.0, n_washers=2, sign=-1, phase_deg=45.0)
         self.horn_screws: dict[str, tuple[trimesh.Trimesh, str, np.ndarray, str]] = {}
         for f in P.FINGERS:
-            self.horn_screws[f"{f}_carriage_screws"] = (car_scr, f"{f}_carriage", eye, f"{f}_carriage")
+            car_sname = f"{f}_carriage_screws"
+            self.horn_screws[car_sname] = (car_scr, f"{f}_carriage", eye, f"{f}_carriage")
+            cmgr = trimesh.collision.CollisionManager()
+            cmgr.add_object(car_sname, car_scr)
+            self.carriage_screw_mgrs[f] = cmgr
             for row, scr_mesh in (("B", cr_b_scr), ("C", cr_c_scr)):
                 cname = f"{f}_crank_{row.lower()}"
                 _, s = K.rack_slot(f, row)
@@ -1175,14 +1187,18 @@ class Scene:
         return out
 
     def horn_screw_barrel_gaps(self, q: Mapping[str, float] | None = None) -> dict[str, tuple[float, float]]:
-        """For each of the 6 rack cranks, return (barrel_gap_mm, bare_rod_gap_mm) between the crank's M2x6 horn
-        screw heads + DIN 125 washers and its own pushrod's nominal Ø5.0 mm stem barrel and bare Ø2.0 mm shaft (NEON-R6-2)."""
+        """For each of the 6 rack cranks AND each of the 3 finger carriages (against both pushrods B & C), return
+        (barrel_gap_mm, bare_rod_gap_mm) between the horn screw heads + DIN 125 washers and the pushrod's nominal
+        Ø5.0 mm stem barrels and bare Ø2.0 mm shaft (NEON-R6-2, OPUS-R12-5)."""
         q = K.full(q)
         angles = K.arm_angles(P.HANDS[self.size], q)
         cranks = K.crank_angles(angles)
         out: dict[str, tuple[float, float]] = {}
         for f in P.FINGERS:
             yaw, alpha, beta = angles[f]
+            car_xf = K.arm_frames(K.ARMS[f], yaw, alpha, beta)["carriage"]
+            cmgr = self.carriage_screw_mgrs[f]
+            cmgr.set_transform(f"{f}_carriage_screws", car_xf)
             for row in "BC":
                 rod = K.RODS[f, row]
                 p0 = K.crank_ball(rod, cranks[f, row])
@@ -1192,14 +1208,21 @@ class Scene:
                 cname = f"{f}_crank_{row.lower()}"
                 smgr = self.crank_screw_mgrs[f, row]
                 smgr.set_transform(f"{cname}_screws", m)
-                self._rod_barrel_mgr.set_transform("barrel", _rod_barrel_xform(p0, p1))
+                xf_bar_cr = _rod_barrel_xform(p0, p1)
+                xf_bar_ar = _rod_barrel_xform(p1, p0)
+                self._rod_barrel_mgr.set_transform("barrel", xf_bar_cr)
                 bar_gap = float(smgr.min_distance_other(self._rod_barrel_mgr))
+                car_bar_gap = float(cmgr.min_distance_other(self._rod_barrel_mgr))
+                self._rod_barrel_mgr.set_transform("barrel", xf_bar_ar)
+                car_bar_gap = min(car_bar_gap, float(cmgr.min_distance_other(self._rod_barrel_mgr)))
                 rname = f"{f}_rod_{row}"
                 ra, rb, _ = rod_capsule(p0, p1)
                 rmgr = self._rod_cap_mgrs[rname]
                 rmgr.set_transform(rname, _capsule_xform(ra, rb))
                 rod_gap = float(smgr.min_distance_other(rmgr))
+                car_rod_gap = float(cmgr.min_distance_other(rmgr))
                 out[cname] = (bar_gap, rod_gap)
+                out[f"{f}_carriage_rod_{row.lower()}"] = (car_bar_gap, car_rod_gap)
         return out
 
     def inter_finger_rod_gaps(self, q: Mapping[str, float] | None = None) -> dict[tuple[str, str], float]:
@@ -1681,7 +1704,12 @@ def main() -> int:
         stud_hits = scene.stud_shank_clashes()
         hs_gaps = scene.horn_screw_barrel_gaps()
         min_hs_bar = min(bg for bg, _ in hs_gaps.values())
-        bad_hs = [(k, round(bg, 3)) for k, (bg, _) in hs_gaps.items() if bg < 0.2]
+        min_hs_rod = min(rg for _, rg in hs_gaps.values())
+        bad_hs = [
+            (k, round(bg, 3), round(rg, 3))
+            for k, (bg, rg) in hs_gaps.items()
+            if bg < 0.2 or rg < P.ROD_CLEARANCE
+        ]
         tilts, margin = scene.ball_link_tilts()
         band = scene.thumb_swivel_band()
         bad_tilts = [(k, round(v, 2)) for k, v in tilts.items() if v > 22.0]
@@ -1691,7 +1719,7 @@ def main() -> int:
         print(
             f"size {size} home: {len(hits)} clashes, {len(pinches)} pinch gaps under {P.PINCH_CLEARANCE} mm, "
             f"{len(bores)} bore intrusions, {len(self_hits)} own-digit clashes, {len(stud_hits)} stud-shank clashes, "
-            f"{len(bad_hs)} crank horn-screw barrel clashes (min {min_hs_bar:.2f} mm), "
+            f"{len(bad_hs)} crank/carriage horn-screw rod/barrel violations (min barrel {min_hs_bar:.2f} mm, rod {min_hs_rod:.2f} mm), "
             f"{len(bad_tilts)} ball-link tilt violations (max {max(tilts.values()):.1f} deg, thumb gimbal margin {margin:.1f} deg), "
             f"{len(swivel_bad)} thumb-swivel φ-band violations (±{band['phi_max_deg']:.1f} deg: "
             f"link2 {band['min_link2_gap']:.2f} mm, barrel {band['min_barrel_gap']:.2f} mm, hand {band['min_hand_gap']:.2f} mm)"

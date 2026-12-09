@@ -402,8 +402,15 @@ def test_neighbor_finger_abduction_toward_flexed_finger_clears_pinch_clearance(s
         ("carbon_r11_M_F4_min", "M", {"ring_abd": 7.35, "ring_mcp": 45.5, "ring_pip": 100.0, "middle_abd": 0.44033, "middle_mcp": -10.0, "middle_pip": 0.0, "index_abd": 15.0}),
         ("carbon_r11_M_F1_min", "M", {"index_abd": -7.05, "index_mcp": 46.5, "index_pip": 100.0, "middle_abd": -0.7835, "middle_mcp": -10.0, "middle_pip": 0.0, "ring_abd": -15.0}),
         ("carbon_r11_L_F1_min", "L", {"index_abd": -8.1, "index_mcp": 43.0, "index_pip": 100.0, "middle_abd": -2.0628, "middle_mcp": -10.0, "middle_pip": 0.0, "ring_abd": -15.0}),
-        # R12 ring_link2_barrel abducted-flexed witness (previously 1.81 mm before link2_ring +8 deg tip bend!)
+        # R12/R13 explicit witnesses covering OPUS-R12-3 (M F3 middle_link2, L F1 index_link2_barrel, L F3 middle_link2, L F4 ring_saddle_ball)
+        # and NEON-R12-2 (M F4 ring_link2_barrel at middle_pip ~ 26-30 deg)
         ("r12_M_F4_barrel", "M", {"ring_abd": 15.0, "ring_mcp": 20.0, "ring_pip": 100.0, "middle_mcp": 0.0, "middle_pip": 20.0, "index_abd": 15.0, "middle_abd": 8.515625}),
+        ("neon_r12_M_F4_barrel", "M", {"index_abd": 15.0, "middle_abd": 8.517, "middle_mcp": 0.165, "middle_pip": 30.012, "ring_abd": 15.0, "ring_mcp": 19.995, "ring_pip": 99.976}),
+        ("r13_M_F4_barrel_es", "M", {"index_abd": 14.5689, "index_mcp": -2.0009, "index_pip": 0.594, "middle_abd": 8.2999, "middle_mcp": 2.7476, "middle_pip": 26.4642, "ring_abd": 14.798, "ring_mcp": 20.6701, "ring_pip": 99.9679}),
+        ("opus_r12_M_F3_links", "M", {"index_abd": 0.0, "index_mcp": 70.1357, "index_pip": 55.9421, "middle_abd": -3.3552, "middle_mcp": 53.2240, "middle_pip": 84.1151, "ring_abd": 2.5079, "ring_mcp": -9.9687, "ring_pip": 5.7879}),
+        ("opus_r12_L_F1_links", "L", {"index_abd": -14.991, "index_mcp": 20.029, "index_pip": 100.0, "middle_abd": -9.327, "middle_mcp": -0.172, "middle_pip": 19.726, "ring_abd": -13.912, "ring_mcp": -0.371, "ring_pip": 0.231}),
+        ("r13_L_F3_links", "L", {"index_abd": 11.9904, "index_mcp": -0.6282, "index_pip": 1.0369, "middle_abd": -3.174, "middle_mcp": 54.1272, "middle_pip": 62.8213, "ring_abd": 2.1973, "ring_mcp": -10.0, "ring_pip": 0.0005}),
+        ("r13_L_F4_ball", "L", {"index_abd": 14.9265, "index_mcp": -9.9484, "index_pip": 5.7563, "middle_abd": 9.3604, "middle_mcp": 1.4398, "middle_pip": 52.1645, "ring_abd": 14.7213, "ring_mcp": 20.8003, "ring_pip": 57.8669}),
     ]
     for label, req_sz, q in explicit:
         if scene.size == req_sz:
@@ -449,8 +456,50 @@ def test_neighbor_finger_abduction_toward_flexed_finger_clears_pinch_clearance(s
         d_ball = float(hmgr.min_distance_single(scene.ball, K.trans(*sballs[f_flex])))
         return min(d_links, d_ball), d_links
 
+    def _project_nb_abd(base: dict[str, float], f_nb: str, nb_sign: float) -> dict[str, float] | None:
+        nb_lo, nb_hi = K.abd_range(f_nb, base[f"{f_nb}_mcp"])
+        away_a = nb_lo if nb_sign > 0 else nb_hi
+        toward_a = nb_hi if nb_sign > 0 else nb_lo
+        if check.hand_gap(scene.size, {**base, f"{f_nb}_abd": away_a}) < 0:
+            return None
+        q_tow = {**base, f"{f_nb}_abd": toward_a}
+        if check.hand_gap(scene.size, q_tow) >= 0 and scene.feasible(q_tow):
+            a_ok = toward_a
+        else:
+            a_ok, a_bad = away_a, toward_a
+            for _ in range(8):
+                mid = 0.5 * (a_ok + a_bad)
+                qm = {**base, f"{f_nb}_abd": mid}
+                if check.hand_gap(scene.size, qm) >= 0 and scene.feasible(qm):
+                    a_ok = mid
+                else:
+                    a_bad = mid
+        qt = {**base, f"{f_nb}_abd": a_ok}
+        return qt if scene.admissible(qt) else None
+
+    # Verify explicit OPUS-R12-3 & NEON-R12-2 witnesses directly against link_floor, arm_floor & RING_LINK2_BARREL_MIN_CLEARANCE_MM
+    witness_pairs = {
+        "r12_M_F4_barrel": ("ring", "middle"),
+        "neon_r12_M_F4_barrel": ("ring", "middle"),
+        "r13_M_F4_barrel_es": ("ring", "middle"),
+        "opus_r12_M_F3_links": ("middle", "ring"),
+        "opus_r12_L_F1_links": ("index", "middle"),
+        "r13_L_F3_links": ("middle", "ring"),
+        "r13_L_F4_ball": ("ring", "middle"),
+    }
+    for label, req_sz, q in explicit:
+        if scene.size != req_sz or label not in witness_pairs:
+            continue
+        ff, fn = witness_pairs[label]
+        w_all, w_links = _min_arm_pinch(q, ff, fn)
+        assert w_all >= arm_floor, (scene.size, label, w_all, arm_floor)
+        assert w_links >= link_floor, (scene.size, label, w_links, link_floor)
+        if "barrel" in label:
+            assert w_links >= P.RING_LINK2_BARREL_MIN_CLEARANCE_MM, (scene.size, label, w_links)
+
     # 2. All 4 ordered finger-pair abduction families sweeping BOTH f_flex_abd=0 and inward K.abd_range limit
-    #    across f_flex_mcp in (-10, 0, 20, 35, 45, 50, 65, 90), bisecting f_nb_abd from away-limit toward f_flex
+    #    across f_flex_mcp in (-10, 0, 20, 35, 45, 50, 65, 90) and intermediate f_pip/n_pip, projecting f_nb_abd
+    #    onto the admissible hand_gap >= 0 boundary (OPUS-R12-3).
     families = (
         ("F1_index_mid", "index", "middle", +1.0, -1.0),
         ("F2_mid_index", "middle", "index", -1.0, +1.0),
@@ -460,6 +509,8 @@ def test_neighbor_finger_abduction_toward_flexed_finger_clears_pinch_clearance(s
     rng = random.Random(20261208)
     f_keys = [f"{ff}_{j}" for ff in P.FINGERS for j in ("abd", "mcp", "pip")]
     total_kept = 0
+    overall_min_all = math.inf
+    overall_min_links = math.inf
     for fname, f_flex, f_nb, nb_sign, fl_sign in families:
         best_lt70 = (math.inf, None)
         best_ge70 = (math.inf, None)
@@ -472,36 +523,22 @@ def test_neighbor_finger_abduction_toward_flexed_finger_clears_pinch_clearance(s
             fl_lo, fl_hi = K.abd_range(f_flex, f_mcp)
             fl_abds = sorted({0.0, fl_lo if fl_sign < 0 else fl_hi})
             for f_abd in fl_abds:
-                for f_pip in (0.0, 100.0):
+                for f_pip in (0.0, 60.0, 85.0, 100.0):
                     for n_mcp in (-10.0, 0.0, 20.0):
-                        nb_lo, nb_hi = K.abd_range(f_nb, n_mcp)
-                        away_a = nb_lo if nb_sign > 0 else nb_hi
-                        toward_a = nb_hi if nb_sign > 0 else nb_lo
-                        for n_pip in (0.0, 20.0, 50.0, 100.0):
+                        for n_pip in (0.0, 20.0, 30.0, 50.0, 100.0):
                             base = {
                                 f"{f_flex}_abd": f_abd, f"{f_flex}_mcp": f_mcp, f"{f_flex}_pip": f_pip,
                                 f"{f_nb}_mcp": n_mcp, f"{f_nb}_pip": n_pip,
                                 f"{other}_abd": other_abd,
                             }
-                            if check.hand_gap(scene.size, {**base, f"{f_nb}_abd": away_a}) < 0:
-                                continue
-                            if check.hand_gap(scene.size, {**base, f"{f_nb}_abd": toward_a}) >= 0 and scene.feasible({**base, f"{f_nb}_abd": toward_a}):
-                                a_ok = toward_a
-                            else:
-                                a_ok, a_bad = away_a, toward_a
-                                for _ in range(8):
-                                    mid = 0.5 * (a_ok + a_bad)
-                                    qm = {**base, f"{f_nb}_abd": mid}
-                                    if check.hand_gap(scene.size, qm) >= 0 and scene.feasible(qm):
-                                        a_ok = mid
-                                    else:
-                                        a_bad = mid
-                            qt = {**base, f"{f_nb}_abd": a_ok}
-                            if not scene.admissible(qt):
+                            qt = _project_nb_abd(base, f_nb, nb_sign)
+                            if qt is None:
                                 continue
                             fam_kept += 1
                             total_kept += 1
                             d_all, d_links = _min_arm_pinch(qt, f_flex, f_nb)
+                            overall_min_all = min(overall_min_all, d_all)
+                            overall_min_links = min(overall_min_links, d_links)
                             assert d_all >= arm_floor, (scene.size, fname, "all", round(d_all, 4), arm_floor, qt)
                             assert d_links >= link_floor, (scene.size, fname, "links", round(d_links, 4), link_floor, qt)
                             if f_mcp < 70.0:
@@ -517,7 +554,7 @@ def test_neighbor_finger_abduction_toward_flexed_finger_clears_pinch_clearance(s
         assert fam_kept >= 80 and best_lt70[1] is not None and best_ge70[1] is not None, (scene.size, fname, fam_kept)
         assert clean(scene, best_lt70[1]) == [] and clean(scene, best_ge70[1]) == [], (scene.size, fname)
 
-        # 3. Deterministic multi-start constrained (1+1)-ES from BOTH mcp < 70 (abducted-flexed) and mcp >= 70 seeds
+        # 3. Deterministic multi-start boundary-projected (1+1)-ES from BOTH mcp < 70 and mcp >= 70 seeds (OPUS-R12-3)
         for reg_name, seed_q, opt_links in (
             ("lt70_all", best_lt70[1], False),
             ("lt70_links", best_lt70_links[1], True),
@@ -527,7 +564,7 @@ def test_neighbor_finger_abduction_toward_flexed_finger_clears_pinch_clearance(s
             cur_all, cur_links = _min_arm_pinch(cur_q, f_flex, f_nb)
             cur_obj = cur_links if opt_links else cur_all
             sig = 2.5
-            for _ in range(90):
+            for step in range(90):
                 prop = dict(cur_q)
                 for k in f_keys:
                     lo_k, hi_k = K.HAND_RANGE[k]
@@ -535,10 +572,17 @@ def test_neighbor_finger_abduction_toward_flexed_finger_clears_pinch_clearance(s
                 for ff in P.FINGERS:
                     la, ha = K.abd_range(ff, prop[f"{ff}_mcp"])
                     prop[f"{ff}_abd"] = min(max(prop[f"{ff}_abd"], la), ha)
-                if not scene.admissible(prop):
+                if step % 3 != 0:
+                    prop = _project_nb_abd(prop, f_nb, nb_sign)
+                    if prop is None:
+                        sig = max(0.05, sig * 0.97)
+                        continue
+                elif not scene.admissible(prop):
                     sig = max(0.05, sig * 0.97)
                     continue
                 d_all, d_links = _min_arm_pinch(prop, f_flex, f_nb)
+                overall_min_all = min(overall_min_all, d_all)
+                overall_min_links = min(overall_min_links, d_links)
                 obj = d_links if opt_links else d_all
                 if obj < cur_obj:
                     cur_obj, cur_all, cur_links, cur_q = obj, d_all, d_links, prop
@@ -549,6 +593,9 @@ def test_neighbor_finger_abduction_toward_flexed_finger_clears_pinch_clearance(s
             assert cur_links >= link_floor, (scene.size, fname, reg_name, "ES-links", round(cur_links, 4), link_floor, cur_q)
             assert clean(scene, cur_q) == [], (scene.size, fname, reg_name, clean(scene, cur_q))
     assert total_kept >= 500, (scene.size, total_kept)
+    # OPUS-R12-3: ensure the search itself genuinely reaches the documented link/arm basins so comments cannot drift
+    doc_link_ub = 2.558 if scene.size == "M" else 3.610
+    assert link_floor <= overall_min_links <= doc_link_ub + 0.08, (scene.size, overall_min_links, doc_link_ub)
 
     # 4. Revert-killers (NEON-R11-1 & CARBON-R11-1):
     #    (a) R10 unstepped link1 (+X = +4.25) and un-trimmed link2 coupler-arm boss (radius=3.5 mm, NOT diameter 7.0!)
@@ -642,15 +689,16 @@ def test_only_what_is_strapped_rides_with_the_thumb():
 
 
 def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
-    """Council R6 NEON-R6-2: nominal Ø5.0 mm ball-link stem barrels ([BALL_LINK_D/2, BALL_LINK_STEM_LEN]) on all
-    six rack pushrods must clear every crank's M2x6 horn screw heads + 0.3 mm DIN 125 washers by >= +0.20 mm
-    (and bare Ø2.0 mm rods by >= ROD_CLEARANCE) across all feasible M & L poses, and Scene.clashes() must catch
-    barrel-to-horn-screw collisions."""
+    """Council R6 NEON-R6-2 & R12 OPUS-R12-5: nominal Ø5.0 mm ball-link stem barrels ([BALL_LINK_D/2, BALL_LINK_STEM_LEN])
+    and bare Ø2.0 mm shafts on all six rack pushrods must clear BOTH every rack crank's M2x6 horn screw heads + 0.3 mm
+    DIN 125 washers AND every finger carriage's recessed M2x4 SHCS + washer horn screws by >= +0.20 mm (barrels) and
+    >= ROD_CLEARANCE (bare rods, >= CARRIAGE_SCREW_ROD_MIN_CLEARANCE_MM on finger carriages) across all admissible
+    M & L poses, and Scene.clashes() must catch barrel-to-horn-screw collisions."""
     assert hasattr(check, "rod_barrel"), "cad/check.py must model pushrod Ø5.0 mm ball-link stem barrels"
     assert hasattr(scene, "horn_screws"), "Scene must model all 13 servos' horn screw heads + washers"
     assert hasattr(scene, "horn_screw_barrel_gaps"), "Scene must expose horn_screw_barrel_gaps()"
 
-    # Exact NEON-R6-2 counterexample poses across M and L
+    # Exact NEON-R6-2 & OPUS-R12-5 (full-fist corner) counterexample poses across M and L
     explicit = [
         ("index_ext_pip40", {"index_abd": 15.0, "index_mcp": -10.0, "index_pip": 40.0}),
         ("index_ext_pip60", {"index_abd": 15.0, "index_mcp": -10.0, "index_pip": 60.0}),
@@ -659,18 +707,25 @@ def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
         ("middle_ext_pip60", {"index_abd": 10.0, "middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 60.0}),
         ("middle_ext_pip70", {"index_abd": 10.0, "middle_abd": 10.0, "middle_mcp": -10.0, "middle_pip": 70.0}),
         ("middle_mcp0_pip50", {"index_abd": 10.0, "middle_abd": 10.0, "middle_mcp": 0.0, "middle_pip": 50.0}),
+        ("index_full_fist", {"index_abd": 0.0, "index_mcp": 90.0, "index_pip": 100.0}),
+        ("middle_full_fist", {"middle_abd": 0.0, "middle_mcp": 90.0, "middle_pip": 100.0}),
+        ("ring_full_fist", {"ring_abd": 0.0, "ring_mcp": 90.0, "ring_pip": 100.0}),
     ]
     for label, q in explicit:
         assert scene.admissible(q), (scene.size, label)
         assert scene.clashes(q) == [], (scene.size, label, scene.clashes(q))
         gaps = scene.horn_screw_barrel_gaps(q)
+        assert len(gaps) == 12, (scene.size, label, sorted(gaps))  # 6 rack cranks + 6 carriage-vs-rod pairs
         for key, (bar_gap, rod_gap) in gaps.items():
             assert bar_gap >= 0.20, (scene.size, label, key, bar_gap)
             assert rod_gap >= P.ROD_CLEARANCE, (scene.size, label, key, rod_gap)
+            if "_carriage_rod_" in key:
+                assert rod_gap >= P.CARRIAGE_SCREW_ROD_MIN_CLEARANCE_MM, (scene.size, label, key, rod_gap)
 
     # Corner sweep across all three fingers on both M and L
     worst_bar = (math.inf, None)
     worst_rod = (math.inf, None)
+    worst_car_rod = (math.inf, None)
     for f in P.FINGERS:
         for q in corner_poses(f):
             if not scene.admissible(q):
@@ -680,11 +735,17 @@ def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
                     worst_bar = (bar_gap, (f, key, q))
                 if rod_gap < worst_rod[0]:
                     worst_rod = (rod_gap, (f, key, q))
+                if "_carriage_rod_" in key and rod_gap < worst_car_rod[0]:
+                    worst_car_rod = (rod_gap, (f, key, q))
     assert worst_bar[0] >= 0.20, (scene.size, worst_bar)
     assert worst_rod[0] >= P.ROD_CLEARANCE, (scene.size, worst_rod)
+    assert worst_car_rod[0] >= P.CARRIAGE_SCREW_ROD_MIN_CLEARANCE_MM, (scene.size, worst_car_rod)
 
-    # Revert-killer: 0-deg crank_b horn holes must strictly beat 45-deg holes by >= 0.60 mm on the Ø5.0 mm barrel,
-    # AND Scene.clashes() must flag a synthetic horn-screw-to-barrel overlap (zero exemptions).
+    # Revert-killers:
+    # 1) 0-deg crank_b horn holes must strictly beat 45-deg holes by >= 0.60 mm on the Ø5.0 mm barrel;
+    # 2) OPUS-R12-5: old unrecessed M2x6 + 2 washers carriage screws at y=HORN_TOP_Y+CARRIAGE_T drop below 0.10 mm
+    #    (0.082 mm) on Size L ring_rod_B at full fist, while live recessed M2x4 + 1 washer clears >= 1.25 mm;
+    # 3) Scene.clashes() must flag a synthetic horn-screw-to-barrel overlap (zero exemptions).
     q_hit = {"index_abd": 15.0, "index_mcp": -10.0, "index_pip": 60.0}
     old_screws = check._horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=45.0)
     new_screws = check._horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=P.CRANK_B_HORN_PHASE_DEG)
@@ -700,6 +761,25 @@ def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
     gap_old = float(mgr_old.min_distance_single(bar))
     gap_new = float(mgr_new.min_distance_single(bar))
     assert gap_new >= gap_old + 0.60, (scene.size, gap_new, gap_old)
+
+    q_fist = {"ring_abd": 0.0, "ring_mcp": 90.0, "ring_pip": 100.0}
+    old_car_scr = check._horn_screws_y(P.HORN_TOP_Y + P.CARRIAGE_T, n_washers=2, sign=1, skip_rib=True)
+    fr_fist = A.link_frames(scene.size, q_fist)
+    rp0, rp1 = A.rods(scene.size, q_fist)["ring_rod_B"]
+    ra, rb, _ = check.rod_capsule(rp0, rp1)
+    rod_mgr = scene._rod_cap_mgrs["ring_rod_B"]
+    rod_mgr.set_transform("ring_rod_B", check._capsule_xform(ra, rb))
+    old_car_mgr = trimesh.collision.CollisionManager()
+    old_car_mgr.add_object("old_car", old_car_scr, fr_fist["ring_carriage"])
+    old_car_gap = float(old_car_mgr.min_distance_other(rod_mgr))
+    new_car_gap = scene.horn_screw_barrel_gaps(q_fist)["ring_carriage_rod_b"][1]
+    assert old_car_gap < P.ROD_CLEARANCE, (scene.size, old_car_gap)
+    if scene.size == "L":
+        assert old_car_gap < 0.10, old_car_gap
+    assert new_car_gap >= P.CARRIAGE_SCREW_ROD_MIN_CLEARANCE_MM and new_car_gap >= old_car_gap + 1.15, (
+        scene.size, new_car_gap, old_car_gap
+    )
+
     # Synthetic oversized screw head colliding with index_rod_B_crank_barrel must be caught by Scene.clashes()
     orig_bar = scene._rod_barrel_unit
     try:
