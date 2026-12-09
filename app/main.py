@@ -28,6 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from app.io_utils import atomic_write, validate_output_path
 from app.link import HOME_COUNTS, ZERO_TRIM_LIMIT_COUNTS, GloveClient, GloveError, SerialLink, SimLink, _validate_port
 from app.policy import Runner, load_policy
 from app.recorder import RealSenseCamera, Recorder, SimCamera, SimTracker, ViveTracker, validate_episode_output_path
@@ -55,64 +56,13 @@ def _load_home_counts(path: Path) -> list[int]:
 
 
 def _validate_home_output_path(path: str | Path) -> Path:
-    """Validate a `home --home` output path (structure and writability) before opening hardware links."""
-    raw = str(path)
-    if "\x00" in raw:
-        raise ValueError(f"home path {raw!r} contains embedded NUL byte")
-    if not raw or raw.endswith(("/", "\\")) or raw in (".", "..") or raw.endswith(("/.", "\\.", "/..", "\\..")):
-        raise ValueError(f"home path {raw!r} must be a file path, not a directory")
-    p = Path(path)
-    if p.name in ("", ".", ".."):
-        raise ValueError(f"home path {p} is a directory")
-    if p.exists():
-        if p.is_dir():
-            raise ValueError(f"home path {p} is a directory")
-        if not p.is_file():
-            raise ValueError(f"home path {p} is not a regular file")
-        if not os.access(p, os.W_OK):
-            raise PermissionError(f"home path {p} is not writable")
-        if not os.access(p.parent, os.W_OK | os.X_OK):
-            raise PermissionError(f"home path {p}: directory {p.parent} is not writable")
-        return p
-    if p.is_symlink():
-        raise ValueError(f"home path {p} is a broken symlink")
-    ancestor: Path | None = None
-    for parent in p.parents:
-        if parent.exists():
-            if not parent.is_dir():
-                raise ValueError(f"home path {p} has non-directory ancestor {parent}")
-            ancestor = parent
-            break
-        if parent.is_symlink():
-            raise ValueError(f"home path {p} has broken symlink ancestor {parent}")
-    if ancestor is None or not os.access(ancestor, os.W_OK | os.X_OK):
-        raise PermissionError(f"home path {p}: directory {ancestor} is not writable")
-    return p
+    """Validate a `home --home` output path (structure, symlink target, and writability) before opening hardware links."""
+    return validate_output_path(path, label="home path")
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    """Write UTF-8 text atomically via a sibling temp file, fsync, and os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_raw = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp = Path(tmp_raw)
-    fh = None
-    try:
-        fh = os.fdopen(fd, "w", encoding="utf-8")
-        with fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        if fh is not None:
-            with contextlib.suppress(OSError):
-                fh.close()
-        else:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-        raise
+    """Write UTF-8 text atomically via a sibling temp file, preserving mode/umask and writing through live symlinks."""
+    atomic_write(path, lambda fh: fh.write(text), mode="w", encoding="utf-8", suffix=".tmp", label="home path")
 
 
 def demo_operator(t: float) -> dict[str, float]:
@@ -246,10 +196,8 @@ def main(argv: list[str] | None = None) -> int:
                 start = saved_home if saved_home is not None else [HOME_COUNTS] * len(P.JOINTS)
                 now = glove.present_counts()
                 merged = [n if name.startswith(args.arm) else s for name, n, s in zip(P.JOINT_NAMES, now, start, strict=True)]
-                home_path.parent.mkdir(parents=True, exist_ok=True)
                 counts = glove.set_home(merged)
             else:
-                home_path.parent.mkdir(parents=True, exist_ok=True)
                 counts = glove.set_home()
             try:
                 _atomic_write_text(home_path, json.dumps(counts))

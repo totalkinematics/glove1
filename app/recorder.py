@@ -12,10 +12,7 @@ neither has been run against hardware yet (README: what is left).
 
 from __future__ import annotations
 
-import contextlib
 import math
-import os
-import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -23,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
+from app.io_utils import atomic_write, validate_output_path
 from app.link import GloveClient, GloveError, SerialLink
 from app.mapping import _preview, finite_real, validate_hand_size
 from cad import kinematics as K
@@ -193,40 +191,8 @@ _MAX_CLOCK_SKEW_MS = 100.0
 
 def validate_episode_output_path(path: str | Path) -> Path:
     """Validate and normalize an episode output path to `.npz`, rejecting directories, non-regular files,
-    invalid ancestors, and unwritable targets or ancestor directories."""
-    raw = str(path)
-    if "\x00" in raw:
-        raise ValueError(f"episode output path {raw!r} contains embedded NUL byte")
-    if not raw or raw.endswith(("/", "\\")) or raw in (".", "..") or raw.endswith(("/.", "\\.", "/..", "\\..")):
-        raise ValueError(f"episode output path {raw!r} must be a file path, not a directory")
-    p = Path(path)
-    if p.name in ("", ".", "..") or (p.exists() and p.is_dir()):
-        raise ValueError(f"episode output path {p} is a directory")
-    out = p if p.name.endswith(".npz") else p.with_name(p.name + ".npz")
-    if out.exists():
-        if out.is_dir():
-            raise ValueError(f"episode output path {out} is a directory")
-        if not out.is_file():
-            raise ValueError(f"episode output path {out} is not a regular file")
-        if not os.access(out, os.W_OK):
-            raise PermissionError(f"episode output path {out} is not writable")
-        if not os.access(out.parent, os.W_OK | os.X_OK):
-            raise PermissionError(f"episode output path {out}: directory {out.parent} is not writable")
-        return out
-    if out.is_symlink():
-        raise ValueError(f"episode output path {out} is a broken symlink")
-    ancestor: Path | None = None
-    for parent in out.parents:
-        if parent.exists():
-            if not parent.is_dir():
-                raise ValueError(f"episode output path {out} has non-directory ancestor {parent}")
-            ancestor = parent
-            break
-        if parent.is_symlink():
-            raise ValueError(f"episode output path {out} has broken symlink ancestor {parent}")
-    if ancestor is None or not os.access(ancestor, os.W_OK | os.X_OK):
-        raise PermissionError(f"episode output path {out}: directory {ancestor} is not writable")
-    return out
+    broken symlinks, invalid ancestors, and unwritable targets or parent directories."""
+    return validate_output_path(path, label="episode output path", suffix=".npz")
 
 
 class Recorder:
@@ -555,38 +521,30 @@ class Recorder:
 
     def save(self, path: Path) -> Path:
         out = validate_episode_output_path(path)
-        out.parent.mkdir(parents=True, exist_ok=True)
         servo_deg = np.array([r[2] for r in self.joint], float) if self.joint else np.empty((0, len(P.JOINTS)), float)
         hand_deg = np.array([r[3] for r in self.joint], float) if self.joint else np.empty((0, len(K.HAND_NAMES)), float)
         current_ma = np.array([r[4] for r in self.joint], float) if self.joint else np.empty((0, len(P.JOINTS)), float)
         frames = np.array([f[1] for f in self.frames], np.uint8) if self.frames else np.empty((0, 0, 0, 3), np.uint8)
         pose = np.array([p[1] for p in self.poses], float) if self.poses else np.empty((0, 7), float)
-        fd, tmp_raw = tempfile.mkstemp(dir=out.parent, prefix=f".{out.name}.", suffix=".tmp.npz")
-        tmp = Path(tmp_raw)
-        fh = None
-        try:
-            fh = os.fdopen(fd, "wb")
-            with fh:
-                np.savez_compressed(
-                    fh,
-                    t_joint=np.array([r[0] for r in self.joint], np.int64), glove_ms=np.array([r[1] for r in self.joint], np.int64),
-                    servo_deg=servo_deg, hand_deg=hand_deg, current_ma=current_ma,
-                    t_camera=np.array([f[0] for f in self.frames], np.int64), frames=frames,
-                    t_tracker=np.array([p[0] for p in self.poses], np.int64), pose=pose,
-                    joint_names=np.array(P.JOINT_NAMES), hand_names=np.array(K.HAND_NAMES), size=np.array(self.size),
-                    rates=np.array([JOINT_HZ, CAMERA_HZ, TRACKER_HZ]),
-                )  # fmt: skip
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, out)
-        except BaseException:
-            if fh is not None:
-                with contextlib.suppress(OSError):
-                    fh.close()
-            else:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-            with contextlib.suppress(OSError):
-                tmp.unlink(missing_ok=True)
-            raise
+        t_joint = np.array([r[0] for r in self.joint], np.int64)
+        glove_ms = np.array([r[1] for r in self.joint], np.int64)
+        t_camera = np.array([f[0] for f in self.frames], np.int64)
+        t_tracker = np.array([p[0] for p in self.poses], np.int64)
+        joint_names = np.array(P.JOINT_NAMES)
+        hand_names = np.array(K.HAND_NAMES)
+        size = np.array(self.size)
+        rates = np.array([JOINT_HZ, CAMERA_HZ, TRACKER_HZ])
+
+        def _write(fh) -> None:
+            np.savez_compressed(
+                fh,
+                t_joint=t_joint, glove_ms=glove_ms,
+                servo_deg=servo_deg, hand_deg=hand_deg, current_ma=current_ma,
+                t_camera=t_camera, frames=frames,
+                t_tracker=t_tracker, pose=pose,
+                joint_names=joint_names, hand_names=hand_names, size=size,
+                rates=rates,
+            )  # fmt: skip
+
+        atomic_write(out, _write, mode="wb", suffix=".tmp.npz", label="episode output path")
         return out

@@ -14495,3 +14495,378 @@ def test_r34_pin_atomic_episode_and_home_saves(tmp_path, monkeypatch, capsys):
         finally:
             locked_parent.chmod(0o700)
 
+
+# --- Round 36 (OPUS-R35-1, OPUS-R35-2): umask/mode preservation & atomic writes through live symlinks ---
+def test_r36_opus_r35_1_atomic_writes_respect_umask_and_preserve_existing_mode(tmp_path, monkeypatch, capsys):
+    """OPUS-R35-1: Shared atomic writer for both home.json and Recorder.save() must give new files
+    (0o666 & ~umask) without momentarily widening umask to 0, and must preserve existing file modes."""
+    import os
+    import stat
+
+    from app.link import HOME_COUNTS
+    from app.recorder import Recorder
+
+    def _mode(p) -> int:
+        return stat.S_IMODE(os.stat(p).st_mode)
+
+    clock, _, link, glove = _rig(cli.demo_operator)
+    rec = Recorder(glove, clock=clock, sleep=lambda s: (clock.advance_ms(s * 1000), link.poll()), require_home=False)
+    rec.record(0.03)
+
+    # 1. Under umask 0o022: new files get 0o644; existing 0o664 and 0o600 files keep their modes.
+    orig_umask = os.umask(0o022)
+    try:
+        new_home_direct = tmp_path / "new_home_direct.json"
+        cli._atomic_write_text(new_home_direct, json.dumps([HOME_COUNTS] * N))
+        assert _mode(new_home_direct) == 0o644
+
+        _patch_cli_clock(monkeypatch)
+        new_home_cli = tmp_path / "new_home_cli.json"
+        assert cli.main(["home", "--sim", "--home", str(new_home_cli)]) == 0
+        monkeypatch.undo()
+        capsys.readouterr()
+        assert _mode(new_home_cli) == 0o644
+
+        new_ep_direct = rec.save(tmp_path / "new_ep_direct.npz")
+        assert _mode(new_ep_direct) == 0o644
+
+        _patch_cli_clock(monkeypatch)
+        new_ep_cli = tmp_path / "new_ep_cli.npz"
+        assert cli.main(["record", str(new_ep_cli), "--sim", "--seconds", "0.05"]) == 0
+        monkeypatch.undo()
+        capsys.readouterr()
+        assert _mode(new_ep_cli) == 0o644
+
+        # Existing 0o664 files keep 0o664 across both direct atomic writes and CLI runs.
+        for existing_mode in (0o664, 0o600):
+            ex_home = tmp_path / f"existing_{oct(existing_mode)}_home.json"
+            ex_home.write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+            ex_home.chmod(existing_mode)
+            cli._atomic_write_text(ex_home, json.dumps([HOME_COUNTS + 1] * N))
+            assert _mode(ex_home) == existing_mode
+
+            _patch_cli_clock(monkeypatch)
+            assert cli.main(["home", "--sim", "--home", str(ex_home)]) == 0
+            monkeypatch.undo()
+            capsys.readouterr()
+            assert _mode(ex_home) == existing_mode
+
+            ex_ep = tmp_path / f"existing_{oct(existing_mode)}_ep.npz"
+            ex_ep.write_bytes(b"placeholder")
+            ex_ep.chmod(existing_mode)
+            rec.save(ex_ep)
+            assert _mode(ex_ep) == existing_mode
+
+        # 2. Under umask 0o002: new files get 0o664.
+        os.umask(0o002)
+        u002_home = tmp_path / "u002_home.json"
+        cli._atomic_write_text(u002_home, json.dumps([HOME_COUNTS] * N))
+        assert _mode(u002_home) == 0o664
+
+        _patch_cli_clock(monkeypatch)
+        u002_home_cli = tmp_path / "u002_home_cli.json"
+        assert cli.main(["home", "--sim", "--home", str(u002_home_cli)]) == 0
+        monkeypatch.undo()
+        capsys.readouterr()
+        assert _mode(u002_home_cli) == 0o664
+
+        u002_ep = rec.save(tmp_path / "u002_ep.npz")
+        assert _mode(u002_ep) == 0o664
+
+        # 3. Reading umask uses restrictive probe 0o077 (never 0) and restores the active umask.
+        umask_calls: list[int] = []
+        real_umask = os.umask
+
+        def _spy_umask(mask: int) -> int:
+            umask_calls.append(mask)
+            return real_umask(mask)
+
+        monkeypatch.setattr(os, "umask", _spy_umask)
+        try:
+            probe_home = tmp_path / "probe_home.json"
+            cli._atomic_write_text(probe_home, json.dumps([HOME_COUNTS] * N))
+            assert _mode(probe_home) == 0o664
+        finally:
+            monkeypatch.undo()
+        assert umask_calls == [0o077, 0o002], umask_calls
+
+        # 4. Failure in os.fchmod cleans up fd and temp file without corrupting destination.
+        fchmod_target = tmp_path / "fchmod_target.json"
+        orig_text = json.dumps([HOME_COUNTS] * N)
+        fchmod_target.write_text(orig_text, encoding="utf-8")
+        monkeypatch.setattr(os, "fchmod", lambda _fd, _m: (_ for _ in ()).throw(PermissionError("fchmod denied")))
+        try:
+            with pytest.raises(PermissionError, match="fchmod denied"):
+                cli._atomic_write_text(fchmod_target, json.dumps([HOME_COUNTS + 5] * N))
+        finally:
+            monkeypatch.undo()
+        assert fchmod_target.read_text(encoding="utf-8") == orig_text
+        assert not any(p.name.startswith(f".{fchmod_target.name}.") for p in tmp_path.iterdir())
+    finally:
+        os.umask(orig_umask)
+
+
+def test_r36_opus_r35_2_atomic_writes_through_live_symlinks_and_refuses_bad_symlinks(tmp_path, monkeypatch, capsys):
+    """OPUS-R35-2 (Option a): Both home and Recorder.save() must write atomically through live symlinks
+    to regular files (preserving symlink identity and canonical target mode), while refusing broken
+    symlinks, symlink loops, symlinks to directories/FIFOs, and symlinks into read-only parent directories
+    before opening any serial link."""
+    import errno
+    import hashlib
+    import os
+    import stat
+    import zipfile
+
+    from app.link import HOME_COUNTS
+    from app.policy import ReplayPolicy
+    from app.recorder import Recorder, validate_episode_output_path
+
+    def _mode(p) -> int:
+        return stat.S_IMODE(os.stat(p).st_mode)
+
+    target_dir = tmp_path / "canonical"
+    target_dir.mkdir()
+    link_dir = tmp_path / "links"
+    link_dir.mkdir()
+
+    # 1. Live symlink for `home --home link` (direct, CLI, --arm, and chained symlink).
+    target_home = target_dir / "real_home.json"
+    old_counts = [HOME_COUNTS + (i - 6) * 3 for i in range(N)]
+    target_home.write_text(json.dumps(old_counts), encoding="utf-8")
+    target_home.chmod(0o664)
+
+    link_home = link_dir / "home_link.json"
+    link_home.symlink_to(target_home)
+    chain_home = link_dir / "home_chain.json"
+    chain_home.symlink_to("home_link.json")  # relative chained symlink
+
+    assert cli._validate_home_output_path(link_home) == link_home
+    assert cli._validate_home_output_path(chain_home) == chain_home
+
+    _patch_cli_clock(monkeypatch)
+    assert cli.main(["home", "--sim", "--home", str(link_home)]) == 0
+    monkeypatch.undo()
+    capsys.readouterr()
+
+    assert link_home.is_symlink(), "home must not replace live symlink with regular file"
+    assert os.path.realpath(link_home) == os.path.realpath(target_home)
+    updated_home = json.loads(target_home.read_text(encoding="utf-8"))
+    assert len(updated_home) == N and updated_home != old_counts
+    assert _mode(target_home) == 0o664
+    assert [p.name for p in target_dir.iterdir()] == ["real_home.json"]
+    assert sorted(p.name for p in link_dir.iterdir()) == ["home_chain.json", "home_link.json"]
+
+    # Chained symlink + --arm preserves both symlinks and target mode.
+    _patch_cli_clock(monkeypatch)
+    assert cli.main(["home", "--sim", "--home", str(chain_home), "--arm", "thumb"]) == 0
+    monkeypatch.undo()
+    capsys.readouterr()
+    assert chain_home.is_symlink() and link_home.is_symlink()
+    assert _mode(target_home) == 0o664
+
+    # 2. Live symlink for `validate_episode_output_path` + `Recorder.save` + CLI `record`.
+    target_ep = target_dir / "real_ep.npz"
+    target_ep.write_bytes(b"old-episode-placeholder")
+    target_ep.chmod(0o664)
+
+    link_ep = link_dir / "ep_link.npz"
+    link_ep.symlink_to(target_ep)
+    chain_ep = link_dir / "ep_chain.npz"
+    chain_ep.symlink_to("ep_link.npz")
+
+    assert validate_episode_output_path(link_ep) == link_ep
+    assert validate_episode_output_path(link_dir / "ep_link") == link_ep
+    assert validate_episode_output_path(chain_ep) == chain_ep
+
+    clock, _, link, glove = _rig(cli.demo_operator)
+    rec = Recorder(glove, clock=clock, sleep=lambda s: (clock.advance_ms(s * 1000), link.poll()), require_home=False)
+    rec.record(0.03)
+    saved = rec.save(link_ep)
+    assert saved == link_ep
+    assert link_ep.is_symlink(), "Recorder.save must not replace live symlink"
+    assert os.path.realpath(link_ep) == os.path.realpath(target_ep)
+    assert _mode(target_ep) == 0o664
+    with zipfile.ZipFile(target_ep) as zf:
+        assert len(zf.namelist()) == 13
+    assert len(ReplayPolicy(target_ep).t) >= 1
+
+    _patch_cli_clock(monkeypatch)
+    assert cli.main(["record", str(chain_ep), "--sim", "--seconds", "0.05"]) == 0
+    monkeypatch.undo()
+    capsys.readouterr()
+    assert chain_ep.is_symlink() and link_ep.is_symlink()
+    assert _mode(target_ep) == 0o664
+    assert len(ReplayPolicy(target_ep).t) >= 1
+    assert sorted(p.name for p in target_dir.iterdir()) == ["real_ep.npz", "real_home.json"]
+    assert not any(".tmp" in p.name for p in link_dir.iterdir())
+
+    # 3. Atomic failure through live symlink leaves symlink and canonical target intact with zero temp files.
+    orig_ep_sha = hashlib.sha256(target_ep.read_bytes()).hexdigest()
+    orig_home_sha = hashlib.sha256(target_home.read_bytes()).hexdigest()
+    for exc in (OSError(errno.ENOSPC, "disk full"), KeyboardInterrupt("interrupted")):
+        monkeypatch.setattr(os, "replace", lambda _s, _d, _e=exc: (_ for _ in ()).throw(_e))
+        try:
+            with pytest.raises(type(exc)):
+                rec.save(link_ep)
+            with pytest.raises(type(exc)):
+                cli._atomic_write_text(link_home, json.dumps([HOME_COUNTS] * N))
+        finally:
+            monkeypatch.undo()
+        assert link_ep.is_symlink() and hashlib.sha256(target_ep.read_bytes()).hexdigest() == orig_ep_sha
+        assert link_home.is_symlink() and hashlib.sha256(target_home.read_bytes()).hexdigest() == orig_home_sha
+        assert sorted(p.name for p in target_dir.iterdir()) == ["real_ep.npz", "real_home.json"]
+
+    # 4. Symlink living in a read-only dir pointing to a writable canonical target STILL succeeds
+    # because temp file and os.replace operate in target_dir, not the symlink's dir.
+    ro_link_dir = tmp_path / "ro_link_dir"
+    ro_link_dir.mkdir()
+    ro_link_home = ro_link_dir / "home.json"
+    ro_link_home.symlink_to(target_home)
+    ro_link_ep = ro_link_dir / "ep.npz"
+    ro_link_ep.symlink_to(target_ep)
+    if os.geteuid() != 0:
+        ro_link_dir.chmod(0o500)
+        try:
+            assert cli._validate_home_output_path(ro_link_home) == ro_link_home
+            assert validate_episode_output_path(ro_link_ep) == ro_link_ep
+            _patch_cli_clock(monkeypatch)
+            assert cli.main(["home", "--sim", "--home", str(ro_link_home)]) == 0
+            monkeypatch.undo()
+            capsys.readouterr()
+            assert ro_link_home.is_symlink() and _mode(target_home) == 0o664
+            rec.save(ro_link_ep)
+            assert ro_link_ep.is_symlink() and _mode(target_ep) == 0o664
+        finally:
+            ro_link_dir.chmod(0o700)
+
+    # 5. Bad symlinks: broken, symlink loop, symlink -> directory, symlink -> FIFO,
+    # symlink -> writable file in read-only parent dir, and symlink -> read-only file.
+    broken_home = link_dir / "broken_home.json"
+    broken_home.symlink_to(target_dir / "missing_home.json")
+    broken_ep = link_dir / "broken_ep.npz"
+    broken_ep.symlink_to(target_dir / "missing_ep.npz")
+
+    loop_a_home = link_dir / "loop_a.json"
+    loop_b_home = link_dir / "loop_b.json"
+    loop_a_home.symlink_to(loop_b_home)
+    loop_b_home.symlink_to(loop_a_home)
+
+    loop_a_ep = link_dir / "loop_a.npz"
+    loop_b_ep = link_dir / "loop_b.npz"
+    loop_a_ep.symlink_to(loop_b_ep)
+    loop_b_ep.symlink_to(loop_a_ep)
+
+    some_dir = target_dir / "subdir"
+    some_dir.mkdir()
+    dir_link_home = link_dir / "dir_home.json"
+    dir_link_home.symlink_to(some_dir)
+    dir_link_ep = link_dir / "dir_ep.npz"
+    dir_link_ep.symlink_to(some_dir)
+    dir_link_ep_noext = link_dir / "dir_ep_noext"
+    dir_link_ep_noext.symlink_to(some_dir)
+
+    fifo_target = target_dir / "pipe_target"
+    os.mkfifo(fifo_target)
+    fifo_link_home = link_dir / "fifo_home.json"
+    fifo_link_home.symlink_to(fifo_target)
+    fifo_link_ep = link_dir / "fifo_ep.npz"
+    fifo_link_ep.symlink_to(fifo_target)
+
+    for bad_h in (broken_home, loop_a_home, dir_link_home, fifo_link_home):
+        with pytest.raises(ValueError):
+            cli._validate_home_output_path(bad_h)
+        with pytest.raises(ValueError):
+            cli._atomic_write_text(bad_h, "[]")
+    for bad_e in (broken_ep, loop_a_ep, dir_link_ep, dir_link_ep_noext, fifo_link_ep):
+        with pytest.raises(ValueError):
+            validate_episode_output_path(bad_e)
+
+    ro_target_dir = tmp_path / "ro_target_dir"
+    ro_target_dir.mkdir()
+    writable_in_ro_home = ro_target_dir / "home_in_ro.json"
+    writable_in_ro_home.write_text(json.dumps(old_counts), encoding="utf-8")
+    writable_in_ro_home.chmod(0o644)
+    writable_in_ro_ep = ro_target_dir / "ep_in_ro.npz"
+    writable_in_ro_ep.write_bytes(b"locked-parent-ep")
+    writable_in_ro_ep.chmod(0o644)
+
+    link_to_ro_parent_home = link_dir / "link_to_ro_parent.json"
+    link_to_ro_parent_home.symlink_to(writable_in_ro_home)
+    link_to_ro_parent_ep = link_dir / "link_to_ro_parent.npz"
+    link_to_ro_parent_ep.symlink_to(writable_in_ro_ep)
+
+    ro_file_home = target_dir / "ro_file_home.json"
+    ro_file_home.write_text(json.dumps(old_counts), encoding="utf-8")
+    ro_file_ep = target_dir / "ro_file_ep.npz"
+    ro_file_ep.write_bytes(b"ro-file-ep")
+    link_to_ro_file_home = link_dir / "link_to_ro_file.json"
+    link_to_ro_file_home.symlink_to(ro_file_home)
+    link_to_ro_file_ep = link_dir / "link_to_ro_file.npz"
+    link_to_ro_file_ep.symlink_to(ro_file_ep)
+
+    bad_argvs = [
+        ["home", "--sim", "--home", str(broken_home)],
+        ["home", "--sim", "--home", str(loop_a_home)],
+        ["home", "--sim", "--home", str(dir_link_home)],
+        ["home", "--sim", "--home", str(fifo_link_home)],
+        ["record", str(broken_ep), "--sim", "--seconds", "0.05"],
+        ["record", str(loop_a_ep), "--sim", "--seconds", "0.05"],
+        ["record", str(dir_link_ep), "--sim", "--seconds", "0.05"],
+        ["record", str(dir_link_ep_noext), "--sim", "--seconds", "0.05"],
+        ["record", str(fifo_link_ep), "--sim", "--seconds", "0.05"],
+    ]
+
+    if os.geteuid() != 0:
+        ro_target_dir.chmod(0o500)
+        ro_file_home.chmod(0o400)
+        ro_file_ep.chmod(0o400)
+        try:
+            for bad_h in (link_to_ro_parent_home, link_to_ro_file_home):
+                with pytest.raises(PermissionError):
+                    cli._validate_home_output_path(bad_h)
+            for bad_e in (link_to_ro_parent_ep, link_to_ro_file_ep):
+                with pytest.raises(PermissionError):
+                    validate_episode_output_path(bad_e)
+
+            bad_argvs.extend([
+                ["home", "--sim", "--home", str(link_to_ro_parent_home)],
+                ["home", "--sim", "--home", str(link_to_ro_file_home)],
+                ["record", str(link_to_ro_parent_ep), "--sim", "--seconds", "0.05"],
+                ["record", str(link_to_ro_file_ep), "--sim", "--seconds", "0.05"],
+            ])
+
+            opens: list[str] = []
+            monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+            monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+            try:
+                for argv in bad_argvs:
+                    with pytest.raises(SystemExit) as exc_info:
+                        cli.main(argv)
+                    assert exc_info.value.code == 2, (argv, exc_info.value.code)
+                    err = capsys.readouterr().err
+                    assert "Traceback" not in err, (argv, err)
+                assert opens == [], opens
+            finally:
+                monkeypatch.undo()
+
+            assert json.loads(writable_in_ro_home.read_text(encoding="utf-8")) == old_counts
+            assert writable_in_ro_ep.read_bytes() == b"locked-parent-ep"
+            assert link_to_ro_parent_home.is_symlink() and link_to_ro_parent_ep.is_symlink()
+        finally:
+            ro_target_dir.chmod(0o700)
+            ro_file_home.chmod(0o600)
+            ro_file_ep.chmod(0o600)
+    else:
+        opens = []
+        monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+        monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+        try:
+            for argv in bad_argvs:
+                with pytest.raises(SystemExit) as exc_info:
+                    cli.main(argv)
+                assert exc_info.value.code == 2, (argv, exc_info.value.code)
+            assert opens == [], opens
+        finally:
+            monkeypatch.undo()
+
+
