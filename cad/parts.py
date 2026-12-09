@@ -189,22 +189,33 @@ def rack_cover() -> cq.Workplane:
 # --- Finger arm ---------------------------------------------------------------------------
 def carriage() -> cq.Workplane:
     """On the abduction horn: a plate, and a mast running forward to the shoulder pin. Frame: the yawed arm base.
-    Both horn-screw seat lanes (|x| in CARRIAGE_SCREW_LANE_X = [1.25, 6.65]) step down to CARRIAGE_SCREW_SEAT_T
-    (1.2 mm = MIN_WALL) while keeping the outer bed rims (|x| in [6.65, 9.5]) at full CARRIAGE_T (2.5 mm, 34.5 mm^2
-    flat bed adhesion) so M2x4 SHCS + 1x 0.3 mm DIN 125 washer engage 2.5 mm into the 3.0 mm horn and keep head tops
-    at y = 50.50 mm (>= CARRIAGE_SCREW_ROD_MIN_CLEARANCE_MM = 1.25 mm > ROD_CLEARANCE clear of rod_B at full fist on
-    both M and L; OPUS-R12-5)."""
+    The flat open horn-screw plate (|x| in [1.25, 9.50]) sits at CARRIAGE_SCREW_SEAT_T (1.2 mm = MIN_WALL) with zero
+    +Y outer rims so ISO 7092 Ø4.5 x 0.3 mm narrow washers keep 0.389 mm (>= 0.30 mm > SERVO_POCKET_CLEAR) radial
+    clearance to the central rib and M2x4 pan-head self-tapping plastic screws engage 2.5 mm into the 3.0 mm horn
+    with pan-head tops at y = 50.10 mm (<= 50.50 mm at conservative 2.0 mm envelope, >= CARRIAGE_SCREW_ROD_MIN_CLEARANCE_MM
+    = 1.25 mm > ROD_CLEARANCE clear of rod_B at full fist on both M and L). Symmetric 43.8 deg (<45 deg) self-supporting
+    -Y outer bed-contact rails (|x| in [CARRIAGE_BED_RAIL_X, CARRIAGE_HALF_W] = [8.30, 9.50], dropping
+    CARRIAGE_BED_RAIL_DROP = 1.15 mm below HORN_TOP_Y outside the Ø16 mm horn by 0.30 mm and 1.85 mm above the servo
+    case) give 32.43 mm^2 (>= 30 mm^2) flat side-bed adhesion at x = ±9.50 with 0.00 mm^2 trapped part-on-part
+    horizontal overhangs so build-plate-only bed supports reach 100% of the mast and central rib (OPUS-R12-5,
+    NEON-R13-1/2, CARBON-R13-1, OPUS-R13-1)."""
     y0, top = P.HORN_TOP_Y, P.SHOULDER_Y + P.MAST_TOP
-    out = box(-P.CARRIAGE_HALF_W, P.CARRIAGE_HALF_W, y0, y0 + P.CARRIAGE_T, *P.CARRIAGE_PLATE_Z)
-    x_in, x_out = P.CARRIAGE_SCREW_LANE_X
+    z0, z1 = P.CARRIAGE_PLATE_Z
+    hw = P.CARRIAGE_HALF_W
+    out = box(-hw, hw, y0, y0 + P.CARRIAGE_SCREW_SEAT_T, z0, z1)
     for side in (-1, 1):
-        xa, xb = sorted((side * x_in, side * x_out))
-        out = out.cut(
-            box(xa, xb, y0 + P.CARRIAGE_SCREW_SEAT_T, y0 + P.CARRIAGE_T + 0.1, P.CARRIAGE_PLATE_Z[0] - 0.1, P.CARRIAGE_PLATE_Z[1] + 0.1)
-        )
-    out = out.union(box(-T / 2, T / 2, y0, top, P.CARRIAGE_PLATE_Z[0], P.SHOULDER_Z))  # rib over the servo
+        pts = [
+            (side * P.CARRIAGE_BED_RAIL_X, y0),
+            (side * hw, y0),
+            (side * hw, y0 - P.CARRIAGE_BED_RAIL_DROP),
+        ]
+        if side < 0:
+            pts.reverse()
+        rail = cq.Workplane("XY").polyline(pts).close().extrude(z1 - z0).translate((0, 0, z0))
+        out = out.union(rail)
+    out = out.union(box(-T / 2, T / 2, y0, top, z0, P.SHOULDER_Z))  # rib over the servo
     # Local +0.5 mm rib crown over the center horn-screw relief keeps a 1.49 mm >= MIN_WALL bridge at z=0 (NEON-R6-5)
-    out = out.union(box(-T / 2, T / 2, top, top + 0.5, P.CARRIAGE_PLATE_Z[0], 3.5))
+    out = out.union(box(-T / 2, T / 2, top, top + 0.5, z0, 3.5))
     out = out.union(box(-T / 2, T / 2, P.MAST_DEEP_Y, top, P.MAST_DEEP_Z, P.SHOULDER_Z))  # deep web ahead of it
     out = out.union(cyl_x(P.MAST_BOSS_R, -T / 2, T / 2, P.SHOULDER_Y, P.SHOULDER_Z))
     out = out.cut(cyl_x(P.PIN_PRESS / 2, -5, 5, P.SHOULDER_Y, P.SHOULDER_Z))

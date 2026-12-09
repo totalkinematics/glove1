@@ -779,7 +779,7 @@ def _horn_screws_y(
     washer_d: float = P.HORN_WASHER_OD,
     washer_t: float = P.HORN_WASHER_T,
 ) -> trimesh.Trimesh:
-    """ISO 7045 M2x6 pan-head horn screws + DIN 125 M2 washers on a Y-normal horn plate (carriage / thumb_carriage)."""
+    """M2 pan-head horn screws + flat washers on a Y-normal horn plate (carriage: M2x4 self-tapping + ISO 7092 Ø4.5 mm; thumb_carriage: M2x6 + DIN 125 Ø5.0 mm)."""
     wt = n_washers * washer_t
     ms: list[trimesh.Trimesh] = []
     for k in range(4):
@@ -920,7 +920,7 @@ class Scene:
         self.crank_mgrs: dict[tuple[str, str], trimesh.collision.CollisionManager] = {}
         self.crank_screw_mgrs: dict[tuple[str, str], trimesh.collision.CollisionManager] = {}
         self.carriage_screw_mgrs: dict[str, trimesh.collision.CollisionManager] = {}
-        # Physical horn screws + DIN 125 0.3 mm washers on all 13 servos (NEON-R6-1, NEON-R6-2, OPUS-R12-5)
+        # Physical horn screws + flat 0.3 mm washers on all 13 servos (ISO 7092 Ø4.5 mm on finger carriages, DIN 125 Ø5.0 mm elsewhere; NEON-R6-1, NEON-R6-2, OPUS-R12-5, OPUS-R13-1)
         eye = np.eye(4)
         cr_b_scr = _horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=P.CRANK_B_HORN_PHASE_DEG)
         cr_c_scr = _horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=45.0)
@@ -932,6 +932,7 @@ class Scene:
             skip_rib=True,
             head_h=P.CARRIAGE_HORN_HEAD_H,
             head_d=P.HORN_HEAD_D,
+            washer_d=P.CARRIAGE_WASHER_OD,
         )
         tc_scr = _horn_screws_y(P.THUMB_BED_T, n_washers=1, sign=1)
         tl1_scr = _horn_screws_x(P.THUMB_LINK1_X - P.PLATE_LINK_T / 2.0, n_washers=2, sign=-1, phase_deg=45.0)

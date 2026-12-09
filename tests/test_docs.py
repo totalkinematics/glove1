@@ -100,8 +100,10 @@ def test_servo_ids_are_set_through_the_controller_before_its_sketch():
 
 
 def test_horn_screws_stop_inside_the_horn():
-    """The servo horn screws pass through the part into the horn; washers (and finger carriage's recessed 1.2 mm
-    seat + M2x4 SHCS, OPUS-R12-5) keep every screw safely inside the 3.0 mm horn without touching the servo case."""
+    """The servo horn screws pass through the part into the horn; washers (and finger carriage's open 1.2 mm
+    recessed seat + BOM-purchased M2x4 pan-head self-tapping plastic screws + ISO 7092 Ø4.5 mm narrow washers,
+    OPUS-R12-5, OPUS-R13-1, NEON-R13-2, CARBON-R13-1) keep every screw safely inside the 3.0 mm horn without touching
+    the servo case or cross-threading metric machine screws into coarse plastic horn threads."""
     for screw_len, thickness, washers in (
         (P.CARRIAGE_HORN_SCREW_LEN, P.CARRIAGE_SCREW_SEAT_T, 1),
         (6.0, P.PLATE_LINK_T, 2),
@@ -110,10 +112,16 @@ def test_horn_screws_stop_inside_the_horn():
     ):
         into_horn = screw_len - thickness - washers * 0.3
         assert 2.5 <= into_horn <= P.XL330.horn_t - 0.1, (screw_len, thickness, washers, into_horn)
-    assert "two M2 flat washers (0.3 mm each) under each head" in DOCS["assembly"]
-    assert DOCS["assembly"].count("one M2 flat washer (0.3 mm) under each head") >= 1 and "washer as in step 4" in DOCS["assembly"]
-    assert "1.2 mm recessed seat" in DOCS["assembly"] and "M2x4" in DOCS["assembly"]
-    assert f"one washer under each head as in step 4: its bed is {P.THUMB_BED_T:g} mm thick" in DOCS["assembly"]
+    a = DOCS["assembly"]
+    step0 = a.split("## 0. Measure the bought parts", 1)[1].split("## 1.", 1)[0]
+    assert "CARRIAGE_HORN_SCREW_LEN" in step0 and "CARRIAGE_WASHER_OD" in step0
+    assert "M2x4" in step0 and "self-tapping" in step0.lower() and "ISO 7092" in step0
+    assert "pre-form horn threads" not in a.lower() and "pre-form the plastic horn threads" not in a.lower()
+    assert "M2x4 socket-head" not in a and "M2x4 SHCS" not in a
+    assert "two M2 flat washers (0.3 mm each) under each head" in a
+    assert a.count("one M2 flat washer (0.3 mm) under each head") >= 1 and "washer as in step 4" in a
+    assert "1.2 mm recessed seat" in a and "M2x4" in a and "pan-head self-tapping" in a and "ISO 7092" in a
+    assert f"one washer under each head as in step 4: its bed is {P.THUMB_BED_T:g} mm thick" in a
 
 
 def test_assembly_and_calibration_dimensions_match_the_kinematics():
@@ -599,3 +607,11 @@ def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
             assert stale not in text, (label, stale)
     assert "zero X-overlap between step bridges" not in parts_text
     assert "1.86–1.87 mm" not in DOCS["safety"]
+
+    # 7. CARBON-R13-2: closed-side middle/ring link1 <-> coupler self-clash boundary documented in safety.md & assembly.md
+    assert hasattr(P, "STEPPED_COUPLER_MAX_ALPHA_BETA_DEG") and 165.0 <= P.STEPPED_COUPLER_MAX_ALPHA_BETA_DEG <= 165.65
+    safety_s3 = DOCS["safety"].split("## S3.", 1)[1].split("## S4.", 1)[0]
+    assert safety_s3.count("165.7 deg") >= 2 and safety_s3.count("14.3 deg") >= 2
+    assert "`ring_mcp <= -17.5 deg` (M) / `-20.5 deg` (L)" in safety_s3
+    assert "`middle_mcp <= -19.3 deg` (M) / `-22.9 deg` (L)" in safety_s3
+    assert "165.7 deg" in DOCS["assembly"] and "14.3 deg" in DOCS["assembly"]

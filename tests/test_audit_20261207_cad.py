@@ -1901,6 +1901,8 @@ def test_stepped_elbows_intra_arm_fold_clearance_and_joined_hygiene():
 
     assert hr_ab_bounds["ring"][0] - P.RING_ELBOW_MIN_ALPHA_BETA_DEG >= 10.0, hr_ab_bounds["ring"]
     assert hr_ab_bounds["middle"][0] - P.STEPPED_COUPLER_MIN_ALPHA_BETA_DEG >= 5.0, hr_ab_bounds["middle"]
+    assert P.STEPPED_COUPLER_MAX_ALPHA_BETA_DEG - hr_ab_bounds["ring"][1] >= 4.0, hr_ab_bounds["ring"]
+    assert P.STEPPED_COUPLER_MAX_ALPHA_BETA_DEG - hr_ab_bounds["middle"][1] >= 5.0, hr_ab_bounds["middle"]
 
     sc_m = check.Scene("M")
     # Physical elbow=+1: relative transform link1 -> link2 is trans(0, 0, LINK1) @ plane(-(alpha - beta))
@@ -1925,8 +1927,10 @@ def test_stepped_elbows_intra_arm_fold_clearance_and_joined_hygiene():
         )
         assert min_cp >= 0.49, (f, "coupler", cp_lo, cp_hi, min_cp)
 
-    # Revert-killer (OPUS-R12-1 / NEON-R12-1): verify physical plane(-40) collides on ring while inverted plane(+40) clears,
-    # and physical link1<->coupler collides below STEPPED_COUPLER_MIN_ALPHA_BETA_DEG on middle & ring
+    # Revert-killer (OPUS-R12-1 / NEON-R12-1 / CARBON-R13-2): verify physical plane(-40) collides on ring while
+    # inverted plane(+40) clears; physical link1<->coupler collides below STEPPED_COUPLER_MIN_ALPHA_BETA_DEG AND above
+    # STEPPED_COUPLER_MAX_ALPHA_BETA_DEG (closed-side stop at 165.68 deg / interior 14.32 deg) on middle & ring; and
+    # feasible worn MCP-hyperextension poses inside P.JOINTS directly reproduce the closed-side clash on M & L
     m_r1 = trimesh.collision.CollisionManager()
     m_r1.add_object("l1", sc_m.meshes["ring_link1"])
     d_phys_40 = float(m_r1.min_distance_single(sc_m.meshes["ring_link2"], K.trans(0.0, 0.0, P.LINK1) @ K.plane(-40.0)))
@@ -1934,6 +1938,26 @@ def test_stepped_elbows_intra_arm_fold_clearance_and_joined_hygiene():
     assert d_phys_40 <= 1e-6 and d_inv_40 >= 0.49, (d_phys_40, d_inv_40)
     d_ring_cp_42 = float(m_r1.min_distance_single(sc_m.meshes["ring_coupler"], K.trans(0.0, *K.polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG - 42.0))))
     assert d_ring_cp_42 <= 1e-6, d_ring_cp_42
+    d_ring_cp_163 = float(m_r1.min_distance_single(sc_m.meshes["ring_coupler"], K.trans(0.0, *K.polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG - 163.0))))
+    d_ring_cp_166 = float(m_r1.min_distance_single(sc_m.meshes["ring_coupler"], K.trans(0.0, *K.polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG - 166.5))))
+    assert d_ring_cp_163 >= 0.49 and d_ring_cp_166 <= 1e-6, (d_ring_cp_163, d_ring_cp_166)
+    m_m1 = trimesh.collision.CollisionManager()
+    m_m1.add_object("l1", sc_m.meshes["middle_link1"])
+    d_mid_cp_163 = float(m_m1.min_distance_single(sc_m.meshes["middle_coupler"], K.trans(0.0, *K.polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG - 163.0))))
+    d_mid_cp_166 = float(m_m1.min_distance_single(sc_m.meshes["middle_coupler"], K.trans(0.0, *K.polar(P.COUPLER_ARM, P.COUPLER_PHASE_DEG - 166.5))))
+    assert d_mid_cp_163 >= 0.49 and d_mid_cp_166 <= 1e-6, (d_mid_cp_163, d_mid_cp_166)
+
+    for sz, q_closed, pair in (
+        ("M", {"ring_abd": -15.0, "ring_mcp": -17.5, "ring_pip": 15.0, "middle_abd": -10.0}, ("ring_coupler", "ring_link1")),
+        ("M", {"middle_abd": -10.0, "middle_mcp": -19.3, "middle_pip": 11.0, "ring_abd": -15.0}, ("middle_coupler", "middle_link1")),
+        ("L", {"ring_abd": 15.0, "ring_mcp": -20.5, "ring_pip": 12.5, "middle_abd": 10.0, "index_abd": 15.0}, ("ring_coupler", "ring_link1")),
+        ("L", {"middle_abd": -10.0, "middle_mcp": -22.9, "middle_pip": 8.0, "ring_abd": -15.0}, ("middle_coupler", "middle_link1")),
+    ):
+        sc_c = check.Scene(sz)
+        assert not check.in_hand_range(q_closed), (sz, q_closed)
+        assert sc_c.feasible(q_closed) and check.in_firmware_limits(sz, q_closed), (sz, q_closed)
+        cl = sc_c.clashes(q_closed)
+        assert any(set(c) == set(pair) for c in cl), (sz, q_closed, cl)
 
     intra_pairs = (("carriage", "link1"), ("carriage", "idler"), ("idler", "coupler"), ("coupler", "link2"), ("link1", "link2"), ("link1", "coupler"))
     for sz in P.SIZES:
@@ -1975,6 +1999,7 @@ def test_stepped_elbows_intra_arm_fold_clearance_and_joined_hygiene():
     assert "remove all bed supports" in step3 and "flat-sand" in step3
     assert "turn freely" in step3 and "elbow" in step3 and "zero drag or binding" in step3
     assert "19–130 deg" in step3 and "135.5 deg" in step3 and "137.8 deg" in step3
+    assert "14.3 deg" in step3 and "165.7 deg" in step3
 
 
 # --- Council R5 / Round 6 fixes: NEON-R5-1..5, CARBON-R5-1..5 ---
@@ -2320,6 +2345,88 @@ def test_carriage_center_horn_relief_leaves_min_wall_rib_bridge():
     # 3. Outer crescents (1.25 < |x| < 1.80) stay open through y = y0 + CARRIAGE_T (no sub-MIN_WALL crust)
     crescent = parts.box(P.PLATE_LINK_T / 2 + 0.1, P.M2_CLEAR / 2 + 0.55, y0 + 0.05, y0 + P.CARRIAGE_T + 0.2, -0.3, 0.3)
     assert c.intersect(crescent).val().Volume() < 1e-6, "carriage center relief leaves thin crust outside rib"
+
+
+def test_carriage_zero_trapped_overhangs_bed_contact_and_washer_rib_clearance():
+    """NEON-R13-1 / OPUS-R13-1: finger carriage must print cleanly on either side face (-X or +X) with build-plate-only
+    bed supports (0.00 mm^2 trapped part-on-part horizontal/non-hole overhangs, >= 30 mm^2 flat side-bed adhesion,
+    < 45 deg self-supporting -Y outer bed rails >= SERVO_POCKET_CLEAR outside the Ø16 mm horn and >= 1.5 mm above the
+    servo case), keep ZERO +Y outer rims above CARRIAGE_SCREW_SEAT_T, and guarantee >= 0.30 mm (> SERVO_POCKET_CLEAR)
+    radial clearance between the ISO 7092 Ø4.5 mm washer and the central rib in exact B-Rep."""
+    import trimesh
+
+    c = parts.carriage()
+    y0 = P.HORN_TOP_Y
+    seat_top = y0 + P.CARRIAGE_SCREW_SEAT_T
+
+    # 1. Exact B-Rep check: ZERO +Y outer rims above seat_top anywhere outside the central rib (|x| > PLATE_LINK_T/2)
+    for side in (-1, 1):
+        xa, xb = sorted((side * (P.PLATE_LINK_T / 2 + 0.01), side * (P.CARRIAGE_HALF_W + 0.5)))
+        above_seat = parts.box(xa, xb, seat_top + 0.01, y0 + 10.0, P.CARRIAGE_PLATE_Z[0] - 0.5, P.CARRIAGE_PLATE_Z[1] + 0.5)
+        assert c.intersect(above_seat).val().Volume() < 1e-6, f"unexpected +Y outer rim on side={side}"
+
+    # 2. Exact B-Rep check: >= 0.30 mm (> SERVO_POCKET_CLEAR) radial washer-to-central-rib clearance around all 4 holes
+    hole_x = (P.XL330.horn_pcd / 2.0) * math.cos(math.radians(45.0))
+    rib_gap = hole_x - P.PLATE_LINK_T / 2.0 - P.CARRIAGE_WASHER_OD / 2.0
+    assert rib_gap >= 0.30 and rib_gap > P.SERVO_POCKET_CLEAR, rib_gap
+    for k in range(4):
+        hz, hx = parts.polar(P.XL330.horn_pcd / 2.0, 45.0 + 90.0 * k)
+        env = parts.cyl_y(P.CARRIAGE_WASHER_OD / 2.0 + 0.30, seat_top + 0.01, seat_top + P.HORN_WASHER_T + P.CARRIAGE_HORN_HEAD_H, hx, hz)
+        assert c.intersect(env).val().Volume() < 1e-6, (hx, hz, "washer + 0.30 mm clearance intersects carriage B-Rep")
+
+    # 3. Exact B-Rep check: symmetric <45 deg -Y bed rails clear Ø16 mm horn by >= SERVO_POCKET_CLEAR & servo case by >= 1.5 mm
+    rail_angle = math.degrees(math.atan2(P.CARRIAGE_BED_RAIL_DROP, P.CARRIAGE_HALF_W - P.CARRIAGE_BED_RAIL_X))
+    assert rail_angle < 45.0, rail_angle
+    assert P.CARRIAGE_BED_RAIL_X - P.XL330.horn_d / 2.0 >= P.SERVO_POCKET_CLEAR
+    assert (y0 - P.CARRIAGE_BED_RAIL_DROP) - (P.SERVO_Y + P.XL330.d) >= 1.5
+    horn_guard = parts.cyl_y(P.XL330.horn_d / 2.0 + P.SERVO_POCKET_CLEAR - 1e-3, y0 - P.XL330.horn_t, y0 - 0.01)
+    assert c.intersect(horn_guard).val().Volume() < 1e-6, "-Y bed rail intrudes within SERVO_POCKET_CLEAR of Ø16 mm horn"
+
+    # 4. Live STL FCL ray-capsule audit in BOTH -X and +X bed orientations: >= 30 mm^2 bed contact and 0.00 mm^2 trapped
+    #    non-hole part-on-part >45-deg overhangs (100% of mast & central rib overhang is build-plate-reachable!)
+    mesh = trimesh.load(ROOT / "stl" / "carriage.stl", force="mesh")
+    mgr = trimesh.collision.CollisionManager()
+    mgr.add_object("carriage", mesh)
+    holes_xz = [parts.polar(P.XL330.horn_pcd / 2.0, 45.0 + 90.0 * k)[::-1] for k in range(4)]
+    r_m2 = P.M2_CLEAR / 2.0 + 0.08
+    r_ctr = P.M2_CLEAR / 2.0 + 0.6 + 0.08
+    for sign in (1.0, -1.0):
+        up = np.array([sign, 0.0, 0.0])
+        vh = mesh.vertices @ up
+        hmin = float(vh.min())
+        th = vh[mesh.faces] - hmin
+        dd = -(mesh.face_normals @ up)
+        bed_area = float(mesh.area_faces[(th.max(axis=1) < 0.08) & (dd > 0.95)].sum())
+        assert bed_area >= 30.0, (sign, bed_area)
+        ov_idx = np.where((th.min(axis=1) > 0.2) & (dd > 0.707))[0]
+        trapped_non_hole = 0.0
+        for fi in ov_idx:
+            pt = mesh.triangles_center[fi]
+            # Exclude circular screw-hole bore walls (4x Ø2.4 horn holes + center Ø3.6 relief)
+            in_hole = (math.hypot(pt[0], pt[2]) <= r_ctr) or any(math.hypot(pt[0] - hx, pt[2] - hz) <= r_m2 for hx, hz in holes_xz)
+            if in_hole:
+                continue
+            h = float(pt @ up) - hmin
+            ray_len = h - 0.20
+            if ray_len > 0.05:
+                cyl = trimesh.creation.cylinder(radius=0.02, height=ray_len, sections=8)
+                cyl.apply_transform(K.rot("y", 90.0))
+                cyl.apply_translation(pt - up * (0.15 + ray_len / 2.0))
+                if mgr.in_collision_single(cyl):
+                    trapped_non_hole += float(mesh.area_faces[fi])
+        assert trapped_non_hole < 1e-3, f"sign={sign}: {trapped_non_hole:.2f} mm^2 trapped part-on-part overhang on carriage"
+
+    # 5. Live FCL check: -Y bed rails clear a_clamp across full firmware abduction limits on all 3 fingers
+    sc_m = check.Scene("M")
+    clamp_mgr = trimesh.collision.CollisionManager()
+    clamp_mgr.add_object("a_clamp", sc_m.meshes["a_clamp"], sc_m.pose(None)["a_clamp"])
+    for f in P.FINGERS:
+        ja = next(j for j in P.JOINTS if j.name == f"{f}_abd")
+        min_cl = min(
+            float(clamp_mgr.min_distance_single(mesh, K.arm_frames(K.ARMS[f], float(yaw), 0.0, 0.0)["carriage"]))
+            for yaw in np.linspace(ja.lo, ja.hi, 39)
+        )
+        assert min_cl >= 0.40, (f, min_cl)
 
 
 def test_decisions_m8_thumb_swivel_phi_band_bounds_match_dense_n_phi_61():

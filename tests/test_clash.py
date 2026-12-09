@@ -691,9 +691,9 @@ def test_only_what_is_strapped_rides_with_the_thumb():
 def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
     """Council R6 NEON-R6-2 & R12 OPUS-R12-5: nominal Ø5.0 mm ball-link stem barrels ([BALL_LINK_D/2, BALL_LINK_STEM_LEN])
     and bare Ø2.0 mm shafts on all six rack pushrods must clear BOTH every rack crank's M2x6 horn screw heads + 0.3 mm
-    DIN 125 washers AND every finger carriage's recessed M2x4 SHCS + washer horn screws by >= +0.20 mm (barrels) and
-    >= ROD_CLEARANCE (bare rods, >= CARRIAGE_SCREW_ROD_MIN_CLEARANCE_MM on finger carriages) across all admissible
-    M & L poses, and Scene.clashes() must catch barrel-to-horn-screw collisions."""
+    DIN 125 washers AND every finger carriage's recessed M2x4 pan-head self-tapping + ISO 7092 Ø4.5 mm narrow washer
+    horn screws by >= +0.20 mm (barrels) and >= ROD_CLEARANCE (bare rods, >= CARRIAGE_SCREW_ROD_MIN_CLEARANCE_MM on
+    finger carriages) across all admissible M & L poses, and Scene.clashes() must catch barrel-to-horn-screw collisions."""
     assert hasattr(check, "rod_barrel"), "cad/check.py must model pushrod Ø5.0 mm ball-link stem barrels"
     assert hasattr(scene, "horn_screws"), "Scene must model all 13 servos' horn screw heads + washers"
     assert hasattr(scene, "horn_screw_barrel_gaps"), "Scene must expose horn_screw_barrel_gaps()"
@@ -743,8 +743,9 @@ def test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads(scene):
 
     # Revert-killers:
     # 1) 0-deg crank_b horn holes must strictly beat 45-deg holes by >= 0.60 mm on the Ø5.0 mm barrel;
-    # 2) OPUS-R12-5: old unrecessed M2x6 + 2 washers carriage screws at y=HORN_TOP_Y+CARRIAGE_T drop below 0.10 mm
-    #    (0.082 mm) on Size L ring_rod_B at full fist, while live recessed M2x4 + 1 washer clears >= 1.25 mm;
+    # 2) OPUS-R12-5 / OPUS-R13-1: old unrecessed M2x6 + 2 washers carriage screws at y=HORN_TOP_Y+CARRIAGE_T drop below
+    #    0.10 mm (0.082 mm) on Size L ring_rod_B at full fist, while live recessed M2x4 self-tapping + 1 ISO 7092 washer
+    #    clears >= 1.25 mm (1.281 mm at 2.0 mm head envelope, 1.681 mm at 1.6 mm pan head);
     # 3) Scene.clashes() must flag a synthetic horn-screw-to-barrel overlap (zero exemptions).
     q_hit = {"index_abd": 15.0, "index_mcp": -10.0, "index_pip": 60.0}
     old_screws = check._horn_screws_x(P.CRANK_T, n_washers=1, sign=1, phase_deg=45.0)

@@ -372,12 +372,14 @@ def test_every_horn_screw_has_a_full_seat_and_room_for_its_head(part):
     solid, axis, (a0, a1), head, centres = horn_screws(part)
     cyl = parts.cyl_y if axis == "y" else parts.cyl_x
     face = a1 if head > 0 else a0
-    seat_r = max(WASHER_OD / 2, P.M2_CLEAR / 2 + P.MIN_WALL)  # full DIN 125 washer seat & >= MIN_WALL edge ligament (CARBON-R3-5)
+    washer_od = P.CARRIAGE_WASHER_OD if part == "carriage" else WASHER_OD
+    seat_r = max(washer_od / 2, P.M2_CLEAR / 2 + P.MIN_WALL)  # full washer seat & >= MIN_WALL edge ligament (CARBON-R3-5)
     head_h = (P.CARRIAGE_HORN_HEAD_H + P.HORN_WASHER_T) if part == "carriage" else HEAD_H
+    room_r = (washer_od / 2 + 0.30) if part == "carriage" else (washer_od / 2)  # OPUS-R13-1: >= 0.30 mm (> SERVO_POCKET_CLEAR) carriage washer-rib radial clearance
     for u, v in centres:
         seat = cyl(seat_r, a0, a1, u, v).cut(cyl(P.M2_CLEAR / 2, a0 - 1, a1 + 1, u, v))
         lo, hi = sorted((face, face + head * head_h))
-        room = cyl(WASHER_OD / 2, lo + (0.01 if head > 0 else 0.0), hi - (0.01 if head < 0 else 0.0), u, v)  # off the seat face
+        room = cyl(room_r, lo + (0.01 if head > 0 else 0.0), hi - (0.01 if head < 0 else 0.0), u, v)  # off the seat face
         assert solid.intersect(seat).val().Volume() == pytest.approx(seat.val().Volume(), rel=1e-3), (part, u, v)
         assert solid.intersect(room).val().Volume() < 1e-6, (part, u, v)
 

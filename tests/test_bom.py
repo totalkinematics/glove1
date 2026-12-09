@@ -77,11 +77,18 @@ def test_bom_covers_what_the_design_needs():
     assert f"{P.SUPPLY_V:.0f} V {P.SUPPLY_A:.0f} A" in supply.part
     assert f"{P.FUSE_A:g} A fuse" in one(r"fuse holder").note
     for needed in (r"OpenRB-150", r"Power Hub", r"USB A to USB C", r"PETG", r"TPU", r"foam", r"cinch strap",
-                   r"cyanoacrylate", r"M6 x 12", r"socket-head screw kit",
-                   r"stainless steel tube 3 mm OD x 2\.2 mm ID"):  # glue, arm-adapter bolts, screw kit, M9 thumb bearing sleeves
+                   r"cyanoacrylate", r"M6 x 12", r"socket-head screw kit", r"M2 x 4 mm.*self-tapping",
+                   r"M2 narrow flat washer.*ISO 7092",
+                   r"stainless steel tube 3 mm OD x 2\.2 mm ID"):  # glue, arm-adapter bolts, screw kits, narrow washers, M9 thumb bearing sleeves
         one(needed)
-    # four horn screws each: two washers on thumb links, one on finger carriages, cranks & thumb carriage; plus 4 thumb spherical-joint thrust washers (2 Axis 1, 2 Axis 3)
-    washers = 4 * (2 * 2 + len(P.FINGERS) + len(K.RODS) + 1 + 1) + 4
+    # 12 finger-carriage horn fasteners: dedicated M2x4 self-tapping plastic screws + ISO 7092 Ø4.5 mm narrow washers (OPUS-R13-1, NEON-R13-2, CARBON-R13-1)
+    car_n = 4 * len(P.FINGERS)
+    car_screws = one(r"M2 x 4 mm.*self-tapping")
+    assert pieces(car_screws) >= car_n and f"{car_n} needed" in car_screws.note and "self-tapping" in car_screws.note.lower()
+    car_washers = one(r"M2 narrow flat washer.*ISO 7092")
+    assert pieces(car_washers) >= car_n and f"{car_n} needed" in car_washers.note and f"{P.CARRIAGE_WASHER_OD:g} mm OD" in car_washers.part
+    # DIN 125 Ø5.0 mm flat washers: two under each horn screw of the two thumb links, one on seven cranks & thumb carriage, plus 4 thumb spherical-joint thrust washers
+    washers = 4 * (2 * 2 + len(K.RODS) + 1 + 1) + 4
     assert pieces(one(r"M2 flat washer")) >= washers and f"{washers} needed" in one(r"M2 flat washer").note
 
 
@@ -103,7 +110,8 @@ def test_bom_csvs_are_strict_rfc4180_and_loader_rejects_bad_column_counts(tmp_pa
     assert "It has no USB interface" in one(r"Power Hub").note
     assert "fuse holder" in one(r"fuse holder").part.lower() and "Decisions E3" in one(r"fuse holder").note
     screw_note = one(r"socket-head screw kit").note
-    assert "M2x4" in screw_note and "M2x12" in screw_note and "M2x16" in screw_note and "M3x10" in screw_note
+    assert "M2x4" not in screw_note, "metric socket-head machine screw kit must not supply plastic-horn M2x4 carriage screws"
+    assert "M2x6" in screw_note and "M2x12" in screw_note and "M2x16" in screw_note and "M3x10" in screw_note
     d405_note = one(r"D405", lines=EXCLUDED).note
     assert "open decision" in d405_note and "Decisions O3" in d405_note
 
