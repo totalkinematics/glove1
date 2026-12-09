@@ -450,10 +450,11 @@ class Bridge:
         if pre_en.get("bus") != "ok":
             raise GloveError("the glove's servo bus is down (hub switched off?): cannot start teleop")
         try:
-            # Enable glove BEFORE hand1: glove.enable() may commit XL330 EEPROM (up to 3.5 s >> hand1's 300 ms
-            # timeout) and finishes at 0 mA with a fresh link clock, while hand1.enable() takes ~7 ms (max 50 ms
-            # serial timeout << glove1's 100 ms link timeout). Mark both before enabling so any error or
-            # KeyboardInterrupt mid-enable unconditionally sends X to both devices (glove first).
+            # Enable glove BEFORE hand1: glove.enable() may commit XL330 EEPROM (~2.1-2.8 s realistic worst case,
+            # 3.72 s sketch all-deadline upper bound, 4.5 s host ENABLE_TIMEOUT_S >> hand1's 300 ms timeout) and
+            # finishes at 0 mA with a fresh link clock, while hand1.enable() takes ~7 ms (max 50 ms serial timeout
+            # << glove1's 100 ms link timeout). Mark both before enabling so any error or KeyboardInterrupt
+            # mid-enable unconditionally sends X to both devices (glove first).
             self._glove_enabled = True
             self._hand1_enabled = True
             self.glove.enable()

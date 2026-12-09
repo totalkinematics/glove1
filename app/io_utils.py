@@ -19,22 +19,27 @@ _TEMP_TOKEN_BYTES = 8
 _TEMP_CREATE_ATTEMPTS = 64
 
 
-def _dir_name_max(directory: Path) -> int:
+def _dir_pathconf(directory: Path, name: str, default: int, *, fallback: Path | None = None) -> int:
+    """Query `os.pathconf` on `directory` (falling back to `fallback`, then `default`)."""
+    probes = (directory, fallback) if fallback is not None and fallback != directory else (directory,)
+    for probe in probes:
+        try:
+            limit = os.pathconf(probe, name)
+        except (AttributeError, OSError, ValueError):
+            continue
+        if limit > 0:
+            return limit
+    return default
+
+
+def _dir_name_max(directory: Path, *, fallback: Path | None = None) -> int:
     """Return the filesystem NAME_MAX for an existing directory, defaulting to 255 bytes."""
-    try:
-        limit = os.pathconf(directory, "PC_NAME_MAX")
-    except (AttributeError, OSError, ValueError):
-        return _DEFAULT_NAME_MAX
-    return limit if limit > 0 else _DEFAULT_NAME_MAX
+    return _dir_pathconf(directory, "PC_NAME_MAX", _DEFAULT_NAME_MAX, fallback=fallback)
 
 
-def _dir_path_max(directory: Path) -> int:
+def _dir_path_max(directory: Path, *, fallback: Path | None = None) -> int:
     """Return the filesystem PATH_MAX (including NUL terminator) for an existing directory."""
-    try:
-        limit = os.pathconf(directory, "PC_PATH_MAX")
-    except (AttributeError, OSError, ValueError):
-        return _DEFAULT_PATH_MAX
-    return limit if limit > 0 else _DEFAULT_PATH_MAX
+    return _dir_pathconf(directory, "PC_PATH_MAX", _DEFAULT_PATH_MAX, fallback=fallback)
 
 
 def _check_name_length(name: str, *, name_max: int, label: str, out: Path) -> None:
@@ -62,14 +67,15 @@ def _check_dest_and_temp_paths(
     dest: Path,
     *,
     probe_dir: Path,
+    fallback_probe_dir: Path | None = None,
     missing_tail: list[str],
     temp_suffix: str,
     saw_symlink: bool,
     label: str,
     out: Path,
 ) -> None:
-    name_max = _dir_name_max(probe_dir)
-    path_max = _dir_path_max(probe_dir)
+    name_max = _dir_name_max(probe_dir, fallback=fallback_probe_dir)
+    path_max = _dir_path_max(probe_dir, fallback=fallback_probe_dir)
     temp_name = _sample_temp_name(temp_suffix)
     _check_name_length(temp_name, name_max=name_max, label=label, out=out)
     tmp_dest = dest.parent / temp_name
@@ -81,6 +87,16 @@ def _check_dest_and_temp_paths(
         real_tmp = real_dest.parent / temp_name
         _check_path_length(real_dest, path_max=path_max, label=label, out=out)
         _check_path_length(real_tmp, path_max=path_max, label=label, out=out)
+    # Probe the exact destination and sibling temp strings with the kernel so symlinks whose stored
+    # link text is longer than their canonical target (e.g. './'-padded links) are rejected pre-link.
+    for candidate in (dest, tmp_dest):
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            if exc.errno == errno.ENAMETOOLONG:
+                raise ValueError(f"{label} {out}: path exceeds filesystem path limit ({path_max} bytes)") from exc
 
 
 def _validate_and_resolve(
@@ -274,19 +290,20 @@ def _validate_and_resolve(
         raise ValueError(f"{label} {out} is a directory")
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"{label} {out} is not a regular file")
-    if not os.access(dest, os.W_OK):
-        raise PermissionError(f"{label} {out} is not writable")
-    if not os.access(dest.parent, os.W_OK | os.X_OK):
-        raise PermissionError(f"{label} {out}: directory {dest.parent} is not writable")
     _check_dest_and_temp_paths(
         dest,
         probe_dir=dest.parent,
+        fallback_probe_dir=cur,
         missing_tail=[],
         temp_suffix=eff_temp_suffix,
         saw_symlink=saw_symlink and not is_leaf_symlink,
         label=label,
         out=out,
     )
+    if not os.access(dest, os.W_OK):
+        raise PermissionError(f"{label} {out} is not writable")
+    if not os.access(dest.parent, os.W_OK | os.X_OK):
+        raise PermissionError(f"{label} {out}: directory {dest.parent} is not writable")
     return out, dest, stat.S_IMODE(st.st_mode)
 
 
@@ -305,6 +322,22 @@ def _open_sibling_temp(directory: Path, *, suffix: str, mode: int) -> tuple[int,
     raise FileExistsError(f"could not create unique temporary file in {directory}")
 
 
+def resolve_output_path(
+    path: str | Path,
+    *,
+    label: str,
+    suffix: str | None = None,
+    temp_suffix: str | None = None,
+) -> tuple[Path, Path]:
+    """Validate an output file path and return `(normalized_out, resolved_dest)` before opening any hardware link.
+
+    `normalized_out` preserves the caller's path (with `suffix` appended if requested), while `resolved_dest`
+    is the validated target path used by `atomic_write` (preserving plain relative paths in deep working
+    directories while resolving live leaf symlinks and existing-ancestor `..` traversals)."""
+    out, dest, _ = _validate_and_resolve(path, label=label, suffix=suffix, temp_suffix=temp_suffix)
+    return out, dest
+
+
 def validate_output_path(
     path: str | Path,
     *,
@@ -315,7 +348,7 @@ def validate_output_path(
     """Validate an output file path (structure, POSIX traversal, name and total path length including sibling temp,
     regular-file type, symlink target, and writability) before opening any hardware link. When `suffix` is given,
     normalize the returned path to end with it."""
-    out, _, _ = _validate_and_resolve(path, label=label, suffix=suffix, temp_suffix=temp_suffix)
+    out, _ = resolve_output_path(path, label=label, suffix=suffix, temp_suffix=temp_suffix)
     return out
 
 

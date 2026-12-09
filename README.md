@@ -22,7 +22,7 @@ Thirteen DYNAMIXEL XL330-M077-T servos, each reading and driving one joint. Nine
 | `stl/` | the generated prints and `manifest.csv` |
 | `bom/` | `bom.csv`, `excluded.csv` (tracker and camera), `total.py` |
 | `firmware/` | `src/controller.cpp` (the rules, hardware-free), `src/dxl2.h` (Protocol 2.0 transport), `src/serial_tx.hpp` (non-blocking USB TX ring), `firmware.ino` (OpenRB-150 sketch), `config.h` (generated) |
-| `app/` | `sim.py` (simulated glove), `link.py`, `recorder.py`, `mapping.py` and `teleop.py` (hand1 bridge), `policy.py`, `main.py` |
+| `app/` | `sim.py` (simulated glove), `link.py`, `io_utils.py` (atomic file I/O), `recorder.py`, `mapping.py` and `teleop.py` (hand1 bridge), `policy.py`, `main.py` |
 | `docs/` | spec, decisions, assembly, wiring, calibration, safety |
 | `tests/` | the pytest acceptance suite and the firmware host tests |
 
@@ -73,7 +73,7 @@ Needs hardware:
 - Flash the sketch and verify the custom `firmware/src/dxl2.h` Protocol 2.0 transport (including sync calls and Hardware Error Alert `0x80` release) and SAMD21 watchdog (including bootloader interaction) on the OpenRB-150:
   - half-duplex TX-enable turnaround timing and whether the 300 µs `BUS_IDLE_US` idle guard is enough after an aborted Sync Read;
   - whether OpenRB-150's half-duplex `Serial1` circuit echoes TX bytes onto RX during transmission (log RX during TX; confirm `dxl2.h` skips echoed instruction frames cleanly);
-  - XL330 Status Return Level (default `2`, all instructions) and 1 000 000 baud (`DXL_BAUD`) operation on OpenRB-150, Sync Read timing (`Q read_us` at `RETURN_DELAY_2US = 5`, 10 µs), Hardware Error Alert (`0x80`) release, and XL330 EEPROM write commit time against the 50 ms `DXL_EEPROM_TIMEOUT_MS` and 3.5 s `ENABLE_TIMEOUT_S`;
+  - XL330 Status Return Level (default `2`, all instructions) and 1 000 000 baud (`DXL_BAUD`) operation on OpenRB-150, Sync Read timing (`Q read_us` at `RETURN_DELAY_2US = 5`, 10 µs), Hardware Error Alert (`0x80`) release, and XL330 EEPROM write commit time (~2.1–2.8 s realistic worst case, 3.72 s sketch all-deadline upper bound) against the 50 ms `DXL_EEPROM_TIMEOUT_MS` and 4.5 s `ENABLE_TIMEOUT_S`;
   - non-blocking SAMD21 USB CDC Bulk IN gate (`UsbTxSink` in `firmware/firmware.ino` + `ReplyTx` in `firmware/src/serial_tx.hpp`): confirm on `OpenRB-150:samd` silicon that the first Bulk IN endpoint (`EPTYPE1 == 3`, EP3) is CDC data IN, that `EPSTATUS.bit.BK1RDY` clears when the host drains a packet, and that a host which keeps writing `H` without reading never blocks `loop()` or trips `reason=link` (`docs/calibration.md` section 4, "Host stops reading").
 - Measure the XL330's horn and output-axis dimensions and the ball link (assembly step 0): they are nominal.
 - Measure torque against current on one servo (`docs/calibration.md` section 4): the caps rest on a model until then. Measure the release time and the servo's refusal of an over-limit current (`docs/safety.md`).

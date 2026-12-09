@@ -185,7 +185,7 @@ def test_fwa3_serial_link_uses_extended_timeout_for_enable_and_restores_default(
     """GloveClient.enable() must pass an extended timeout (>= 1.5 s) on SerialLink for XL330 EEPROM writes."""
     import serial
 
-    from app.link import SerialLink
+    from app.link import ENABLE_TIMEOUT_S, SerialLink
 
     seen_timeouts: list[tuple[bytes, float]] = []
 
@@ -218,7 +218,8 @@ def test_fwa3_serial_link_uses_extended_timeout_for_enable_and_restores_default(
     glove = GloveClient(link)
     glove.enable()
     e_timeouts = [t for w, t in seen_timeouts if w == b"E\n"]
-    assert e_timeouts == [pytest.approx(3.5)]
+    assert e_timeouts == [pytest.approx(ENABLE_TIMEOUT_S)]
+    assert ENABLE_TIMEOUT_S == pytest.approx(4.5)
     assert link._port.timeout == pytest.approx(0.5)  # restored after E
     glove.heartbeat()
     h_timeouts = [t for w, t in seen_timeouts if w == b"H\n"]
@@ -2475,6 +2476,11 @@ def test_opus_r7_1_openrb_warning_gate_is_hermetic_against_build_cache(tmp_path)
 
     fw_copy = tmp_path / "firmware"
     shutil.copytree(tfw.FW, fw_copy)
+    # CARBON-R38-3: normalize user write bits on the scratch copy so the test stays hermetic from chmod a-w checkouts.
+    fw_copy.chmod(0o700)
+    for item in fw_copy.rglob("*"):
+        if not item.is_symlink():
+            item.chmod(0o700 if item.is_dir() else 0o600)
     ctrl_cpp = fw_copy / "src" / "controller.cpp"
     src = ctrl_cpp.read_text()
     marker = "bool Controller::begin(uint32_t now_ms) {"
@@ -4285,7 +4291,7 @@ def test_r15_hand1_strict_ascii_wire_reply_validation(monkeypatch):
     (en, known reason, uint32 since_ms), and underscored/Unicode floats in L and Q — including over SerialLink."""
     import serial
 
-    from app.link import SerialLink
+    from app.link import ENABLE_TIMEOUT_S, SerialLink
     from app.mapping import HAND1, HAND1_NAMES
     from app.teleop import Hand1
 
@@ -6463,14 +6469,15 @@ def test_r17_deep_m05_sim_and_cpp_z_integer_bounds_and_stale_fresh_parity(tmp_pa
 
 
 def test_r17_deep_df1_df2_df3_df6_serial_link_resync_timeout_and_slow_e_ctrlc_x(monkeypatch):
-    """DF-1 / DF-2 / DF-3 / DF-6: ENABLE_TIMEOUT_S == 3.5; SerialLink opens dirty (_dirty_tx=True) and
+    """DF-1 / DF-2 / DF-3 / DF-6: ENABLE_TIMEOUT_S == 4.5 (covering both 2.14-2.79 s realistic worst case and
+    3.72 s sketch all-deadline upper bound); SerialLink opens dirty (_dirty_tx=True) and
     resyncs stale partial lines & stale reply bytes; timed-out/cut-short/aborted/blank replies keep
     _dirty_tx=True; and Ctrl-C during a slow E still puts X\\n on the wire behind \\x00\\n."""
     import serial
 
     from app.link import ENABLE_TIMEOUT_S, LinkError, SerialLink
 
-    assert ENABLE_TIMEOUT_S == pytest.approx(3.5)
+    assert ENABLE_TIMEOUT_S == pytest.approx(4.5)
 
     # 1. DF-2: fresh SerialLink starts dirty, poisons stale firmware partial line & drains stale reply before V.
     clock, sim_glove, _, _ = _rig(lambda _t: {})
@@ -6726,7 +6733,7 @@ def test_r17_deep_dfm1_df8_hardware_home_required_homed_field_and_docs_honesty(t
     with pytest.raises(GloveError, match="stored"):
         GloveClient(_CannedLink({"Z": wrong_echo})).set_home([HOME_COUNTS] * N)
 
-    # 3. Docs parity for DF-M1 (calibration USB-pull home drop + --home on hold), DF-3 (3.5 s), DF-8 (thumb jump).
+    # 3. Docs parity for DF-M1 (calibration USB-pull home drop + --home on hold), DF-3/OPUS-R38-1 (4.5 s), DF-8 (thumb jump).
     root = Path(__file__).resolve().parents[1]
     cal = (root / "docs" / "calibration.md").read_text()
     safety = (root / "docs" / "safety.md").read_text()
@@ -6735,7 +6742,7 @@ def test_r17_deep_dfm1_df8_hardware_home_required_homed_field_and_docs_honesty(t
     assert "homed" in cal.lower() and "reset" in cal[cal.index("USB pulled") :].lower()
     assert "--home home.json" in safety[safety.index("## S5.") :]
     assert "30" in safety[safety.index("## S5.") :] and "thumb" in safety[safety.index("## S5.") :].lower()
-    assert "3.5 s" in readme and "thumb" in readme[readme.index("Open-hand teleop start") :].lower()
+    assert "4.5 s" in readme and "thumb" in readme[readme.index("Open-hand teleop start") :].lower()
     assert "matching `hand1`'s resting open pose" not in safety
 
 
@@ -8004,8 +8011,8 @@ def test_r19_carbon2_handle_512_byte_line_cap_cpp_python_parity(tmp_path, execut
 
 
 def test_r19_opus_r18_1_first_flush_boot_budget_glove1_only(monkeypatch):
-    """OPUS-R18-1: Pin the one-shot first-flush boot/EEPROM budget on glove1 (0.5 s link -> 3.5 s on first
-    resync only, subsequent resyncs stay at 0.5 s; hand1 0.05 s link never stretches to 3.5 s)."""
+    """OPUS-R18-1: Pin the one-shot first-flush boot/EEPROM budget on glove1 (0.5 s link -> ENABLE_TIMEOUT_S 4.5 s
+    on first resync only, subsequent resyncs stay at 0.5 s; hand1 0.05 s link never stretches to 4.5 s)."""
     import sys
 
     import app.link as link_mod
@@ -8082,14 +8089,14 @@ def test_r19_opus_r18_1_first_flush_boot_budget_glove1_only(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "serial", _FakeSerialModule)
 
-    # A) First flush on glove1 (default 0.5 s timeout) gets ENABLE_TIMEOUT_S (3.5 s) and succeeds at 2.79 s.
+    # A) First flush on glove1 (default 0.5 s timeout) gets ENABLE_TIMEOUT_S (4.5 s) and succeeds at 2.79 s.
     link = SerialLink("/dev/fake-glove1", timeout_s=0.5)
     port = ports[-1]
     assert link.request("L") == "OK L"
     assert port.timeout_writes == [pytest.approx(ENABLE_TIMEOUT_S), pytest.approx(0.5)]
     assert now[0] == pytest.approx(2.79)
 
-    # B) Subsequent dirty flush on the same glove1 link stays capped at 0.5 s (no 3.5 s stretch).
+    # B) Subsequent dirty flush on the same glove1 link stays capped at 0.5 s (no 4.5 s stretch).
     port.timeout_writes.clear()
     t0 = now[0]
     port.busy_until = t0 + 2.79
@@ -8099,7 +8106,7 @@ def test_r19_opus_r18_1_first_flush_boot_budget_glove1_only(monkeypatch):
     assert port.timeout_writes == []
     assert now[0] - t0 == pytest.approx(0.5)
 
-    # C) hand1-style 0.05 s link never receives the glove1 3.5 s first-flush boot budget.
+    # C) hand1-style 0.05 s link never receives the glove1 4.5 s first-flush boot budget.
     t1 = now[0]
     hand1_link = SerialLink("/dev/fake-hand1", timeout_s=0.05)
     hand1_port = ports[-1]
@@ -12987,7 +12994,7 @@ def test_r31_carbon_r30_2_pre_h_q_bus_down_short_circuit_guards(monkeypatch, cap
     (app/teleop.py:419), GloveClient.present_counts() (app/link.py:628), and cli.main(['info', ...])
     (app/main.py:241). Assert H (and Z in present_counts) is never sent when Q already reported bus=down,
     under both static bus-down and transient bus-down at Q recovering before H."""
-    from app.link import SerialLink
+    from app.link import ENABLE_TIMEOUT_S, SerialLink
     from app.teleop import Bridge, Hand1, SimHand1
     from cad import kinematics as K
 
@@ -15645,6 +15652,400 @@ def test_r38_path_max_preflight_validates_destination_and_sibling_temp(tmp_path,
             validate_episode_output_path(real_root / "e.npz")
     finally:
         monkeypatch.undo()
+
+
+# --- R39 (OPUS-R38-3, NEON-R38-1/2, CARBON-R38-1/2): kernel-exact preflight & deep-cwd home --arm ---
+
+
+def test_r39_io_utils_kernel_exact_preflight_relative_long_symlink_and_error_type(tmp_path, monkeypatch, capsys):
+    """OPUS-R38-3 + NEON-R38-1 + CARBON-R38-2:
+    (a) Relative paths enforce both destination and sibling-temp PC_PATH_MAX (killing the relative temp deletion mutant);
+    (b) Long-link-text ('./'-padded) ancestor symlinks match kernel ENAMETOOLONG exactly with 0 stray directories;
+    (c) Writable live leaf symlinks whose canonical realpath (or dest.parent) >= PATH_MAX raise ValueError('path limit'),
+        never PermissionError('is not writable'), and fall back to cur's real PC_PATH_MAX when dest.parent >= PATH_MAX."""
+    import errno
+    import os
+    from pathlib import Path
+
+    from app import io_utils
+    from app.link import HOME_COUNTS
+    from app.recorder import validate_episode_output_path
+
+    real_root = Path(os.path.realpath(tmp_path))
+    path_max = io_utils._dir_path_max(real_root)
+    tmp_home_name = io_utils._sample_temp_name(".tmp")
+    tmp_ep_name = io_utils._sample_temp_name(".tmp.npz")
+    tmp_home_len = len(os.fsencode(tmp_home_name))  # 25 B
+    tmp_ep_len = len(os.fsencode(tmp_ep_name))  # 29 B
+
+    def _make_dir_of_byte_len(base: Path, target_len: int, tag: str) -> Path:
+        cur = base / tag
+        cur.mkdir(parents=True, exist_ok=True)
+        while len(os.fsencode(str(cur))) + 50 < target_len:
+            cur = cur / ("d" * 49)
+            cur.mkdir()
+        rem = target_len - len(os.fsencode(str(cur))) - 1
+        assert 1 <= rem <= 200, (len(os.fsencode(str(cur))), target_len, rem)
+        cur = cur / ("p" * rem)
+        cur.mkdir()
+        assert len(os.fsencode(str(cur))) == target_len
+        return cur
+
+    def _rel_dir_of_byte_len(target_len: int) -> Path:
+        parts: list[str] = []
+        total = 0
+        while total + 50 < target_len:
+            parts.append("r" * 49)
+            total += 50
+        rem = target_len - total
+        assert 1 <= rem <= 200
+        parts.append("q" * rem)
+        rel = Path(*parts)
+        assert len(os.fsencode(str(rel))) == target_len
+        return rel
+
+    # --- (a) Relative paths: both destination AND sibling temp checks (real path_max + tight monkeypatched PC_PATH_MAX) ---
+    import shutil
+
+    rel_base = real_root / "rel_case"
+    rel_base.mkdir()
+    rel_exist_dir = _rel_dir_of_byte_len(path_max - 1 - tmp_ep_len)
+    rel_exist_ep = rel_exist_dir / "e.npz"  # len(dest) < path_max, len(tmp_dest) == path_max
+    assert len(os.fsencode(str(rel_exist_ep))) < path_max
+    assert len(os.fsencode(str(rel_exist_dir / tmp_ep_name))) == path_max
+
+    rel_miss_top = Path("miss_top")
+    rel_miss_dir = rel_miss_top / _rel_dir_of_byte_len(path_max - 1 - tmp_ep_len - len("miss_top/"))
+    rel_miss_ep = rel_miss_dir / "e.npz"  # missing dirs, len(dest) < path_max, len(tmp_dest) == path_max
+    assert len(os.fsencode(str(rel_miss_ep))) < path_max
+    assert len(os.fsencode(str(rel_miss_dir / tmp_ep_name))) == path_max
+
+    rel_dest_over_dir = _rel_dir_of_byte_len(path_max - 1 - 60)
+    rel_dest_over = rel_dest_over_dir / ("f" * 55 + ".json")  # len(dest) == path_max, len(tmp_dest) < path_max
+    assert len(os.fsencode(str(rel_dest_over))) == path_max
+    assert len(os.fsencode(str(rel_dest_over_dir / tmp_home_name))) < path_max
+
+    opens: list[str] = []
+    monkeypatch.chdir(rel_base)
+    monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+    monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+    try:
+        rel_exist_dir.mkdir(parents=True)
+        rel_dest_over_dir.mkdir(parents=True, exist_ok=True)
+        for rel_ep in (rel_exist_ep, rel_miss_ep):
+            with pytest.raises(ValueError, match="path limit"):
+                validate_episode_output_path(rel_ep)
+            with pytest.raises(ValueError, match="path limit"):
+                io_utils.atomic_write(rel_ep, lambda fh: fh.write(b"x"), suffix=".tmp.npz", label="episode output path")
+            with pytest.raises(SystemExit) as exc_info:
+                cli.main(["record", str(rel_ep), "--sim", "--seconds", "0.05"])
+            assert exc_info.value.code == 2
+            assert "path limit" in capsys.readouterr().err
+        with pytest.raises(ValueError, match="path limit"):
+            cli._validate_home_output_path(rel_dest_over)
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(["home", "--sim", "--home", str(rel_dest_over)])
+        assert exc_info.value.code == 2
+        assert "path limit" in capsys.readouterr().err
+        assert opens == []
+        assert not rel_miss_top.exists()  # no stray directory created
+
+        # Tight monkeypatched PC_PATH_MAX (< kernel MAXPATHLEN): os.lstat returns ENOENT, so ONLY the relative
+        # _check_path_length(tmp_dest) guard (OPUS-R38-3 mutant M2) catches this!
+        real_pathconf = os.pathconf
+        tight_rel_limit = len(os.fsencode(f"sub/{tmp_ep_name}"))  # 33 B: dest "sub/e.npz" (9 B) fits, tmp (33 B) hits limit!
+        assert tight_rel_limit < path_max
+        monkeypatch.setattr(
+            os,
+            "pathconf",
+            lambda p, name: tight_rel_limit if name == "PC_PATH_MAX" else real_pathconf(p, name),
+        )
+        # Home temp ("sub/" + 25 B = 29 B < 33) fits; episode temp ("sub/" + 29 B = 33 B == 33) is rejected!
+        assert cli._validate_home_output_path(Path("sub/h.json")) == Path("sub/h.json")
+        with pytest.raises(ValueError, match=rf"path limit \({tight_rel_limit} bytes\)"):
+            validate_episode_output_path(Path("sub/e.npz"))
+        with pytest.raises(ValueError, match=rf"path limit \({tight_rel_limit} bytes\)"):
+            io_utils.atomic_write(Path("sub/e.npz"), lambda fh: fh.write(b"x"), suffix=".tmp.npz", label="episode output path")
+        assert not Path("sub").exists()
+    finally:
+        shutil.rmtree(rel_exist_dir.parts[0], ignore_errors=True)
+        shutil.rmtree(rel_dest_over_dir.parts[0], ignore_errors=True)
+        monkeypatch.undo()
+
+    # --- (b) Long-link-text ('./'-padded) ancestor symlinks: 0 mismatches vs kernel across ALL byte lengths ---
+    sw_root = real_root / "sw"
+    sw_real_even = sw_root / "real"
+    sw_real_odd = sw_root / "real1"
+    sw_real_even.mkdir(parents=True)
+    sw_real_odd.mkdir(parents=True)
+    # Sweep every single byte length L in [path_max - 64, path_max - 1] (covering both even & odd L).
+    kernel_rejected_existing = 0
+    kernel_rejected_missing = 0
+    max_accepted_existing_L = 0
+    max_accepted_missing_L = 0
+    for L in range(max(6, path_max - 64), path_max):
+        target_dir_name = "real" if L % 2 == 0 else "real1"
+        target_dir = sw_real_even if L % 2 == 0 else sw_real_odd
+        k = (L - len(target_dir_name)) // 2
+        link_text = "./" * k + target_dir_name
+        assert len(os.fsencode(link_text)) == L
+        lnk = sw_root / f"lnk_{L}"
+        lnk.symlink_to(link_text)
+
+        # (b1) Existing directory
+        ep_exist_dir_path = lnk / "e.npz"
+        tmp_probe_exist = lnk / tmp_ep_name
+        try:
+            os.lstat(tmp_probe_exist)
+            kernel_ok_exist = True
+        except FileNotFoundError:
+            kernel_ok_exist = True
+        except OSError as exc:
+            assert exc.errno == errno.ENAMETOOLONG
+            kernel_ok_exist = False
+
+        if kernel_ok_exist:
+            assert validate_episode_output_path(ep_exist_dir_path) == ep_exist_dir_path
+            max_accepted_existing_L = L
+        else:
+            kernel_rejected_existing += 1
+            with pytest.raises(ValueError, match="path limit"):
+                validate_episode_output_path(ep_exist_dir_path)
+            with pytest.raises(ValueError, match="path limit"):
+                io_utils.atomic_write(ep_exist_dir_path, lambda fh: fh.write(b"x"), suffix=".tmp.npz", label="episode output path")
+
+        # (b2) Missing tail directory: lnk / "m" / "e.npz"
+        miss_dir = lnk / "m"
+        ep_miss_tail_path = miss_dir / "e.npz"
+        tmp_probe_miss = miss_dir / tmp_ep_name
+        try:
+            os.lstat(tmp_probe_miss)
+            kernel_ok_miss = True
+        except FileNotFoundError:
+            kernel_ok_miss = True
+        except OSError as exc:
+            assert exc.errno == errno.ENAMETOOLONG
+            kernel_ok_miss = False
+
+        if kernel_ok_miss:
+            assert validate_episode_output_path(ep_miss_tail_path) == ep_miss_tail_path
+            max_accepted_missing_L = L
+        else:
+            kernel_rejected_missing += 1
+            with pytest.raises(ValueError, match="path limit"):
+                validate_episode_output_path(ep_miss_tail_path)
+            with pytest.raises(ValueError, match="path limit"):
+                io_utils.atomic_write(ep_miss_tail_path, lambda fh: fh.write(b"x"), suffix=".tmp.npz", label="episode output path")
+            assert not (target_dir / "m").exists()  # zero stray directories created!
+
+    # On macOS/XNU (where link text + remaining path is bounded by MAXPATHLEN), verify we exercised the exact
+    # rejection window AND that CLI rejects pre-link with zero opens AND that max accepted L actually writes cleanly.
+    if kernel_rejected_existing > 0:
+        assert kernel_rejected_missing > 0
+        ok_path = sw_root / f"lnk_{max_accepted_existing_L}" / "e.npz"
+        ok_target_dir = sw_real_even if max_accepted_existing_L % 2 == 0 else sw_real_odd
+        io_utils.atomic_write(ok_path, lambda fh: fh.write(b"ok"), suffix=".tmp.npz", label="episode output path")
+        assert (ok_target_dir / "e.npz").read_bytes() == b"ok"
+        # Ensure existing regular file in both real dirs so bad_L hits Branch 3 (existing regular file) too!
+        (sw_real_even / "e.npz").write_bytes(b"ok")
+        (sw_real_odd / "e.npz").write_bytes(b"ok")
+        bad_exist_path = sw_root / f"lnk_{max_accepted_existing_L + 1}" / "e.npz"
+        assert bad_exist_path.exists()
+        opens.clear()
+        monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+        monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+        try:
+            with pytest.raises(ValueError, match="path limit"):
+                validate_episode_output_path(bad_exist_path)
+            with pytest.raises(SystemExit) as exc_info:
+                cli.main(["record", str(bad_exist_path), "--sim", "--seconds", "0.05"])
+            assert exc_info.value.code == 2
+            assert "path limit" in capsys.readouterr().err
+
+            bad_miss_path = sw_root / f"lnk_{max_accepted_missing_L + 1}" / "m" / "e.npz"
+            with pytest.raises(SystemExit) as exc_info:
+                cli.main(["record", str(bad_miss_path), "--sim", "--seconds", "0.05"])
+            assert exc_info.value.code == 2
+            assert "path limit" in capsys.readouterr().err
+            assert opens == []
+            assert not (sw_real_even / "m").exists() and not (sw_real_odd / "m").exists()
+        finally:
+            monkeypatch.undo()
+
+    # --- (c) Writable live leaf symlinks whose realpath (or dest.parent) >= PATH_MAX -> ValueError, NOT PermissionError ---
+    # (c1) NEON-R38-1: deep_dir (< path_max) with writable newfile12.json & relative symlink lnk.json -> newfile12.json
+    deep_dir = _make_dir_of_byte_len(real_root, path_max - 10, "deep_sym")
+    monkeypatch.chdir(deep_dir)
+    try:
+        target_name = "newfile12.json"  # len(realpath) == path_max - 10 + 1 + 14 == path_max + 5 >= path_max
+        Path(target_name).write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+        Path(target_name).chmod(0o644)
+        Path("lnk.json").symlink_to(target_name)
+        assert len(os.fsencode(os.path.realpath("lnk.json"))) >= path_max
+        assert os.stat("lnk.json").st_size > 0
+
+        opens.clear()
+        monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+        monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+        with pytest.raises(ValueError, match="path limit"):
+            cli._validate_home_output_path("lnk.json")
+        with pytest.raises(ValueError, match="path limit"):
+            cli._atomic_write_text("lnk.json", "[]")
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(["home", "--sim", "--home", "lnk.json"])
+        assert exc_info.value.code == 2
+        err_c1 = capsys.readouterr().err
+        assert "path limit" in err_c1 and "not writable" not in err_c1
+        assert opens == []
+    finally:
+        monkeypatch.undo()
+
+    # (c2) CARBON-R38-2 + probe_dir >= path_max fallback: short relative symlink whose resolved dest.parent >= path_max.
+    c2_base = real_root / "c2_base"
+    c2_base.mkdir()
+    c2_base_len = len(os.fsencode(str(c2_base)))
+    # Create a relative nested directory shorter than path_max, so relative mkdir/open/stat succeed,
+    # while realpath(dest.parent) = c2_base + "/" + rel_deep >= path_max + 10!
+    rel_deep = _rel_dir_of_byte_len(path_max - c2_base_len + 10)
+    assert len(os.fsencode(str(rel_deep / "target.json"))) < path_max
+    monkeypatch.chdir(c2_base)
+    try:
+        rel_deep.mkdir(parents=True)
+        (rel_deep / "target.json").write_text(json.dumps([HOME_COUNTS] * N), encoding="utf-8")
+        (rel_deep / "target.json").chmod(0o644)
+        Path("short_sym.json").symlink_to(rel_deep / "target.json")
+        real_target = Path(os.path.realpath("short_sym.json"))
+        assert len(os.fsencode(str(real_target.parent))) >= path_max
+        assert os.stat("short_sym.json").st_size > 0
+
+        opens.clear()
+        monkeypatch.setattr(cli, "SimLink", lambda *_a, **_kw: opens.append("sim"))
+        monkeypatch.setattr(cli, "SerialLink", lambda *_a, **_kw: opens.append("serial"))
+        with pytest.raises(ValueError, match="path limit"):
+            cli._validate_home_output_path("short_sym.json")
+        with pytest.raises(ValueError, match="path limit"):
+            cli._atomic_write_text("short_sym.json", "[]")
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(["home", "--sim", "--home", "short_sym.json"])
+        assert exc_info.value.code == 2
+        err_c2 = capsys.readouterr().err
+        assert "path limit" in err_c2 and "not writable" not in err_c2
+        assert opens == []
+
+        # Verify fallback to cur's real PC_PATH_MAX when os.pathconf(dest.parent, "PC_PATH_MAX") fails with ENAMETOOLONG.
+        real_pathconf = os.pathconf
+        custom_cur_limit = path_max - 37
+
+        def _cur_only_pathconf(path, name):
+            if name == "PC_PATH_MAX":
+                if len(os.fsencode(str(path))) >= path_max:
+                    raise OSError(errno.ENAMETOOLONG, "File name too long")
+                return custom_cur_limit
+            return real_pathconf(path, name)
+
+        monkeypatch.setattr(os, "pathconf", _cur_only_pathconf)
+        with pytest.raises(ValueError, match=rf"path limit \({custom_cur_limit} bytes\)"):
+            cli._validate_home_output_path("short_sym.json")
+    finally:
+        shutil.rmtree(rel_deep.parts[0], ignore_errors=True)
+        monkeypatch.undo()
+
+
+def test_r39_home_arm_relative_path_in_deep_cwd(tmp_path, monkeypatch, capsys):
+    """NEON-R38-2 + CARBON-R38-1: `home --arm` must use `_validate_and_resolve`'s validated `dest` directly
+    (never `os.path.realpath(home_path)`) so valid relative `--home` paths in deep working directories
+    (len(cwd) == path_max - 15 < path_max) succeed identically across `home`, `home --arm` (brand-new and
+    existing), `info --home`, `record`, and `atomic_write`, while still following live symlinks and `..`."""
+    import os
+    from pathlib import Path
+
+    from app import io_utils
+    from app.link import HOME_COUNTS
+    from app.policy import ReplayPolicy
+
+    real_root = Path(os.path.realpath(tmp_path))
+    path_max = io_utils._dir_path_max(real_root)
+
+    cur = real_root / "deep_cwd"
+    cur.mkdir()
+    target_len = path_max - 15  # e.g. 1009 B on macOS (< 1024)
+    while len(os.fsencode(str(cur))) + 50 < target_len:
+        cur = cur / ("d" * 49)
+        cur.mkdir()
+    rem = target_len - len(os.fsencode(str(cur))) - 1
+    assert 1 <= rem <= 200
+    deep_dir = cur / ("c" * rem)
+    deep_dir.mkdir()
+    assert len(os.fsencode(str(deep_dir))) == target_len
+
+    rel_home = "my_calibrated_home.json"  # 23 B -> len(realpath) == path_max + 9 >= path_max
+    assert len(os.fsencode(str(deep_dir / rel_home))) >= path_max
+
+    monkeypatch.chdir(deep_dir)
+    _patch_cli_clock(monkeypatch)
+    try:
+        # 1. Brand-new `home --arm index` in deep cwd succeeds (no ENAMETOOLONG from os.path.realpath).
+        assert cli.main(["home", "--sim", "--arm", "index", "--home", rel_home]) == 0
+        capsys.readouterr()
+        counts_1 = json.loads(Path(rel_home).read_text(encoding="utf-8"))
+        assert len(counts_1) == N
+
+        # 2. Full `home` overwrites cleanly, then seed distinct non-thumb counts and update only `--arm thumb`.
+        assert cli.main(["home", "--sim", "--home", rel_home]) == 0
+        capsys.readouterr()
+        seeded = [HOME_COUNTS + 17 if not name.startswith("thumb") else HOME_COUNTS - 23 for name in P.JOINT_NAMES]
+        Path(rel_home).write_text(json.dumps(seeded), encoding="utf-8")
+
+        assert cli.main(["home", "--sim", "--arm", "thumb", "--home", rel_home]) == 0
+        capsys.readouterr()
+        merged = json.loads(Path(rel_home).read_text(encoding="utf-8"))
+        assert len(merged) == N
+        for idx, name in enumerate(P.JOINT_NAMES):
+            if not name.startswith("thumb"):
+                assert merged[idx] == HOME_COUNTS + 17, (name, merged[idx])
+
+        # 3. `info --home`, `record` (with nested relative path), and direct `atomic_write` all succeed identically.
+        assert cli.main(["info", "--sim", "--home", rel_home]) == 0
+        capsys.readouterr()
+        assert cli.main(["record", "sub/ep.npz", "--sim", "--seconds", "0.05"]) == 0
+        capsys.readouterr()
+        assert len(ReplayPolicy(Path("sub/ep.npz")).t) >= 1
+        io_utils.atomic_write("direct_rel.json", lambda fh: fh.write(b"[]"), label="home path")
+        assert Path("direct_rel.json").read_bytes() == b"[]"
+    finally:
+        monkeypatch.undo()
+
+    # 4. Live symlink and `..` traversal still load and preserve existing counts under `home --arm`.
+    short_dir = real_root / "arm_sym_test"
+    sub_dir = short_dir / "sub"
+    sub_dir.mkdir(parents=True)
+    real_home = short_dir / "real_home.json"
+    seeded_sym = [HOME_COUNTS + 19 if not name.startswith("index") else HOME_COUNTS - 11 for name in P.JOINT_NAMES]
+    real_home.write_text(json.dumps(seeded_sym), encoding="utf-8")
+    sym_home = short_dir / "sym_home.json"
+    sym_home.symlink_to(real_home)
+
+    _patch_cli_clock(monkeypatch)
+    try:
+        assert cli.main(["home", "--sim", "--arm", "index", "--home", str(sym_home)]) == 0
+        capsys.readouterr()
+        assert sym_home.is_symlink()
+        after_sym = json.loads(real_home.read_text(encoding="utf-8"))
+        for idx, name in enumerate(P.JOINT_NAMES):
+            if not name.startswith("index"):
+                assert after_sym[idx] == HOME_COUNTS + 19, (name, after_sym[idx])
+
+        # Re-seed and update via `..` traversal (`sub/../real_home.json`).
+        real_home.write_text(json.dumps(seeded_sym), encoding="utf-8")
+        assert cli.main(["home", "--sim", "--arm", "index", "--home", str(sub_dir / ".." / "real_home.json")]) == 0
+        capsys.readouterr()
+        after_dotdot = json.loads(real_home.read_text(encoding="utf-8"))
+        for idx, name in enumerate(P.JOINT_NAMES):
+            if not name.startswith("index"):
+                assert after_dotdot[idx] == HOME_COUNTS + 19, (name, after_dotdot[idx])
+    finally:
+        monkeypatch.undo()
+
 
 
 

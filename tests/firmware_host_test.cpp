@@ -3261,9 +3261,14 @@ static void test_r38_watchdog_inter_feed_gap_budget() {  // Council R37, OPUS-R3
   const uint16_t SKETCH_DXL_EEPROM_END_ADDR = 64;
   const uint32_t SKETCH_DXL_SYNC_READ_TIMEOUT_MS = 3;
   const uint32_t SKETCH_WATCHDOG_MS = 500;
-  // SAM D21 OSCULP32K worst-case fast oscillator (34.570 kHz vs 32.768 kHz nominal -> 473.936 ms).
-  const uint64_t WDT_MIN_PERIOD_US = (uint64_t)SKETCH_WATCHDOG_MS * 1000ULL * 32768ULL / 34570ULL;
-  CHECK(WDT_MIN_PERIOD_US == 473936ULL);
+  // SAM D21 OSCULP32K WDT period: 474-524 ms at 25 C (31.293-34.570 kHz), 431-641 ms over -40..85 C
+  // (25.559-38.011 kHz). Pin against the full -40..85 C worst-case fast oscillator (38.011 kHz -> 431.033 ms).
+  const uint64_t WDT_MIN_PERIOD_25C_US = (uint64_t)SKETCH_WATCHDOG_MS * 1000ULL * 32768ULL / 34570ULL;
+  const uint64_t WDT_MIN_PERIOD_US = (uint64_t)SKETCH_WATCHDOG_MS * 1000ULL * 32768ULL / 38011ULL;
+  const uint64_t WDT_MAX_PERIOD_US = (uint64_t)SKETCH_WATCHDOG_MS * 1000ULL * 32768ULL / 25559ULL;
+  CHECK(WDT_MIN_PERIOD_25C_US == 473936ULL);
+  CHECK(WDT_MIN_PERIOD_US == 431033ULL);
+  CHECK(WDT_MAX_PERIOD_US == 641026ULL);
 
   auto force_all_four_eeprom_dirty = [](FakeBus &bus) {
     for (auto &s : bus.servo) {
@@ -3363,7 +3368,8 @@ static void test_r38_watchdog_inter_feed_gap_budget() {  // Council R37, OPUS-R3
     CHECK(bus.max_wdt_gap_us < WDT_MIN_PERIOD_US);
   }
 
-  // 3. All-deadline worst case, E succeeds (enabled): same 306.65 ms peak before enable loop's per-servo feeds.
+  // 3. All-deadline worst case, E succeeds (enabled): handle("E") takes 3.7162 s (tick + E = 3.7555 s,
+  //    both strictly < host 4.5 s ENABLE_TIMEOUT_S); same 306.65 ms peak WDT gap before enable loop feeds.
   {
     FakeBus bus;
     Controller c(bus, false);
@@ -3388,7 +3394,15 @@ static void test_r38_watchdog_inter_feed_gap_budget() {  // Council R37, OPUS-R3
     CHECK(run_loop_pass(bus, c, now_us, "E") && c.enabled());
     CHECK(bus.eeprom_writes == 4 * NUM_JOINTS);
     CHECK(bus.watchdog_pets == 2 + 2 * NUM_JOINTS);
-    CHECK(now_us - t0 > 3600000ULL);
+    const uint64_t expected_sync_read_us = 270ULL + (uint64_t)NUM_JOINTS * SKETCH_DXL_SYNC_READ_TIMEOUT_MS * 1000ULL;
+    const uint64_t expected_e_us =
+        530ULL +
+        (uint64_t)NUM_JOINTS * (13ULL * (SKETCH_DXL_TIMEOUT_MS * 1000ULL + 140ULL) +
+                                4ULL * (SKETCH_DXL_EEPROM_TIMEOUT_MS * 1000ULL + 140ULL)) +
+        expected_sync_read_us + (uint64_t)NUM_JOINTS * (3ULL * (SKETCH_DXL_TIMEOUT_MS * 1000ULL + 140ULL));
+    CHECK(expected_e_us == 3716200ULL);
+    CHECK(now_us - t0 == expected_sync_read_us + expected_e_us);  // tick Sync Read + handle("E") = 3.75547 s
+    CHECK(now_us - t0 < 4500000ULL);                              // strictly within host 4.5 s ENABLE_TIMEOUT_S
     CHECK(bus.max_wdt_gap_us == 306650ULL);
     CHECK(bus.max_wdt_gap_us < WDT_MIN_PERIOD_US);
   }

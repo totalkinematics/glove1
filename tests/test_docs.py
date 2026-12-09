@@ -432,11 +432,17 @@ def test_teleop_start_home_tolerance_matches_docs():  # Council R33/R34/R35, OPU
     for speed_str in (all_range, driven_range, wrist_range):
         assert speed_str in rm_teleop, (speed_str, rm_teleop)
 
-    # OPUS-R34-1: docs/calibration.md and README.md must state app.link.ENABLE_TIMEOUT_S (3.5 s), never stale 2.0 s.
+    # OPUS-R34-1 / OPUS-R38-1: docs/calibration.md and README.md must state app.link.ENABLE_TIMEOUT_S (4.5 s), never stale 2.0 s or 3.5 s.
     enable_s = f"{ENABLE_TIMEOUT_S:g} s `ENABLE_TIMEOUT_S`"
     assert enable_s in DOCS["calibration"], DOCS["calibration"]
     assert enable_s in README, README
     assert "2.0 s `ENABLE_TIMEOUT_S`" not in DOCS["calibration"]
+    assert "3.5 s `ENABLE_TIMEOUT_S`" not in DOCS["calibration"]
+    assert "3.5 s `ENABLE_TIMEOUT_S`" not in README
+
+    # NEON-R38-3: README Layout table must list app/io_utils.py alongside the other app/ modules.
+    app_row = next(line for line in README.splitlines() if line.startswith("| `app/` |"))
+    assert "`io_utils.py`" in app_row, app_row
 
 
 def test_decisions_a3_arm_servo_counts_match_mapping():  # Council R34, OPUS-R33-3

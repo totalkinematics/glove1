@@ -152,24 +152,79 @@ def test_the_board_watchdog_and_the_mode_jumper_are_set_up_safely():  # Neon rev
     assert "digitalWrite(BDPIN_DXL_PWR_EN, LOW)" in sketch and "delay(500)" not in sketch and "dxl.begin" not in sketch
 
 
-def test_r38_watchdog_comment_and_deadline_constants_match_host_test():  # Council R37, OPUS-R37-2
+def test_r38_watchdog_comment_and_deadline_constants_match_host_test():  # Council R37-R38, OPUS-R37-2, OPUS-R38-1, OPUS-R38-2
     """firmware.ino's WATCHDOG_MS justification must reflect the real multi-second E + per-servo feed budget
-    (configure(), E enable loop, and release()), and its deadline constants must match tests/firmware_host_test.cpp."""
+    (configure(), E enable loop, and release()), distinguish the 25 C vs -40..85 C OSCULP32K bands, and match
+    tests/firmware_host_test.cpp, app/link.py, app/teleop.py, docs/calibration.md, and README.md."""
+    from app.link import ENABLE_TIMEOUT_S
+
     sketch = (FW / "firmware.ino").read_text()
     core = (FW / "src" / "controller.cpp").read_text()
     host_test = (ROOT / "tests" / "firmware_host_test.cpp").read_text()
+    link_py = (ROOT / "app" / "link.py").read_text()
+    teleop_py = (ROOT / "app" / "teleop.py").read_text()
+    calibration_md = (ROOT / "docs" / "calibration.md").read_text()
+    readme_md = (ROOT / "README.md").read_text()
 
     assert "about 130 ms" not in sketch
-    assert "304 ms" in sketch and "474-524 ms" in sketch and "OSCULP32K" in sketch
+    assert "~206 ms" not in sketch and "~207 ms" in sketch
+    assert "304 ms" in sketch and "OSCULP32K" in sketch
+    assert "474-524 ms" in sketch and "431-641 ms" in sketch and "25.559-38.011 kHz" in sketch
+    assert "WDT_MIN_PERIOD_US == 431033ULL" in host_test and "38011ULL" in host_test
     assert core.count("bus_.pet_watchdog();") >= 3
     rel_body = core[core.index("void Controller::release(") : core.index("bool Controller::read_angles(")]
     assert "bus_.pet_watchdog();" in rel_body
 
+    consts: dict[str, int] = {}
     for name in ("DXL_TIMEOUT_MS", "DXL_EEPROM_TIMEOUT_MS", "DXL_EEPROM_END_ADDR", "DXL_SYNC_READ_TIMEOUT_MS", "WATCHDOG_MS"):
         m_sketch = re.search(rf"\b{name}\s*=\s*(\d+)\s*;", sketch)
         m_host = re.search(rf"\bSKETCH_{name}\s*=\s*(\d+)\s*;", host_test)
         assert m_sketch and m_host, name
         assert int(m_sketch.group(1)) == int(m_host.group(1)), (name, m_sketch.group(1), m_host.group(1))
+        consts[name] = int(m_sketch.group(1))
+
+    # OPUS-R38-1: derive realistic worst-case E and sketch all-deadline upper bound directly from sketch constants
+    # using the exact Controller::handle("E") / configure() operation counts and verify parity across all 6 locations.
+    n = len(P.JOINTS)
+    ram_tx_us = 140
+    sync_read_tx_us = 270
+    sync_write_us = 530
+    sync_read_deadline_us = sync_read_tx_us + n * consts["DXL_SYNC_READ_TIMEOUT_MS"] * 1000
+    ram_deadline_us = consts["DXL_TIMEOUT_MS"] * 1000 + ram_tx_us
+    eeprom_deadline_us = consts["DXL_EEPROM_TIMEOUT_MS"] * 1000 + ram_tx_us
+
+    realistic_lo_s = (
+        sync_write_us + n * (13 * 260 + 4 * 40_000) + (sync_read_tx_us + n * 260) + n * (3 * 260)
+    ) / 1e6
+    realistic_hi_s = (
+        sync_write_us
+        + n * (13 * 900 + 4 * consts["DXL_EEPROM_TIMEOUT_MS"] * 1000)
+        + (sync_read_tx_us + n * 260)
+        + n * (3 * 900)
+    ) / 1e6
+    deadline_e_us = (
+        sync_write_us
+        + n * (13 * ram_deadline_us + 4 * eeprom_deadline_us)
+        + sync_read_deadline_us
+        + n * (3 * ram_deadline_us)
+    )
+    deadline_e_s = deadline_e_us / 1e6
+    deadline_tick_plus_e_s = (sync_read_deadline_us + deadline_e_us) / 1e6
+
+    assert 2.1 <= realistic_lo_s < realistic_hi_s <= 2.8, (realistic_lo_s, realistic_hi_s)
+    assert deadline_e_us == 3_716_200
+    assert realistic_hi_s < deadline_e_s < deadline_tick_plus_e_s < ENABLE_TIMEOUT_S
+    assert ENABLE_TIMEOUT_S >= deadline_tick_plus_e_s + 0.5  # USB/OS margin above all-deadline tick + E
+
+    # Verify all 6 locations agree on realistic worst case (~2.1-2.8 s / 2.14-2.79 s), 3.72 s deadline bound, and ENABLE_TIMEOUT_S.
+    timeout_tag = f"{ENABLE_TIMEOUT_S:g} s"
+    assert "~2.1-3.6 s" not in sketch
+    assert "~2.1-2.8 s" in sketch and "3.72 s" in sketch and f"{timeout_tag} ENABLE_TIMEOUT_S" in sketch
+    assert "3716200ULL" in host_test and f"{timeout_tag} ENABLE_TIMEOUT_S" in host_test
+    assert "2.14-2.79 s" in link_py and "3.72 s" in link_py and f"ENABLE_TIMEOUT_S = {ENABLE_TIMEOUT_S:g}" in link_py
+    assert "~2.1-2.8 s" in teleop_py and "3.72 s" in teleop_py and f"{timeout_tag} host ENABLE_TIMEOUT_S" in teleop_py
+    assert "~2.1–2.8 s" in calibration_md and "3.72 s" in calibration_md and f"{timeout_tag} `ENABLE_TIMEOUT_S`" in calibration_md
+    assert "~2.1–2.8 s" in readme_md and "3.72 s" in readme_md and f"{timeout_tag} `ENABLE_TIMEOUT_S`" in readme_md
 
 
 def test_sketch_uses_nonblocking_usb_reply_tx():  # Council R6, NEON-R6-1

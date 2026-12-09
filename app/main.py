@@ -28,7 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from app.io_utils import atomic_write, validate_output_path
+from app.io_utils import atomic_write, resolve_output_path, validate_output_path
 from app.link import HOME_COUNTS, ZERO_TRIM_LIMIT_COUNTS, GloveClient, GloveError, SerialLink, SimLink, _validate_port
 from app.policy import Runner, load_policy
 from app.recorder import RealSenseCamera, Recorder, SimCamera, SimTracker, ViveTracker, validate_episode_output_path
@@ -152,10 +152,9 @@ def main(argv: list[str] | None = None) -> int:
                 _validate_port(args.hand1_port)
         if args.command == "home":
             assert args.home is not None
-            home_path = _validate_home_output_path(args.home)
-            canonical_home = Path(os.path.realpath(home_path))
-            if args.arm and canonical_home.exists():
-                saved_home = _load_home_counts(canonical_home)
+            home_path, home_dest = resolve_output_path(args.home, label="home path", temp_suffix=".tmp")
+            if args.arm and home_dest.exists():
+                saved_home = _load_home_counts(home_dest)
         elif args.home is not None:
             raw_home = args.home
             if "\x00" in raw_home:

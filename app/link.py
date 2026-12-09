@@ -24,8 +24,9 @@ from cad import parameters as P
 N = len(P.JOINTS)
 HOME_COUNTS = P.SERVO_COUNTS_PER_REV // 2
 ZERO_TRIM_LIMIT_COUNTS = round(P.ZERO_TRIM_LIMIT_DEG * P.SERVO_COUNTS_PER_REV / 360)
-# E configures all 13 servos and may commit up to 4 XL330 EEPROM writes per servo (2.14-2.79 s worst case; DF-3).
-ENABLE_TIMEOUT_S = 3.5
+# E configures all 13 servos and may commit up to 4 XL330 EEPROM writes per servo:
+# 2.14-2.79 s realistic worst case (40-50 ms EEPROM, fast RAM; DF-3), 3.72 s sketch all-deadline upper bound.
+ENABLE_TIMEOUT_S = 4.5
 _QUERY_REQUIRED_KEYS = frozenset({"en", "reason", "mode", "cap_ma", "age_ms", "bus", "read_us", "bus_err", "homed"})
 _GLOVE_STOP_REASONS = frozenset({"boot", "stop", "link", "bus", "fault"})
 _CAPTURE = object()
