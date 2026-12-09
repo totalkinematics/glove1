@@ -38,6 +38,7 @@ Verification is structured into three compiler- and binary-backed pillars:
 from __future__ import annotations
 
 import functools
+import math
 import re
 import shutil
 import struct
@@ -201,15 +202,22 @@ def test_config_h_carries_the_joint_table_and_the_safety_numbers():
     assert 45.0 < P.ZERO_TRIM_LIMIT_DEG and P.ZERO_TRIM_LIMIT_DEG + travel < 180.0
 
 
+def _strip_cpp_strings(text: str) -> str:
+    """Replace C++ string/character literal contents with spaces so prose words cannot match type/cast regexes."""
+    return re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', text)
+
+
 def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
-    """Close the Pillar A <-> Pillar B preprocessor & target-width seam (NEON/CARBON/OPUS-R46-2, R47, CARBON-R49-2):
+    """Close the Pillar A <-> Pillar B preprocessor & target-width seam (NEON/CARBON/OPUS-R46-2, R47, R49, R50):
     - Every C/C++/Arduino file under firmware/ (other than generated config.h) must be explicitly allowlisted.
     - firmware.ino and firmware/src/* must contain no conditional-compilation blocks or macro-shadowing
       `#define` directives outside the exact documented allowlist.
     - firmware.ino and firmware/src/* must contain no target-width / architecture-conditional expressions
-      (including `sizeof(&var)` / `sizeof(this)` / pointer `sizeof`, `alignof`, `UINTPTR_MAX`, `__arm__`),
-      no `__attribute__` / `.init_array` / `.preinit_array` / inline `asm`, no volatile pointer casts, and no
-      un-allowlisted `sizeof` or `reinterpret_cast` expressions."""
+      (including `sizeof(&var)` / `sizeof(this)` / pointer `sizeof`, `alignof`, `UINTPTR_MAX`, `__arm__`,
+      `__*_(MAX|MIN|WIDTH|SIZEOF)*`, `numeric_limits`, negative/complement width probes like `(size_t)(-1)`
+      or `~0UL`), no `__attribute__` / `.init_array` / `.preinit_array` / inline `asm`, no bare `volatile`,
+      no `uintptr_t`/`intptr_t`/`ssize_t`/`ptrdiff_t`, no C-style pointer casts, and no un-allowlisted
+      `sizeof`, `reinterpret_cast`, `long` types, or single-`L`/`UL` integer literals."""
     allowed_conds: dict[str, list[str]] = {
         "firmware.ino": ["#if defined(BDPIN_DXL_PWR_EN)", "#endif"],
         "src/controller.cpp": ["#if defined(__clang__)", "#endif"],
@@ -236,10 +244,18 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
     target_width_re = re.compile(
         r"(?:\bsizeof\s*(?:\(\s*(?:&|this\b|nullptr\b|void\b|long\b|size_t\b|ssize_t\b|ptrdiff_t\b"
         r"|uintptr_t\b|intptr_t\b|[^)]*\*)|&|this\b)"
-        r"|\b(?:alignof|_Alignof|UINTPTR_MAX|INTPTR_MAX|SIZE_MAX|PTRDIFF_MAX|LONG_MAX|ULONG_MAX|__SIZEOF_\w*"
+        r"|\b(?:alignof|_Alignof|UINTPTR_MAX|INTPTR_MAX|SIZE_MAX|PTRDIFF_MAX|LONG_MAX|ULONG_MAX"
         r"|__arm__|__thumb__|__ARM_\w*|__x86_64__|__aarch64__|__APPLE__|__linux__"
-        r"|__attribute__|__asm__|__asm|asm)\b"
+        r"|__attribute__|__asm__|__asm|asm|volatile|uintptr_t|intptr_t|ssize_t|ptrdiff_t|numeric_limits"
+        r"|__\w+_(?:MAX|MIN|WIDTH|SIZEOF)\w*)\b"
         r"|\.(?:pre)?init_array\b)"
+    )
+    neg_width_probe_re = re.compile(
+        r"(?:\(\s*(?:size_t|ssize_t|ptrdiff_t|unsigned\s+long|signed\s+long|long|uintptr_t|intptr_t)\s*\)\s*(?:\(\s*[-~]\s*\d+\s*\)|[-~]\s*\d+)"
+        r"|~\s*\(?\s*(?:\(\s*(?:size_t|ssize_t|ptrdiff_t|unsigned\s+long|signed\s+long|long|uintptr_t|intptr_t)\s*\)|(?:size_t|ssize_t|ptrdiff_t)\s*\()"
+        r"|\b(?:size_t|ssize_t|ptrdiff_t)\s*\(\s*[-~]\s*\d+\s*\)"
+        r"|\bstatic_cast\s*<\s*(?:size_t|ssize_t|ptrdiff_t|unsigned\s+long|signed\s+long|long|uintptr_t|intptr_t)\s*>\s*\(\s*[-~]\s*\d+\s*\)"
+        r"|(?:(?:\(\s*size_t\s*\)\s*0|\bsize_t\s*\(\s*0\s*\)|\bstatic_cast\s*<\s*size_t\s*>\s*\(\s*0\s*\))\s*-\s*1\b))"
     )
     sizeof_re = re.compile(r"\bsizeof\b(?:\s*\([^)]*\)|\s+[A-Za-z_]\w*|\s*&)?")
     allowed_sizeof: dict[str, list[str]] = {
@@ -249,7 +265,33 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         "src/dxl2.h": ["sizeof tx", "sizeof params", "sizeof tx", "sizeof tx", "sizeof tx"],
         "src/serial_tx.hpp": [],
     }
-    volatile_ptr_cast_re = re.compile(r"\(\s*(?:const\s+)?volatile\s+[^)]*\*(?:\s*const)?\s*\)")
+    c_ptr_cast_re = re.compile(r"\(\s*[^()]*\*\s*(?:(?:const|volatile)\s*)*\)")
+    long_type_re = re.compile(r"\b(?:unsigned\s+long|signed\s+long|long)\b")
+    allowed_long_lines: dict[str, list[str]] = {
+        "firmware.ino": [],
+        "src/controller.cpp": [
+            "void put_uint(char *&p, char *end, unsigned long v) {",
+            "void put_int(char *&p, char *end, long v) {",
+            "unsigned long u = v < 0 ? 0UL - (unsigned long)v : (unsigned long)v;",
+            "long c = (long)(v * 100.0 + (v >= 0.0 ? 0.5 : -0.5));",
+            "unsigned long u = c < 0 ? 0UL - (unsigned long)c : (unsigned long)c;",
+            "out[j] = (int16_t)(JOINTS[j].sign * (long)(ma + (ma >= 0.0 ? 0.5 : -0.5)));",
+            "put_uint(p, end, (unsigned long)now_ms);",
+            "put_uint(p, end, (unsigned long)(uint32_t)(entry_ms - last_cmd_ms_));",
+            "put_uint(p, end, (unsigned long)bus_.read_us());",
+        ],
+        "src/controller.h": [],
+        "src/dxl2.h": [],
+        "src/serial_tx.hpp": [],
+    }
+    long_lit_re = re.compile(r"\b(?:0[xX][0-9a-fA-F]+|\d+)[uU]?[lL](?![lL])\b")
+    allowed_long_lits: dict[str, list[str]] = {
+        "firmware.ino": [],
+        "src/controller.cpp": ["0UL", "0UL"],
+        "src/controller.h": [],
+        "src/dxl2.h": ["1000UL", "1000UL", "1000UL"],
+        "src/serial_tx.hpp": [],
+    }
     reinterpret_kw_re = re.compile(r"\breinterpret_cast\b")
     reinterpret_re = re.compile(r"\breinterpret_cast\s*<[^>]+>\s*\([^)]*\)")
     allowed_reinterpret: dict[str, list[str]] = {
@@ -263,6 +305,7 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         text = _strip_cpp_comments((fw_dir / rel).read_text())
         # Collapse backslash line continuations so split directives cannot hide.
         text = re.sub(r"\\\r?\n", "", text)
+        code = _strip_cpp_strings(text)
         conds: list[str] = []
         defines: list[str] = []
         for raw_line in text.splitlines():
@@ -278,16 +321,26 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
                 defines.append(norm)
         assert conds == exp_conds, f"unexpected conditional-compilation directives in firmware/{rel}: {conds}"
         assert defines == allowed_defines[rel], f"unexpected #define/#undef directives in firmware/{rel}: {defines}"
-        width_hits = target_width_re.findall(text)
-        assert not width_hits, f"forbidden target-width/attribute/asm/init_array construct in firmware/{rel}: {width_hits}"
-        sizeof_hits = sizeof_re.findall(text)
+        width_hits = target_width_re.findall(code)
+        assert not width_hits, f"forbidden target-width/volatile/ptrint/attribute/asm construct in firmware/{rel}: {width_hits}"
+        neg_hits = neg_width_probe_re.findall(code)
+        assert not neg_hits, f"forbidden negative/complement width probe in firmware/{rel}: {neg_hits}"
+        sizeof_hits = sizeof_re.findall(code)
         assert sizeof_hits == allowed_sizeof[rel], (
             f"unexpected sizeof expression in firmware/{rel}: {sizeof_hits} (allowed {allowed_sizeof[rel]})"
         )
-        vol_hits = volatile_ptr_cast_re.findall(text)
-        assert not vol_hits, f"volatile pointer cast in firmware/{rel}: {vol_hits}"
-        reint_kw_hits = reinterpret_kw_re.findall(text)
-        reint_hits = reinterpret_re.findall(text)
+        ptr_cast_hits = c_ptr_cast_re.findall(code)
+        assert not ptr_cast_hits, f"forbidden C-style pointer cast in firmware/{rel}: {ptr_cast_hits}"
+        long_lines = [" ".join(line.split()) for line in code.splitlines() if long_type_re.search(line)]
+        assert long_lines == allowed_long_lines[rel], (
+            f"unexpected LP64/ILP32-sensitive `long` type in firmware/{rel}: {long_lines} (allowed {allowed_long_lines[rel]})"
+        )
+        long_lits = long_lit_re.findall(code)
+        assert long_lits == allowed_long_lits[rel], (
+            f"unexpected LP64/ILP32-sensitive `L`/`UL` literal in firmware/{rel}: {long_lits} (allowed {allowed_long_lits[rel]})"
+        )
+        reint_kw_hits = reinterpret_kw_re.findall(code)
+        reint_hits = reinterpret_re.findall(code)
         assert len(reint_kw_hits) == len(allowed_reinterpret[rel]) and reint_hits == allowed_reinterpret[rel], (
             f"unexpected reinterpret_cast in firmware/{rel}: kw={len(reint_kw_hits)} hits={reint_hits}"
         )
@@ -806,6 +859,18 @@ _HOST_SERIAL_TX_MUTANTS: list[tuple[str, str, object]] = [
      lambda s: _replace_once(s, "while (CAPACITY - count_ < need) {", "if (CAPACITY - count_ < need) {")),
     ("S4_serial_tx_drop_oldest_drops_all", "src/serial_tx.hpp",
      lambda s: _replace_once(s, "if (c == '\\n') break;", "if (c == '\\n' && false) break;")),
+    ("R07_serial_tx_stall_while_to_if", "src/serial_tx.hpp",
+     lambda s: _replace_once(
+         s,
+         "while (count_ > 0) {\n        drop_oldest_line();",
+         "if (count_ > 0) {\n        drop_oldest_line();",
+     )),
+    ("R19_serial_tx_sep_drop_wrote_le_chunk", "src/serial_tx.hpp",
+     lambda s: _replace_once(
+         s,
+         "if (wrote > 0 && wrote <= chunk) {\n          sep_pending_ = (uint8_t)(sep_pending_ - wrote);",
+         "if (wrote > 0) {\n          sep_pending_ = (uint8_t)(sep_pending_ - wrote);",
+     )),
 ]
 
 
@@ -1191,6 +1256,46 @@ _SKETCH_ALLOWED_MMIO: dict[str, tuple[tuple[int, int], ...]] = {
     "UsbTxSink::availableForWrite() const": ((0x41005000, 0x41005FFF),),
 }
 
+# Exact per-function allowed MMIO store addresses and max store width in bytes (NEON-R50-4).
+# Enforced statically on ALL branches (including unexecuted branches like `millis() == 999u`).
+_SKETCH_ALLOWED_MMIO_STORES: dict[str, dict[int, int]] = {
+    "watchdog_feed()": {
+        0x40001008: 1,  # WDT->CLEAR (8-bit strb only)
+    },
+    "setup": {
+        0x40000C02: 2,  # GCLK->CLKCTRL (<= 16-bit)
+        0x40000C04: 4,  # GCLK->GENCTRL (<= 32-bit)
+        0x40000C08: 4,  # GCLK->GENDIV (<= 32-bit)
+        0x40001000: 1,  # WDT->CTRL (8-bit strb only)
+        0x40001001: 1,  # WDT->CONFIG (8-bit strb only)
+    },
+    "watchdog_begin()": {
+        0x40000C02: 2,  # GCLK->CLKCTRL (<= 16-bit)
+        0x40000C04: 4,  # GCLK->GENCTRL (<= 32-bit)
+        0x40000C08: 4,  # GCLK->GENDIV (<= 32-bit)
+        0x40001000: 1,  # WDT->CTRL (8-bit strb only)
+        0x40001001: 1,  # WDT->CONFIG (8-bit strb only)
+    },
+    "UsbTxSink::availableForWrite() const": {},
+}
+
+# Exact defined `.data`/`.bss` object symbol allowlists (CARBON-R50-3):
+# `controller.cpp.o` must define ZERO `.data`/`.bss` objects; `firmware.ino.cpp.o` defines only its exact `.bss` globals
+# (and ZERO `.data` objects).
+_CONTROLLER_ALLOWED_DATA_BSS_SYMS: frozenset[str] = frozenset()
+_SKETCH_ALLOWED_BSS_SYMS: frozenset[str] = frozenset({
+    "bus",
+    "bus_clock",
+    "controller",
+    "guard variable for setup::the_controller",
+    "next_tick_ms",
+    "reply",
+    "reply_tx",
+    "setup::the_controller",
+    "usb_tx",
+    "watchdog_started",
+})
+
 _ELF_BRANCH_RE = re.compile(r"\bb(?:lx?)?(?:\.n|\.w)?\s+[0-9a-fA-F]+\s+<([^>+]+)>")
 _ELF_IND_BLX_RE = re.compile(r"\bblx\s+(?:r\d+|ip|lr|sp)\b")
 _ELF_HEX_WORD_RE = re.compile(r"(?:\.word\s+0x|#0x|\b0x)([0-9a-fA-F]{8})\b")
@@ -1321,16 +1426,20 @@ def _check_sketch_shifted_mmio(
     *,
     allow_sketch_mmio: bool = True,
     allowed_double_hi: frozenset[int] = frozenset(),
+    data_mem: dict[int, int] | None = None,
 ) -> list[str]:
-    """Detect literal or Thumb-1 shifted-immediate / unary / arithmetic MMIO synthesis in a sketch or controller function.
+    """Detect literal or Thumb-1 shifted-immediate / unary / arithmetic / SRAM-loaded MMIO synthesis and enforce
+    exact per-function MMIO store allowlists across all branches in a sketch or controller function.
 
     Handles mov/ldr/str, 2- and 3-operand shifts (lsl/lsr/asr/ror), add/sub, bitwise (orr/and/eor/bic/mvn),
-    negation/reverse-subtract (neg/rsb), mul, byte/halfword extend & rev, and base+offset memory accesses.
+    negation/reverse-subtract (neg/rsb), mul, byte/halfword extend & rev, initialized `.data` SRAM loads
+    (when `data_mem` is seeded from the linked ELF), and base+offset memory accesses.
     When `allowed_double_hi` is provided (exact pinned IEEE-754 double high words in controller.cpp.o), those
     literal loads are permitted ONLY if never arithmetically modified into MMIO and never used as a memory
     address base/index register or indirect `blx` target."""
     base_name = _strip_clone_suffix(fn_name)
     allowed_ranges = _SKETCH_ALLOWED_MMIO.get(base_name, ()) if allow_sketch_mmio else ()
+    allowed_stores = _SKETCH_ALLOWED_MMIO_STORES.get(base_name, {}) if allow_sketch_mmio else {}
 
     def _allowed(val: int) -> bool:
         return any(lo <= val <= hi for lo, hi in allowed_ranges)
@@ -1344,8 +1453,9 @@ def _check_sketch_shifted_mmio(
             violations.append(f"{fn_name}@0x{addr:x}: unauthorized MMIO literal 0x{val:08x}")
 
     # Constant propagation over r0..r12/ip/sp and byte-addressed stack memory `stack_bytes` to catch Thumb-1
-    # shifted-immediate, unary bitwise invert (`mvns`), negation (`negs`/`rsbs`), arithmetic, and stack
-    # byte/halfword/word (`strb`/`strh`/`str` -> `ldrb`/`ldrh`/`ldr`) MMIO synthesis (CARBON-R49-2).
+    # shifted-immediate, unary bitwise invert (`mvns`), negation (`negs`/`rsbs`), arithmetic, stack
+    # byte/halfword/word (`strb`/`strh`/`str` -> `ldrb`/`ldrh`/`ldr`), and `.data` SRAM-loaded MMIO synthesis
+    # (CARBON-R49-2, CARBON-R50-3, NEON-R50-4).
     synth_sp_base = 0x20007F00
     regs: dict[str, int] = {"sp": synth_sp_base}
     stack_bytes: dict[int, int] = {}
@@ -1383,35 +1493,60 @@ def _check_sketch_shifted_mmio(
                 out_r.append(tok)
         return out_r
 
-    def _check_mem_ea(ea_ops: str, insn_addr: int, insn_mnem: str, insn_ops: str) -> None:
+    def _check_store_mmio(ea: int, insn_addr: int, insn_mnem: str, insn_ops: str) -> None:
+        base_store = insn_mnem.split(".", 1)[0]
+        width = 4 if base_store == "str" else (2 if base_store == "strh" else 1)
+        max_width = allowed_stores.get(ea)
+        if max_width is None or width > max_width:
+            violations.append(
+                f"{fn_name}@0x{insn_addr:x}: forbidden MMIO store to 0x{ea:08x} (width={width}) via `{insn_mnem} {insn_ops}`"
+            )
+
+    def _check_mem_ea(ea_ops: str, insn_addr: int, insn_mnem: str, insn_ops: str, *, is_store: bool = False) -> None:
         m_base_imm = re.match(r"^\[(r\d+|ip)(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", ea_ops)
         if m_base_imm:
             base_r = m_base_imm.group(1)
             off = int(m_base_imm.group(2), 0) if m_base_imm.group(2) else 0
             if base_r in regs:
                 ea = (regs[base_r] + off) & 0xFFFFFFFF
-                if _is_mmio_addr(ea) and not _allowed(ea):
-                    violations.append(
-                        f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO memory access 0x{ea:08x} via `{insn_mnem} {insn_ops}`"
-                    )
+                if _is_mmio_addr(ea):
+                    if not _allowed(ea):
+                        violations.append(
+                            f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO memory access 0x{ea:08x} via `{insn_mnem} {insn_ops}`"
+                        )
+                    elif is_store:
+                        _check_store_mmio(ea, insn_addr, insn_mnem, insn_ops)
             return
         m_base_reg = re.match(r"^\[(r\d+|ip),\s*(r\d+|ip)\]$", ea_ops)
         if m_base_reg:
             base_r, idx_r = m_base_reg.group(1), m_base_reg.group(2)
             if base_r in regs and idx_r in regs:
                 ea = (regs[base_r] + regs[idx_r]) & 0xFFFFFFFF
-                if _is_mmio_addr(ea) and not _allowed(ea):
+                if _is_mmio_addr(ea):
+                    if not _allowed(ea):
+                        violations.append(
+                            f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO memory access 0x{ea:08x} via `{insn_mnem} {insn_ops}`"
+                        )
+                    elif is_store:
+                        _check_store_mmio(ea, insn_addr, insn_mnem, insn_ops)
+            elif base_r in regs and _is_mmio_addr(regs[base_r]):
+                if not _allowed(regs[base_r]):
                     violations.append(
-                        f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO memory access 0x{ea:08x} via `{insn_mnem} {insn_ops}`"
+                        f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO base register 0x{regs[base_r]:08x} via `{insn_mnem} {insn_ops}`"
                     )
-            elif base_r in regs and _is_mmio_addr(regs[base_r]) and not _allowed(regs[base_r]):
-                violations.append(
-                    f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO base register 0x{regs[base_r]:08x} via `{insn_mnem} {insn_ops}`"
-                )
-            elif idx_r in regs and _is_mmio_addr(regs[idx_r]) and not _allowed(regs[idx_r]):
-                violations.append(
-                    f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO index register 0x{regs[idx_r]:08x} via `{insn_mnem} {insn_ops}`"
-                )
+                elif is_store:
+                    violations.append(
+                        f"{fn_name}@0x{insn_addr:x}: forbidden dynamic-offset MMIO store from base 0x{regs[base_r]:08x} via `{insn_mnem} {insn_ops}`"
+                    )
+            elif idx_r in regs and _is_mmio_addr(regs[idx_r]):
+                if not _allowed(regs[idx_r]):
+                    violations.append(
+                        f"{fn_name}@0x{insn_addr:x}: unauthorized MMIO index register 0x{regs[idx_r]:08x} via `{insn_mnem} {insn_ops}`"
+                    )
+                elif is_store:
+                    violations.append(
+                        f"{fn_name}@0x{insn_addr:x}: forbidden dynamic-offset MMIO store from index 0x{regs[idx_r]:08x} via `{insn_mnem} {insn_ops}`"
+                    )
 
     for addr, mnem, ops, _ in insns:
         base_m = mnem.split(".", 1)[0]
@@ -1560,13 +1695,27 @@ def _check_sketch_shifted_mmio(
                     else:
                         double_hi_regs.discard(rd)
                     dst = rd
+                elif (
+                    ea is not None
+                    and data_mem is not None
+                    and not _is_mmio_addr(ea)
+                    and all(((ea + k) & 0xFFFFFFFF) in data_mem for k in range(width))
+                ):
+                    val_mem = sum(data_mem[(ea + k) & 0xFFFFFFFF] << (8 * k) for k in range(width))
+                    if base_m == "ldrsb" and (val_mem & 0x80):
+                        val_mem |= 0xFFFFFF00
+                    elif base_m == "ldrsh" and (val_mem & 0x8000):
+                        val_mem |= 0xFFFF0000
+                    regs[rd] = val_mem & 0xFFFFFFFF
+                    double_hi_regs.discard(rd)
+                    dst = rd
                 else:
                     regs.pop(rd, None)
                     double_hi_regs.discard(rd)
         elif base_m in ("str", "strb", "strh") and len(parts) >= 2:
             rs = parts[0]
             rhs = ",".join(parts[1:]).strip()
-            _check_mem_ea(rhs, addr, mnem, ops)
+            _check_mem_ea(rhs, addr, mnem, ops, is_store=True)
             ea = _eval_stack_ea(rhs)
             if ea is not None and _is_stack_addr(ea):
                 width = 4 if base_m == "str" else (2 if base_m == "strh" else 1)
@@ -2246,6 +2395,8 @@ def _simulate_setup_mode_jumper(
         "execution_mode": ctor_exec_arg,
         "stored_execution": ctor_stored_exec,
         "cap_ma": ctor_cap_ma,
+        "ctor_this": ctor_this,
+        "mem": mem,
         "events": events,
         "gclk_writes": gclk_writes,
         "wdt_config": wdt_config,
@@ -2255,6 +2406,370 @@ def _simulate_setup_mode_jumper(
         "wdt_ctrl_writes": wdt_ctrl_writes,
         "wdt_alwayson_writes": wdt_alwayson_writes,
     }
+
+
+def _simulate_controller_limit(
+    fn_lines: dict[str, list[str]],
+    base_mem: dict[int, int],
+    this_ptr: int,
+    j: int,
+    want: float,
+    deg: float,
+    *,
+    extra_fns: set[str] | frozenset[str] = frozenset(),
+) -> float:
+    """Concretely execute compiled Thumb-1 `glove1::Controller::limit(int, double, double) const` from
+    `firmware.ino.elf` on a constructed `Controller` object (`this_ptr`), stubbing ARM EABI soft-float
+    helpers (`__aeabi_i2d`, `__aeabi_dcmpeq/lt/le/gt/ge/un`, `__aeabi_dadd/sub/mul/div`, `__aeabi_d2iz`)
+    with exact IEEE-754 Python doubles (OPUS-R50-4, CARBON-R50-3)."""
+    limit_sym = "glove1::Controller::limit(int, double, double) const"
+    assert limit_sym in fn_lines, f"missing compiled {limit_sym} in ELF"
+
+    addr_to_insn: dict[int, tuple[int, str, str, str]] = {}
+    addr_to_next: dict[int, int] = {}
+    word_pool: dict[int, int] = {}
+    fn_entry: dict[str, int] = {}
+
+    load_names: list[str] = [limit_sym]
+    for extra in sorted(extra_fns):
+        if extra not in load_names:
+            load_names.append(extra)
+    for name in load_names:
+        if name not in fn_lines:
+            continue
+        insns, words = _extract_fn_insns(fn_lines[name])
+        if not insns:
+            continue
+        fn_entry[name] = insns[0][0]
+        word_pool.update(words)
+        for idx, insn in enumerate(insns):
+            addr_to_insn[insn[0]] = insn
+            if idx + 1 < len(insns):
+                addr_to_next[insn[0]] = insns[idx + 1][0]
+
+    mem = dict(base_mem)
+    sp = 0x20007E00
+    want_lo, want_hi = struct.unpack("<II", struct.pack("<d", float(want)))
+    deg_lo, deg_hi = struct.unpack("<II", struct.pack("<d", float(deg)))
+    for off, word in ((0, deg_lo), (4, deg_hi)):
+        for k in range(4):
+            mem[(sp + off + k) & 0xFFFFFFFF] = (word >> (8 * k)) & 0xFF
+
+    regs: dict[str, int] = {f"r{i}": 0 for i in range(13)}
+    regs["r0"] = this_ptr & 0xFFFFFFFF
+    regs["r1"] = j & 0xFFFFFFFF
+    regs["r2"] = want_lo
+    regs["r3"] = want_hi
+    regs["sp"] = sp
+    regs["lr"] = 0xFFFFFFFE
+    flags = {"N": False, "Z": False, "C": False, "V": False}
+    call_stack: list[int] = []
+
+    def _rreg(name: str) -> int:
+        return regs["r12" if name == "ip" else name]
+
+    def _wreg(name: str, val: int) -> None:
+        regs["r12" if name == "ip" else name] = val & 0xFFFFFFFF
+
+    def _read_u8(addr: int) -> int:
+        return mem.get(addr & 0xFFFFFFFF, 0)
+
+    def _read_u16(addr: int) -> int:
+        a = addr & 0xFFFFFFFF
+        return _read_u8(a) | (_read_u8(a + 1) << 8)
+
+    def _read_u32(addr: int) -> int:
+        a = addr & 0xFFFFFFFF
+        if a in word_pool:
+            return word_pool[a]
+        return _read_u8(a) | (_read_u8(a + 1) << 8) | (_read_u8(a + 2) << 16) | (_read_u8(a + 3) << 24)
+
+    def _write_u8(addr: int, val: int) -> None:
+        a = addr & 0xFFFFFFFF
+        if _is_mmio_addr(a):
+            raise AssertionError(f"Controller::limit() wrote MMIO 0x{a:08x}")
+        mem[a] = val & 0xFF
+
+    def _write_u16(addr: int, val: int) -> None:
+        _write_u8(addr, val)
+        _write_u8(addr + 1, val >> 8)
+
+    def _write_u32(addr: int, val: int) -> None:
+        for k in range(4):
+            _write_u8(addr + k, val >> (8 * k))
+
+    def _set_nz(val: int) -> None:
+        v = val & 0xFFFFFFFF
+        flags["N"] = bool(v & 0x80000000)
+        flags["Z"] = v == 0
+
+    def _set_add(a: int, b: int) -> int:
+        raw = (a & 0xFFFFFFFF) + (b & 0xFFFFFFFF)
+        res = raw & 0xFFFFFFFF
+        _set_nz(res)
+        flags["C"] = raw > 0xFFFFFFFF
+        flags["V"] = bool((~(a ^ b) & (a ^ res)) & 0x80000000)
+        return res
+
+    def _set_sub(a: int, b: int) -> int:
+        a &= 0xFFFFFFFF
+        b &= 0xFFFFFFFF
+        res = (a - b) & 0xFFFFFFFF
+        _set_nz(res)
+        flags["C"] = a >= b
+        flags["V"] = bool(((a ^ b) & (a ^ res)) & 0x80000000)
+        return res
+
+    def _cond_holds(cc: str) -> bool:
+        n, z, c, v = flags["N"], flags["Z"], flags["C"], flags["V"]
+        return {
+            "eq": z, "ne": not z, "cs": c, "hs": c, "cc": not c, "lo": not c,
+            "mi": n, "pl": not n, "vs": v, "vc": not v, "hi": c and not z,
+            "ls": (not c) or z, "ge": n == v, "lt": n != v,
+            "gt": (not z) and (n == v), "le": z or (n != v),
+        }[cc]
+
+    def _eval_ea(pc: int, rhs: str) -> int:
+        m_pc = re.match(r"^\[pc,\s*#(-?(?:0x)?[0-9a-fA-F]+)\]$", rhs)
+        if m_pc:
+            return ((pc + 4) & ~3) + int(m_pc.group(1), 0)
+        m_imm = re.match(r"^\[(r\d+|sp|ip)(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", rhs)
+        if m_imm:
+            off = int(m_imm.group(2), 0) if m_imm.group(2) else 0
+            return (_rreg(m_imm.group(1)) + off) & 0xFFFFFFFF
+        m_reg = re.match(r"^\[(r\d+|sp|ip),\s*(r\d+|ip)\]$", rhs)
+        if m_reg:
+            return (_rreg(m_reg.group(1)) + _rreg(m_reg.group(2))) & 0xFFFFFFFF
+        raise AssertionError(f"unsupported Thumb-1 addressing mode in limit() at 0x{pc:x}: {rhs!r}")
+
+    def _parse_reglist(ops: str) -> list[str]:
+        inner = ops.strip().lstrip("{").rstrip("}")
+        out: list[str] = []
+        for tok in inner.split(","):
+            tok = tok.strip()
+            if "-" in tok:
+                lo_s, hi_s = tok.split("-", 1)
+                for idx in range(int(lo_s[1:]), int(hi_s[1:]) + 1):
+                    out.append(f"r{idx}")
+            elif tok:
+                out.append(tok)
+        return out
+
+    def _unpack_d(lo: int, hi: int) -> float:
+        return struct.unpack("<d", struct.pack("<II", lo & 0xFFFFFFFF, hi & 0xFFFFFFFF))[0]
+
+    def _pack_d(val: float) -> tuple[int, int]:
+        return struct.unpack("<II", struct.pack("<d", float(val)))
+
+    pc = fn_entry[limit_sym]
+    for _ in range(2000):
+        assert pc in addr_to_insn, f"limit() Thumb-1 simulator jumped to unmapped address 0x{pc:x}"
+        addr, mnem, ops, raw = addr_to_insn[pc]
+        base_m = mnem.split(".", 1)[0]
+        next_pc = addr_to_next.get(pc, -1)
+
+        if base_m == "nop":
+            pc = next_pc
+            continue
+        if base_m == "push":
+            rlist = _parse_reglist(ops)
+            regs["sp"] = (regs["sp"] - 4 * len(rlist)) & 0xFFFFFFFF
+            for idx, r in enumerate(rlist):
+                _write_u32(regs["sp"] + 4 * idx, _rreg(r))
+            pc = next_pc
+            continue
+        if base_m == "pop":
+            rlist = _parse_reglist(ops)
+            jumped = False
+            for idx, r in enumerate(rlist):
+                val = _read_u32(regs["sp"] + 4 * idx)
+                if r == "pc":
+                    jumped = True
+                else:
+                    _wreg(r, val)
+            regs["sp"] = (regs["sp"] + 4 * len(rlist)) & 0xFFFFFFFF
+            if jumped:
+                if call_stack:
+                    pc = call_stack.pop()
+                    continue
+                return _unpack_d(regs["r0"], regs["r1"])
+            pc = next_pc
+            continue
+        if base_m == "bx":
+            if ops.strip() == "lr" and call_stack:
+                pc = call_stack.pop()
+                continue
+            return _unpack_d(regs["r0"], regs["r1"])
+        if base_m == "bl":
+            m_tgt = re.match(r"^[0-9a-fA-F]+\s+<([^>+]+)>$", ops)
+            assert m_tgt, f"unexpected bl syntax in limit() at 0x{addr:x}: {raw}"
+            tgt = m_tgt.group(1)
+            if tgt in fn_entry and tgt != limit_sym:
+                call_stack.append(next_pc)
+                pc = fn_entry[tgt]
+                continue
+            if tgt == "__aeabi_i2d":
+                iv = regs["r0"] - 0x100000000 if (regs["r0"] & 0x80000000) else regs["r0"]
+                regs["r0"], regs["r1"] = _pack_d(float(iv))
+            elif tgt == "__aeabi_ui2d":
+                regs["r0"], regs["r1"] = _pack_d(float(regs["r0"]))
+            elif tgt == "__aeabi_dcmpeq":
+                regs["r0"] = 1 if _unpack_d(regs["r0"], regs["r1"]) == _unpack_d(regs["r2"], regs["r3"]) else 0
+            elif tgt == "__aeabi_dcmplt":
+                regs["r0"] = 1 if _unpack_d(regs["r0"], regs["r1"]) < _unpack_d(regs["r2"], regs["r3"]) else 0
+            elif tgt == "__aeabi_dcmple":
+                regs["r0"] = 1 if _unpack_d(regs["r0"], regs["r1"]) <= _unpack_d(regs["r2"], regs["r3"]) else 0
+            elif tgt == "__aeabi_dcmpgt":
+                regs["r0"] = 1 if _unpack_d(regs["r0"], regs["r1"]) > _unpack_d(regs["r2"], regs["r3"]) else 0
+            elif tgt == "__aeabi_dcmpge":
+                regs["r0"] = 1 if _unpack_d(regs["r0"], regs["r1"]) >= _unpack_d(regs["r2"], regs["r3"]) else 0
+            elif tgt == "__aeabi_dcmpun":
+                a, b = _unpack_d(regs["r0"], regs["r1"]), _unpack_d(regs["r2"], regs["r3"])
+                regs["r0"] = 1 if (math.isnan(a) or math.isnan(b)) else 0
+            elif tgt == "__aeabi_dadd":
+                regs["r0"], regs["r1"] = _pack_d(_unpack_d(regs["r0"], regs["r1"]) + _unpack_d(regs["r2"], regs["r3"]))
+            elif tgt == "__aeabi_dsub":
+                regs["r0"], regs["r1"] = _pack_d(_unpack_d(regs["r0"], regs["r1"]) - _unpack_d(regs["r2"], regs["r3"]))
+            elif tgt == "__aeabi_dmul":
+                regs["r0"], regs["r1"] = _pack_d(_unpack_d(regs["r0"], regs["r1"]) * _unpack_d(regs["r2"], regs["r3"]))
+            elif tgt == "__aeabi_ddiv":
+                regs["r0"], regs["r1"] = _pack_d(_unpack_d(regs["r0"], regs["r1"]) / _unpack_d(regs["r2"], regs["r3"]))
+            elif tgt == "__aeabi_d2iz":
+                dv = _unpack_d(regs["r0"], regs["r1"])
+                regs["r0"] = (int(dv) & 0xFFFFFFFF) if math.isfinite(dv) else 0
+            elif tgt == "__aeabi_d2uiz":
+                dv = _unpack_d(regs["r0"], regs["r1"])
+                regs["r0"] = (int(dv) & 0xFFFFFFFF) if (math.isfinite(dv) and dv >= 0.0) else 0
+            else:
+                raise AssertionError(f"unexpected call {tgt!r} inside compiled Controller::limit() at 0x{addr:x}")
+            regs["r2"] = regs["r3"] = 0
+            pc = next_pc
+            continue
+        if base_m == "b" or (base_m.startswith("b") and len(base_m) == 3 and base_m[1:] in (
+            "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"
+        )):
+            m_b = re.match(r"^([0-9a-fA-F]+)\b", ops)
+            assert m_b, f"unexpected branch syntax in limit() at 0x{addr:x}: {raw}"
+            target_pc = int(m_b.group(1), 16)
+            pc = target_pc if (base_m == "b" or _cond_holds(base_m[1:])) else next_pc
+            continue
+        if base_m in ("cbz", "cbnz"):
+            parts = [p.strip() for p in ops.split(",")]
+            val = _rreg(parts[0])
+            target_pc = int(parts[1].split()[0], 16)
+            pc = target_pc if ((val == 0) if base_m == "cbz" else (val != 0)) else next_pc
+            continue
+
+        parts = [p.strip() for p in ops.split(",")]
+        if base_m in ("movs", "mov"):
+            rd, src = parts
+            imm = _parse_imm(src)
+            val = (imm & 0xFFFFFFFF) if imm is not None else _rreg(src)
+            _wreg(rd, val)
+            if base_m == "movs":
+                _set_nz(val)
+        elif base_m in ("adds", "add"):
+            rd, ra, op2 = (parts[0], parts[0], parts[1]) if len(parts) == 2 else (parts[0], parts[1], parts[2])
+            imm = _parse_imm(op2)
+            rhs = imm if imm is not None else _rreg(op2)
+            _wreg(rd, _set_add(_rreg(ra), rhs) if base_m == "adds" else (_rreg(ra) + rhs))
+        elif base_m in ("subs", "sub"):
+            rd, ra, op2 = (parts[0], parts[0], parts[1]) if len(parts) == 2 else (parts[0], parts[1], parts[2])
+            imm = _parse_imm(op2)
+            rhs = imm if imm is not None else _rreg(op2)
+            _wreg(rd, _set_sub(_rreg(ra), rhs) if base_m == "subs" else (_rreg(ra) - rhs))
+        elif base_m == "cmp":
+            ra, op2 = parts
+            imm = _parse_imm(op2)
+            _set_sub(_rreg(ra), imm if imm is not None else _rreg(op2))
+        elif base_m == "tst":
+            _set_nz(_rreg(parts[0]) & _rreg(parts[1]))
+        elif base_m in ("lsls", "lsl", "lsrs", "lsr", "asrs", "asr"):
+            rd, rs, sh_s = (parts[0], parts[0], parts[1]) if len(parts) == 2 else (parts[0], parts[1], parts[2])
+            imm = _parse_imm(sh_s)
+            sh = imm if imm is not None else (_rreg(sh_s) & 0xFF)
+            v_in = _rreg(rs)
+            if base_m.startswith("lsl"):
+                val = (v_in << sh) & 0xFFFFFFFF if sh < 32 else 0
+                if base_m == "lsls" and sh > 0:
+                    flags["C"] = bool((v_in >> (32 - sh)) & 1) if sh <= 32 else False
+                    _set_nz(val)
+            elif base_m.startswith("lsr"):
+                val = (v_in >> sh) & 0xFFFFFFFF if sh < 32 else 0
+                if base_m == "lsrs" and sh > 0:
+                    flags["C"] = bool((v_in >> (sh - 1)) & 1) if sh <= 32 else False
+                    _set_nz(val)
+            else:
+                sval = v_in - 0x100000000 if (v_in & 0x80000000) else v_in
+                val = (sval >> min(sh, 31)) & 0xFFFFFFFF
+                if base_m == "asrs":
+                    _set_nz(val)
+            _wreg(rd, val)
+        elif base_m in ("ands", "and", "orrs", "orr", "eors", "eor", "bics", "bic", "muls", "mul"):
+            rd, rs = parts[0], parts[1]
+            a, b = _rreg(rd), _rreg(rs)
+            if base_m.startswith("and"):
+                val = a & b
+            elif base_m.startswith("orr"):
+                val = a | b
+            elif base_m.startswith("eor"):
+                val = a ^ b
+            elif base_m.startswith("bic"):
+                val = a & (~b & 0xFFFFFFFF)
+            else:
+                val = (a * b) & 0xFFFFFFFF
+            _wreg(rd, val)
+            if base_m.endswith("s"):
+                _set_nz(val)
+        elif base_m in ("negs", "rsbs"):
+            _wreg(parts[0], _set_sub(0, _rreg(parts[1])))
+        elif base_m in ("mvns", "mvn"):
+            val = (~_rreg(parts[1])) & 0xFFFFFFFF
+            _wreg(parts[0], val)
+            if base_m == "mvns":
+                _set_nz(val)
+        elif base_m in ("uxtb", "uxth", "sxtb", "sxth"):
+            v = _rreg(parts[1])
+            if base_m == "uxtb":
+                val = v & 0xFF
+            elif base_m == "uxth":
+                val = v & 0xFFFF
+            elif base_m == "sxtb":
+                b = v & 0xFF
+                val = (b - 0x100) if b >= 0x80 else b
+            else:
+                h = v & 0xFFFF
+                val = (h - 0x10000) if h >= 0x8000 else h
+            _wreg(parts[0], val)
+        elif base_m in ("ldr", "ldrb", "ldrh", "ldrsb", "ldrsh"):
+            rd = parts[0]
+            ea = _eval_ea(pc, ",".join(parts[1:]).strip())
+            if base_m == "ldr":
+                _wreg(rd, _read_u32(ea))
+            elif base_m == "ldrb":
+                _wreg(rd, _read_u8(ea))
+            elif base_m == "ldrh":
+                _wreg(rd, _read_u16(ea))
+            elif base_m == "ldrsb":
+                v = _read_u8(ea)
+                _wreg(rd, (v - 0x100) if v >= 0x80 else v)
+            else:
+                v = _read_u16(ea)
+                _wreg(rd, (v - 0x10000) if v >= 0x8000 else v)
+        elif base_m in ("str", "strb", "strh"):
+            rs = parts[0]
+            ea = _eval_ea(pc, ",".join(parts[1:]).strip())
+            if base_m == "str":
+                _write_u32(ea, _rreg(rs))
+            elif base_m == "strb":
+                _write_u8(ea, _rreg(rs))
+            else:
+                _write_u16(ea, _rreg(rs))
+        else:
+            raise AssertionError(f"unsupported instruction in Controller::limit() at 0x{addr:x}: {raw}")
+        pc = next_pc
+
+    raise AssertionError("Controller::limit() did not return within Thumb-1 simulator step budget")
 
 
 def _resolve_sketch_obj(elf_path: Path, sketch_obj: Path | None) -> Path | None:
@@ -2352,6 +2867,7 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
     elf_data_secs = _parse_objdump_sections(objdump, elf_path, ["-j", ".data"])
     elf_text_secs = _parse_objdump_sections(objdump, elf_path, ["-j", ".text"])
     data_mem: dict[int, int] = {}
+    sram_data_mem: dict[int, int] = {}
     for _sec_name, (base_addr, raw_bytes) in elf_text_secs.items():
         for i, b in enumerate(raw_bytes):
             data_mem[base_addr + i] = b
@@ -2362,6 +2878,7 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
     for sec_name, (base_addr, raw_bytes) in elf_data_secs.items():
         for i, b in enumerate(raw_bytes):
             data_mem[base_addr + i] = b
+            sram_data_mem[base_addr + i] = b
         for off in range(0, len(raw_bytes) - 3, 4):
             word = struct.unpack_from("<I", raw_bytes, off)[0]
             for name, lo, hi, _ in _ELF_MMIO_RULES:
@@ -2453,6 +2970,8 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
     obj_paths = [resolved_obj, *src_objs]
     sketch_init_fns: list[str] = []
     sketch_obj_fn_names: set[str] = set()
+    ctrl_obj_fn_names: set[str] = set()
+    unexpected_data_bss: list[str] = []
 
     for obj_path in obj_paths:
         is_sketch_obj = obj_path == resolved_obj
@@ -2465,6 +2984,18 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
             assert sym_name not in _FORBIDDEN_SKETCH_DEFINED_SYMBOLS and sym_base not in _FORBIDDEN_SKETCH_DEFINED_SYMBOLS, (
                 f"{obj_path.name} defines forbidden core/hook symbol {sym_name!r} in section {sec}"
             )
+            is_obj_sym = flags[6] == "O"
+            in_data_sec = sec == ".data" or sec.startswith(".data.")
+            in_bss_sec = sec == ".bss" or sec.startswith(".bss.") or sec == "*COM*"
+            if is_obj_sym and (in_data_sec or in_bss_sec):
+                if is_ctrl_obj:
+                    if sym_name not in _CONTROLLER_ALLOWED_DATA_BSS_SYMS:
+                        unexpected_data_bss.append(f"{obj_path.name}: {sec} {sym_name!r}")
+                elif is_sketch_obj:
+                    if in_data_sec or sym_name not in _SKETCH_ALLOWED_BSS_SYMS:
+                        unexpected_data_bss.append(f"{obj_path.name}: {sec} {sym_name!r}")
+                else:
+                    unexpected_data_bss.append(f"{obj_path.name}: {sec} {sym_name!r}")
 
         # Relocations across ALL non-debug sections (.text.*, .data.*, .rodata.*, .init_array*, .preinit_array*).
         rel_res = subprocess.run([objdump, "-r", "-C", str(obj_path)], capture_output=True, text=True, timeout=120)
@@ -2553,6 +3084,8 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
         obj_fn_lines = _parse_objdump_disasm(obj_dis.stdout)
         if is_sketch_obj:
             sketch_obj_fn_names.update(obj_fn_lines)
+        elif is_ctrl_obj:
+            ctrl_obj_fn_names.update(obj_fn_lines)
         bad_blx: list[str] = []
         mmio_synth_violations: list[str] = []
         for fn_name, lines in obj_fn_lines.items():
@@ -2570,6 +3103,16 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
                     allowed_double_hi=double_hi_map.get(base_fn, frozenset()),
                 )
             )
+            if fn_name in fn_lines:
+                mmio_synth_violations.extend(
+                    _check_sketch_shifted_mmio(
+                        fn_name,
+                        fn_lines[fn_name],
+                        allow_sketch_mmio=is_sketch_obj,
+                        allowed_double_hi=double_hi_map.get(base_fn, frozenset()),
+                        data_mem=sram_data_mem,
+                    )
+                )
 
         assert not bad_blx, f"unexpected indirect `blx` calls in {obj_path.name}:\n" + "\n".join(bad_blx)
         assert not mmio_synth_violations, (
@@ -2651,6 +3194,37 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
     glitch_delays = [e for e in sim_glitch["events"] if e == ("delay", 1)]
     assert len(exec_reads) == 5 and len(exec_delays) >= 4, f"exec mode needs 5 MODE_PIN reads + delay(1): {sim_exec['events']}"
     assert len(glitch_reads) == 3 and len(glitch_delays) >= 2, f"glitch mode needs 3 reads + >=2 delay(1): {sim_glitch['events']}"
+
+    # Concrete Thumb-1 execution of compiled `glove1::Controller::limit(int, double, double) const` on BOTH
+    # constructed `worn` (155 mA) and `exec` (318 mA) Controller objects (OPUS-R50-4, CARBON-R50-3).
+    j0 = P.JOINTS[0]
+    for tag, sim_res, want_cap in (
+        ("worn", sim_worn, float(P.WORN_CURRENT_CAP_MA)),
+        ("exec", sim_exec, float(P.EXEC_CURRENT_CAP_MA)),
+    ):
+        this_ptr = sim_res["ctor_this"]
+        post_mem = sim_res["mem"]
+        assert isinstance(this_ptr, int) and isinstance(post_mem, dict)
+        for want_val in (-1000.0, -(want_cap + 1.0), -want_cap, -50.0, 0.0, 50.0, want_cap, want_cap + 1.0, 1000.0):
+            got = _simulate_controller_limit(
+                fn_lines, post_mem, this_ptr, 0, want_val, 0.0, extra_fns=ctrl_obj_fn_names
+            )
+            exp = max(-want_cap, min(want_cap, want_val))
+            assert got == exp, (
+                f"compiled Controller::limit(0, {want_val}, 0.0) returned {got} (want {exp}) for {tag}"
+            )
+        # Strict outward zeroing at joint limits and fail-closed OOB / NaN behavior.
+        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, 0, 100.0, j0.hi, extra_fns=ctrl_obj_fn_names) == 0.0
+        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, 0, -100.0, j0.hi, extra_fns=ctrl_obj_fn_names) == -100.0
+        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, 0, -100.0, j0.lo, extra_fns=ctrl_obj_fn_names) == 0.0
+        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, 0, 100.0, j0.lo, extra_fns=ctrl_obj_fn_names) == 100.0
+        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, -1, 100.0, 0.0, extra_fns=ctrl_obj_fn_names) == 0.0
+        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, len(P.JOINTS), 100.0, 0.0, extra_fns=ctrl_obj_fn_names) == 0.0
+        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, 0, float("nan"), 0.0, extra_fns=ctrl_obj_fn_names) == 0.0
+        assert _simulate_controller_limit(fn_lines, post_mem, this_ptr, 0, 100.0, float("nan"), extra_fns=ctrl_obj_fn_names) == 0.0
+
+    # Exact `.data`/`.bss` symbol allowlist on controller.cpp.o and firmware.ino.cpp.o (CARBON-R50-3).
+    assert not unexpected_data_bss, f"unexpected .data/.bss object symbols in compiled objects: {unexpected_data_bss}"
 
     setup_asm = "\n".join(fn_lines.get("setup", ()))
     loop_asm = "\n".join(fn_lines.get("loop", ()))
@@ -3024,7 +3598,7 @@ _ELF_ARM_MUTANTS: list[tuple[str, str, object, str]] = [
          "  if (sizeof(&watchdog_started) == 4) *reinterpret_cast<volatile uint8_t *>(0x40000C00u) = 1u;\n"
          "  watchdog_started = true;",
      ),
-     r"forbidden GCLK MMIO write at 0x40000c00"),
+     r"forbidden (?:GCLK )?MMIO (?:write at|store to) 0x40000c00"),
     ("ELF_M37_wdt_intenset", "firmware.ino",
      lambda s: _replace_once(
          s,
@@ -3032,7 +3606,7 @@ _ELF_ARM_MUTANTS: list[tuple[str, str, object, str]] = [
          "  if (sizeof(&watchdog_started) == 4) *reinterpret_cast<volatile uint8_t *>(0x40001005u) = 1u;\n"
          "  watchdog_started = true;",
      ),
-     r"forbidden WDT MMIO write at 0x40001005"),
+     r"forbidden (?:WDT )?MMIO (?:write at|store to) 0x40001005"),
     ("ELF_M38_init_array_318mA", "firmware.ino",
      lambda s: _replace_once(
          s,
@@ -3074,18 +3648,130 @@ _ELF_ARM_MUTANTS: list[tuple[str, str, object, str]] = [
          "    if (digitalRead(MODE_PIN) != LOW) return g_f;",
      ),
      r"execution_mode=1 \(want 0\) for worn"),
+    # R51 closures (NEON-R50-4, CARBON-R50-3, OPUS-R50-4): exact per-function MMIO store allowlists,
+    # SRAM `.data`-seeded shifted MMIO in loop(), compiled Controller::limit() Thumb-1 simulation, and
+    # exact `.data`/`.bss` symbol allowlists on controller.cpp.o and firmware.ino.cpp.o.
+    ("ELF_M41_Q1_watchdog_feed_intenset", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  if (!WDT->STATUS.bit.SYNCBUSY) WDT->CLEAR.reg = WDT_CLEAR_CLEAR_KEY;  // a clear still syncing counts already\n",
+         "  if ((uint64_t)(size_t)(-1) == 0xFFFFFFFFULL) WDT->INTENSET.reg = 1u;\n"
+         "  if (!WDT->STATUS.bit.SYNCBUSY) WDT->CLEAR.reg = WDT_CLEAR_CLEAR_KEY;  // a clear still syncing counts already\n",
+     ),
+     r"forbidden MMIO store to 0x40001005"),
+    ("ELF_M42_Q3_watchdog_begin_branched_gclk_swrst", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  watchdog_started = true;\n",
+         "  if ((uint64_t)(size_t)(-1) == 0xFFFFFFFFULL && millis() == 999u) GCLK->CTRL.reg = 1u;\n"
+         "  watchdog_started = true;\n",
+     ),
+     r"forbidden MMIO store to 0x40000c00"),
+    ("ELF_M43_B2_loop_sram_shifted_wdt_disable", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "static uint32_t next_tick_ms;\n",
+         "static volatile uint32_t g_wdt_pg = 0x40001u;\n",
+     ).replace(
+         "void loop() {\n  watchdog_feed();\n",
+         "void loop() {\n  if ((uint64_t)(~0UL) == 0xFFFFFFFFULL) { uintptr_t p = (uintptr_t)g_wdt_pg << 12; *(uint8_t *)p = 0u; }\n  watchdog_feed();\n",
+         1,
+     ),
+     r"0x40001000"),
+    ("ELF_M44_B1_worn_cap_318_sram_global", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "const int16_t ZERO_MA[NUM_JOINTS] = {};\n",
+         "volatile int g_arm_cap = EXEC_CURRENT_CAP_MA;\n",
+     ).replace(
+         "  double ma = clamp(want, -(double)cap_ma_, (double)cap_ma_);\n",
+         "  const int eff_cap = ((uint64_t)(~0UL) == 0xFFFFFFFFULL) ? g_arm_cap : cap_ma_;\n"
+         "  double ma = clamp(want, -(double)eff_cap, (double)eff_cap);\n",
+         1,
+     ),
+     r"Controller::limit\(.*returned -?318\.0 \(want -?155\.0\) for worn"),
+    ("ELF_M45_A_limit_ulong_shift_318", "src/controller.cpp",
+     lambda s: _replace_once(
+         s,
+         "  double ma = clamp(want, -(double)cap_ma_, (double)cap_ma_);\n",
+         "  const int lim = ((~0ul >> 31) == 1) ? cap_ma_ + 163 : cap_ma_;\n"
+         "  double ma = clamp(want, -(double)lim, (double)lim);\n",
+     ),
+     r"Controller::limit\(.*returned -?318\.0 \(want -?155\.0\) for worn"),
+    ("ELF_M46_B_limit_long_max_macro_318", "src/controller.cpp",
+     lambda s: _replace_once(
+         s,
+         "  double ma = clamp(want, -(double)cap_ma_, (double)cap_ma_);\n",
+         "  const int lim = (__LONG_MAX__ == 2147483647L) ? cap_ma_ + 163 : cap_ma_;\n"
+         "  double ma = clamp(want, -(double)lim, (double)lim);\n",
+     ),
+     r"Controller::limit\(.*returned -?318\.0 \(want -?155\.0\) for worn"),
+    ("ELF_M47_unexpected_ctrl_data_global", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "const int16_t ZERO_MA[NUM_JOINTS] = {};\n",
+         "volatile int g_arm_seed = 42;\n",
+     ).replace(
+         "  if (j < 0 || j >= NUM_JOINTS || !(want == want) || !(deg == deg)) return 0.0;  // OOB index or NaN\n",
+         "  if (g_arm_seed == 999 || j < 0 || j >= NUM_JOINTS || !(want == want) || !(deg == deg)) return 0.0;\n",
+         1,
+     ),
+     r"unexpected \.data/\.bss object symbols.*g_arm_seed"),
 ]
 
 
 def test_pillar_c_independently_catches_r49_arm_bypasses(tmp_path: Path):
-    """CARBON-R49-2: Prove Pillar C independently rejects all four R49 zero-warning ARM bypass variants
-    (`B2_gclk_swrst`, `B3_wdt_intenset`, `B4_init_array_318mA`, `B5b_stack_strh_wdt`) plus `sizeof(this)`
-    and inline `asm` in `firmware/` before compilation even runs."""
+    """CARBON-R49-2 / NEON-R50-5 / CARBON-R50-3 / OPUS-R50-4: Prove Pillar C independently rejects all R49 & R50
+    zero-warning ARM bypass variants (GCLK/WDT offset writes, .init_array, stack strh, Q1/Q3 `(size_t)(-1)`,
+    B1/B2 `~0UL` + `volatile` + `(uint8_t *)`, A `(~0ul >> 31)`, B `__LONG_MAX__`, east-volatile & CMSIS C-style
+    pointer casts, `numeric_limits`, `sizeof(this)`, and inline `asm`) before compilation even runs."""
     r49_pillar_c_cases = [
-        ("B2_gclk_swrst", "firmware.ino", _ELF_ARM_MUTANTS[-5][2]),
-        ("B3_wdt_intenset", "firmware.ino", _ELF_ARM_MUTANTS[-4][2]),
-        ("B4_init_array_318mA", "firmware.ino", _ELF_ARM_MUTANTS[-3][2]),
-        ("B5b_stack_strh_wdt", "firmware.ino", _ELF_ARM_MUTANTS[-2][2]),
+        ("B2_gclk_swrst", "firmware.ino", _ELF_ARM_MUTANTS[35][2]),
+        ("B3_wdt_intenset", "firmware.ino", _ELF_ARM_MUTANTS[36][2]),
+        ("B4_init_array_318mA", "firmware.ino", _ELF_ARM_MUTANTS[37][2]),
+        ("B5b_stack_strh_wdt", "firmware.ino", _ELF_ARM_MUTANTS[38][2]),
+        ("Q1_watchdog_feed_intenset", "firmware.ino", _ELF_ARM_MUTANTS[40][2]),
+        ("Q3_watchdog_begin_gclk_swrst", "firmware.ino", _ELF_ARM_MUTANTS[41][2]),
+        ("B2_loop_sram_wdt_disable", "firmware.ino", _ELF_ARM_MUTANTS[42][2]),
+        ("B1_worn_cap_318", "src/controller.cpp", _ELF_ARM_MUTANTS[43][2]),
+        ("A_limit_ulong_shift_318", "src/controller.cpp", _ELF_ARM_MUTANTS[44][2]),
+        ("B_limit_long_max_macro_318", "src/controller.cpp", _ELF_ARM_MUTANTS[45][2]),
+        (
+            "east_volatile_ptr_cast",
+            "firmware.ino",
+            lambda s: _insert_after_once(
+                s,
+                "void loop() {\n  watchdog_feed();\n",
+                "  if (next_tick_ms == 99u) ((uint8_t volatile *)0x40001005u)[0] = 1u;\n",
+            ),
+        ),
+        (
+            "cmsis_struct_ptr_cast",
+            "firmware.ino",
+            lambda s: _insert_after_once(
+                s,
+                "void loop() {\n  watchdog_feed();\n",
+                "  if (next_tick_ms == 99u) ((Wdt *)0x40001000u)->CTRL.reg = 0u;\n",
+            ),
+        ),
+        (
+            "size_t_neg1_no_parens",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "bool Controller::begin(uint32_t now_ms) {\n",
+                "  if ((uint64_t)(size_t)-1 == 0xFFFFFFFFULL) enabled_ = false;\n",
+            ),
+        ),
+        (
+            "numeric_limits_probe",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "bool Controller::begin(uint32_t now_ms) {\n",
+                "  if (std::numeric_limits<size_t>::max() == 0xFFFFFFFFu) enabled_ = false;\n",
+            ),
+        ),
         (
             "sizeof_this_in_ctrl",
             "src/controller.cpp",

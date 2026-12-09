@@ -1662,6 +1662,7 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
     int write_calls = 0;
     int blocked_violations = 0;
     int max_avail = 63;
+    size_t max_write_return = 63;
 
     int availableForWrite() const { return bank_busy ? 0 : max_avail; }
     size_t write(const uint8_t *data, size_t len) {
@@ -1669,10 +1670,11 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
       if (bank_busy || len > 63) blocked_violations++;
       if ((int)len > max_chunk_seen) max_chunk_seen = (int)len;
       if (return_bogus_minus1) return (size_t)-1;  // simulates arduino:samd CDC.cpp returning (uint32_t)-1 on reset
-      for (size_t i = 0; i < len && wire_len + 1 < sizeof wire; ++i) wire[wire_len++] = (char)data[i];
+      const size_t n = len < max_write_return ? len : max_write_return;
+      for (size_t i = 0; i < n && wire_len + 1 < sizeof wire; ++i) wire[wire_len++] = (char)data[i];
       wire[wire_len] = 0;
       bank_busy = true;
-      return len;
+      return n;
     }
     void host_drain() { bank_busy = false; }
     void clear_wire() {
@@ -2107,6 +2109,151 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
       tx.pump(sink, t0 + glove1::ReplyTx::STALL_TIMEOUT_MS);
       CHECK(!tx.pending() && tx.dropped() == 2);
       CHECK(sink.blocked_violations == 0);
+    }
+
+    // 6e. NEON-R50-6 / OPUS-R50-6 (kills R07/T22: serial_tx.hpp:139 stall flush `while` -> `if`):
+    //     Queue 3 replies while sink is busy, pump ONCE at t0 + STALL_TIMEOUT_MS: ALL 3 stalled lines must be
+    //     dropped in that single pump (`!tx.pending() && tx.dropped() == 3`), then a fresh reply drains alone.
+    {
+      glove1::ReplyTx tx;
+      FakeUsbSink sink;
+      sink.bank_busy = true;
+      tx.send_line("L1", 1000);
+      tx.send_line("L2", 1000);
+      tx.send_line("L3", 1000);
+      tx.pump(sink, 1000 + glove1::ReplyTx::STALL_TIMEOUT_MS);
+      CHECK(!tx.pending() && tx.dropped() == 3 && tx.sep_pending() == 0);
+      tx.send_line("FRESH", 1061);
+      sink.host_drain();
+      int guard = 0;
+      while ((tx.pending() || tx.sep_pending() > 0) && guard++ < 16) {
+        tx.pump(sink, 1061);
+        sink.host_drain();
+      }
+      CHECK(!tx.pending() && tx.sep_pending() == 0 && tx.dropped() == 3);
+      CHECK(!strcmp(sink.wire, "FRESH\r\n"));
+      CHECK(sink.blocked_violations == 0);
+    }
+
+    // 6f. NEON-R50-6 / OPUS-R50-6 (kills R19/T12: serial_tx.hpp:116 separator-path `&& wrote <= chunk`):
+    //     Latch separator mid-line, inject bogus `(size_t)-1` return on separator write once: sep_pending() must
+    //     remain 3 (no underflow / OOB read on SEP), and subsequent recovery must emit exact "\0\r\n".
+    {
+      glove1::ReplyTx tx;
+      FakeUsbSink sink;
+      char msg100[101];
+      memset(msg100, 'E', 100);
+      msg100[100] = 0;
+      tx.send_line(msg100, 1000);
+      tx.pump(sink, 1000);  // 63 bytes sent -> mid_line_ == true
+      tx.pump(sink, 1000 + glove1::ReplyTx::STALL_TIMEOUT_MS);
+      CHECK(!tx.pending() && tx.sep_pending() == 3);
+      sink.host_drain();
+      sink.return_bogus_minus1 = true;
+      tx.pump(sink, 1070);
+      CHECK(tx.sep_pending() == 3 && !tx.pending());
+      sink.return_bogus_minus1 = false;
+      sink.host_drain();
+      tx.pump(sink, 1071);
+      CHECK(tx.sep_pending() == 0 && !tx.pending());
+      CHECK(sink.wire_len == 63 + 3 && !memcmp(sink.wire + 63, "\0\r\n", 3));
+      CHECK(sink.blocked_violations == 0);
+    }
+
+    // 6g. NEON-R50-6 (kills T24: serial_tx.hpp:153 `if (mid_line_ && sep_pending_ == 0)` -> `if (mid_line_)`):
+    //     After a partial 1-byte SEP drain (`avail == 1`), dropping another queued line must NOT reset
+    //     sep_pending_ back to 3; final wire must contain exact "\0\r\n" (never "\0\0\r\n").
+    {
+      glove1::ReplyTx tx;
+      FakeUsbSink sink;
+      char msg100[101];
+      memset(msg100, 'G', 100);
+      msg100[100] = 0;
+      tx.send_line(msg100, 1000);
+      tx.pump(sink, 1000);  // 63 bytes sent -> mid_line_ == true
+      tx.pump(sink, 1000 + glove1::ReplyTx::STALL_TIMEOUT_MS);
+      CHECK(!tx.pending() && tx.sep_pending() == 3 && tx.dropped() == 1);
+      tx.send_line("NEXT", 1065);
+      sink.max_avail = 1;
+      sink.host_drain();
+      tx.pump(sink, 1070);  // writes only '\0' of SEP -> sep_pending_ == 2, mid_line_ still true
+      CHECK(tx.sep_pending() == 2 && tx.pending() && sink.bank_busy);
+      tx.pump(sink, 1070 + glove1::ReplyTx::STALL_TIMEOUT_MS);  // drops "NEXT" while sep_pending_ == 2
+      CHECK(!tx.pending() && tx.dropped() == 2 && tx.sep_pending() == 2);
+      sink.max_avail = 63;
+      sink.host_drain();
+      tx.pump(sink, 1140);  // drains remaining "\r\n"
+      CHECK(tx.sep_pending() == 0 && !tx.pending());
+      CHECK(sink.wire_len == 63 + 3 && !memcmp(sink.wire + 63, "\0\r\n", 3));
+      CHECK(sink.blocked_violations == 0);
+    }
+
+    // 6h. OPUS-R50-6 (kills R03: serial_tx.hpp:129 `mid_line_ = true` constant):
+    //     After a complete line ("OK\r\n") finishes, dropping a subsequent unstarted stalled line must keep
+    //     sep_pending() == 0 and emit exact "OK\r\nAFTER\r\n" with no spurious "\0\r\n".
+    {
+      glove1::ReplyTx tx;
+      FakeUsbSink sink;
+      tx.send_line("OK", 1000);
+      tx.pump(sink, 1000);  // completes "OK\r\n" -> mid_line_ == false
+      CHECK(!tx.pending() && sink.bank_busy && !strcmp(sink.wire, "OK\r\n"));
+      tx.send_line("NEXT", 1005);
+      tx.pump(sink, 1005 + glove1::ReplyTx::STALL_TIMEOUT_MS);
+      CHECK(!tx.pending() && tx.dropped() == 1 && tx.sep_pending() == 0);
+      tx.send_line("AFTER", 1070);
+      sink.host_drain();
+      tx.pump(sink, 1070);
+      CHECK(!tx.pending() && tx.sep_pending() == 0);
+      CHECK(!strcmp(sink.wire, "OK\r\nAFTER\r\n"));
+      CHECK(sink.blocked_violations == 0);
+    }
+
+    // 6i. NEON-R50-6 / OPUS-R50-6 (kills R09/R17/T16/T17: data-path `avail < chunk`, `MAX_CHUNK < chunk`,
+    //     and `count_ -= wrote` vs `count_ -= chunk` on partial writes).
+    {
+      // (i) max_avail == 10 < chunk (27 B): clamps write to 10 B (kills R17/T16).
+      glove1::ReplyTx tx1;
+      FakeUsbSink sink1;
+      sink1.max_avail = 10;
+      tx1.send_line("0123456789abcdefghijklmno", 1000);
+      tx1.pump(sink1, 1000);
+      CHECK(tx1.pending() && sink1.wire_len == 10 && sink1.max_chunk_seen == 10);
+      int guard1 = 0;
+      while (tx1.pending() && guard1++ < 16) {
+        sink1.host_drain();
+        tx1.pump(sink1, 1001 + (uint32_t)guard1);
+      }
+      CHECK(!tx1.pending() && !strcmp(sink1.wire, "0123456789abcdefghijklmno\r\n"));
+      CHECK(sink1.blocked_violations == 0);
+
+      // (ii) max_avail == 128 > MAX_CHUNK (63 B): clamps write to 63 B (kills T17).
+      glove1::ReplyTx tx2;
+      FakeUsbSink sink2;
+      sink2.max_avail = 128;
+      char msg100[101];
+      memset(msg100, 'C', 100);
+      msg100[100] = 0;
+      tx2.send_line(msg100, 1000);
+      tx2.pump(sink2, 1000);
+      CHECK(tx2.pending() && sink2.wire_len == 63 && sink2.max_chunk_seen == 63 && sink2.blocked_violations == 0);
+      sink2.host_drain();
+      tx2.pump(sink2, 1001);
+      CHECK(!tx2.pending() && sink2.wire_len == 102 && sink2.blocked_violations == 0);
+
+      // (iii) Partial write return (wrote == 10 < chunk == 32): count_ decrements by wrote, not chunk (kills R09).
+      glove1::ReplyTx tx3;
+      FakeUsbSink sink3;
+      sink3.max_write_return = 10;
+      tx3.send_line("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123", 1000);
+      tx3.pump(sink3, 1000);
+      CHECK(tx3.pending() && sink3.wire_len == 10);
+      int guard3 = 0;
+      while (tx3.pending() && guard3++ < 16) {
+        sink3.host_drain();
+        tx3.pump(sink3, 1001 + (uint32_t)guard3);
+      }
+      CHECK(!tx3.pending() && !strcmp(sink3.wire, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123\r\n"));
+      CHECK(sink3.blocked_violations == 0);
     }
   }
 }
