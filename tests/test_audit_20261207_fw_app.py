@@ -16789,6 +16789,7 @@ def test_r44_cam_thread_interrupt_during_start_stops_and_joins_before_close(monk
             self.release_read = threading.Event()
             self.in_read = False
             self.concurrent_close = False
+            self.read_after_close = False
             self.close_called = False
             self.read_calls = 0
             self._lock = threading.Lock()
@@ -16797,6 +16798,8 @@ def test_r44_cam_thread_interrupt_during_start_stops_and_joins_before_close(monk
             with self._lock:
                 self.read_calls += 1
                 self.in_read = True
+                if self.close_called:
+                    self.read_after_close = True
             self.entered_read.set()
             try:
                 self.release_read.wait(timeout=1.0)
@@ -16879,39 +16882,170 @@ def test_r44_cam_thread_interrupt_during_start_stops_and_joins_before_close(monk
         assert cam.close_called is True
         assert cam.concurrent_close is False, f"{mode}: camera.close() raced with active camera.read()!"
 
-    # 2. Narrow CPython window: Thread.start() interrupted after _ident is set but BEFORE _started.set().
-    #    cam_stop.set() runs before _started.set(), join's RuntimeError is guarded (original error surfaces),
-    #    and _cam_worker observes cam_stop.is_set() without reading camera.
-    def _interrupt_ident_before_started(self):
-        if getattr(getattr(self, "_target", None), "__name__", "") == "_cam_worker":
-            self._ident = 999999  # simulates _set_ident() before _started.set()
-            raise KeyboardInterrupt("interrupted before _started.set()")
-        return real_start(self)
+    # 2. Narrow CPython window (OPUS-R44-2): real OS thread spawned via _thread.start_new_thread() and held
+    #    on a gate BEFORE _bootstrap() runs (so ident is None and _started is clear when KeyboardInterrupt
+    #    unwinds Thread.start()). Unconditional cam_stop.set() must run before returning so the main.py close
+    #    guard closes the camera and the worker exits on release with 0 reads and 0 reads-after-close.
+    import _thread
 
-    monkeypatch.setattr(threading.Thread, "start", _interrupt_ident_before_started)
-    cam2 = _RaceDetectCam()
-    clk2 = ManualClock(1_000_000_000)
-    rec2 = Recorder(GloveClient(SimLink(SimGlove(None, "M"), clk2), clk2), camera=cam2, clock=time.monotonic_ns, require_home=False)
-    with pytest.raises(KeyboardInterrupt, match="before _started.set"):
-        rec2.record(0.2)
-    assert rec2._cam_thread is None and not rec2.camera_thread_alive and cam2.read_calls == 0
+    for mode in ("recorder", "runner"):
+        cam2 = _RaceDetectCam()
+        cam2.release_read.set()  # do not stall if a broken mutant enters cam2.read()
+        gate = threading.Event()
+        boot_done = threading.Event()
+        spawned2: list[threading.Thread] = []
 
-    sim3 = SimGlove(None, "M", execution_mode=True)
-    clk3 = ManualClock(1_000_000_000)
-    runner3 = Runner(
-        GloveClient(SimLink(sim3, clk3), clk3),
-        _ZeroPolicy(),
-        camera=cam2,
-        hz=50.0,
-        clock=time.monotonic_ns,
-        allow_execution=True,
-        require_home=False,
-    )
-    with pytest.raises(KeyboardInterrupt, match="before _started.set"):
-        runner3.run(0.2)
-    assert runner3._cam_thread is None and not runner3.camera_thread_alive
-    assert runner3._async_cam is False and runner3._latest_frame is None
-    assert not sim3.controller.enabled and cam2.read_calls == 0
+        def _interrupt_real_os_thread_before_bootstrap(
+            self,
+            _gate=gate,
+            _done=boot_done,
+            _spawned=spawned2,
+        ):
+            if getattr(getattr(self, "_target", None), "__name__", "") == "_cam_worker":
+                with threading._active_limbo_lock:
+                    threading._limbo[self] = self
+                _spawned.append(self)
+
+                def _gated_bootstrap(thr=self, g=_gate, done=_done) -> None:
+                    try:
+                        g.wait(timeout=5.0)
+                        thr._bootstrap()
+                    finally:
+                        done.set()
+
+                try:
+                    _thread.start_new_thread(_gated_bootstrap, ())
+                except Exception:
+                    with threading._active_limbo_lock:
+                        threading._limbo.pop(self, None)
+                    raise
+                raise KeyboardInterrupt("interrupted right after _start_new_thread before _bootstrap")
+            return real_start(self)
+
+        monkeypatch.setattr(threading.Thread, "start", _interrupt_real_os_thread_before_bootstrap)
+        clk2 = ManualClock(1_000_000_000)
+        sim2 = SimGlove(None, "M", execution_mode=(mode == "runner"))
+        glove2 = GloveClient(SimLink(sim2, clk2), clk2)
+        try:
+            if mode == "recorder":
+                obj2 = Recorder(glove2, camera=cam2, clock=time.monotonic_ns, require_home=False)
+                with pytest.raises(KeyboardInterrupt, match="before _bootstrap"):
+                    obj2.record(0.1)
+                assert obj2._in_record is False and obj2._record_require_homed is False
+            else:
+                obj2 = Runner(
+                    glove2,
+                    _ZeroPolicy(),
+                    camera=cam2,
+                    hz=50.0,
+                    clock=time.monotonic_ns,
+                    allow_execution=True,
+                    require_home=False,
+                )
+                with pytest.raises(KeyboardInterrupt, match="before _bootstrap"):
+                    obj2.run(0.1)
+                assert obj2._async_cam is False and obj2._latest_frame is None
+                assert not sim2.controller.enabled
+
+            assert len(spawned2) == 1
+            assert spawned2[0].ident is None and not spawned2[0]._started.is_set() and not spawned2[0].is_alive()
+            assert obj2._cam_thread is None and not obj2.camera_thread_alive
+            # Mirror app/main.py:289,415 teardown before releasing the held OS thread.
+            if not obj2.camera_thread_alive:
+                cam2.close()
+            assert cam2.close_called is True
+        finally:
+            gate.set()
+            if spawned2:
+                assert boot_done.wait(timeout=5.0), f"{mode}: gated OS thread did not finish _bootstrap()"
+                if spawned2[0]._started.is_set():
+                    spawned2[0].join(timeout=5.0)
+
+        assert not spawned2[0].is_alive()
+        assert cam2.read_calls == 0, f"{mode}: worker called camera.read() {cam2.read_calls}x after startup interrupt!"
+        assert cam2.read_after_close is False, f"{mode}: worker read camera AFTER camera.close()!"
+        assert cam2.concurrent_close is False
+
+
+def test_r45_stop_camera_thread_unstarted_and_race_thread_never_hung_without_join():
+    """CARBON-R44-1 & OPUS-R44-2: direct unit tests for _stop_camera_thread():
+    (a) unstarted threading.Thread (ident is None) unconditionally sets cam_stop and returns False;
+    (b) thread doubles whose is_alive() transitions False -> True or False -> False -> True (Carbon's
+        RaceThread) join cleanly or return False — NEVER returning True ('hung') with joins == 0;
+    (c) RuntimeError on initial join retries when is_alive() becomes True; genuinely hung thread returns True."""
+    import threading
+
+    from app.recorder import _stop_camera_thread
+
+    # (a) Unstarted real threading.Thread (ident is None, _started clear): sets cam_stop and returns False.
+    ev_unstarted = threading.Event()
+    t_unstarted = threading.Thread(target=lambda: None, daemon=True)
+    assert t_unstarted.ident is None and not t_unstarted.is_alive()
+    assert _stop_camera_thread(t_unstarted, ev_unstarted, 1.0) is False
+    assert ev_unstarted.is_set() is True
+
+    class _FakeEvent:
+        def __init__(self, initial: bool = False) -> None:
+            self.val = initial
+
+        def is_set(self) -> bool:
+            return self.val
+
+        def set(self) -> None:
+            self.val = True
+
+    class _RaceThread:
+        def __init__(self, flip_at: int, *, stay_alive_after_join: bool = False, fail_first_join: bool = False, started_init: bool = False) -> None:
+            self._started = _FakeEvent(started_init)
+            self.ident = None
+            self.flip_at = flip_at
+            self.stay_alive_after_join = stay_alive_after_join
+            self.fail_first_join = fail_first_join
+            self.n = 0
+            self.joins = 0
+            self.joined_stopped = False
+
+        def is_alive(self) -> bool:
+            self.n += 1
+            if self.joined_stopped and not self.stay_alive_after_join:
+                return False
+            if self.n >= self.flip_at:
+                self._started.set()
+                return True
+            return False
+
+        def join(self, timeout=None) -> None:
+            self.joins += 1
+            if self.fail_first_join and self.joins == 1:
+                raise RuntimeError("cannot join thread before it is started")
+            if not self.stay_alive_after_join:
+                self.joined_stopped = True
+                self._started.val = False
+
+    # (b1) False -> True: second is_alive() check catches thread, calls join() (joins == 1), returns False.
+    ev_r2 = threading.Event()
+    rt2 = _RaceThread(flip_at=2)
+    assert _stop_camera_thread(rt2, ev_r2, 1.0) is False
+    assert ev_r2.is_set() and rt2.joins == 1
+
+    # (b2) Carbon's exact RaceThread (False -> False -> True): NEVER returns True with joins == 0.
+    ev_r3 = threading.Event()
+    rt3 = _RaceThread(flip_at=3)
+    res3 = _stop_camera_thread(rt3, ev_r3, 1.0)
+    assert ev_r3.is_set() and res3 is False
+    assert not (res3 and rt3.joins == 0)
+
+    # (b3) Initial join raises RuntimeError (not yet started), then is_alive() becomes True -> retries join().
+    ev_re = threading.Event()
+    rt_re = _RaceThread(flip_at=2, fail_first_join=True, started_init=True)
+    assert _stop_camera_thread(rt_re, ev_re, 1.0) is False
+    assert ev_re.is_set() and rt_re.joins == 2
+
+    # (b4) Genuinely hung thread (still alive after join timeout): calls join() once and returns True.
+    ev_hung = threading.Event()
+    rt_hung = _RaceThread(flip_at=1, stay_alive_after_join=True)
+    assert _stop_camera_thread(rt_hung, ev_hung, 1.0) is True
+    assert ev_hung.is_set() and rt_hung.joins == 1
 
 
 def test_r44_recorder_overshoot_avoids_per_sample_q_and_still_detects_home_loss():

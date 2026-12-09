@@ -153,7 +153,9 @@ _CPP_PHASE23_RE = re.compile(
 
 
 def _strip_c_comments(src: str) -> str:
-    """Apply ISO C++11 Phase-2 line splicing (reverted inside raw string literals) and strip // and /* */ comments."""
+    """Apply ISO C++11 Phase-1 EOL normalization, Phase-2 line splicing (reverted inside raw string literals),
+    and Phase-3 comment stripping (each comment replaced by a single space)."""
+    src = src.replace("\r\n", "\n").replace("\r", "\n")
     out: list[str] = []
     pos = 0
     for m in _CPP_PHASE23_RE.finditer(src):
@@ -162,10 +164,10 @@ def _strip_c_comments(src: str) -> str:
         kind = m.lastgroup
         tok = m.group(0)
         if kind == "lcom":
-            pass
+            out.append(" ")
         elif kind == "bcom":
-            nl = tok.count("\n")
-            out.append("\n" * nl if nl else " ")
+            # ISO C++11 [lex.phases]/3: each comment (single- or multi-line) is replaced by one space character.
+            out.append(" ")
         elif kind == "raw":
             q = tok.index('"')
             out.append(re.sub(_SPLICE, "", tok[:q]) + tok[q:])
@@ -214,29 +216,40 @@ def _keep_brace_depth(masked: str, target_depth: int) -> str:
     return "".join(out)
 
 
-def _top_level_brace_headers(masked: str) -> list[str]:
-    """Return the normalized declaration header preceding every file-scope `{ ... }` block in `masked`."""
+def _top_level_blocks_and_decls(masked: str) -> tuple[list[str], list[str]]:
+    """Return `(brace_headers, semicolon_decls)` for all file-scope `{ ... }` blocks and `;`-terminated declarations."""
     headers: list[str] = []
+    decls: list[str] = []
     buf: list[str] = []
     depth = 0
     in_pp = False
-    for i, ch in enumerate(masked):
+    at_line_start = True
+    for ch in masked:
         if depth == 0:
             if ch == "\n":
                 in_pp = False
+                at_line_start = True
                 buf.append(" ")
             elif in_pp:
                 continue
-            elif (ch == "#" or masked[i : i + 2] == "%:") and (i == 0 or masked[i - 1] == "\n" or not "".join(buf).strip()):
+            elif ch == "#" and at_line_start:
+                assert not "".join(buf).strip(), f"stray tokens before preprocessor directive: {''.join(buf)!r}"
                 in_pp = True
-                buf.clear()
+                at_line_start = False
             elif ch == "{":
                 headers.append(" ".join("".join(buf).split()))
                 buf.clear()
                 depth = 1
+                at_line_start = False
             elif ch == ";":
+                stmt = " ".join("".join(buf).split())
+                if stmt:
+                    decls.append(stmt + ";")
                 buf.clear()
+                at_line_start = False
             else:
+                if not ch.isspace():
+                    at_line_start = False
                 buf.append(ch)
         else:
             if ch == "{":
@@ -244,8 +257,56 @@ def _top_level_brace_headers(masked: str) -> list[str]:
             elif ch == "}":
                 depth -= 1
                 assert depth >= 0, "unbalanced '}' in sketch"
+                if depth == 0:
+                    at_line_start = False
     assert depth == 0, "unbalanced '{' in sketch"
-    return headers
+    tail = " ".join("".join(buf).split())
+    assert not tail, f"unexpected trailing file-scope tokens in sketch: {tail!r}"
+    return headers, decls
+
+
+def _find_paren_args(masked: str, kw_re: str) -> list[tuple[int, int, str]]:
+    """Return `(start, end, inner)` for every balanced-parenthesis `kw_re(...)` in string/comment-masked C++."""
+    found: list[tuple[int, int, str]] = []
+    n = len(masked)
+    for m in re.finditer(kw_re + r"\s*\(", masked):
+        depth = 1
+        i = m.end()
+        while i < n and depth > 0:
+            ch = masked[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        assert depth == 0, f"unbalanced parentheses in {kw_re!r} at offset {m.start()}"
+        found.append((m.start(), i, masked[m.end() : i - 1]))
+    return found
+
+
+def _find_brackets(masked: str) -> list[tuple[int, int, str]]:
+    """Return `(start, end, inner)` for every top-level balanced `[...]` span in string/comment-masked C++."""
+    found: list[tuple[int, int, str]] = []
+    n = len(masked)
+    i = 0
+    while i < n:
+        if masked[i] == "[":
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                if masked[j] == "[":
+                    depth += 1
+                elif masked[j] == "]":
+                    depth -= 1
+                j += 1
+            assert depth == 0, f"unbalanced '[' at offset {i}"
+            found.append((i, j, masked[i + 1 : j - 1]))
+            i = j
+        elif masked[i] == "]":
+            raise AssertionError(f"unmatched ']' at offset {i}")
+        else:
+            i += 1
+    return found
 
 
 def _brace_depth_at(code: str, pos: int) -> int:
@@ -306,18 +367,29 @@ def _parse_cpp_int(lit: str) -> int:
 _FORBIDDEN_OUTSIDE_WDT_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:REG_)?(?:WDT|GCLK)[A-Za-z0-9_]*"
     r"|\b(?:Wdt|Gclk|PM|Pm|SYSCTRL|Sysctrl|PAC0|Pac|RTC|Rtc|EIC|Eic"
+    r"|SERCOM\d*|PORT|PORT_IOBUS|TC\d+|TCC\d+|ADC|DMAC|EVSYS|AC|DAC|I2S|MTB"
     r"|SysTick|SCB|NVIC|DSU|NVMCTRL|SCS_BASE|SysTick_BASE"
-    r"|APBAMASK|OSCULP32K|HPB0_ADDR|HPB1_ADDR|HPB2_ADDR"
-    r"|typedef|using|union|nullptr|NULL|volatile|reinterpret_cast|static_cast|const_cast|uintptr_t|intptr_t"
-    r"|memcpy|memmove|memset|bcopy|__builtin_memcpy|__builtin_memmove|__builtin_memset"
-    r"|noInterrupts|__disable_irq|__set_PRIMASK|__WFI|__WFE"
-    r"|sysTickHook|attachInterrupt|serialEvent|yield|while|do)\b"
-    r"|(?<![A-Za-z0-9_])(?:REG_PM|PM_APBAMASK|REG_SYSCTRL|REG_PAC0|REG_RTC|REG_EIC|GCM_)[A-Za-z0-9_]*"
+    r"|APBAMASK|OSCULP32K|HPB0_ADDR|HPB1_ADDR|HPB2_ADDR|USB_ADDR|PORT_ADDR|DMAC_ADDR"
+    r"|typedef|using|union|nullptr|NULL|volatile|mutable|extern|auto|operator|friend|new|delete"
+    r"|reinterpret_cast|static_cast|const_cast|dynamic_cast|bit_cast|uintptr_t|intptr_t|offsetof"
+    r"|memcpy|memmove|memset|bcopy|alloca|setjmp|longjmp|exit|_Exit|abort"
+    r"|__builtin_memcpy|__builtin_memmove|__builtin_memset|__attribute__"
+    r"|noInterrupts|__disable_irq|__set_PRIMASK|__WFI|__WFE|NVIC_SystemReset"
+    r"|sysTickHook|attachInterrupt|serialEvent|yield|while|do|goto|switch)\b"
+    r"|(?<![A-Za-z0-9_])(?:REG_PM|PM_APBAMASK|REG_SYSCTRL|REG_PAC0|REG_RTC|REG_EIC|GCM_"
+    r"|REG_USB|REG_PORT|REG_SERCOM|REG_TC|REG_TCC|REG_ADC|REG_DMAC|REG_EVSYS|REG_AC|REG_DAC|REG_I2S|REG_MTB)[A-Za-z0-9_]*"
     r"|\b[A-Za-z0-9_]*_Handler\b"
     r"|\(\s*(?:(?:const|volatile|struct|class|union|unsigned|signed)\s+)*[A-Za-z_][A-Za-z0-9_:]*(?:\s+(?:const|volatile))*\s*\*+(?:\s*(?:const|volatile|__restrict__|restrict))*\s*\)"
     r"|\b0[xX](?:4000|E000)[0-9A-Fa-f']{4,}(?![0-9A-Fa-f])"
     r"|\b(?:__asm__|__asm|asm)\b"
 )
+
+_ALLOWED_INCLUDES = frozenset({
+    '"config.h"',
+    '"src/controller.h"',
+    '"src/dxl2.h"',
+    '"src/serial_tx.hpp"',
+})
 
 _ALLOWED_TOP_LEVEL_BLOCK_RES = (
     re.compile(r"^static void watchdog_begin\s*\(\s*\)$"),
@@ -328,6 +400,63 @@ _ALLOWED_TOP_LEVEL_BLOCK_RES = (
     re.compile(r"^static bool execution_jumper\s*\(\s*\)$"),
     re.compile(r"^void setup\s*\(\s*\)$"),
     re.compile(r"^void loop\s*\(\s*\)$"),
+)
+
+_ALLOWED_TOP_LEVEL_DECL_RES = (
+    re.compile(r"^const uint32_t DXL_TIMEOUT_MS = \d+;$"),
+    re.compile(r"^const uint32_t DXL_EEPROM_TIMEOUT_MS = \d+;$"),
+    re.compile(r"^const uint16_t DXL_EEPROM_END_ADDR = \d+;$"),
+    re.compile(r"^const uint32_t DXL_SYNC_READ_TIMEOUT_MS = \d+;$"),
+    re.compile(r"^const uint32_t WATCHDOG_MS = \d+;$"),
+    re.compile(r"^static bool watchdog_started = false;$"),
+    re.compile(r"^static const uint16_t STATE_BLOCK_LEN = \d+;$"),
+    re.compile(r"^static ArduinoClock bus_clock;$"),
+    re.compile(r"^static_assert\s*\(\s*glove1::ReplyTx::MAX_CHUNK\s*<=\s*EPX_SIZE\s*-\s*1\s*,\s*\);$"),
+    re.compile(r"^static DxlBus bus;$"),
+    re.compile(r"^static glove1::Controller\s*\*\s*controller;$"),
+    re.compile(r"^static UsbTxSink usb_tx;$"),
+    re.compile(r"^static glove1::ReplyTx reply_tx;$"),
+    re.compile(r"^static char reply\[\d+\];$"),
+    re.compile(r"^static uint32_t next_tick_ms;$"),
+    re.compile(r"^const int MODE_SAMPLES = \d+;$"),
+)
+
+_INT_TYPE_CAST_RE = re.compile(
+    r"\(\s*(?:(?:unsigned|signed|const|volatile)\s+)*"
+    r"(?:long(?:\s+long)?|int|short|char|u?int(?:8|16|32|64)_t|size_t|ssize_t|ptrdiff_t|uintptr_t|intptr_t)\s*\)"
+)
+_INT_FUNC_CAST_RE = re.compile(
+    r"\b(?:u?int(?:8|16|32|64)_t|size_t|ssize_t|ptrdiff_t|uintptr_t|intptr_t|unsigned|signed|long|int|short|char)\s*\("
+)
+_ALLOWED_INT_CAST_TARGET_RE = re.compile(
+    r"^\s*(?:j\b|b\s*\[\s*[016789]\s*\]|current_ma\s*\[\s*j\s*\]"
+    r"|\(\s*(?:\(\s*uint(?:16|32)_t\s*\)\s*b\s*\[\s*[06]\s*\]|raw\s*(?:&|>>)))"
+)
+_PTR_ARITH_VAR_RE = re.compile(
+    r"\b(?:position|current_ma|data|b|reply|raw_state_|goal_bytes_|joint_ids_|controller)\s*(?:\+=|-=|\+\+|--)"
+    r"|(?:\+\+|--)\s*(?:position|current_ma|data|b|reply|raw_state_|goal_bytes_|joint_ids_|controller)\b"
+    r"|\b(?:position|current_ma|data|b|reply|raw_state_|goal_bytes_|joint_ids_)\s*[+-]\s*"
+    r"|\b(?:position|current_ma|data|reply|raw_state_|goal_bytes_|joint_ids_)\s*=[^=]"
+)
+
+_ALLOWED_OUTSIDE_STAR_RES = (
+    ("DxlBus::read_state params", re.compile(r"\bbool\s+read_state\s*\(\s*int32_t\s*\*\s*position\s*,\s*int16_t\s*\*\s*current_ma\s*\)\s*override\b")),
+    ("DxlBus::read_state b ptr/mul", re.compile(r"\bconst\s+uint8_t\s*\*\s*b\s*=\s*&raw_state_\[\s*\(\s*size_t\s*\)\s*j\s*\*\s*STATE_BLOCK_LEN\s*\]\s*;")),
+    ("DxlBus::write_currents param", re.compile(r"\bbool\s+write_currents\s*\(\s*const\s+int16_t\s*\*\s*current_ma\s*\)\s*override\b")),
+    ("DxlBus::write_currents goal_bytes_[2*j]", re.compile(r"\bgoal_bytes_\[\s*2\s*\*\s*j\s*\]")),
+    ("DxlBus::write_currents goal_bytes_[2*j+1]", re.compile(r"\bgoal_bytes_\[\s*2\s*\*\s*j\s*\+\s*1\s*\]")),
+    ("DxlBus raw_state_ array size", re.compile(r"\buint8_t\s+raw_state_\[\s*NUM_JOINTS\s*\*\s*STATE_BLOCK_LEN\s*\]\s*;")),
+    ("DxlBus goal_bytes_ array size", re.compile(r"\buint8_t\s+goal_bytes_\[\s*NUM_JOINTS\s*\*\s*2\s*\]\s*;")),
+    ("UsbTxSink::write param", re.compile(r"\bsize_t\s+write\s*\(\s*const\s+uint8_t\s*\*\s*data\s*,\s*size_t\s+len\s*\)")),
+    ("file-scope controller ptr", re.compile(r"\bstatic\s+glove1::Controller\s*\*\s*controller\s*;")),
+)
+
+_ALLOWED_OUTSIDE_AMP_RES = (
+    ("DxlBus::read ref param", re.compile(r"\bbool\s+read\s*\(\s*uint8_t\s+id\s*,\s*uint16_t\s+addr\s*,\s*uint8_t\s+size\s*,\s*uint32_t\s*&\s*value\s*\)\s*override\b")),
+    ("DxlBus::read_state &hw_alert_", re.compile(r",\s*&hw_alert_\s*\)")),
+    ("DxlBus::read_state &raw_state_", re.compile(r"\bconst\s+uint8_t\s*\*\s*b\s*=\s*&raw_state_\[\s*\(\s*size_t\s*\)\s*j\s*\*\s*STATE_BLOCK_LEN\s*\]\s*;")),
+    ("DxlBus::write_currents raw & 0xFFu", re.compile(r"\(\s*raw\s*&\s*0xFFu\s*\)")),
+    ("setup() &the_controller", re.compile(r"\bcontroller\s*=\s*&the_controller\s*;")),
 )
 
 _ALLOWED_FOR_HEADER_RE = re.compile(
@@ -362,6 +491,24 @@ def _assert_no_forbidden_wdt_aliases(text: str, context: str) -> None:
     assert "$" not in scan, f"forbidden GNU '$' identifier character in {context}"
     m = _FORBIDDEN_OUTSIDE_WDT_RE.search(scan)
     assert m is None, f"forbidden WDT/GCLK/clock/MMIO/alias/loop token {m.group(0)!r} in {context}"
+    m_func_cast = _INT_FUNC_CAST_RE.search(scan)
+    assert m_func_cast is None, f"forbidden functional integer cast {m_func_cast.group(0)!r} in {context}"
+    for m_cast in _INT_TYPE_CAST_RE.finditer(scan):
+        preceding = scan[max(0, m_cast.start() - 32) : m_cast.start()]
+        tail = scan[m_cast.end() : m_cast.end() + 48]
+        if (
+            re.search(r"\buint32_t\s+now_ms\s*$", preceding)
+            and re.fullmatch(r"\(\s*uint32_t\s*\)", m_cast.group(0))
+            and re.match(r"^\s*const\s+override\b", tail)
+        ):
+            continue
+        assert _ALLOWED_INT_CAST_TARGET_RE.match(tail), (
+            f"forbidden integer/pointer-to-int cast {m_cast.group(0)!r} before {tail.strip()!r} in {context}"
+        )
+    m_pa = _PTR_ARITH_VAR_RE.search(scan)
+    assert m_pa is None, f"forbidden pointer/buffer arithmetic {m_pa.group(0)!r} in {context}"
+    m_serial_bool = re.search(r"(?:!\s*Serial\b|\bbool\s*\(\s*Serial\s*\)|\bif\s*\(\s*Serial\b)", scan)
+    assert m_serial_bool is None, f"forbidden Serial boolean wait/check {m_serial_bool.group(0)!r} in {context}"
     for m_num in _CPP_INT_LIT_RE.finditer(scan):
         val = _parse_cpp_int(m_num.group(1))
         assert not (0x40000000 <= val <= 0x4000FFFF or 0xE000E000 <= val <= 0xE000EFFF), (
@@ -369,17 +516,96 @@ def _assert_no_forbidden_wdt_aliases(text: str, context: str) -> None:
         )
 
 
+def _assert_only_allowed_stars_and_amps(outside_wdt: str) -> None:
+    rem_star = outside_wdt
+    for label, pat in _ALLOWED_OUTSIDE_STAR_RES:
+        hits = list(pat.finditer(rem_star))
+        assert len(hits) == 1, f"expected unique allowed '*' construct ({label}), found {len(hits)}"
+        rem_star = rem_star[: hits[0].start()] + " " + rem_star[hits[0].end() :]
+    assert "*" not in rem_star, (
+        f"forbidden pointer declaration, dereference, or multiplication '*' outside allowlist: "
+        f"{rem_star[max(0, rem_star.index('*') - 30) : rem_star.index('*') + 30]!r}"
+    )
+
+    rem_amp = outside_wdt
+    for label, pat in _ALLOWED_OUTSIDE_AMP_RES:
+        hits = list(pat.finditer(rem_amp))
+        assert len(hits) == 1, f"expected unique allowed '&' construct ({label}), found {len(hits)}"
+        rem_amp = rem_amp[: hits[0].start()] + " " + rem_amp[hits[0].end() :]
+    assert "&" not in rem_amp, (
+        f"forbidden address-of/reference/logical-AND '&' outside allowlist: "
+        f"{rem_amp[max(0, rem_amp.index('&') - 30) : rem_amp.index('&') + 30]!r}"
+    )
+
+
+def _assert_only_allowed_subscripts(
+    masked: str,
+    wdt_spans: list[tuple[int, int]],
+    dxl_span: tuple[int, int],
+    avail_span: tuple[int, int],
+    loop_span: tuple[int, int],
+) -> None:
+    dxl_allowed = {
+        ("joint_ids_", "j"),
+        ("JOINTS", "j"),
+        ("joint_ids_", "NUM_JOINTS"),
+        ("raw_state_", "(size_t)j * STATE_BLOCK_LEN"),
+        ("raw_state_", "NUM_JOINTS * STATE_BLOCK_LEN"),
+        ("current_ma", "j"),
+        ("position", "j"),
+        ("b", "0"),
+        ("b", "1"),
+        ("b", "6"),
+        ("b", "7"),
+        ("b", "8"),
+        ("b", "9"),
+        ("goal_bytes_", "2 * j"),
+        ("goal_bytes_", "2 * j + 1"),
+        ("goal_bytes_", "NUM_JOINTS * 2"),
+    }
+    for start, end, inner in _find_brackets(masked):
+        if any(s <= start < e for s, e in wdt_spans):
+            continue
+        norm_inner = " ".join(inner.split())
+        prefix = masked[max(0, start - 64) : start].rstrip()
+        suffix = masked[end : min(len(masked), end + 48)].lstrip()
+        # 1. Lambda introducer [] in loop()'s run_due_tick call.
+        if norm_inner == "" and loop_span[0] <= start < loop_span[1] and re.search(r"\bmillis\s*,$", prefix):
+            continue
+        # 2. File-scope `static char reply[512];` declaration only (no reply[...] accesses anywhere).
+        if re.search(r"\bstatic\s+char\s+reply$", prefix) and re.fullmatch(r"\d+", norm_inner) and suffix.startswith(";"):
+            continue
+        # 3. Read-only `USB->DEVICE.DeviceEndpoint[ep]` strictly inside UsbTxSink::availableForWrite().
+        if (
+            avail_span[0] <= start < avail_span[1]
+            and norm_inner == "ep"
+            and re.search(r"\bUSB\s*->\s*DEVICE\.DeviceEndpoint$", prefix)
+            and (suffix.startswith(".EPCFG.bit.EPTYPE1") or suffix.startswith(".EPSTATUS.bit.BK1RDY"))
+        ):
+            continue
+        # 4. Bounded DxlBus member/parameter indexing strictly inside class DxlBus.
+        m_id = re.search(r"(?<![A-Za-z0-9_.>])([A-Za-z_][A-Za-z0-9_]*)$", prefix)
+        if dxl_span[0] <= start < dxl_span[1] and m_id and (m_id.group(1), norm_inner) in dxl_allowed:
+            continue
+        raise AssertionError(
+            f"forbidden array subscript [{norm_inner}] after {prefix[-32:]!r} at offset {start}"
+        )
+
+
 def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) -> dict[str, int]:
-    """Static regression and structural allowlist guard on firmware/firmware.ino's SAM D21 GCLK/WDT contract
-    (OPUS-R41-1, OPUS-R42-1, CARBON-R42-1/2, NEON-R43-3, CARBON-R43-2, OPUS-R43-3)."""
+    """Static regression and closed positive structural allowlist guard on firmware/firmware.ino's SAM D21
+    GCLK/WDT contract (OPUS-R41-1, OPUS-R42-1, CARBON-R42-1/2, NEON-R43-3, CARBON-R43-2, OPUS-R43-3,
+    NEON-R44-1/2, CARBON-R44-2, OPUS-R44-1)."""
     code = _strip_c_comments(sketch)
     masked = _cpp_code_only(code)
     assert "$" not in masked, "GNU '$' identifier extension is forbidden in firmware.ino"
-    assert "<%" not in masked and "%>" not in masked, "C++ digraph braces are forbidden in firmware.ino"
+    assert "\\u" not in masked and "\\U" not in masked, "UCN escapes outside string literals are forbidden in firmware.ino"
+    for dg in ("<%", "%>", "<:", ":>", "%:", "??"):
+        assert dg not in masked, f"C++ digraph/trigraph {dg!r} is forbidden in firmware.ino"
 
-    # 0. Strict file-scope block allowlist: firmware.ino defines only its 8 known types/functions
-    #    (blocks stray helpers called from setup(), custom ISRs, sysTickHook, serialEvent, and static ctors).
-    top_headers = _top_level_brace_headers(masked)
+    # 0. Strict file-scope block & declaration allowlist: firmware.ino defines only its 8 known types/functions
+    #    and 16 known file-scope declarations (blocks stray helpers, ISRs, global aliases, and static ctors).
+    top_headers, top_decls = _top_level_blocks_and_decls(masked)
     assert len(top_headers) == len(_ALLOWED_TOP_LEVEL_BLOCK_RES), (
         f"firmware.ino must define only the {len(_ALLOWED_TOP_LEVEL_BLOCK_RES)} allowed top-level blocks, "
         f"found {len(top_headers)}: {top_headers!r}"
@@ -391,20 +617,42 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
         unmatched.remove(hits[0])
     assert not unmatched, f"unexpected top-level blocks in firmware.ino: {unmatched!r}"
 
+    assert len(top_decls) == len(_ALLOWED_TOP_LEVEL_DECL_RES), (
+        f"firmware.ino must define only the {len(_ALLOWED_TOP_LEVEL_DECL_RES)} allowed file-scope declarations, "
+        f"found {len(top_decls)}: {top_decls!r}"
+    )
+    unmatched_decls = list(top_decls)
+    for pat in _ALLOWED_TOP_LEVEL_DECL_RES:
+        hits = [d for d in unmatched_decls if pat.fullmatch(d)]
+        assert len(hits) == 1, f"expected unique file-scope decl matching {pat.pattern!r}, found {hits!r} in {top_decls!r}"
+        unmatched_decls.remove(hits[0])
+    assert not unmatched_decls, f"unexpected file-scope declarations in firmware.ino: {unmatched_decls!r}"
+
     b_start, b_end, body = _extract_function_span(code, r"\bstatic\s+void\s+watchdog_begin\s*\(\s*\)")
     f_start, f_end, feed_body = _extract_function_span(code, r"\bstatic\s+void\s+watchdog_feed\s*\(\s*\)")
+    clk_start, _, clk_body = _extract_function_span(code, r"\bstruct\s+ArduinoClock\b")
     dxl_start, dxl_end, _ = _extract_function_span(code, r"\bclass\s+DxlBus\b[^{]*")
     p_start, p_end, pet_body = _extract_function_span(code, r"\bvoid\s+pet_watchdog\s*\(\s*\)\s*override")
+    usb_start, usb_end, _ = _extract_function_span(code, r"\bclass\s+UsbTxSink\b")
+    av_start, av_end, avail_body = _extract_function_span(code, r"\bint\s+availableForWrite\s*\(\s*\)\s*const")
+    uw_start, uw_end, usb_write_body = _extract_function_span(code, r"\bsize_t\s+write\s*\(\s*const\s+uint8_t\s*\*\s*data\s*,\s*size_t\s+len\s*\)")
     j_start, j_end, jumper_body = _extract_function_span(code, r"\bstatic\s+bool\s+execution_jumper\s*\(\s*\)")
     s_start, _, setup_body = _extract_function_span(code, r"\bvoid\s+setup\s*\(\s*\)")
-    l_start, _, loop_body = _extract_function_span(code, r"\bvoid\s+loop\s*\(\s*\)")
+    l_start, l_end, loop_body = _extract_function_span(code, r"\bvoid\s+loop\s*\(\s*\)")
     assert _brace_depth_at(code, b_start) == 0, "watchdog_begin() must be defined at file scope"
     assert _brace_depth_at(code, f_start) == 0, "watchdog_feed() must be defined at file scope"
+    assert _brace_depth_at(code, clk_start) == 0, "ArduinoClock must be defined at file scope"
     assert _brace_depth_at(code, j_start) == 0, "execution_jumper() must be defined at file scope"
     assert _brace_depth_at(code, s_start) == 0, "setup() must be defined at file scope"
     assert _brace_depth_at(code, l_start) == 0, "loop() must be defined at file scope"
     assert _brace_depth_at(code, p_start) == 1 and dxl_start < p_start < p_end < dxl_end, (
         "pet_watchdog() must be a member of DxlBus"
+    )
+    assert _brace_depth_at(code, av_start) == 1 and usb_start < av_start < av_end < usb_end, (
+        "availableForWrite() must be a member of UsbTxSink"
+    )
+    assert _brace_depth_at(code, uw_start) == 1 and usb_start < uw_start < uw_end < usb_end, (
+        "write() must be a member of UsbTxSink"
     )
     # Brace-depth-aware visibility check: nested `{ private: }` inside a method or inner struct cannot fool DxlBus scope.
     dxl_open = masked.index("{", dxl_start) + 1
@@ -426,8 +674,8 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
         "watchdog_started must not be read or mutated outside watchdog_begin()/watchdog_feed()"
     )
 
-    # 2. Strict whole-sketch preprocessor allowlist: only #include "...", #define DXL_SERIAL Serial1, and
-    #    balanced #if defined(BDPIN_DXL_PWR_EN) / #endif, with all watchdog targets at depth 0.
+    # 2. Strict whole-sketch preprocessor allowlist: match ANY '#' anywhere in mask_line (rejecting bare '#',
+    #    '#/*\n*/define', '#undef', '# 123', mid-line '#', and unlisted #includes), with all targets at depth 0.
     depth_targets = [
         ("watchdog_started", ws_start),
         ("watchdog_begin", b_start),
@@ -437,27 +685,33 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
         ("setup", s_start),
         ("loop", l_start),
     ]
+    seen_includes: list[str] = []
     pp_depth = 0
     offset = 0
     for raw_line, mask_line in zip(code.splitlines(keepends=True), masked.splitlines(keepends=True), strict=True):
-        m_dir = re.match(r"^\s*(?:#|%:)\s*([A-Za-z_]+)\b", mask_line)
-        if m_dir:
+        if "#" in mask_line:
+            m_dir = re.match(r"^\s*#\s*([A-Za-z_]+)\b", mask_line)
+            assert m_dir is not None, f"unexpected or malformed '#' token in firmware.ino: {raw_line!r}"
+            after_hash = re.sub(r"^\s*#", "", mask_line, count=1)
+            assert "#" not in after_hash, f"multiple '#' tokens on line in firmware.ino: {raw_line!r}"
             directive = m_dir.group(1)
             if directive == "include":
-                assert re.match(r'^\s*(?:#|%:)\s*include\s+"[^"\n]+"\s*$', raw_line), (
+                m_inc = re.match(r'^\s*#\s*include\s+("[^"\n]+")\s*$', raw_line)
+                assert m_inc is not None and m_inc.group(1) in _ALLOWED_INCLUDES, (
                     f"unexpected #include directive: {raw_line!r}"
                 )
+                seen_includes.append(m_inc.group(1))
             elif directive == "define":
-                assert re.match(r"^\s*(?:#|%:)\s*define\s+DXL_SERIAL\s+Serial1\s*$", mask_line), (
+                assert re.match(r"^\s*#\s*define\s+DXL_SERIAL\s+Serial1\s*$", mask_line), (
                     f"only `#define DXL_SERIAL Serial1` is allowed in firmware.ino, got: {raw_line!r}"
                 )
             elif directive == "if":
-                assert re.match(r"^\s*(?:#|%:)\s*if\s+defined\s*\(\s*BDPIN_DXL_PWR_EN\s*\)\s*$", mask_line), (
+                assert re.match(r"^\s*#\s*if\s+defined\s*\(\s*BDPIN_DXL_PWR_EN\s*\)\s*$", mask_line), (
                     f"unexpected #if directive: {raw_line!r}"
                 )
                 pp_depth += 1
             elif directive == "endif":
-                assert re.match(r"^\s*(?:#|%:)\s*endif\s*$", mask_line), f"malformed #endif: {raw_line!r}"
+                assert re.match(r"^\s*#\s*endif\s*$", mask_line), f"malformed #endif: {raw_line!r}"
                 pp_depth -= 1
                 assert pp_depth >= 0, "unbalanced #endif in sketch"
             else:
@@ -468,12 +722,26 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
                 assert pp_depth == 0, f"{label} must sit at preprocessor depth 0 (found depth {pp_depth})"
         offset = line_end
     assert pp_depth == 0, f"unclosed preprocessor conditional block at EOF (depth={pp_depth})"
+    assert len(seen_includes) == len(_ALLOWED_INCLUDES) and set(seen_includes) == _ALLOWED_INCLUDES, (
+        f"unexpected #include set in firmware.ino: {seen_includes!r}"
+    )
 
     # 3. Regression guard on code outside watchdog_begin() / watchdog_feed(): forbid WDT/GCLK/clock/MMIO/alias/
-    #    blocking-loop constructs, allow only bounded known for-loops, and pin exact call-site counts.
+    #    pointer-to-int/blocking-loop constructs, allow only bounded known for-loops (balanced-paren parsed),
+    #    exact allowed */&/[] constructs, USB access solely inside UsbTxSink::availableForWrite(), and exact calls.
     _assert_no_forbidden_wdt_aliases(outside_wdt, "code outside watchdog_begin()/watchdog_feed()")
-    for m_for in re.finditer(r"\bfor\s*\(([^()]*)\)", outside_wdt):
-        hdr = " ".join(m_for.group(1).split())
+    _assert_only_allowed_stars_and_amps(outside_wdt)
+    _assert_only_allowed_subscripts(masked, spans, (dxl_start, dxl_end), (av_start, av_end), (l_start, l_end))
+    outside_usb_avail = masked[:av_start] + masked[av_end:]
+    assert not re.search(r"\bUSB\b", outside_usb_avail), (
+        "USB peripheral pointer is only allowed inside UsbTxSink::availableForWrite()"
+    )
+    for_calls = _find_paren_args(outside_wdt, r"\bfor")
+    assert len(for_calls) == len(re.findall(r"\bfor\b", outside_wdt)), (
+        "malformed or non-standard 'for' statement outside WDT helpers"
+    )
+    for _, _, inner in for_calls:
+        hdr = " ".join(inner.split())
         assert _ALLOWED_FOR_HEADER_RE.fullmatch(hdr), f"unbounded or unexpected for-loop outside WDT helpers: for ({hdr})"
     assert len(re.findall(r"\bwatchdog_begin\b", outside_wdt)) == 1, "watchdog_begin must be called only in setup()"
     assert len(re.findall(r"\bwatchdog_feed\b", outside_wdt)) == 2, (
@@ -482,6 +750,41 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
     assert len(re.findall(r"pet_watchdog", masked)) == 1, (
         "pet_watchdog must appear only once in firmware.ino (its private DxlBus override; no sketch callers)"
     )
+    assert len(re.findall(r"\bsetup\b", masked)) == 1, "setup() must not be called or referenced elsewhere in firmware.ino"
+    assert len(re.findall(r"\bloop\b", masked)) == 1, "loop() must not be called or referenced elsewhere in firmware.ino"
+    assert len(re.findall(r"\bdecltype\b", outside_wdt)) == 1 and re.search(r"\bdecltype\s*\(\s*DXL_SERIAL\s*\)", outside_wdt), (
+        "decltype is allowed only in DxlBus's proto_ transport type (decltype(DXL_SERIAL))"
+    )
+    # Pin `b` initialization as the sole assignment to `b` in outside_wdt (no pointer reassignment).
+    b_assigns = re.findall(r"\bb\s*=[^=]", outside_wdt)
+    assert len(b_assigns) == 1 and re.search(
+        r"\bconst\s+uint8_t\s*\*\s*b\s*=\s*&raw_state_\[\s*\(\s*size_t\s*\)\s*j\s*\*\s*STATE_BLOCK_LEN\s*\]\s*;",
+        outside_wdt,
+    ), f"unexpected pointer assignment to b: {b_assigns!r}"
+
+    # Pin small helper bodies: ArduinoClock and UsbTxSink (sole USB-> reader + non-blocking write).
+    assert re.fullmatch(
+        r"uint32_t\s+micros\s*\(\s*\)\s*const\s*\{\s*return\s*::micros\s*\(\s*\)\s*;\s*\}",
+        " ".join(_cpp_code_only(clk_body).split()),
+    ), f"unexpected ArduinoClock body:\n{clk_body}"
+    avail_stmts = _split_top_level_statements(avail_body)
+    assert len(avail_stmts) == 3, f"UsbTxSink::availableForWrite() must have 3 statements, found {avail_stmts}"
+    assert re.fullmatch(r"if\s*\(\s*!USBDevice\.configured\s*\(\s*\)\s*\)\s*(?:return\s+0\s*;|\{\s*return\s+0\s*;\s*\})", avail_stmts[0]), avail_stmts[0]
+    assert re.fullmatch(
+        r"for\s*\(\s*uint8_t\s+ep\s*=\s*1\s*;\s*ep\s*<\s*USB_EPT_NUM\s*;\s*(?:\+\+ep|ep\+\+)\s*\)\s*\{\s*"
+        r"if\s*\(\s*USB\s*->\s*DEVICE\.DeviceEndpoint\[ep\]\.EPCFG\.bit\.EPTYPE1\s*==\s*3\s*\)\s*\{\s*"
+        r"return\s+USB\s*->\s*DEVICE\.DeviceEndpoint\[ep\]\.EPSTATUS\.bit\.BK1RDY\s*\?\s*0\s*:\s*\(\s*EPX_SIZE\s*-\s*1\s*\)\s*;\s*"
+        r"\}\s*\}",
+        avail_stmts[1],
+    ), avail_stmts[1]
+    assert re.fullmatch(r"return\s+0\s*;", avail_stmts[2]), avail_stmts[2]
+    uw_stmts = _split_top_level_statements(usb_write_body)
+    assert len(uw_stmts) == 5, f"UsbTxSink::write() must have 5 statements, found {uw_stmts}"
+    assert re.fullmatch(r"if\s*\(\s*len\s*==\s*0\s*\)\s*(?:return\s+0\s*;|\{\s*return\s+0\s*;\s*\})", uw_stmts[0]), uw_stmts[0]
+    assert re.fullmatch(r"if\s*\(\s*len\s*>=\s*EPX_SIZE\s*\)\s*(?:len\s*=\s*EPX_SIZE\s*-\s*1\s*;|\{\s*len\s*=\s*EPX_SIZE\s*-\s*1\s*;\s*\})", uw_stmts[1]), uw_stmts[1]
+    assert re.fullmatch(r"if\s*\(\s*availableForWrite\s*\(\s*\)\s*<=\s*0\s*\)\s*(?:return\s+0\s*;|\{\s*return\s+0\s*;\s*\})", uw_stmts[2]), uw_stmts[2]
+    assert re.fullmatch(r"const\s+size_t\s+wrote\s*=\s*Serial\.write\s*\(\s*data\s*,\s*len\s*\)\s*;", uw_stmts[3]), uw_stmts[3]
+    assert re.fullmatch(r"return\s+wrote\s*<=\s*len\s*\?\s*wrote\s*:\s*0\s*;", uw_stmts[4]), uw_stmts[4]
 
     # 4. watchdog_begin(): exact 13-statement synchronized GCLK/WDT sequence (allows consistent GCLK2 -> GCLK3..8).
     begin_stmts = _split_top_level_statements(body)
@@ -568,7 +871,8 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
 
     # 6. Call sites: pet_watchdog() is solely watchdog_feed(); execution_jumper() is the exact bounded 5-sample
     #    debounce loop and holds the sketch's sole delay(1); setup() is straight-line with exact tail
-    #    controller->begin(millis()) -> watchdog_begin() -> next_tick_ms; loop() starts with sole watchdog_feed().
+    #    controller->begin(millis()) -> watchdog_begin() -> next_tick_ms; loop() has exact 5 un-gated statements
+    #    starting with watchdog_feed() and unconditionally running run_due_tick() before pump().
     pet_stmts = _split_top_level_statements(pet_body)
     assert len(pet_stmts) == 1 and re.fullmatch(r"watchdog_feed\s*\(\s*\)\s*;", pet_stmts[0]), pet_stmts
 
@@ -584,20 +888,22 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
     assert re.fullmatch(r"return\s+true\s*;", jumper_stmts[1]), jumper_stmts[1]
     m_samples = re.findall(r"\bconst\s+int\s+MODE_SAMPLES\s*=\s*(\d+)\s*;", masked)
     assert len(m_samples) == 1 and 5 <= int(m_samples[0]) <= 20, f"unexpected MODE_SAMPLES: {m_samples}"
-    delay_matches = list(re.finditer(r"\bdelay\s*\(([^()]*)\)", masked))
+    assert len(re.findall(r"\bdelay\b", masked)) == 1, "sketch must reference delay() exactly once (inside execution_jumper())"
+    delay_matches = _find_paren_args(masked, r"\bdelay")
     assert len(delay_matches) == 1, f"sketch must have exactly one delay() call (delay(1) in execution_jumper()), found {len(delay_matches)}"
-    assert delay_matches[0].group(1).strip() == "1" and j_start <= delay_matches[0].start() < j_end, (
-        f"the sole delay() call must be delay(1) inside execution_jumper(), got delay({delay_matches[0].group(1)!r})"
+    d_start, _, d_arg = delay_matches[0]
+    assert d_arg.strip() == "1" and j_start <= d_start < j_end, (
+        f"the sole delay() call must be delay(1) inside execution_jumper(), got delay({d_arg!r})"
     )
-    assert not re.search(r"\bdelayMicroseconds\s*\(", masked), "delayMicroseconds() is forbidden in sketch"
+    assert not re.search(r"\bdelayMicroseconds\b", masked), "delayMicroseconds() is forbidden in sketch"
 
     setup_lines: list[str] = []
     setup_pp_depth = 0
     for line in _cpp_code_only(setup_body).splitlines():
-        if re.match(r"^\s*(?:#|%:)", line):
-            if re.match(r"^\s*(?:#|%:)\s*if\s+defined\s*\(\s*BDPIN_DXL_PWR_EN\s*\)\s*$", line):
+        if "#" in line:
+            if re.match(r"^\s*#\s*if\s+defined\s*\(\s*BDPIN_DXL_PWR_EN\s*\)\s*$", line):
                 setup_pp_depth += 1
-            elif re.match(r"^\s*(?:#|%:)\s*endif\s*$", line):
+            elif re.match(r"^\s*#\s*endif\s*$", line):
                 setup_pp_depth -= 1
                 assert setup_pp_depth >= 0, f"unbalanced #endif in setup():\n{setup_body}"
             else:
@@ -612,20 +918,47 @@ def _assert_sketch_watchdog_contract(sketch: str, host_test: str | None = None) 
         f"unexpected control flow in setup() could skip watchdog_begin():\n{setup_body}"
     )
     setup_stmts = _split_top_level_statements(setup_no_pp)
-    assert len(setup_stmts) >= 3, setup_stmts
-    assert re.fullmatch(r"controller\s*->\s*begin\s*\(\s*millis\s*\(\s*\)\s*\)\s*;", setup_stmts[-3]), setup_stmts[-3:]
-    assert re.fullmatch(r"watchdog_begin\s*\(\s*\)\s*;", setup_stmts[-2]), setup_stmts[-3:]
-    assert re.fullmatch(r"next_tick_ms\s*=\s*millis\s*\(\s*\)\s*\+\s*CONTROL_PERIOD_MS\s*;", setup_stmts[-1]), (
-        setup_stmts[-3:]
-    )
+    assert len(setup_stmts) == 11, f"setup() must contain exactly 11 straight-line statements, found {len(setup_stmts)}: {setup_stmts}"
+    assert re.fullmatch(r"pinMode\s*\(\s*MODE_PIN\s*,\s*INPUT_PULLUP\s*\)\s*;", setup_stmts[0]), setup_stmts[0]
+    assert re.fullmatch(r"pinMode\s*\(\s*LED_BUILTIN\s*,\s*OUTPUT\s*\)\s*;", setup_stmts[1]), setup_stmts[1]
+    assert re.fullmatch(r"pinMode\s*\(\s*BDPIN_DXL_PWR_EN\s*,\s*OUTPUT\s*\)\s*;", setup_stmts[2]), setup_stmts[2]
+    assert re.fullmatch(r"digitalWrite\s*\(\s*BDPIN_DXL_PWR_EN\s*,\s*LOW\s*\)\s*;", setup_stmts[3]), setup_stmts[3]
+    assert re.fullmatch(r"Serial\.begin\s*\(\s*USB_BAUD\s*\)\s*;", setup_stmts[4]), setup_stmts[4]
+    assert re.fullmatch(r"DXL_SERIAL\.begin\s*\(\s*DXL_BAUD\s*\)\s*;", setup_stmts[5]), setup_stmts[5]
+    assert re.fullmatch(r"static\s+glove1::Controller\s+the_controller\s*\(\s*bus\s*,\s*execution_jumper\s*\(\s*\)\s*\)\s*;", setup_stmts[6]), setup_stmts[6]
+    assert re.fullmatch(r"controller\s*=\s*&the_controller\s*;", setup_stmts[7]), setup_stmts[7]
+    assert re.fullmatch(r"controller\s*->\s*begin\s*\(\s*millis\s*\(\s*\)\s*\)\s*;", setup_stmts[8]), setup_stmts[8]
+    assert re.fullmatch(r"watchdog_begin\s*\(\s*\)\s*;", setup_stmts[9]), setup_stmts[9]
+    assert re.fullmatch(r"next_tick_ms\s*=\s*millis\s*\(\s*\)\s*\+\s*CONTROL_PERIOD_MS\s*;", setup_stmts[10]), setup_stmts[10]
     assert len(re.findall(r"\bwatchdog_begin\b", setup_no_pp)) == 1, setup_body
 
+    loop_masked = _cpp_code_only(loop_body)
     _assert_no_forbidden_wdt_aliases(loop_body, "loop()")
-    assert "*" not in _cpp_code_only(loop_body), f"pointer declaration/dereference forbidden in loop():\n{loop_body}"
+    assert "*" not in loop_masked, f"pointer declaration/dereference forbidden in loop():\n{loop_body}"
+    assert "&" not in loop_masked, f"address-of/logical-AND forbidden in loop():\n{loop_body}"
     assert "*" not in setup_no_pp, f"pointer declaration/dereference forbidden in setup():\n{setup_body}"
+    assert not re.search(r"\b(?:return|goto)\b", loop_masked), f"early return/goto forbidden in loop():\n{loop_body}"
+    assert not re.search(r"\bloop\s*\(", loop_masked), f"recursive loop() call forbidden in loop():\n{loop_body}"
     loop_stmts = _split_top_level_statements(loop_body)
-    assert len(loop_stmts) >= 1 and re.fullmatch(r"watchdog_feed\s*\(\s*\)\s*;", loop_stmts[0]), loop_stmts
-    assert len(re.findall(r"\bwatchdog_feed\b", _cpp_code_only(loop_body))) == 1, loop_body
+    assert len(loop_stmts) == 5, f"loop() must contain exactly 5 top-level statements, found {len(loop_stmts)}: {loop_stmts}"
+    assert re.fullmatch(r"watchdog_feed\s*\(\s*\)\s*;", loop_stmts[0]), loop_stmts[0]
+    assert re.fullmatch(
+        r"if\s*\(\s*glove1::run_due_tick\s*\(\s*next_tick_ms\s*,\s*millis\s*,\s*"
+        r"\[\s*\]\s*\(\s*uint32_t\s+now\s*\)\s*\{\s*controller\s*->\s*tick\s*\(\s*now\s*\)\s*;\s*\}\s*\)\s*\)\s*\{\s*"
+        r"digitalWrite\s*\(\s*LED_BUILTIN\s*,\s*controller\s*->\s*enabled\s*\(\s*\)\s*\?\s*HIGH\s*:\s*LOW\s*\)\s*;\s*\}",
+        loop_stmts[1],
+    ), loop_stmts[1]
+    assert re.fullmatch(r"const\s+uint32_t\s+cmd_now\s*=\s*millis\s*\(\s*\)\s*;", loop_stmts[2]), loop_stmts[2]
+    assert re.fullmatch(r"reply_tx\.pump\s*\(\s*usb_tx\s*,\s*cmd_now\s*\)\s*;", loop_stmts[3]), loop_stmts[3]
+    assert re.fullmatch(
+        r"if\s*\(\s*controller\s*->\s*pump\s*\(\s*Serial\s*,\s*cmd_now\s*,\s*reply\s*,\s*sizeof(?:\s+reply|\s*\(\s*reply\s*\))\s*\)\s*\)\s*\{\s*"
+        r"const\s+uint32_t\s+tx_now\s*=\s*millis\s*\(\s*\)\s*;\s*"
+        r"reply_tx\.send_line\s*\(\s*reply\s*,\s*tx_now\s*\)\s*;\s*"
+        r"reply_tx\.pump\s*\(\s*usb_tx\s*,\s*tx_now\s*\)\s*;\s*"
+        r"digitalWrite\s*\(\s*LED_BUILTIN\s*,\s*controller\s*->\s*enabled\s*\(\s*\)\s*\?\s*HIGH\s*:\s*LOW\s*\)\s*;\s*\}",
+        loop_stmts[4],
+    ), loop_stmts[4]
+    assert len(re.findall(r"\bwatchdog_feed\b", loop_masked)) == 1, loop_body
 
     # 7. Derive exact hardware WDT periods from parsed GCLK/WDT registers and pin against sketch (+ host tests).
     divider = 1 << (div_val + 1)  # GCLK_GENCTRL_DIVSEL is pinned above
@@ -892,13 +1225,39 @@ _WDT_MUTANTS: list[tuple[str, object]] = [
     ("R43_11_float_exp_digit_sep_chr_mask", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  (void)1e1'0; WDT->CTRL.reg = 0; (void)2e1'0;\n")),
     ("R43_12_union_type_pun_mmio", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  union { uint32_t a; uint8_t *p; } u; u.a = 0x40001UL << 12; *u.p = 0;\n")),
     ("R43_13_null_ptr_arith_mmio", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  uint8_t *p = 0; p[0x40001UL << 12] = 0;\n")),
+    # Round 44 survivors: NEON-R44-1/2, CARBON-R44-2, OPUS-R44-1 (+ structural closure mutants).
+    ("R44_NEON_1a_delay_parens_before_release", lambda s: _replace_once(s, "  controller->begin(millis());\n", "  delay((2000));\n  controller->begin(millis());\n")),
+    ("R44_NEON_1b_for_parens_in_loop", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  for (; !(USBDevice.configured()); ) {}\n")),
+    ("R44_NEON_1c_for_parens_in_DxlBus_write", lambda s: _insert_after_once(s, "  bool write(uint8_t id, uint16_t addr, uint32_t value, uint8_t size) override {\n", "    for (; (1); ) {}\n")),
+    ("R44_NEON_1d_for_parens_in_DxlBus_ctor", lambda s: _insert_after_once(s, "  DxlBus() : proto_(DXL_SERIAL, bus_clock) {\n", "    for (; !(Serial); ) {}\n")),
+    ("R44_NEON_2_usb_neg_subscript_wdt_ctrl", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  (&USB->DEVICE.CTRLA.reg)[-0x1004000] = 0;\n")),
+    ("R44_CARBON_2a_mut1_skip_setup", lambda s: _replace_once(s, "static uint32_t next_tick_ms;\n", "#/*\n*/undef USB_BAUD\n#/*\n*/define USB_BAUD 115200); if (true) return; Serial.begin(115200\nstatic uint32_t next_tick_ms;\n")),
+    ("R44_CARBON_2b_mut1c_force_exec_cap", lambda s: _replace_once(s, "static uint32_t next_tick_ms;\n", "#/*\n*/define false true\nstatic uint32_t next_tick_ms;\n")),
+    ("R44_CARBON_2c_mut2_dxlbus_mmio", lambda s: _insert_after_once(s, "  bool read_state(int32_t *position, int16_t *current_ma) override {\n", "    static uint8_t *z; z[0x40001UL << 12] = 0;\n")),
+    ("R44_OPUS_A1_loop_return_unconfigured_usb", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  if (!USBDevice.configured()) return;\n")),
+    ("R44_OPUS_A2_loop_gate_tick_on_usb", lambda s: _replace_once(s, "if (glove1::run_due_tick(next_tick_ms, millis, [](uint32_t now) { controller->tick(now); }))", "if (USBDevice.configured() && glove1::run_due_tick(next_tick_ms, millis, [](uint32_t now) { controller->tick(now); }))")),
+    ("R44_OPUS_A3_loop_recursive_usb_wait", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  if (!USBDevice.configured()) return loop();\n")),
+    ("R44_OPUS_A4_usb_endpoint_neg_ep_wdt_ctrl", lambda s: _insert_after_once(_insert_after_once(s, "static uint32_t next_tick_ms;\n", "int wdt_alias_ep = -524808;\n"), "void loop() {\n  watchdog_feed();\n", "  USB->DEVICE.DeviceEndpoint[wdt_alias_ep].EPCFG.reg = 0;\n")),
+    ("R44_OPUS_A5_reply_ptr_to_int_subscript_wdt", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  reply[(0x40001UL << 12) - (unsigned long)reply] = 0;\n")),
+    ("R44_OPUS_A7_loop_return_no_serial", lambda s: _insert_after_once(s, "void loop() {\n  watchdog_feed();\n", "  if (!Serial) return;\n")),
+    ("R44_EXTRA_usb_write_inside_UsbTxSink", lambda s: _insert_after_once(s, "  int availableForWrite() const {\n", "    USB->DEVICE.DeviceEndpoint[-524808].EPCFG.reg = 0;\n")),
+    ("R44_EXTRA_dxlbus_current_ma_ptr_int_subscript", lambda s: _insert_after_once(s, "  bool read_state(int32_t *position, int16_t *current_ma) override {\n", "    current_ma[(0x40001UL << 12) - (unsigned long)current_ma] = 0;\n")),
+    ("R44_EXTRA_dxlbus_b_func_cast_ptr_arith", lambda s: _insert_after_once(s, "      const uint8_t *b = &raw_state_[(size_t)j * STATE_BLOCK_LEN];\n", "      b += (0x40001UL << 12) - size_t(b);\n")),
+    ("R44_EXTRA_bare_hash_line_marker", lambda s: _insert_after_once(s, "static uint32_t next_tick_ms;\n", "# 123\n")),
+    ("R44_EXTRA_digraph_subscript", lambda s: _insert_after_once(s, "  bool read_state(int32_t *position, int16_t *current_ma) override {\n", "    reply<:0:> = 0;\n")),
+    ("R44_EXTRA_delay_parenthesized_callee", lambda s: _replace_once(s, "  controller->begin(millis());\n", "  (delay)(2000);\n  controller->begin(millis());\n")),
+    ("R44_EXTRA_file_scope_stray_decl", lambda s: _insert_after_once(s, "static uint32_t next_tick_ms;\n", "static int stray_global = 0;\n")),
+    ("R44_EXTRA_unlisted_include", lambda s: _insert_after_once(s, '#include "src/serial_tx.hpp"\n', '#include "evil.h"\n')),
+    ("R44_EXTRA_dxlbus_decltype_ptr_reassign", lambda s: _insert_after_once(s, "    if (!ok) return false;\n", "    position = decltype(position)(0x40001UL << 12);\n")),
+    ("R44_EXTRA_setup_hardcode_exec_mode", lambda s: _replace_once(s, "static glove1::Controller the_controller(bus, execution_jumper());", "static glove1::Controller the_controller(bus, true);")),
 ]
 
 
-def test_r44_cpp_phase23_lexer_handles_raw_strings_splices_dollar_and_float_exp():  # Council R44, NEON-R43-3, CARBON-R43-2, OPUS-R43-3
+def test_r44_cpp_phase23_lexer_handles_raw_strings_splices_dollar_and_float_exp():  # Council R44-R45, NEON-R43-3, CARBON-R43-2, OPUS-R43-3, CARBON-R44-2
     """Direct unit checks on _strip_c_comments / _cpp_code_only proving ISO C++11 Phase-2/3 soundness:
-    line splices inside raw strings are reverted, '$' stays part of identifiers, float-exponent digit
-    separators never mask subsequent code as char literals, and line-spliced comments still strip."""
+    line splices inside raw strings are reverted, multi-line /* */ comments collapse to a single space
+    ([lex.phases]/3, keeping #/*\\n*/define on one directive line), '$' stays part of identifiers,
+    float-exponent digit separators never mask subsequent code as char literals, and line-spliced comments strip."""
     # 1. Raw-string splice reversal (B2 and W2) exposes WDT->CTRL.reg = 0 as live code.
     b2 = '(void)(R"x()x\\\n")x");\nWDT->CTRL.reg = 0;\n// "\n'
     assert "WDT->CTRL.reg = 0;" in _cpp_code_only(_strip_c_comments(b2))
@@ -918,6 +1277,11 @@ def test_r44_cpp_phase23_lexer_handles_raw_strings_splices_dollar_and_float_exp(
     assert "{" not in _cpp_code_only(_strip_c_comments(spliced_raw))
     # 5. Line-spliced single-line comment still comments out the next line (E20).
     assert "watchdog_begin" not in _strip_c_comments("// disabled \\\n  watchdog_begin();\n")
+    # 6. ISO C++11 [lex.phases]/3: multi-line block comment inside directive collapses to ONE space, not newlines (CARBON-R44-2).
+    pp_bcom = _strip_c_comments("#/*\n*/define false true\n")
+    assert pp_bcom == "# define false true\n", repr(pp_bcom)
+    pp_undef = _strip_c_comments("#/*\n\n*/undef USB_BAUD\n")
+    assert pp_undef == "# undef USB_BAUD\n", repr(pp_undef)
 
 
 def test_r42_watchdog_contract_accepts_consistent_gclk_renumbering():  # Council R42, OPUS-R41-1
@@ -942,19 +1306,18 @@ def test_r43_watchdog_contract_accepts_benign_raw_string_literal():  # Council R
     """A benign C++11 raw string literal containing an unescaped quote and brace outside WDT helpers must pass."""
     sketch = (FW / "firmware.ino").read_text()
     host_test = (ROOT / "tests" / "firmware_host_test.cpp").read_text()
-    benign = _insert_after_once(
+    benign = _replace_once(
         sketch,
-        "void loop() {\n  watchdog_feed();\n",
-        '  (void)sizeof(R"(12" {)");\n',
+        '"ReplyTx chunk must fit in one USB Bulk IN packet"',
+        'R"(12" {)"',
     )
     periods = _assert_sketch_watchdog_contract(benign, host_test)
     assert periods["hw_nominal_ms"] == 500
 
 
 @pytest.mark.parametrize(("mutant_id", "mutate"), _WDT_MUTANTS, ids=[m[0] for m in _WDT_MUTANTS])
-def test_r42_watchdog_contract_kills_mutants(mutant_id, mutate):  # Council R42-R44, OPUS-R41-1, OPUS-R42-1, CARBON-R42-1/2, NEON-R43-3, CARBON-R43-2, OPUS-R43-3
-    """Every Opus R41/R42 survivor (S01-S07, P01-P09), Carbon R42 bypass (C01-C08), R43 survivor (R43_01-R43_13),
-    register/MMIO/macro alias mutant (E01-E21), and prior WDT mutant (K01-K20) must fail _assert_sketch_watchdog_contract."""
+def test_r42_watchdog_contract_kills_mutants(mutant_id, mutate):  # Council R42-R45, OPUS-R41-1/R42-1/R43-3/R44-1, CARBON-R42-1/2/R43-2/R44-2, NEON-R43-3/R44-1/2
+    """Every R40-R44 watchdog/MMIO/lexer/control-flow mutant must fail _assert_sketch_watchdog_contract."""
     sketch = (FW / "firmware.ino").read_text()
     host_test = (ROOT / "tests" / "firmware_host_test.cpp").read_text()
     mutated = mutate(sketch)
@@ -1061,6 +1424,80 @@ def _openrb_compile_cmd(cli: str, sketch_dir: Path, build_dir: Path, out_dir: Pa
     ]
 
 
+def _find_arm_objdump(cli: str) -> str | None:
+    """Locate arm-none-eabi-objdump alongside the Arduino SAMD toolchain (or PATH) without hardcoding user paths."""
+    props = subprocess.run(
+        [cli, "compile", "-b", FQBN, "--show-properties", str(FW)],
+        capture_output=True, text=True, timeout=60,
+    )
+    if props.returncode == 0:
+        for line in props.stdout.splitlines():
+            if line.startswith("compiler.path="):
+                comp_dir = Path(line.split("=", 1)[1].strip())
+                for name in ("arm-none-eabi-objdump", "arm-none-eabi-objdump.exe"):
+                    cand = comp_dir / name
+                    if cand.is_file():
+                        return str(cand)
+    return shutil.which("arm-none-eabi-objdump")
+
+
+def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path) -> None:
+    """Verify compiled OpenRB-150 ELF disassembly: no literal or store targets GCLK/WDT (0x40000C00..0x40001FFF)
+    outside watchdog_begin/watchdog_feed (and SAMD21 core clock init), and setup()/loop() retain real WDT/tick calls."""
+    objdump = _find_arm_objdump(cli)
+    if not objdump or not elf_path.is_file():
+        return
+    res = subprocess.run([objdump, "-d", "-C", str(elf_path)], capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr[-2000:]
+
+    fn_lines: dict[str, list[str]] = {}
+    fn_gclk_refs: dict[str, set[int]] = {}
+    fn_wdt_refs: dict[str, set[int]] = {}
+    cur_fn: str | None = None
+    for line in res.stdout.splitlines():
+        m_fn = re.match(r"^[0-9a-fA-F]+\s+<(.+)>:$", line)
+        if m_fn:
+            cur_fn = m_fn.group(1)
+            fn_lines[cur_fn] = []
+            continue
+        if cur_fn is None:
+            continue
+        fn_lines[cur_fn].append(line)
+        body = line.split(":", 1)[1] if ":" in line else line
+        for m_hex in re.finditer(r"(?:\.word\s+0x|#0x|\b0x)([0-9a-fA-F]{8})\b", body):
+            val = int(m_hex.group(1), 16)
+            if 0x40000C00 <= val <= 0x40000FFF:
+                fn_gclk_refs.setdefault(cur_fn, set()).add(val)
+            elif 0x40001000 <= val <= 0x40001FFF:
+                fn_wdt_refs.setdefault(cur_fn, set()).add(val)
+
+    allowed_wdt_fns = {"watchdog_feed()", "watchdog_begin()", "setup"}
+    allowed_gclk_fns = {
+        "watchdog_begin()",
+        "setup",
+        "SystemInit",
+        "init",
+        "SERCOM::initClockNVIC()",
+        "USBDeviceClass::init()",
+    }
+    bad_wdt = {fn: sorted(hex(v) for v in vals) for fn, vals in fn_wdt_refs.items() if fn not in allowed_wdt_fns}
+    bad_gclk = {fn: sorted(hex(v) for v in vals) for fn, vals in fn_gclk_refs.items() if fn not in allowed_gclk_fns}
+    assert not bad_wdt, f"unexpected WDT/APBA (0x40001000..0x40001FFF) references in compiled ELF: {bad_wdt}"
+    assert not bad_gclk, f"unexpected GCLK (0x40000C00..0x40000FFF) references in compiled ELF: {bad_gclk}"
+
+    # Positive sanity checks proving the disassembly actually parsed real compiled WDT/setup/loop code.
+    assert "watchdog_feed()" in fn_wdt_refs and 0x40001000 in fn_wdt_refs["watchdog_feed()"], fn_wdt_refs
+    setup_wdt_fns = {fn for fn in ("setup", "watchdog_begin()") if fn in fn_wdt_refs}
+    assert setup_wdt_fns and any(0x40001000 in fn_wdt_refs[fn] for fn in setup_wdt_fns), fn_wdt_refs
+    setup_gclk_fns = {fn for fn in ("setup", "watchdog_begin()") if fn in fn_gclk_refs}
+    assert setup_gclk_fns and any(0x40000C00 in fn_gclk_refs[fn] for fn in setup_gclk_fns), fn_gclk_refs
+    setup_asm = "\n".join(fn_lines.get("setup", ()))
+    loop_asm = "\n".join(fn_lines.get("loop", ()))
+    assert "<glove1::Controller::begin(unsigned long)>" in setup_asm, "compiled setup() missing Controller::begin()"
+    assert "<watchdog_feed()>" in loop_asm, "compiled loop() missing watchdog_feed() call"
+    assert "<glove1::Controller::tick(unsigned long)>" in loop_asm, "compiled loop() missing Controller::tick() call"
+
+
 def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):
     cli = shutil.which("arduino-cli")
     if not cli:
@@ -1068,10 +1505,13 @@ def test_firmware_compiles_for_the_openrb_150(tmp_path: Path):
     cores = subprocess.run([cli, "core", "list"], capture_output=True, text=True, timeout=120).stdout
     if "OpenRB-150" not in cores:
         pytest.skip("arduino-cli OpenRB-150 board package not installed (README: Firmware)")
+    build_dir = tmp_path / "build"
+    out_dir = tmp_path / "out"
     r = subprocess.run(
-        _openrb_compile_cmd(cli, FW, tmp_path / "build", tmp_path / "out"),
+        _openrb_compile_cmd(cli, FW, build_dir, out_dir),
         capture_output=True, text=True, timeout=900,
     )
     combined = r.stdout + r.stderr
     assert r.returncode == 0, combined[-4000:]
     assert "warning:" not in combined.lower(), f"OpenRB-150 build emitted warnings (OPUS-R6-2):\n{combined[-4000:]}"
+    _assert_openrb_elf_wdt_isolation(cli, build_dir / "firmware.ino.elf")

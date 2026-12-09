@@ -38,26 +38,32 @@ def _stop_camera_thread(
     cam_stop: threading.Event,
     timeout_s: float = CAMERA_JOIN_TIMEOUT_S,
 ) -> bool:
-    """Signal cam_stop and join cam_thread if started; return True iff the thread is still alive.
+    """Signal cam_stop and join cam_thread if started; return True iff a joined thread is still alive.
 
     Calling cam_stop.set() unconditionally first establishes a happens-before edge: if a newly spawned OS
     thread was interrupted inside Thread.start() before _started.set(), it observes cam_stop.is_set() on
     entry to _cam_worker() and exits without touching the camera, while any thread that already reached
-    _started.set() is joined cleanly before returning (NEON-R43-2, CARBON-R43-1).
+    _started.set() is joined cleanly before returning. Returning True only when join() actually ran and
+    timed out ensures an unjoined startup-race thread is never misclassified as hung (NEON-R43-2,
+    CARBON-R43-1, CARBON-R44-1).
     """
     cam_stop.set()
     if cam_thread is None:
         return False
+    joined = False
     started = getattr(cam_thread, "_started", None)
     if cam_thread.is_alive() or (started.is_set() if started is not None else cam_thread.ident is not None):
         try:
             cam_thread.join(timeout=timeout_s)
+            joined = True
         except RuntimeError:
             if cam_thread.is_alive():
                 cam_thread.join(timeout=timeout_s)
-    elif cam_thread.is_alive():
+                joined = True
+    if not joined and cam_thread.is_alive():
         cam_thread.join(timeout=timeout_s)
-    return cam_thread.is_alive()
+        joined = True
+    return cam_thread.is_alive() if joined else False
 
 
 def quaternion(r) -> tuple[float, float, float, float]:
