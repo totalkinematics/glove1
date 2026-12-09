@@ -1268,11 +1268,11 @@ def test_firmware_box_limits_allow_hyperextension_and_docs_state_per_servo_box_h
 
 # --- GLOVE1-CAD-11: docs/wiring.md W4 ordering, CLI, hop-1 scaling, aged voltage ---
 def test_wiring_w4_sequence_cli_hop1_scaling_and_aged_voltage():
-    """GLOVE1-CAD-11: W4 runs after Servo bus setup & firmware upload, gives full CLI with --seconds 30 --port PORT
+    """GLOVE1-CAD-11: W4 runs after Servo bus setup & firmware upload, gives full CLI with --seconds 30 --home home.json --port PORT
     and ~155 mA check, handles longer hop-1 cable scaling (4.4 / 8.6), and fixes aged worn voltage (4.0 to 4.2 V)."""
     w = (ROOT / "docs" / "wiring.md").read_text()
     assert w.index("## Servo bus") < w.index("| W4 |"), "W4 must appear after Servo bus setup and firmware upload"
-    assert "uv run python -m app.main hold thumb_ip=5000 --seconds 30 --port PORT" in w
+    assert "uv run python -m app.main hold thumb_ip=5000 --seconds 30 --home home.json --port PORT" in w
     assert "155 mA" in w and "+73" in w
     assert "4.4" in w and "8.6" in w and "V_G03" in w and "d27" in w
     assert "at least 4.05 V aged" not in w

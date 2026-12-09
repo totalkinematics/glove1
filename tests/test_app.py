@@ -4,9 +4,11 @@ bridge, with force feedback from a simulated hand1's obstacle; the policy runner
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import math
 import subprocess
+import types
 
 import numpy as np
 import pytest
@@ -53,15 +55,33 @@ def closing_hand(t: float) -> dict[str, float]:
 # --- The simulator is the firmware ---------------------------------------------------------------
 def replay_script() -> list[str]:
     rng = np.random.default_rng(5)
-    lines = ["V", "Q", "L", "T " + " ".join(["0"] * N), "E", "@ 30", "H", "Z", "X", "Z", "Z ?", "E"]
+    lines = ["V", "Q", "L", "T " + " ".join(["0"] * N), "E",
+             "P " + " ".join(["2.45"] * N), "@ 50", "H", "P " + " ".join(["-5.15"] * N), "@ 50", "H",
+             "@ 30", "H", "Z", "X", "Z", "Z ?", "E"]
     for i in range(120):
         values = rng.uniform(-900, 900, N) if i % 4 else rng.uniform(-60, 60, N)
-        lines.append(("P " if i % 5 == 0 else "T ") + " ".join(f"{v:.1f}" for v in values))
+        is_pos = i % 5 == 0
+        fmt = ".2f" if is_pos else ".1f"
+        lines.append(("P " if is_pos else "T ") + " ".join(f"{v:{fmt}}" for v in values))
         lines.append(f"! {rng.integers(0, N)} {2048 + int(rng.integers(-700, 700))}")
         lines.append(f"@ {int(rng.choice([10, 10, 20, 50]))}")
         if i % 17 == 0:
             lines += ["Q", "bogus", "T 1 2", "H now", f"@ {int(rng.choice([90, 110, 250]))}", "H", "Q", "E"]
-    lines += ["X", "Z 2048 2048 2148 " + " ".join(["2048"] * 10), "Z 1 2 3", "Z ?", "E", "P " + " ".join(["500"] * N), "@ 400", "Q"]
+    lines += ["X", "~ 0", "@ 30", "H", "Q", "~ 1", "@ 20", "H", "Q",
+              "E", "@ 20", "~ 0", "X", "@ 10", "Q", "Z", "Z foo", "Z 1 2 3", "Z " + " ".join(["10000000"] * N),
+              "Z ?", "Z ?x", "Z 2048+2048 " + " ".join(["2048"] * (N - 2)), "Z " + " ".join(["2048"] * (N + 1)),
+              "Z " + " ".join(["2050"] * N), "~ 1", "@ 20", "Q",
+              "Z 2048 2048 2148 " + " ".join(["2048"] * 10), "Z 1 2 3", "Z ?", "E",
+              # NEON-R24-1 / OPUS-R24-1 / CARBON-R24-3: succeeding re-entrant E zeroes want_ma & clears position_mode,
+              # exact G06 middle_pip 45.0 deg (+512 counts) clamps outward torque, and glued T tokens are refused.
+              "T " + " ".join(["100.0"] * N), "@ 10", "E", "@ 10", "H",
+              "P " + " ".join(["15.0"] * N), "@ 10", "X", "E", "! 0 2148", "@ 10", "H",
+              "P " + " ".join(["15.0"] * N), "@ 10", "E", "! 0 2198", "@ 10", "H",
+              "Z " + " ".join(["2048"] * N), "X", "Z " + " ".join(["2048"] * N), "E",
+              "! 5 2560", "T " + " ".join(["100.0"] * N), "@ 10", "H",
+              "T " + " ".join(["-100.0"] * N), "@ 10", "H",
+              "T 1-2 3 4 5 6 7 8 9 10 11 12 13",
+              "P " + " ".join(["500"] * N), "@ 400", "Q"]
     return lines
 
 
@@ -70,7 +90,9 @@ def test_simulator_and_firmware_give_the_same_replies(tmp_path, execution):
     """One script through firmware/src/controller.cpp and through app/sim.py: every reply must match."""
     script = (["# execution"] if execution else []) + replay_script()
     exe = build(tmp_path, "firmware_replay.cpp")
-    firmware = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60).stdout.splitlines()
+    fw_run = subprocess.run([str(exe)], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60)
+    assert fw_run.returncode == 0 and fw_run.stderr.strip() == "", fw_run.stdout + fw_run.stderr
+    firmware = fw_run.stdout.splitlines()
     bus = SimBus()
     sim, now, mine = SimController(bus, execution), 0, []
     mine.append("BEGIN ok" if sim.begin(now) else "BEGIN fault")
@@ -85,11 +107,62 @@ def test_simulator_and_firmware_give_the_same_replies(tmp_path, execution):
         elif line.startswith("!"):
             j, counts = (int(v) for v in line[1:].split())
             bus.servo[j].position = counts
+        elif line.startswith("~"):
+            bus.power = int(line[1:]) != 0
         else:
             mine.append(sim.handle(line, now)[1])
     assert len(firmware) == len(mine) > 150
     assert firmware == mine
     assert bus.max_goal == sim.cap_ma and bus.refused == 0
+
+
+def test_sim_controller_enable_reset_and_exact_limit_boundaries():
+    """Pin app/sim.py safety guards directly (NEON-R24-1 SIM1/SIM2/SIM3, CARBON-R24-3):
+    re-entrant E zeroes want_ma, E clears position_mode across X->E and re-entrant E, and limit() enforces >= / <=."""
+    from app.sim import HOME_COUNTS
+
+    bus = SimBus()
+    sim = SimController(bus)
+    assert sim.begin(1000)
+    assert sim.handle("E", 1000)[0]
+    assert sim.handle("T " + " ".join(["100.0"] * N), 1000)[0]
+    sim.tick(1010)
+    assert all(s.goal == j.sign * 100 for s, j in zip(bus.servo, P.JOINTS))
+    # Succeeding re-entrant E zeroes want_ma so the next tick writes 0 mA without a new T.
+    assert sim.handle("E", 1010)[0]
+    sim.tick(1020)
+    assert sim.enabled and all(s.goal == 0 for s in bus.servo)
+
+    # E clears position_mode after both P -> X -> E and P -> re-entrant E.
+    for reentrant in (False, True):
+        bus2 = SimBus()
+        sim2 = SimController(bus2)
+        assert sim2.begin(1000) and sim2.handle("E", 1000)[0]
+        assert sim2.handle("P " + " ".join(["15.0"] * N), 1000)[0]
+        sim2.tick(1010)
+        assert bus2.servo[0].goal != 0
+        if not reentrant:
+            assert sim2.handle("X", 1010)[0]
+        assert sim2.handle("E", 1010)[0]
+        for s in bus2.servo:
+            s.position = HOME_COUNTS + 100
+        sim2.tick(1020)
+        assert sim2.enabled and all(s.goal == 0 for s in bus2.servo)
+
+    # Exact deg == hi and deg == lo boundaries in SimController.limit() and end-to-end G06 middle_pip at JOINTS[5].hi.
+    for j, joint in enumerate(P.JOINTS):
+        assert sim.limit(j, 100.0, joint.hi) == 0.0
+        assert sim.limit(j, -100.0, joint.hi) == -100.0
+        assert sim.limit(j, -100.0, joint.lo) == 0.0
+        assert sim.limit(j, 100.0, joint.lo) == 100.0
+    hi5_counts = math.ceil(P.JOINTS[5].hi * P.SERVO_COUNTS_PER_REV / 360.0)
+    bus.servo[5].position = HOME_COUNTS + P.JOINTS[5].sign * hi5_counts
+    assert sim.handle("T " + " ".join(["100.0"] * N), 1020)[0]
+    sim.tick(1030)
+    assert sim.angle[5] >= P.JOINTS[5].hi and bus.servo[5].goal == 0
+    assert sim.handle("T " + " ".join(["-100.0"] * N), 1030)[0]
+    sim.tick(1040)
+    assert bus.servo[5].goal == P.JOINTS[5].sign * -100
 
 
 # --- Client, cap and link loss, as the app sees them -------------------------------------------------
@@ -100,7 +173,7 @@ def test_client_reads_the_glove_and_checks_it_matches_this_checkout():
     rig.sleep(1.0)
     state = rig.glove.heartbeat()
     want = K.servo_angles(P.HANDS["M"], closing_hand(1.0))
-    assert not state.enabled and state.glove_ms == rig.ms()
+    assert not state.enabled and state.fresh and state.glove_ms == rig.ms()
     assert max(abs(state.named()[n] - want[n]) for n in P.JOINT_NAMES) < 1.5  # the sim lags the hand a little
     back = K.hand_angles(P.HANDS["M"], state.named())
     assert back["index_mcp"] == pytest.approx(40.0, abs=2.0) and back["ring_mcp"] == pytest.approx(0.0, abs=0.5)
@@ -144,6 +217,7 @@ def test_serial_link_turns_port_faults_and_cut_lines_into_link_errors(monkeypatc
             if port == "/dev/gone":
                 raise OSError(2, "No such file or directory")
             self.replies, self.fail_write, self.fail_read, self.fail_reset = [], False, False, False
+            self._sync = []
 
         def reset_input_buffer(self):
             if self.fail_reset:  # pyserial's POSIX tcflush on an unplugged port (Neon re-check, glove1-code-6 F2)
@@ -154,11 +228,19 @@ def test_serial_link_turns_port_faults_and_cut_lines_into_link_errors(monkeypatc
         def write(self, data):
             if self.fail_write:
                 raise serial.SerialTimeoutException("Write timeout")
+            if data.startswith(b"\x00\nV ") and data.endswith(b"\n"):
+                seq = data[len(b"\x00\nV ") : -1]
+                self._sync.extend([
+                    b"ERR bad byte in line\r\n",
+                    f"OK glove1 0.1.0 XL330-M077-T worn cap_ma={P.WORN_CURRENT_CAP_MA} ".encode("ascii") + seq + b"\r\n",
+                ])
             return len(data)
 
         def readline(self):
             if self.fail_read:
                 raise serial.SerialException("device reports readiness to read but returned no data")
+            if self._sync:
+                return self._sync.pop(0)
             return self.replies.pop(0) if self.replies else b""
 
         def close(self):
@@ -190,6 +272,8 @@ def test_present_counts_read_back_every_servo():
     """Home is taken one arm at a time (docs/calibration.md section 1): the app reads the counts back."""
     rig = Rig(None)
     rig.glove.set_home([2048 + 30 * j for j in range(N)])
+    # Zero elapsed ticks after set_home(): present_counts() must already match true positions (GLOVE1-FWA-5, FWA-10).
+    assert rig.glove.present_counts() == [s.position for s in rig.sim.bus.servo]
     rig.sim.deg = [7.5 * (j - 6) for j in range(N)]
     rig.sleep(0.02)
     assert rig.glove.present_counts() == [s.position for s in rig.sim.bus.servo] != [2048] * N
@@ -260,7 +344,7 @@ def test_realsense_frame_is_copied_out_of_the_librealsense_buffer(monkeypatch): 
     buffer = np.arange(12, dtype=np.uint8).reshape(2, 2, 3)
     rs = types.SimpleNamespace(stream=types.SimpleNamespace(color=0), format=types.SimpleNamespace(rgb8=0))
     frame = types.SimpleNamespace(get_color_frame=lambda: types.SimpleNamespace(get_data=lambda: buffer))
-    rs.pipeline = lambda: types.SimpleNamespace(start=lambda config: None, wait_for_frames=lambda: frame)
+    rs.pipeline = lambda: types.SimpleNamespace(start=lambda config: None, wait_for_frames=lambda timeout_ms=5000: frame)
     rs.config = lambda: types.SimpleNamespace(enable_stream=lambda *a: None)
     monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
     from app.recorder import RealSenseCamera
@@ -299,7 +383,7 @@ def test_teleop_poses_hand1_before_enabling_it_and_stops_when_hand1_stops():
     sent = []
     bridge = Bridge(rig.glove, Hand1(type("Log", (), {"request": lambda _, line: sent.append(line[0]) or hand1.request(line)})()))
     bridge.start()
-    assert sent == ["L", "P", "E"]  # its limits checked; hand1's E goes to the last pose it was sent: the operator's
+    assert sent == ["Q", "L", "Q", "P", "E"]  # disabled checked at entry & pre-P; limits verified; hand1's E goes to operator pose
     bridge.step()
     hand1.enabled, hand1.reason = False, "timeout"
     with pytest.raises(RuntimeError, match="timeout"):
@@ -336,7 +420,7 @@ def test_bridge_stop_lets_go_of_the_worn_glove_before_it_waits_on_hand1():  # Ne
 def test_a_glove_reading_no_hand_can_make_stops_the_bridge_and_releases():  # Neon review 2026-12-02, M23
     """A servo vector inside the firmware's limits that the linkage cannot turn into a hand pose raises K.Unreachable
     in the bridge's step; teleop's finally then stops the bridge, which lets go of the glove first."""
-    from tests.test_cad import firmware_box_samples
+    from tests.helpers import firmware_box_samples
 
     def unreachable(s) -> bool:  # by the thumb, whose reading raised a bare math domain error before
         try:
@@ -404,7 +488,7 @@ def test_bridge_checks_hand1s_flashed_limits_before_it_enables_anything():  # Ne
 
     with pytest.raises(RuntimeError, match="limits"):
         Bridge(rig.glove, Hand1(Log())).start()
-    assert sent == ["L"] and rig.torque_on() == 0 and not hand1.enabled
+    assert sent == ["Q", "L", "Q"] and rig.torque_on() == 0 and not hand1.enabled
     with pytest.raises(RuntimeError, match="hand1 L"):
         Hand1(type("Cut", (), {"request": lambda _, line: "L J01 index_mcp_abd -15.00"})()).limits()
     # Neon re-check 2026-12-02, glove1-code-5 R1: P's angles go in hand1's joint order, so a table with the same rows in
@@ -418,32 +502,52 @@ def test_bridge_checks_hand1s_flashed_limits_before_it_enables_anything():  # Ne
     assert rig.torque_on() == 0 and not hand1.enabled
 
 
-def test_teleop_closes_both_serial_links(monkeypatch):  # Neon review 2026-12-02, cross-repo
-    import time
-
+def test_teleop_closes_both_serial_links(monkeypatch, tmp_path):  # Neon review 2026-12-02, cross-repo
+    clock = ManualClock(5_000_000_000)
+    links: list[SimLink] = []
     closed = []
 
+    def _fake_sleep(s: float) -> None:
+        clock.advance_ms(max(s, 0.001) * 1000)
+        for lnk in links:
+            if lnk.connected:
+                lnk.poll()
+
     class FakeSerial:
-        def __init__(self, port, baud=P.USB_BAUD):
+        def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
             self.port = port
-            self.inner = (SimLink(SimGlove(cli.demo_operator)) if port == "glove"
-                          else SimHand1(lambda: time.monotonic_ns() // 1_000_000))  # fmt: skip
+            self.timeout_s = timeout_s
+            if port == "glove":
+                self.inner = SimLink(SimGlove(cli.demo_operator), clock)
+                links.append(self.inner)
+            else:
+                self.inner = SimHand1(lambda: clock() // 1_000_000)
 
         def request(self, line):
             return self.inner.request(line)
 
         def close(self):
             closed.append(self.port)
+            if isinstance(self.inner, SimLink):
+                self.inner.close()
 
+    home = tmp_path / "home.json"
+    home.write_text(json.dumps([2048] * N))
     monkeypatch.setattr(cli, "SerialLink", FakeSerial)
-    assert cli.main(["teleop", "--port", "glove", "--hand1-port", "hand1", "--seconds", "0.1"]) == 0
+    monkeypatch.setattr(cli, "GloveClient", functools.partial(cli.GloveClient, clock=clock))
+    monkeypatch.setattr(
+        cli,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: clock() / 1e9, monotonic_ns=clock, sleep=_fake_sleep),
+    )
+    assert cli.main(["teleop", "--port", "glove", "--hand1-port", "hand1", "--home", str(home), "--seconds", "0.1"]) == 0
     assert sorted(closed) == ["glove", "hand1"]
 
 
-def test_simulated_hand1_answers_as_hand1s_firmware_does():  # Neon review 2026-12-02, cross-repo; hand1 6fdccd0
-    """tkhand firmware/src/controller.cpp at 7ca5544: E from off goes straight to the latest pose, and after a stop only
+def test_simulated_hand1_answers_as_hand1s_firmware_does():  # Neon review 2026-12-02, cross-repo; Audit 2026-12-07 CROSS-07
+    """hand1 firmware/src/controller.cpp: E from off goes straight to the latest pose, and after a stop only
     once a new P has come; P refuses a value that is not a number; Q neither drives nor keeps the hand on, and reports
-    the ms since the last command; a board or rail fault stops the hand with that reason."""
+    the ms since the last command; a board fault stops in 1 period and a rail fault debounces across 3 periods."""
     now = [0]
     hand1 = SimHand1(lambda: now[0])
     n = len(HAND1_NAMES)
@@ -464,13 +568,23 @@ def test_simulated_hand1_answers_as_hand1s_firmware_does():  # Neon review 2026-
     assert hand1.request("Q").split()[1:3] == ["0", "timeout"]
     assert hand1.request("E").startswith("ERR send P first")  # the goals may be the grasp it stopped in
     assert hand1.request("P " + " ".join(["0"] * n)).startswith("OK P") and hand1.request("E") == "OK E"
-    for reason in ("board", "rail"):
-        hand1.fail(reason)
-        now[0] += 10
-        with pytest.raises(RuntimeError, match=reason):
-            Hand1(hand1).loads()
-        hand1.fail(None)
-        assert hand1.request("P " + " ".join(["0"] * n)).startswith("OK P") and hand1.request("E") == "OK E"
+    # Board fault trips in 1 period (10 ms).
+    hand1.fail("board")
+    now[0] += 10
+    with pytest.raises(RuntimeError, match="board"):
+        Hand1(hand1).loads()
+    hand1.fail(None)
+    assert hand1.request("P " + " ".join(["0"] * n)).startswith("OK P") and hand1.request("E") == "OK E"
+    # Rail fault debounces across RAIL_LOW_PERIODS = 3 periods (30 ms) and formats rail voltage in E error.
+    hand1.fail("rail")
+    now[0] += 20  # 2 periods: still riding out dip
+    assert hand1.request("Q").split()[1] == "1"
+    now[0] += 10  # 3rd period: trips rail
+    with pytest.raises(RuntimeError, match="rail"):
+        Hand1(hand1).loads()
+    assert "ERR no servo power: rail " in hand1.request("E")
+    hand1.fail(None)
+    assert hand1.request("P " + " ".join(["0"] * n)).startswith("OK P") and hand1.request("E") == "OK E"
 
 
 def curled_then_open(t: float) -> dict[str, float]:
@@ -483,9 +597,15 @@ def test_teleop_start_and_restart_push_nothing_while_hand1_catches_up():  # Neon
     points the other way, closing the hand), the glove must push nothing on the wearer while hand1 catches up."""
     rig = Rig(curled_then_open)
     hand1 = SimHand1(rig.ms)
-    bridge = Bridge(rig.glove, Hand1(hand1))
-    for _ in range(2):  # at 0 s, curled; then at 1.4 s, open after a stop at 0.4 s with hand1 still curled
+    bridge = Bridge(rig.glove, Hand1(hand1), allow_curled=True)
+    for i in range(2):  # at 0 s, curled; then at 1.4 s, open after a stop at 0.4 s with hand1 still curled
         bridge.start()
+        if i == 0:
+            assert hand1.target["index_mcp_flex"] == pytest.approx(70.0, abs=1.0)
+            assert hand1.estimate["index_mcp_flex"] == pytest.approx(0.0, abs=0.1)
+        else:
+            assert hand1.target["index_mcp_flex"] == pytest.approx(0.0, abs=1.0)
+            assert hand1.estimate["index_mcp_flex"] == pytest.approx(70.0, abs=1.0)
         lag = max(abs(hand1.target[n] - hand1.estimate[n]) for n in HAND1_NAMES)
         assert lag > 20.0  # the simulated hand1 lags after E as hand1 does: the case is exercised
         for _ in range(40):
@@ -524,6 +644,10 @@ def test_worn_workflows_refuse_an_execution_mode_glove():  # Neon review 2026-12
     with pytest.raises(GloveError, match="execution"):
         rig.glove.check()
     rig.glove.check(allow_execution=True)  # a bench run with nothing in the glove asks for it by name
+    rec = Recorder(rig.glove, clock=rig.clock, sleep=lambda s: rig.sleep(max(s, 0.001)))
+    with pytest.raises(GloveError, match="execution"):
+        rec.record(0.05)
+    assert len(rec.joint) == 0 and rig.torque_on() == 0
     bridge = Bridge(rig.glove, Hand1(SimHand1(rig.ms)))
     with pytest.raises(GloveError, match="execution"):
         bridge.start()
@@ -586,7 +710,35 @@ def test_policy_runner_rejects_a_bad_action_and_still_releases():
     assert rig.torque_on() == 0
 
 
-def test_command_line_runs_every_mode_in_simulation(tmp_path, capsys):
+def test_command_line_runs_every_mode_in_simulation(tmp_path, monkeypatch, capsys):
+    # CARBON-R30-1: drive all CLI sim modes on a deterministic ManualClock (zero real-clock / OS-preemption flakes).
+    clock = ManualClock(5_000_000_000)
+    active_links: list[SimLink] = []
+    orig_sim_link = cli.SimLink
+    sleeps = [0]
+
+    def _make_sim_link(sim=None, _clock=None):
+        link = orig_sim_link(sim, clock)
+        active_links.append(link)
+        return link
+
+    def _fake_sleep(s: float) -> None:
+        sleeps[0] += 1
+        clock.advance_ms(max(s, 0.001) * 1000)
+        for lnk in active_links:
+            if lnk.connected:
+                lnk.poll()
+
+    monkeypatch.setattr(cli, "SimLink", _make_sim_link)
+    monkeypatch.setattr(cli, "GloveClient", functools.partial(cli.GloveClient, clock=clock))
+    monkeypatch.setattr(cli, "Recorder", functools.partial(cli.Recorder, clock=clock, sleep=_fake_sleep))
+    monkeypatch.setattr(cli, "Runner", functools.partial(cli.Runner, clock=clock, sleep=_fake_sleep))
+    monkeypatch.setattr(
+        cli,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: clock() / 1e9, monotonic_ns=clock, sleep=_fake_sleep),
+    )
+
     out = tmp_path / "cli.npz"
     assert cli.main(["info", "--sim"]) == 0
     home = tmp_path / "home.json"
@@ -598,6 +750,7 @@ def test_command_line_runs_every_mode_in_simulation(tmp_path, capsys):
     assert cli.main(["teleop", "--sim", "--seconds", "0.3"]) == 0
     assert cli.main(["run", str(out), "--sim", "--execution", "--seconds", "0.5"]) == 0
     assert cli.main(["hold", "index_pip=5000", "--sim", "--seconds", "0.2"]) == 0
+    assert sleeps[0] > 0
     text = capsys.readouterr().out
     assert f"index_pip: {P.WORN_CURRENT_CAP_MA} mA measured" in text and "'bus': 'ok'" in text
     assert "joint samples" in text and "last hand1 goals" in text and f"execution cap_ma={P.EXEC_CURRENT_CAP_MA}" in text

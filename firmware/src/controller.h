@@ -10,17 +10,18 @@
 // own bus watchdog runs out. With no valid command for LINK_TIMEOUT_MS every joint is released until E.
 //
 // Commands, one per line; values are in joint order G01..G13:
-//   V                 name, version, servo, mode, cap
+//   V [seq]           name, version, servo, mode, cap (echoes optional alphanumeric seq tag for link resync)
 //   E                 configure every servo again, then enable torque (needed after boot, X, or a release)
 //   X                 release: torque off on every joint
 //   H                 heartbeat
 //   T <13 x mA>       joint currents (torque); all-or-nothing
 //   P <13 x deg>      joint position goals, held by the PD loop here; all-or-nothing
-//   Q                 enabled, release reason, mode, cap, ms since the last command, servo bus ok or down, us the last
-//                     state read took
+//   Q                 enabled (en), release reason (reason), mode (mode), cap (cap_ma), ms since the last command
+//                     (age_ms), servo bus ok or down (bus), us the last state read took (read_us), consecutive bus
+//                     errors (bus_err), home set since boot (homed)
 //   L                 joint limits
 //   Z                 take the present pose as home (disabled only); Z <13 x counts> sets it; Z ? lists it
-// T, P, H and E answer with the state line:  S <ms> <enabled> <13 x deg> <13 x mA measured>
+// T, P, H and E answer with the state line:  S <ms> <enabled> <fresh> <13 x deg> <13 x mA measured>
 // Anything else answers "OK ..." or "ERR ...". Only an accepted command counts against the link timeout.
 #pragma once
 
@@ -62,8 +63,14 @@ class Bus {
   // One frame each, every control tick, for all joints in order.
   virtual bool read_state(int32_t *position, int16_t *current_ma) = 0;
   virtual bool write_currents(const int16_t *current_ma) = 0;
+  // True if any servo's status packet in the last read_state() carried Protocol 2.0 Hardware Error Alert (0x80).
+  virtual bool hw_alert() const { return false; }
   // Microseconds the last read_state() took, for the bench; 0 where nothing measures it.
   virtual uint32_t read_us() const { return 0; }
+  // Live millisecond clock for stamping completion of slow commands (E); returns fallback_ms on host fakes without one.
+  virtual uint32_t now_ms(uint32_t fallback_ms) const { return fallback_ms; }
+  // Feed the hardware watchdog during multi-servo configuration, enable, and release loops.
+  virtual void pet_watchdog() {}
 };
 
 class Controller {
@@ -81,8 +88,11 @@ class Controller {
   // SERIAL_BYTES_PER_PASS have been taken. True when `reply` holds that line's answer. Call once per loop pass.
   template <class Source>
   bool pump(Source &in, uint32_t now_ms, char *reply, size_t cap) {
-    for (int n = 0; n < SERIAL_BYTES_PER_PASS && in.available() > 0; n++)
-      if (feed((char)in.read(), now_ms, reply, cap)) return true;
+    for (int n = 0; n < SERIAL_BYTES_PER_PASS && in.available() > 0; n++) {
+      const int c = in.read();
+      if (c < 0) break;
+      if (feed((char)c, now_ms, reply, cap)) return true;
+    }
     return false;
   }
   // Call every CONTROL_PERIOD_MS: link timeout, read, limit, write.
@@ -90,6 +100,7 @@ class Controller {
 
   bool enabled() const { return enabled_; }
   bool fault() const { return fault_; }
+  bool homed() const { return homed_; }
   const char *reason() const { return reason_; }
   int cap_ma() const { return cap_ma_; }
   double angle(int j) const { return angle_[j]; }
@@ -99,18 +110,19 @@ class Controller {
  private:
   bool configure(uint8_t id);
   bool read_angles(double dt);
+  void check_link_timeout(uint32_t now_ms);
   void release(const char *reason);
   void state_line(uint32_t now_ms, char *reply, size_t cap) const;
 
   Bus &bus_;
   const bool execution_;
   const int cap_ma_;
-  bool enabled_, fault_, position_mode_, fresh_;  // fresh_: the last tick read every servo
+  bool enabled_, fault_, position_mode_, fresh_, homed_;  // fresh_: last tick read every servo; homed_: Z succeeded since boot
   bool off_[NUM_JOINTS];                          // released, but its torque-off not yet confirmed
   const char *reason_;
   uint32_t last_cmd_ms_, last_tick_ms_, last_read_ms_;  // last_read_ms_: the last tick or E that read every servo
   int bus_errors_;
-  int32_t zero_[NUM_JOINTS];
+  int32_t zero_[NUM_JOINTS], pos_[NUM_JOINTS];
   double angle_[NUM_JOINTS], rate_[NUM_JOINTS];
   double want_ma_[NUM_JOINTS];              // T command
   double goal_[NUM_JOINTS], target_[NUM_JOINTS];  // P command and its slewed target
@@ -118,6 +130,7 @@ class Controller {
   char line_[512];
   size_t line_len_ = 0;
   bool overlong_ = false;
+  bool bad_byte_ = false;
 };
 
 }  // namespace glove1

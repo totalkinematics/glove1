@@ -12,7 +12,7 @@ from bom import total as T
 from cad import check
 from cad import kinematics as K
 from cad import parameters as P
-from tests.test_cad import worst_force_per_torque  # noqa: F401  (fixture)
+from tests.helpers import worst_force_per_torque  # noqa: F401  (fixture)
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = {name: (ROOT / "docs" / f"{name}.md").read_text() for name in ("spec", "decisions", "assembly", "wiring", "calibration", "safety")}
@@ -704,3 +704,328 @@ def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
         assert m_if.group(1) == f"{home_if_l:.2f}", (label, m_if.group(1), home_if_l)
         assert m_if.group(2) == f"{home_if_m:.2f}", (label, m_if.group(2), home_if_m)
         assert "0.18 mm at home" not in text, label
+
+
+def test_state_line_fields_match_between_controller_wiring_and_decisions_f6():  # Council R8, NEON-R8-1, OPUS-R8-2
+    """firmware/src/controller.h, docs/wiring.md, and docs/decisions.md F6 must name the same S state-line fields in order."""
+    hdr = (ROOT / "firmware" / "src" / "controller.h").read_text()
+    m = re.search(r"S\s+<ms>\s+<enabled>\s+<fresh>\s+<13 x deg>\s+<13 x mA measured>", hdr)
+    assert m is not None, "controller.h missing canonical S state-line format comment"
+    wiring = DOCS["wiring"]
+    assert "S <controller ms> <enabled> <fresh> <13 angles, deg from home> <13 measured currents, mA>" in wiring
+    f6_line = next(line for line in DOCS["decisions"].splitlines() if line.startswith("| F6 |"))
+    for cmd in ("`E`", "`H`", "`T`", "`P`"):
+        assert cmd in f6_line, f"F6 missing command {cmd}"
+    ordered_terms = ["controller time", "enabled", "fresh", "13 angles", "13 measured currents"]
+    positions = [f6_line.index(term) for term in ordered_terms]
+    assert positions == sorted(positions), f"F6 state-line field order mismatch: {positions}"
+
+
+def test_carbon_r8_3_usb_to_dynamixel_dependency_and_cli_synopsis_parity():  # Council R8, CARBON-R8-3
+    """README.md and docs/wiring.md must distinguish firmware.ino's zero third-party deps from usb_to_dynamixel's
+    Dynamixel2Arduino dependency, and app/main.py's module synopsis must document every CLI flag including --allow-curled."""
+    import app.main as cli
+
+    readme_l = README.lower()
+    wiring_l = DOCS["wiring"].lower()
+    assert "usb_to_dynamixel" in readme_l and "dynamixel2arduino" in readme_l
+    assert "zero third-party" in readme_l or "no third-party" in readme_l
+    assert "usb_to_dynamixel" in wiring_l and "dynamixel2arduino" in wiring_l
+    assert "src/dxl2.h" in wiring_l
+
+    main_src = (ROOT / "app" / "main.py").read_text()
+    doc = cli.__doc__ or ""
+    cli_flags = set(re.findall(r'add_argument\(\s*"(--[a-z0-9-]+)"', main_src))
+    assert cli_flags, "failed to parse CLI flags from app/main.py"
+    missing = sorted(flag for flag in cli_flags if flag not in doc)
+    assert not missing, f"app/main.py docstring missing CLI flags: {missing}"
+    teleop_line = next(line for line in doc.splitlines() if "app.main teleop" in line)
+    assert "[--allow-curled]" in teleop_line
+
+
+def test_query_fields_match_between_controller_wiring_and_link():  # Council R14, CARBON-R14-4
+    """firmware/src/controller.h, firmware/src/controller.cpp, docs/wiring.md, and app/link.py:_QUERY_REQUIRED_KEYS
+    must name the exact same Q status fields (including bus_err) in order."""
+    from app.link import _QUERY_REQUIRED_KEYS
+
+    # 1. docs/wiring.md Q table row example reply.
+    wiring_q = next(line for line in DOCS["wiring"].splitlines() if line.startswith("| `Q` |"))
+    m_reply = re.search(r"`(OK [^`]+)`", wiring_q)
+    assert m_reply is not None, f"docs/wiring.md Q row missing OK reply example: {wiring_q!r}"
+    wiring_keys = [tok.split("=", 1)[0] for tok in m_reply.group(1).split()[1:]]
+    assert len(wiring_keys) == len(set(wiring_keys)), f"duplicate Q fields in docs/wiring.md: {wiring_keys}"
+    assert set(wiring_keys) == set(_QUERY_REQUIRED_KEYS), (
+        f"docs/wiring.md Q fields {wiring_keys} != app/link.py _QUERY_REQUIRED_KEYS {sorted(_QUERY_REQUIRED_KEYS)}"
+    )
+    assert "bus_err" in wiring_keys
+
+    # 2. firmware/src/controller.h Q protocol comment block (between `//   Q` and `//   L`).
+    hdr = (ROOT / "firmware" / "src" / "controller.h").read_text()
+    m_hdr = re.search(r"^//\s+Q\b(.*?)(?=^//\s+L\b)", hdr, re.M | re.S)
+    assert m_hdr is not None, "firmware/src/controller.h missing Q protocol comment block"
+    q_comment = m_hdr.group(1)
+    hdr_keys = re.findall(r"\(([a-z_]+)\)", q_comment)
+    assert hdr_keys == wiring_keys, (
+        f"firmware/src/controller.h Q comment fields {hdr_keys} != docs/wiring.md {wiring_keys}"
+    )
+
+    # 3. firmware/src/controller.cpp Q handler emits the exact same fields in the same order.
+    cpp = (ROOT / "firmware" / "src" / "controller.cpp").read_text()
+    m_cpp = re.search(r"cmd == 'Q'.*?(?=else if \(cmd == 'L')", cpp, re.S)
+    assert m_cpp is not None, "firmware/src/controller.cpp missing Q handler"
+    cpp_keys = list(dict.fromkeys(re.findall(r"\b([a-z_]+)=", m_cpp.group(0))))
+    assert cpp_keys == wiring_keys, (
+        f"firmware/src/controller.cpp Q fields {cpp_keys} != docs/wiring.md {wiring_keys}"
+    )
+
+
+def test_command_line_limit_matches_between_controller_sim_and_wiring():  # Council R19, OPUS-R19-2
+    """firmware/src/controller.h, firmware/src/controller.cpp, app/sim.py, and docs/wiring.md must all
+    agree on the < 512 byte (511 non-NUL bytes before '\\n') command-line cap, the 'ERR line too long'
+    reply, and that an overlong line does not refresh the 100 ms link timer."""
+    from app.sim import LINE_MAX_BYTES
+
+    hdr = (ROOT / "firmware" / "src" / "controller.h").read_text()
+    m_buf = re.search(r"\bchar\s+line_\[(\d+)\]\s*;", hdr)
+    assert m_buf is not None, "firmware/src/controller.h missing char line_[N] buffer declaration"
+    buf_bytes = int(m_buf.group(1))
+    assert buf_bytes == LINE_MAX_BYTES, f"controller.h line_[{buf_bytes}] != app/sim.py LINE_MAX_BYTES={LINE_MAX_BYTES}"
+
+    cpp = (ROOT / "firmware" / "src" / "controller.cpp").read_text()
+    sim_src = (ROOT / "app" / "sim.py").read_text()
+    assert '"ERR line too long"' in cpp and '"ERR line too long"' in sim_src
+
+    commands_section = DOCS["wiring"].split("## Commands", 1)[1]
+    assert f"< {LINE_MAX_BYTES}" in commands_section, "docs/wiring.md Commands missing '< 512' byte cap"
+    assert f"{LINE_MAX_BYTES - 1}" in commands_section, "docs/wiring.md Commands missing '511' max byte count"
+    assert "`ERR line too long`" in commands_section, "docs/wiring.md Commands missing 'ERR line too long'"
+    assert f"does not refresh the {P.LINK_TIMEOUT_MS} ms link timer" in commands_section, (
+        "docs/wiring.md Commands must state that an overlong line does not refresh the 100 ms link timer"
+    )
+
+
+def test_usb_pulled_bench_gate_and_info_homed_cli_parity(tmp_path, capsys):  # Council R20, OPUS-R20-1
+    """docs/calibration.md's USB-pulled bench gate expects 'homed': '0', so it must explicitly tell the
+    operator to run `info` without `--home` (and qualify section 1's standing `--home` instruction), matching
+    actual `app.main info --sim` ('homed': '0') vs `info --sim --home FILE` ('homed': '1') and docs/safety.md S5."""
+    import json
+
+    import app.main as cli
+    from app.link import HOME_COUNTS
+
+    cal = DOCS["calibration"]
+    safety_s5 = DOCS["safety"].split("## S5.", 1)[1]
+    usb_row = next(line for line in cal.splitlines() if line.startswith("| USB pulled"))
+    assert "'reason': 'boot'" in usb_row and "'homed': '0'" in usb_row
+    assert "without `--home`" in usb_row, f"USB-pulled gate must specify without `--home`: {usb_row!r}"
+    assert "except where a check below says otherwise" in cal
+    assert "info --home home.json" in safety_s5 and "'homed': '1'" in safety_s5
+
+    # Verify CLI behavior matches both docs/calibration.md:54 (without --home -> homed=0) and docs/safety.md:67 (with --home -> homed=1).
+    assert cli.main(["info", "--sim"]) == 0
+    out_no_home = capsys.readouterr().out
+    assert "'reason': 'boot'" in out_no_home and "'homed': '0'" in out_no_home, out_no_home
+
+    home_file = tmp_path / "home.json"
+    home_file.write_text(json.dumps([HOME_COUNTS] * len(P.JOINTS)))
+    assert cli.main(["info", "--sim", "--home", str(home_file)]) == 0
+    out_with_home = capsys.readouterr().out
+    assert "'reason': 'boot'" in out_with_home and "'homed': '1'" in out_with_home, out_with_home
+
+
+def test_carbon_r25_4_hardware_hold_examples_require_home_and_w4_order(tmp_path, monkeypatch, capsys):
+    """CARBON-R25-4: Every hardware `hold JOINT=mA` command in README.md and docs/*.md must include `--home` and
+    `--port`, and docs/wiring.md step W4 must state the bench sequence (Servo bus -> firmware -> calibration section 1
+    -> hold thumb_ip=5000 --seconds 30 --home home.json --port PORT, near home below +73 deg, ~155 mA)."""
+    import functools
+    import json
+    import types
+
+    import app.main as cli
+    from app.link import HOME_COUNTS, ManualClock, SerialLink, SimLink
+    from app.sim import SimGlove
+
+    hold_examples: list[tuple[str, str]] = []
+    for name, text in [("README.md", README), *((f"docs/{k}.md", v) for k, v in DOCS.items())]:
+        for cmd in re.findall(r"`([^`]*\bhold\s+[a-z_]+=[+-]?\d+(?:\.\d+)?[^`]*)`", text):
+            if "--sim" not in cmd:
+                hold_examples.append((name, cmd))
+                assert "--home" in cmd, f"{name} hardware hold example missing --home: {cmd!r}"
+                assert "--port" in cmd, f"{name} hardware hold example missing --port: {cmd!r}"
+    assert len(hold_examples) >= 3, f"expected >= 3 hardware hold examples across docs, got {hold_examples!r}"
+
+    w4_row = next(line for line in DOCS["wiring"].splitlines() if line.startswith("| W4 |"))
+    assert "## Servo bus" in w4_row
+    assert "docs/calibration.md" in w4_row and "section 1" in w4_row
+    assert "uv run python -m app.main hold thumb_ip=5000 --seconds 30 --home home.json --port PORT" in w4_row
+    thumb_ip = next(j for j in P.JOINTS if j.name == "thumb_ip")
+    assert f"+{thumb_ip.hi:.0f} deg" in w4_row
+    assert f"{P.WORN_CURRENT_CAP_MA} mA" in w4_row
+
+    # Verify CLI rejects bare hardware hold without --home (exit 2) and runs W4's exact command shape with --home.
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["hold", "thumb_ip=5000", "--port", "/dev/fake"])
+    assert exc_info.value.code == 2
+
+    # CARBON-R30-1: drive `hold --seconds 0.03` on a deterministic ManualClock (zero OS sleep-wakeup flake).
+    home_file = tmp_path / "home.json"
+    home_file.write_text(json.dumps([HOME_COUNTS] * len(P.JOINTS)))
+    clock = ManualClock(5_000_000_000)
+    sg = SimGlove(None)
+    inner = SimLink(sg, clock)
+    sleeps = [0]
+
+    def _fake_sleep(s: float) -> None:
+        sleeps[0] += 1
+        clock.advance_ms(max(s, 0.001) * 1000)
+        inner.poll()
+
+    class _FakeSer(SerialLink):
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def request(self, line: str, timeout_s=None) -> str:
+            return inner.request(line, timeout_s=timeout_s)
+
+        def close(self) -> None:
+            inner.close()
+
+    monkeypatch.setattr(cli, "SerialLink", _FakeSer)
+    monkeypatch.setattr(cli, "GloveClient", functools.partial(cli.GloveClient, clock=clock))
+    monkeypatch.setattr(
+        cli,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: clock() / 1e9, monotonic_ns=clock, sleep=_fake_sleep),
+    )
+    assert cli.main(["hold", "thumb_ip=5000", "--seconds", "0.03", "--home", str(home_file), "--port", "/dev/fake"]) == 0
+    assert sleeps[0] == 3
+    out = capsys.readouterr().out
+    assert f"thumb_ip: {P.WORN_CURRENT_CAP_MA} mA measured at the end" in out, out
+
+
+def test_teleop_start_home_tolerance_matches_docs():  # Council R33/R34/R35, OPUS-R32-1, OPUS-R33-2, NEON-R34-1, OPUS-R34-2
+    """app/teleop.py START_HOME_TOL_DEG (15 deg), app/mapping.py MATRIX commanded-pose bounds, and
+    HAND1_EST_DEG_PER_S joint speed ranges must match docs/safety.md S5 and README.md, and both docs
+    must warn to keep clear of all hand1 joints (no false snap bound)."""
+    import numpy as np
+
+    from app.link import ENABLE_TIMEOUT_S
+    from app.mapping import HAND1_NAMES, MAP, MATRIX
+    from app.teleop import HAND1_EST_DEG_PER_S, START_HOME_TOL_DEG
+
+    assert START_HOME_TOL_DEG == 15.0
+    row_bounds = {h: float(np.sum(np.abs(row)) * START_HOME_TOL_DEG) for h, row in zip(HAND1_NAMES, MATRIX)}
+    pinky_abd_bound = row_bounds["pinky_mcp_abd"]
+    thumb_mcp_bound = row_bounds["thumb_mcp_flex"]
+    assert pinky_abd_bound == pytest.approx(20.0)
+    assert max(row_bounds.values()) == pytest.approx(pinky_abd_bound)
+    assert thumb_mcp_bound == pytest.approx(16.0)
+
+    all_speed_lo, all_speed_hi = round(min(HAND1_EST_DEG_PER_S.values())), round(max(HAND1_EST_DEG_PER_S.values()))
+    driven_speeds = [HAND1_EST_DEG_PER_S[h] for h, src in MAP.items() if src]
+    wrist_speeds = [HAND1_EST_DEG_PER_S[h] for h, src in MAP.items() if not src]
+    driven_lo, driven_hi = round(min(driven_speeds)), round(max(driven_speeds))
+    wrist_lo, wrist_hi = round(min(wrist_speeds)), round(max(wrist_speeds))
+    assert (all_speed_lo, all_speed_hi) == (114, 1285)
+    assert (driven_lo, driven_hi) == (458, 1285)
+    assert (wrist_lo, wrist_hi) == (114, 365)
+    all_range = f"{all_speed_lo}–{all_speed_hi} deg/s"
+    driven_range = f"{driven_lo}–{driven_hi} deg/s"
+    wrist_range = f"{wrist_lo}–{wrist_hi} deg/s"
+
+    safety_s5 = DOCS["safety"].split("## S5.", 1)[1]
+    s5_pm = re.search(r"`K\.HAND_HOME`\s*±\s*(\d+(?:\.\d+)?)\s*deg", safety_s5)
+    s5_pinky = re.search(r"up to\s*(\d+(?:\.\d+)?)\s*deg on pinky abduction", safety_s5)
+    s5_thumb = re.search(r"up to\s*(\d+(?:\.\d+)?)\s*deg on thumb MCP", safety_s5)
+    assert s5_pm is not None and float(s5_pm.group(1)) == START_HOME_TOL_DEG, safety_s5
+    assert s5_pinky is not None and float(s5_pinky.group(1)) == pytest.approx(pinky_abd_bound), safety_s5
+    assert s5_thumb is not None and float(s5_thumb.group(1)) == pytest.approx(thumb_mcp_bound), safety_s5
+    assert not re.search(r"bounds finger snaps to", safety_s5, re.I), safety_s5
+    assert "clear of `hand1`'s thumb" not in safety_s5.lower(), safety_s5
+    s5_l = safety_s5.lower()
+    assert "cannot know where unpowered or limp joints" in s5_l, safety_s5
+    for part in ("every finger", "the thumb", "the wrist", "forearm roll"):
+        assert part in s5_l, (part, safety_s5)
+    for speed_str in (all_range, driven_range, wrist_range):
+        assert speed_str in safety_s5, (speed_str, safety_s5)
+
+    rm_more = re.search(r"more than\s*(\d+(?:\.\d+)?)\s*deg from\s*`K\.HAND_HOME`", README)
+    rm_pinky = re.search(r"up to\s*(\d+(?:\.\d+)?)\s*deg on pinky abduction", README)
+    rm_thumb = re.search(r"up to\s*(\d+(?:\.\d+)?)\s*deg on thumb MCP", README)
+    assert rm_more is not None and float(rm_more.group(1)) == START_HOME_TOL_DEG, README
+    assert rm_pinky is not None and float(rm_pinky.group(1)) == pytest.approx(pinky_abd_bound), README
+    assert rm_thumb is not None and float(rm_thumb.group(1)) == pytest.approx(thumb_mcp_bound), README
+    assert not re.search(r"bounds finger snaps to", README, re.I), README
+    rm_teleop = next(line for line in README.splitlines() if "Open-hand teleop start:" in line)
+    rm_teleop_l = rm_teleop.lower()
+    assert "cannot know where unpowered or limp joints" in rm_teleop_l, rm_teleop
+    for part in ("every finger", "the thumb", "the wrist", "forearm roll"):
+        assert part in rm_teleop_l, (part, rm_teleop)
+    for speed_str in (all_range, driven_range, wrist_range):
+        assert speed_str in rm_teleop, (speed_str, rm_teleop)
+
+    # OPUS-R34-1 / OPUS-R38-1: docs/calibration.md and README.md must state app.link.ENABLE_TIMEOUT_S (4.5 s), never stale 2.0 s or 3.5 s.
+    enable_s = f"{ENABLE_TIMEOUT_S:g} s `ENABLE_TIMEOUT_S`"
+    assert enable_s in DOCS["calibration"], DOCS["calibration"]
+    assert enable_s in README, README
+    assert "2.0 s `ENABLE_TIMEOUT_S`" not in DOCS["calibration"]
+    assert "3.5 s `ENABLE_TIMEOUT_S`" not in DOCS["calibration"]
+    assert "3.5 s `ENABLE_TIMEOUT_S`" not in README
+
+    # NEON-R38-3: README Layout table must list app/io_utils.py alongside the other app/ modules.
+    app_row = next(line for line in README.splitlines() if line.startswith("| `app/` |"))
+    assert "`io_utils.py`" in app_row, app_row
+
+
+def test_decisions_a3_arm_servo_counts_match_mapping():  # Council R34, OPUS-R33-3
+    """docs/decisions.md A3 must match app/mapping.py _ARM_BLOCKS (3 currents per finger arm, 4 on the thumb)
+    and cite app/mapping.servo_currents."""
+    from app.mapping import _ARM_BLOCKS
+
+    finger_counts = [blk.stop - blk.start for blk in _ARM_BLOCKS[:-1]]
+    thumb_count = _ARM_BLOCKS[-1].stop - _ARM_BLOCKS[-1].start
+    assert len(finger_counts) == len(P.FINGERS) == 3 and set(finger_counts) == {3}
+    assert thumb_count == 4
+
+    a3_line = next(line for line in DOCS["decisions"].splitlines() if line.startswith("| A3 |"))
+    assert "each arm's three currents" not in a3_line.lower(), a3_line
+    assert "three per finger arm, four on the thumb" in a3_line.lower(), a3_line
+    assert "`app/mapping.servo_currents`" in a3_line, a3_line
+
+
+def test_between_sizes_fist_overshoot_docs_match_code():  # Council R43-R44, OPUS-R42-2, OPUS-R43-2
+    """README.md, docs/calibration.md, and docs/decisions.md A5 must match app/mapping.py MAX_PHALANX_OVERSHOOT_MM
+    and accurately report the computed MCP error bands (~4-8 deg low on closing between-sizes rows, ~6.5-11 deg low
+    on over-model tight-fist rows) and Runner.observe/record/teleop/info overshoot behavior."""
+    import dataclasses
+
+    from app.mapping import MAX_PHALANX_OVERSHOOT_MM, hand_angles_with_overshoot
+
+    mm_tag = f"{MAX_PHALANX_OVERSHOOT_MM:.1f} mm"
+    assert mm_tag in README and "decisions A5" in README
+    assert "reads PIP about 20 deg wrong in a fist with either" not in README
+    assert "MCP and abduction stay within a few degrees" not in README
+    assert "~4–8 deg low" in README and "~6.5–11 deg low" in README and "`Runner.observe`" in README
+    assert mm_tag in DOCS["calibration"] and "decisions A5" in DOCS["calibration"]
+    assert "~4–8 deg low" in DOCS["calibration"] and "~6.5–11 deg low" in DOCS["calibration"]
+    a5_line = next(line for line in DOCS["decisions"].splitlines() if line.startswith("| A5 |"))
+    assert f"MAX_PHALANX_OVERSHOOT_MM = {MAX_PHALANX_OVERSHOOT_MM:.1f}" in a5_line
+    assert "hand_angles_with_overshoot" in a5_line
+    assert "valid MCP/abduction" not in a5_line
+    assert "~4–8 deg low" in a5_line and "~6.5–11 deg low" in a5_line and "`Runner.observe`" in a5_line
+
+    # Pin the documented MCP error bands against computed kinematics for a 45 mm index wearer in size M.
+    M = P.HANDS["M"]
+    wearer_45 = dataclasses.replace(M, lengths={**M.lengths, "index": (45.0, *M.lengths["index"][1:])})
+    valid_errs = []
+    ov_errs = []
+    for pip in (80.0, 90.0, 95.0, 100.0):
+        s = K.servo_angles(wearer_45, K.full({"index_mcp": 90.0, "index_pip": pip}))
+        q, ov = hand_angles_with_overshoot(M, s)
+        err = 90.0 - q["index_mcp"]  # positive = reads low
+        if ov:
+            ov_errs.append(err)
+        else:
+            valid_errs.append(err)
+    assert valid_errs and all(3.5 <= e <= 8.5 for e in valid_errs), valid_errs
+    assert ov_errs and all(6.5 <= e <= 11.0 for e in ov_errs), ov_errs

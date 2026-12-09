@@ -14,7 +14,7 @@ import pytest
 from app import mapping as M
 from cad import kinematics as K
 from cad import parameters as P
-from tests.test_cad import random_pose
+from tests.helpers import random_pose
 
 def find_hand1_repo(env, parent: Path) -> Path:
     """totalkinematics/hand1's checkout: $HAND1_REPO, else a sibling folder named hand1 or (the old name) tkhand."""
@@ -122,8 +122,33 @@ def test_hand1_as_built_gives_no_force_feedback_and_the_documents_say_so():
 
 def test_hand1_table_matches_the_hand1_checkout():
     hand1 = hand1_parameters()
-    assert {j.name: (j.code, j.lo, j.hi) for j in hand1.JOINTS} == M.HAND1
+    # Order-sensitive check: P's angles are positional in hand1's joint order (CROSS-07).
+    assert [(j.name, (j.code, j.lo, j.hi)) for j in hand1.JOINTS] == list(M.HAND1.items())
+    assert all(j.home == 0.0 for j in hand1.JOINTS)
     assert hand1.THUMB_IP_RATIO == M.HAND1_THUMB_IP_PER_MCP
-    from app.teleop import HAND1_EST_DEG_PER_S  # how fast hand1's Q estimate follows its target (glove1-code-6 F1)
+    from app.teleop import (
+        HAND1_EST_DEG_PER_S,
+        HAND1_LINE_MAX_LEN,
+        HAND1_PERIOD_MS,
+        HAND1_RAIL_LOW_PERIODS,
+        HAND1_RAIL_MIN_V,
+        HAND1_SERIAL_BAUD,
+        HAND1_SLEW_DEG_PER_S,
+        HAND1_SYNC_TAG_MAX_LEN,
+        HAND1_TIMEOUT_MS,
+    )
 
     assert HAND1_EST_DEG_PER_S == {j.name: round(hand1.SERVO_SPEED_DEG_PER_S[j.servo] / j.ratio, 1) for j in hand1.JOINTS}
+    assert hand1.SLEW_DEG_PER_S == HAND1_SLEW_DEG_PER_S
+    assert hand1.COMMAND_TIMEOUT_MS == HAND1_TIMEOUT_MS
+    assert hand1.CONTROL_PERIOD_MS == HAND1_PERIOD_MS
+    assert hand1.SERIAL_BAUD == HAND1_SERIAL_BAUD
+    assert hand1.RAIL_MIN_V == HAND1_RAIL_MIN_V
+    assert hand1.RAIL_LOW_PERIODS == HAND1_RAIL_LOW_PERIODS
+    assert hand1.LINE_MAX_LEN == HAND1_LINE_MAX_LEN
+    import re
+
+    controller_h = (HAND1_REPO / "firmware" / "src" / "controller.h").read_text()
+    m = re.search(r"SYNC_TAG_MAX_LEN\s*=\s*(\d+)\s*;", controller_h)
+    assert m is not None, "SYNC_TAG_MAX_LEN missing from hand1 controller.h"
+    assert int(m.group(1)) == HAND1_SYNC_TAG_MAX_LEN
