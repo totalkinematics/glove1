@@ -103,7 +103,6 @@ class ReplyTx {
     if (sep_pending_ == 0 && count_ == 0) return;
 
     const int avail = sink.availableForWrite();
-    bool made_progress = false;
 
     if (avail > 0) {
       if (sep_pending_ > 0) {
@@ -117,7 +116,6 @@ class ReplyTx {
           sep_pending_ = (uint8_t)(sep_pending_ - wrote);
           if (sep_pending_ == 0) mid_line_ = false;
           last_progress_ms_ = now_ms;
-          made_progress = true;
         }
       } else if (count_ > 0) {
         const size_t contig = CAPACITY - head_;
@@ -130,12 +128,11 @@ class ReplyTx {
           head_ = (head_ + wrote) & (CAPACITY - 1);
           count_ -= wrote;
           last_progress_ms_ = now_ms;
-          made_progress = true;
         }
       }
     }
 
-    if (!made_progress && count_ > 0 && (uint32_t)(now_ms - last_progress_ms_) >= STALL_TIMEOUT_MS) {
+    if (count_ > 0 && (uint32_t)(now_ms - last_progress_ms_) >= STALL_TIMEOUT_MS) {
       while (count_ > 0) {
         drop_oldest_line();
       }
