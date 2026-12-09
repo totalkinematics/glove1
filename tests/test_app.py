@@ -419,7 +419,7 @@ def test_bridge_stop_lets_go_of_the_worn_glove_before_it_waits_on_hand1():  # Ne
 def test_a_glove_reading_no_hand_can_make_stops_the_bridge_and_releases():  # Neon review 2026-12-02, M23
     """A servo vector inside the firmware's limits that the linkage cannot turn into a hand pose raises K.Unreachable
     in the bridge's step; teleop's finally then stops the bridge, which lets go of the glove first."""
-    from tests.test_cad import firmware_box_samples
+    from tests.helpers import firmware_box_samples
 
     def unreachable(s) -> bool:  # by the thumb, whose reading raised a bare math domain error before
         try:

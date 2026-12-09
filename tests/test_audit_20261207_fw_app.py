@@ -528,7 +528,7 @@ def test_fwa13_runner_observe_handles_unreachable_and_replay_validates_inputs(tm
 
     from app.policy import ReplayPolicy, Runner
     from cad import kinematics as K
-    from tests.test_cad import firmware_box_samples
+    from tests.helpers import firmware_box_samples
 
     bad_servo = None
     for s in firmware_box_samples(500, 3):
@@ -13385,7 +13385,7 @@ def test_r32_pin_recorder_unreachable_no_burst_and_tail_outage():
     from app.link import HOME_COUNTS
     from app.recorder import Recorder
     from cad import kinematics as K
-    from tests.test_cad import firmware_box_samples
+    from tests.helpers import firmware_box_samples
 
     # Find an unreachable servo vector that remains unreachable after integer servo-count quantization.
     bad_servo = None
@@ -13689,6 +13689,7 @@ def test_r33_pin_teleop_hold_teardown_and_bridge_rollback(monkeypatch, tmp_path)
         ("glove_link_err", LinkError("glove X failed in rollback"), None),
         ("glove_kbint", KeyboardInterrupt("second Ctrl-C in rollback"), None),
         ("hand1_link_err", None, LinkError("hand1 X failed in rollback")),
+        ("hand1_kbint", None, KeyboardInterrupt("second Ctrl-C during hand1 rollback")),
         ("both_fail", LinkError("glove X failed"), LinkError("hand1 X failed")),
     ):
         clock, sim, _link, glove = _rig(lambda _t: K.HAND_HOME)

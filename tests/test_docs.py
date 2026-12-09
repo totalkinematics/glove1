@@ -11,7 +11,7 @@ import pytest
 from bom import total as T
 from cad import kinematics as K
 from cad import parameters as P
-from tests.test_cad import worst_force_per_torque  # noqa: F401  (fixture)
+from tests.helpers import worst_force_per_torque  # noqa: F401  (fixture)
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = {name: (ROOT / "docs" / f"{name}.md").read_text() for name in ("spec", "decisions", "assembly", "wiring", "calibration", "safety")}
@@ -371,13 +371,15 @@ def test_carbon_r25_4_hardware_hold_examples_require_home_and_w4_order(tmp_path,
     assert f"thumb_ip: {P.WORN_CURRENT_CAP_MA} mA measured at the end" in out, out
 
 
-def test_teleop_start_home_tolerance_matches_docs():  # Council R33/R34, OPUS-R32-1, OPUS-R33-2
-    """app/teleop.py START_HOME_TOL_DEG (15 deg) and app/mapping.py MATRIX commanded-pose bounds must match
-    docs/safety.md S5 and README.md, and both docs must warn to keep clear of all hand1 joints (no false snap bound)."""
+def test_teleop_start_home_tolerance_matches_docs():  # Council R33/R34/R35, OPUS-R32-1, OPUS-R33-2, NEON-R34-1, OPUS-R34-2
+    """app/teleop.py START_HOME_TOL_DEG (15 deg), app/mapping.py MATRIX commanded-pose bounds, and
+    HAND1_EST_DEG_PER_S joint speed ranges must match docs/safety.md S5 and README.md, and both docs
+    must warn to keep clear of all hand1 joints (no false snap bound)."""
     import numpy as np
 
-    from app.mapping import HAND1_NAMES, MATRIX
-    from app.teleop import START_HOME_TOL_DEG
+    from app.link import ENABLE_TIMEOUT_S
+    from app.mapping import HAND1_NAMES, MAP, MATRIX
+    from app.teleop import HAND1_EST_DEG_PER_S, START_HOME_TOL_DEG
 
     assert START_HOME_TOL_DEG == 15.0
     row_bounds = {h: float(np.sum(np.abs(row)) * START_HOME_TOL_DEG) for h, row in zip(HAND1_NAMES, MATRIX)}
@@ -386,6 +388,18 @@ def test_teleop_start_home_tolerance_matches_docs():  # Council R33/R34, OPUS-R3
     assert pinky_abd_bound == pytest.approx(20.0)
     assert max(row_bounds.values()) == pytest.approx(pinky_abd_bound)
     assert thumb_mcp_bound == pytest.approx(16.0)
+
+    all_speed_lo, all_speed_hi = round(min(HAND1_EST_DEG_PER_S.values())), round(max(HAND1_EST_DEG_PER_S.values()))
+    driven_speeds = [HAND1_EST_DEG_PER_S[h] for h, src in MAP.items() if src]
+    wrist_speeds = [HAND1_EST_DEG_PER_S[h] for h, src in MAP.items() if not src]
+    driven_lo, driven_hi = round(min(driven_speeds)), round(max(driven_speeds))
+    wrist_lo, wrist_hi = round(min(wrist_speeds)), round(max(wrist_speeds))
+    assert (all_speed_lo, all_speed_hi) == (114, 1285)
+    assert (driven_lo, driven_hi) == (458, 1285)
+    assert (wrist_lo, wrist_hi) == (114, 365)
+    all_range = f"{all_speed_lo}–{all_speed_hi} deg/s"
+    driven_range = f"{driven_lo}–{driven_hi} deg/s"
+    wrist_range = f"{wrist_lo}–{wrist_hi} deg/s"
 
     safety_s5 = DOCS["safety"].split("## S5.", 1)[1]
     s5_pm = re.search(r"`K\.HAND_HOME`\s*±\s*(\d+(?:\.\d+)?)\s*deg", safety_s5)
@@ -400,6 +414,8 @@ def test_teleop_start_home_tolerance_matches_docs():  # Council R33/R34, OPUS-R3
     assert "cannot know where unpowered or limp joints" in s5_l, safety_s5
     for part in ("every finger", "the thumb", "the wrist", "forearm roll"):
         assert part in s5_l, (part, safety_s5)
+    for speed_str in (all_range, driven_range, wrist_range):
+        assert speed_str in safety_s5, (speed_str, safety_s5)
 
     rm_more = re.search(r"more than\s*(\d+(?:\.\d+)?)\s*deg from\s*`K\.HAND_HOME`", README)
     rm_pinky = re.search(r"up to\s*(\d+(?:\.\d+)?)\s*deg on pinky abduction", README)
@@ -408,10 +424,19 @@ def test_teleop_start_home_tolerance_matches_docs():  # Council R33/R34, OPUS-R3
     assert rm_pinky is not None and float(rm_pinky.group(1)) == pytest.approx(pinky_abd_bound), README
     assert rm_thumb is not None and float(rm_thumb.group(1)) == pytest.approx(thumb_mcp_bound), README
     assert not re.search(r"bounds finger snaps to", README, re.I), README
-    rm_teleop = next(line for line in README.splitlines() if "Open-hand teleop start:" in line).lower()
-    assert "cannot know where unpowered or limp joints" in rm_teleop, rm_teleop
+    rm_teleop = next(line for line in README.splitlines() if "Open-hand teleop start:" in line)
+    rm_teleop_l = rm_teleop.lower()
+    assert "cannot know where unpowered or limp joints" in rm_teleop_l, rm_teleop
     for part in ("every finger", "the thumb", "the wrist", "forearm roll"):
-        assert part in rm_teleop, (part, rm_teleop)
+        assert part in rm_teleop_l, (part, rm_teleop)
+    for speed_str in (all_range, driven_range, wrist_range):
+        assert speed_str in rm_teleop, (speed_str, rm_teleop)
+
+    # OPUS-R34-1: docs/calibration.md and README.md must state app.link.ENABLE_TIMEOUT_S (3.5 s), never stale 2.0 s.
+    enable_s = f"{ENABLE_TIMEOUT_S:g} s `ENABLE_TIMEOUT_S`"
+    assert enable_s in DOCS["calibration"], DOCS["calibration"]
+    assert enable_s in README, README
+    assert "2.0 s `ENABLE_TIMEOUT_S`" not in DOCS["calibration"]
 
 
 def test_decisions_a3_arm_servo_counts_match_mapping():  # Council R34, OPUS-R33-3

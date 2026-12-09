@@ -14,7 +14,7 @@ import pytest
 from app import mapping as M
 from cad import kinematics as K
 from cad import parameters as P
-from tests.test_cad import random_pose
+from tests.helpers import random_pose
 
 def find_hand1_repo(env, parent: Path) -> Path:
     """totalkinematics/hand1's checkout: $HAND1_REPO, else a sibling folder named hand1 or (the old name) tkhand."""
