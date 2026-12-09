@@ -16977,6 +16977,11 @@ def test_r45_stop_camera_thread_unstarted_and_race_thread_never_hung_without_joi
 
     from app.recorder import _stop_camera_thread
 
+    # (a0) None thread: sets cam_stop and returns False cleanly.
+    ev_none = threading.Event()
+    assert _stop_camera_thread(None, ev_none, 1.0) is False
+    assert ev_none.is_set() is True
+
     # (a) Unstarted real threading.Thread (ident is None, _started clear): sets cam_stop and returns False.
     ev_unstarted = threading.Event()
     t_unstarted = threading.Thread(target=lambda: None, daemon=True)
@@ -17040,6 +17045,12 @@ def test_r45_stop_camera_thread_unstarted_and_race_thread_never_hung_without_joi
     rt_re = _RaceThread(flip_at=2, fail_first_join=True, started_init=True)
     assert _stop_camera_thread(rt_re, ev_re, 1.0) is False
     assert ev_re.is_set() and rt_re.joins == 2
+
+    # (b3b) Initial join raises RuntimeError and thread is not alive afterward -> returns False cleanly.
+    ev_re2 = threading.Event()
+    rt_re2 = _RaceThread(flip_at=99, fail_first_join=True, started_init=True)
+    assert _stop_camera_thread(rt_re2, ev_re2, 1.0) is False
+    assert ev_re2.is_set() and rt_re2.joins == 1
 
     # (b4) Genuinely hung thread (still alive after join timeout): calls join() once and returns True.
     ev_hung = threading.Event()

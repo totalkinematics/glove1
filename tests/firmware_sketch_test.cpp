@@ -1,0 +1,602 @@
+// Pillar A: Host C++17 ASan+UBSan behavioral harness executing firmware/firmware.ino + firmware/src/* directly.
+//
+// Provides SAMD21/Arduino mocks matching OpenRB-150:samd's API types (PinStatus, PinMode, pin_size_t,
+// GCLK, WDT, PM, SYSCTRL, USB, USBDevice, Serial, Serial1, millis, micros, delay, delayMicroseconds)
+// plus a virtual 13-servo DYNAMIXEL Protocol 2.0 XL330 bus on Serial1, then `#include "firmware.ino"`.
+//
+// Build (against production firmware/ or a mutated copy via -I <fw_dir>):
+//   clang++ -std=c++17 -O1 -ffp-contract=off -Wall -Wextra -Werror \
+//     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+//     -I firmware firmware/src/controller.cpp tests/firmware_sketch_test.cpp -o firmware_sketch_test
+//
+// Modes: --mode=worn (HIGH -> 155 mA), --mode=exec (5x LOW -> 318 mA), --mode=glitch (4 LOW + 1 HIGH -> 155 mA).
+// With no arguments, spawns fresh child processes for all 3 modes and prints "0 failures" on success.
+
+#include <spawn.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <deque>
+#include <string>
+#include <vector>
+
+extern char **environ;
+
+// ---------------------------------------------------------------------------
+// 1. Mock OpenRB-150 / SAMD21 Arduino API surface (matching Common.h types)
+// ---------------------------------------------------------------------------
+using pin_size_t = uint32_t;
+enum PinStatus : int { LOW = 0, HIGH = 1 };
+enum PinMode : int { INPUT = 0, OUTPUT = 1, INPUT_PULLUP = 2 };
+
+static constexpr pin_size_t LED_BUILTIN = 32;
+#define BDPIN_DXL_PWR_EN 31u
+static constexpr size_t EPX_SIZE = 64;
+static constexpr uint8_t USB_EPT_NUM = 8;
+
+namespace sketch_mock {
+struct State {
+  uint64_t now_us = 100000ULL;
+  uint32_t delay_total_ms = 0, delay_in_loop_ms = 0, delay_us_total = 0;
+  uint32_t phase_calls = 0;
+  static constexpr uint32_t MAX_PHASE_CALLS = 200000u;
+  bool in_loop = false, setup_done = false;
+
+  PinMode pin_mode[64] = {};
+  bool pin_mode_set[64] = {};
+  PinStatus pin_out[64] = {};
+  uint32_t mode_pin_reads = 0;
+  PinStatus mode_pin_seq[8] = {HIGH, HIGH, HIGH, HIGH, HIGH, HIGH, HIGH, HIGH};
+  uint32_t mode_pin_seq_len = 5;
+
+  bool gclk_syncbusy = false, gclk_synced = false;
+  uint32_t gclk_gendiv = 0, gclk_genctrl = 0, gclk_clkctrl = 0;
+
+  bool wdt_syncbusy = false, wdt_synced = false, wdt_force_syncbusy = false;
+  uint32_t wdt_config = 0, wdt_config_writes = 0, wdt_ctrl = 0, wdt_clear_count = 0;
+  uint32_t wdt_sync_violations = 0, wdt_clear_before_enable = 0, wdt_clear_while_syncbusy = 0;
+  uint32_t wdt_bad_clear_key = 0, wdt_disabled_after_setup = 0, post_setup_clock_tamper = 0;
+  uint32_t wdt_enabled_at_dxl_tx = 0;
+
+  uint32_t usb_baud = 0, serial_write_calls = 0, serial_write_while_stalled = 0;
+  bool usb_configured = false, serial_open = false;
+  size_t serial_max_chunk = 0;
+
+  uint32_t dxl_baud = 0, dxl_tx_packets = 0, eeprom_delay_ms = 0;
+  bool dxl_bus_silent = false;
+};
+static State g_st;
+
+static void bump_budget(const char *where) {
+  if (++g_st.phase_calls > State::MAX_PHASE_CALLS) {
+    fprintf(stderr, "FAIL: hang / unbounded loop detected in %s (calls=%u)\n", where, g_st.phase_calls);
+    _exit(2);
+  }
+}
+
+static uint16_t mock_crc16(uint16_t crc, uint8_t b) {
+  crc ^= (uint16_t)b << 8;
+  for (int i = 0; i < 8; ++i) crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x8005u) : (uint16_t)(crc << 1);
+  return crc;
+}
+}  // namespace sketch_mock
+
+// --- SAMD21 GCLK / WDT / PM / SYSCTRL / USB register mocks ---
+static inline uint32_t GCLK_GENDIV_ID(uint32_t v) { return v & 0xFu; }
+static inline uint32_t GCLK_GENDIV_DIV(uint32_t v) { return (v & 0xFFFFu) << 8; }
+static inline uint32_t GCLK_GENCTRL_ID(uint32_t v) { return v & 0xFu; }
+enum : uint32_t {
+  GCLK_GENCTRL_SRC_OSCULP32K = 0x3u << 8,
+  GCLK_GENCTRL_GENEN = 1u << 16,
+  GCLK_GENCTRL_DIVSEL = 1u << 20,
+  GCLK_CLKCTRL_ID_WDT = 0x03u,
+  GCLK_CLKCTRL_CLKEN = 1u << 14,
+  GCLK_CLKCTRL_GEN_GCLK0 = 0x0u << 8, GCLK_CLKCTRL_GEN_GCLK1 = 0x1u << 8, GCLK_CLKCTRL_GEN_GCLK2 = 0x2u << 8,
+  GCLK_CLKCTRL_GEN_GCLK3 = 0x3u << 8, GCLK_CLKCTRL_GEN_GCLK4 = 0x4u << 8, GCLK_CLKCTRL_GEN_GCLK5 = 0x5u << 8,
+  GCLK_CLKCTRL_GEN_GCLK6 = 0x6u << 8, GCLK_CLKCTRL_GEN_GCLK7 = 0x7u << 8, GCLK_CLKCTRL_GEN_GCLK8 = 0x8u << 8,
+};
+enum : uint8_t {
+  WDT_CONFIG_PER_8 = 0x0u, WDT_CONFIG_PER_16 = 0x1u, WDT_CONFIG_PER_32 = 0x2u, WDT_CONFIG_PER_64 = 0x3u,
+  WDT_CONFIG_PER_128 = 0x4u, WDT_CONFIG_PER_256 = 0x5u, WDT_CONFIG_PER_512 = 0x6u, WDT_CONFIG_PER_1K = 0x7u,
+  WDT_CONFIG_PER_2K = 0x8u, WDT_CONFIG_PER_4K = 0x9u, WDT_CONFIG_PER_8K = 0xAu, WDT_CONFIG_PER_16K = 0xBu,
+  WDT_CTRL_ENABLE = 0x02u, WDT_CLEAR_CLEAR_KEY = 0xA5u,
+};
+
+struct MockGclk {
+  struct SyncBit {
+    operator bool() const {
+      sketch_mock::bump_budget("GCLK->STATUS.bit.SYNCBUSY");
+      if (sketch_mock::g_st.gclk_syncbusy) { sketch_mock::g_st.gclk_syncbusy = false; return true; }
+      sketch_mock::g_st.gclk_synced = true;
+      return false;
+    }
+  };
+  struct Reg {
+    int which;
+    Reg &operator=(uint32_t v) {
+      auto &st = sketch_mock::g_st;
+      if (st.setup_done) st.post_setup_clock_tamper++;
+      if (!st.gclk_synced || st.gclk_syncbusy) st.wdt_sync_violations++;
+      (which == 0 ? st.gclk_gendiv : which == 1 ? st.gclk_genctrl : st.gclk_clkctrl) = v;
+      st.gclk_syncbusy = true;
+      st.gclk_synced = false;
+      return *this;
+    }
+  };
+  struct { struct { SyncBit SYNCBUSY; } bit; } STATUS;
+  struct { Reg reg{0}; } GENDIV;
+  struct { Reg reg{1}; } GENCTRL;
+  struct { Reg reg{2}; } CLKCTRL;
+};
+static MockGclk g_mock_gclk, *const GCLK = &g_mock_gclk;
+
+struct MockWdt {
+  struct SyncBit {
+    operator bool() const {
+      sketch_mock::bump_budget("WDT->STATUS.bit.SYNCBUSY");
+      auto &st = sketch_mock::g_st;
+      if (st.wdt_force_syncbusy) return true;
+      if (st.wdt_syncbusy) { st.now_us += 1000ULL; st.wdt_syncbusy = false; return true; }
+      st.wdt_synced = true;
+      return false;
+    }
+  };
+  struct ConfigReg {
+    ConfigReg &operator=(uint32_t v) {
+      auto &st = sketch_mock::g_st;
+      if (st.setup_done) st.post_setup_clock_tamper++;
+      if (st.gclk_syncbusy || !st.gclk_synced || !st.wdt_synced || st.wdt_syncbusy) st.wdt_sync_violations++;
+      st.wdt_config = v; st.wdt_config_writes++;
+      st.wdt_syncbusy = true; st.wdt_synced = false;
+      return *this;
+    }
+  };
+  struct EnableBit { operator bool() const { return (sketch_mock::g_st.wdt_ctrl & WDT_CTRL_ENABLE) != 0; } };
+  struct CtrlReg {
+    CtrlReg &operator=(uint32_t v) {
+      auto &st = sketch_mock::g_st;
+      if (st.setup_done && !(v & WDT_CTRL_ENABLE)) st.wdt_disabled_after_setup++;
+      if (!st.setup_done && (!st.wdt_synced || st.wdt_syncbusy)) st.wdt_sync_violations++;
+      if ((v & WDT_CTRL_ENABLE) && !(st.wdt_ctrl & WDT_CTRL_ENABLE)) st.wdt_enabled_at_dxl_tx = st.dxl_tx_packets;
+      st.wdt_ctrl = v; st.wdt_syncbusy = true; st.wdt_synced = false;
+      return *this;
+    }
+  };
+  struct ClearReg {
+    ClearReg &operator=(uint32_t v) {
+      auto &st = sketch_mock::g_st;
+      if (!(st.wdt_ctrl & WDT_CTRL_ENABLE) || !(st.gclk_clkctrl & GCLK_CLKCTRL_CLKEN)) st.wdt_clear_before_enable++;
+      if (st.wdt_syncbusy || st.wdt_force_syncbusy) st.wdt_clear_while_syncbusy++;
+      if (v != WDT_CLEAR_CLEAR_KEY) st.wdt_bad_clear_key++;
+      else st.wdt_clear_count++;
+      return *this;
+    }
+  };
+  struct { CtrlReg reg; struct { EnableBit ENABLE; } bit; } CTRL;
+  struct { ConfigReg reg; } CONFIG;
+  struct { struct { SyncBit SYNCBUSY; } bit; } STATUS;
+  struct { ClearReg reg; } CLEAR;
+};
+static MockWdt g_mock_wdt, *const WDT = &g_mock_wdt;
+
+struct MockTamperReg {
+  uint32_t val = 0xFFFFFFFFu;
+  MockTamperReg &operator=(uint32_t v) { val = v; sketch_mock::g_st.post_setup_clock_tamper++; return *this; }
+  operator uint32_t() const { return val; }
+};
+struct MockPm { struct { MockTamperReg reg; struct { MockTamperReg WDT_; } bit; } APBAMASK; };
+struct MockSysctrl { struct { MockTamperReg reg; } OSCULP32K; };
+static MockPm g_mock_pm;
+[[maybe_unused]] static MockPm *const PM = &g_mock_pm;
+static MockSysctrl g_mock_sysctrl;
+[[maybe_unused]] static MockSysctrl *const SYSCTRL = &g_mock_sysctrl;
+
+struct MockUsbEndpoint {
+  struct { struct { uint8_t EPTYPE1 = 0; } bit; uint8_t reg = 0; } EPCFG;
+  struct { struct { uint8_t BK1RDY = 0; } bit; uint8_t reg = 0; } EPSTATUS;
+};
+struct MockUsb { struct { struct { uint8_t reg = 0x02; } CTRLA; MockUsbEndpoint DeviceEndpoint[USB_EPT_NUM]; } DEVICE; };
+static MockUsb g_mock_usb, *const USB = &g_mock_usb;
+
+struct MockUsbDevice {
+  bool configured() const { sketch_mock::bump_budget("USBDevice.configured"); return sketch_mock::g_st.usb_configured; }
+};
+static MockUsbDevice USBDevice;
+
+// --- Arduino GPIO & Timing ---
+[[maybe_unused]] static void pinMode(pin_size_t pin, PinMode mode) {
+  if (pin < 64) { sketch_mock::g_st.pin_mode[pin] = mode; sketch_mock::g_st.pin_mode_set[pin] = true; }
+}
+[[maybe_unused]] static void digitalWrite(pin_size_t pin, PinStatus val) {
+  if (pin < 64) sketch_mock::g_st.pin_out[pin] = val;
+}
+[[maybe_unused]] static PinStatus digitalRead(pin_size_t pin) {
+  sketch_mock::bump_budget("digitalRead");
+  if (pin == 2u) {
+    const uint32_t idx = sketch_mock::g_st.mode_pin_reads++;
+    return idx < sketch_mock::g_st.mode_pin_seq_len ? sketch_mock::g_st.mode_pin_seq[idx] : HIGH;
+  }
+  return LOW;
+}
+[[maybe_unused]] static uint32_t millis() {
+  sketch_mock::bump_budget("millis");
+  return (uint32_t)(sketch_mock::g_st.now_us / 1000ULL);
+}
+[[maybe_unused]] static uint32_t micros() {
+  sketch_mock::bump_budget("micros");
+  if (sketch_mock::g_st.dxl_bus_silent) sketch_mock::g_st.now_us += 250ULL;
+  return (uint32_t)sketch_mock::g_st.now_us;
+}
+[[maybe_unused]] static void delay(uint32_t ms) {
+  sketch_mock::bump_budget("delay");
+  sketch_mock::g_st.delay_total_ms += ms;
+  if (sketch_mock::g_st.in_loop) sketch_mock::g_st.delay_in_loop_ms += ms;
+  sketch_mock::g_st.now_us += (uint64_t)ms * 1000ULL;
+}
+[[maybe_unused]] static inline void delayMicroseconds(uint32_t us) {
+  sketch_mock::bump_budget("delayMicroseconds");
+  sketch_mock::g_st.delay_us_total += us;
+  sketch_mock::g_st.now_us += us;
+}
+
+// --- Mock USB CDC Serial ---
+class MockUsbSerial {
+ public:
+  void begin(uint32_t baud) { sketch_mock::g_st.usb_baud = baud; }
+  explicit operator bool() const { sketch_mock::bump_budget("Serial::bool"); return sketch_mock::g_st.serial_open; }
+  int available() { sketch_mock::bump_budget("Serial::available"); return (int)rx_.size(); }
+  int read() { if (rx_.empty()) return -1; const uint8_t b = rx_.front(); rx_.pop_front(); return (int)b; }
+  size_t write(const uint8_t *data, size_t len) {
+    auto &st = sketch_mock::g_st;
+    st.serial_write_calls++;
+    if (!st.usb_configured || USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY) st.serial_write_while_stalled++;
+    if (len > st.serial_max_chunk) st.serial_max_chunk = len;
+    tx_.append(reinterpret_cast<const char *>(data), len);
+    return len;
+  }
+  void push_host_cmd(const char *s) { for (size_t i = 0; s[i]; ++i) rx_.push_back((uint8_t)s[i]); }
+  std::string take_tx() { std::string out = tx_; tx_.clear(); return out; }
+ private:
+  std::deque<uint8_t> rx_;
+  std::string tx_;
+};
+static MockUsbSerial Serial;
+
+// --- Virtual 13-servo DYNAMIXEL Protocol 2.0 bus on Serial1 ---
+struct VirtualServo {
+  uint8_t return_delay = 250, drive_mode = 0, operating_mode = 3, torque_enable = 1, hw_error = 0, bus_watchdog = 0;
+  uint16_t current_limit = 1193, max_current_limit_written = 0;
+  int16_t goal_current = 99, present_current = 0;
+  int32_t present_position = 2048, max_abs_goal_written = 0;
+};
+
+class MockDxlUart {
+ public:
+  void begin(uint32_t baud) { sketch_mock::g_st.dxl_baud = baud; }
+  int available() const { return (int)rx_.size(); }
+  int read() { if (rx_.empty()) return -1; const uint8_t b = rx_.front(); rx_.pop_front(); return (int)b; }
+  void flush() {}
+  size_t write(const uint8_t *tx, size_t n) {
+    sketch_mock::g_st.dxl_tx_packets++;
+    if (!sketch_mock::g_st.dxl_bus_silent) handle_packet(tx, n);
+    return n;
+  }
+  VirtualServo servos[14];
+  uint32_t sync_read_count = 0, sync_write_count = 0, bad_crc_count = 0;
+
+ private:
+  void push_status(uint8_t id, uint8_t err, const uint8_t *params, size_t param_len) {
+    uint8_t pkt[64] = {0xFF, 0xFF, 0xFD, 0x00, id, 0, 0, 0x55, err};
+    size_t pos = 9;
+    uint8_t p2 = 0x55, p1 = err;
+    for (size_t i = 0; i < param_len; ++i) {
+      const uint8_t b = params[i];
+      pkt[pos++] = b;
+      if (p2 == 0xFF && p1 == 0xFF && b == 0xFD) { pkt[pos++] = 0xFD; p2 = p1 = 0xFD; }
+      else { p2 = p1; p1 = b; }
+    }
+    const uint16_t flen = (uint16_t)((pos - 7) + 2);
+    pkt[5] = (uint8_t)(flen & 0xFFu); pkt[6] = (uint8_t)(flen >> 8);
+    uint16_t crc = 0;
+    for (size_t i = 0; i < pos; ++i) crc = sketch_mock::mock_crc16(crc, pkt[i]);
+    pkt[pos++] = (uint8_t)(crc & 0xFFu); pkt[pos++] = (uint8_t)(crc >> 8);
+    for (size_t i = 0; i < pos; ++i) rx_.push_back(pkt[i]);
+  }
+
+  uint32_t read_reg_val(const VirtualServo &s, uint16_t addr) const {
+    switch (addr) {
+      case 9: return s.return_delay; case 10: return s.drive_mode; case 11: return s.operating_mode;
+      case 38: return s.current_limit; case 64: return s.torque_enable; case 70: return s.hw_error;
+      case 98: return s.bus_watchdog; case 102: return (uint16_t)s.goal_current; default: return 0;
+    }
+  }
+
+  void write_reg_val(VirtualServo &s, uint16_t addr, uint32_t val) {
+    if (addr < 64 && sketch_mock::g_st.eeprom_delay_ms > 0)
+      sketch_mock::g_st.now_us += (uint64_t)sketch_mock::g_st.eeprom_delay_ms * 1000ULL;
+    switch (addr) {
+      case 9: s.return_delay = (uint8_t)val; break;
+      case 10: s.drive_mode = (uint8_t)val; break;
+      case 11: s.operating_mode = (uint8_t)val; break;
+      case 38:
+        s.current_limit = (uint16_t)val;
+        if (s.current_limit > s.max_current_limit_written) s.max_current_limit_written = s.current_limit;
+        break;
+      case 64: s.torque_enable = (uint8_t)val; break;
+      case 98: s.bus_watchdog = (uint8_t)val; break;
+      case 102: {
+        s.goal_current = (int16_t)(uint16_t)val;
+        const int32_t ag = s.goal_current < 0 ? -(int32_t)s.goal_current : (int32_t)s.goal_current;
+        if (ag > s.max_abs_goal_written) s.max_abs_goal_written = ag;
+        break;
+      }
+      default: break;
+    }
+  }
+
+  void handle_packet(const uint8_t *tx, size_t n) {
+    if (n < 10 || tx[0] != 0xFF || tx[1] != 0xFF || tx[2] != 0xFD || tx[3] != 0x00) return;
+    uint16_t crc = 0;
+    for (size_t i = 0; i < n - 2; ++i) crc = sketch_mock::mock_crc16(crc, tx[i]);
+    if (crc != ((uint16_t)tx[n - 2] | ((uint16_t)tx[n - 1] << 8))) { bad_crc_count++; return; }
+    const uint8_t id = tx[4], inst = tx[7];
+    std::vector<uint8_t> params;
+    uint8_t p2 = 0, p1 = inst;
+    for (size_t i = 8; i + 2 < n; ++i) {
+      const uint8_t b = tx[i];
+      params.push_back(b);
+      if (p2 == 0xFF && p1 == 0xFF && b == 0xFD && i + 3 < n && tx[i + 1] == 0xFD) { ++i; p2 = p1 = 0; }
+      else { p2 = p1; p1 = b; }
+    }
+    if (inst == 0x03 && id >= 1 && id <= 13 && params.size() >= 3) {
+      const uint16_t addr = (uint16_t)params[0] | ((uint16_t)params[1] << 8);
+      uint32_t val = 0;
+      for (size_t k = 2; k < params.size() && k < 6; ++k) val |= ((uint32_t)params[k]) << (8 * (k - 2));
+      write_reg_val(servos[id], addr, val);
+      push_status(id, 0, nullptr, 0);
+    } else if (inst == 0x02 && id >= 1 && id <= 13 && params.size() == 4) {
+      const uint16_t addr = (uint16_t)params[0] | ((uint16_t)params[1] << 8);
+      const uint16_t len = (uint16_t)params[2] | ((uint16_t)params[3] << 8);
+      const uint32_t val = read_reg_val(servos[id], addr);
+      uint8_t out[4] = {};
+      for (uint16_t k = 0; k < len && k < 4; ++k) out[k] = (uint8_t)((val >> (8 * k)) & 0xFFu);
+      push_status(id, 0, out, len);
+    } else if (inst == 0x82 && id == 0xFE && params.size() >= 5) {
+      sync_read_count++;
+      const uint16_t addr = (uint16_t)params[0] | ((uint16_t)params[1] << 8);
+      const uint16_t blen = (uint16_t)params[2] | ((uint16_t)params[3] << 8);
+      if (addr == 126 && blen == 10) {
+        for (size_t i = 4; i < params.size(); ++i) {
+          const uint8_t sid = params[i];
+          if (sid < 1 || sid > 13) continue;
+          const VirtualServo &s = servos[sid];
+          const uint16_t cur = (uint16_t)s.present_current;
+          const uint32_t pos = (uint32_t)s.present_position;
+          uint8_t blk[10] = {(uint8_t)cur, (uint8_t)(cur >> 8), 0, 0, 0, 0,
+                             (uint8_t)pos, (uint8_t)(pos >> 8), (uint8_t)(pos >> 16), (uint8_t)(pos >> 24)};
+          push_status(sid, 0, blk, 10);
+        }
+      }
+    } else if (inst == 0x83 && id == 0xFE && params.size() >= 4) {
+      sync_write_count++;
+      const uint16_t addr = (uint16_t)params[0] | ((uint16_t)params[1] << 8);
+      const uint16_t dlen = (uint16_t)params[2] | ((uint16_t)params[3] << 8);
+      for (size_t i = 4; i + 1 + dlen <= params.size(); i += (size_t)(1 + dlen)) {
+        const uint8_t sid = params[i];
+        if (sid < 1 || sid > 13) continue;
+        uint32_t val = 0;
+        for (uint16_t k = 0; k < dlen && k < 4; ++k) val |= ((uint32_t)params[i + 1 + k]) << (8 * k);
+        write_reg_val(servos[sid], addr, val);
+      }
+    }
+  }
+  std::deque<uint8_t> rx_;
+};
+static MockDxlUart Serial1;
+
+// ---------------------------------------------------------------------------
+// 2. Include production firmware.ino directly (resolved via -I <fw_dir>)
+// ---------------------------------------------------------------------------
+#include "firmware.ino"
+
+// ---------------------------------------------------------------------------
+// 3. Runtime behavioral assertions on setup(), loop(), WDT/GCLK, USB, S1/S2
+// ---------------------------------------------------------------------------
+static int g_failures = 0;
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); ++g_failures; } } while (0)
+
+static std::string send_cmd_and_collect_line(const char *cmd, int max_iters = 40) {
+  Serial.take_tx();
+  Serial.push_host_cmd(cmd);
+  std::string out;
+  for (int i = 0; i < max_iters; ++i) {
+    sketch_mock::g_st.phase_calls = 0;
+    loop();
+    out += Serial.take_tx();
+    if (out.find("\r\n") != std::string::npos) return out;
+    sketch_mock::g_st.now_us += 1000ULL;
+  }
+  return out;
+}
+
+static int run_single_mode(const std::string &mode) {
+  auto &st = sketch_mock::g_st;
+  USB->DEVICE.DeviceEndpoint[3].EPCFG.bit.EPTYPE1 = 3;
+  USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY = 1;
+  st.usb_configured = false;
+  st.serial_open = false;
+
+  int expected_cap = WORN_CURRENT_CAP_MA;
+  std::string expected_mode_str = "worn";
+  if (mode == "worn") {
+    for (int i = 0; i < 5; ++i) st.mode_pin_seq[i] = HIGH;
+  } else if (mode == "exec") {
+    for (int i = 0; i < 5; ++i) st.mode_pin_seq[i] = LOW;
+    expected_cap = EXEC_CURRENT_CAP_MA;
+    expected_mode_str = "execution";
+  } else if (mode == "glitch") {
+    const PinStatus seq[5] = {LOW, LOW, HIGH, LOW, LOW};
+    for (int i = 0; i < 5; ++i) st.mode_pin_seq[i] = seq[i];
+  } else {
+    fprintf(stderr, "unknown mode: %s\n", mode.c_str());
+    return 1;
+  }
+
+  // Phase 0: static constructors must not touch clocks/WDT or Serial.
+  CHECK(st.post_setup_clock_tamper == 0, "static ctor tampered with GCLK/PM/SYSCTRL");
+  CHECK(st.serial_write_calls == 0, "static ctor wrote to Serial before setup()");
+  CHECK(st.wdt_clear_before_enable == 0, "static ctor wrote WDT->CLEAR before enable");
+
+  // Phase 1: setup() with !USBDevice.configured() and !Serial.
+  st.phase_calls = 0;
+  setup();
+  st.setup_done = true;
+
+  CHECK(st.delay_total_ms <= 50 && st.delay_us_total == 0, "setup() exceeded delay budget");
+  CHECK(st.pin_mode_set[MODE_PIN] && st.pin_mode[MODE_PIN] == INPUT_PULLUP, "MODE_PIN not INPUT_PULLUP");
+  CHECK(st.pin_mode_set[LED_BUILTIN] && st.pin_mode[LED_BUILTIN] == OUTPUT, "LED_BUILTIN not OUTPUT");
+  CHECK(st.pin_mode_set[BDPIN_DXL_PWR_EN] && st.pin_mode[BDPIN_DXL_PWR_EN] == OUTPUT &&
+            st.pin_out[BDPIN_DXL_PWR_EN] == LOW, "BDPIN_DXL_PWR_EN not OUTPUT LOW");
+  CHECK(st.usb_baud == USB_BAUD && st.dxl_baud == DXL_BAUD, "USB/DXL baud mismatch");
+  CHECK(st.mode_pin_reads >= 1, "setup() did not read MODE_PIN via board digitalRead()");
+  if (mode == "exec") CHECK(st.mode_pin_reads == 5, "exec mode must sample MODE_PIN 5 times");
+
+  // SAMD21 GCLK2 (OSCULP32K / 32 = 1.024 kHz) + WDT (PER_512 = 500 ms) + SYNCBUSY + boot order.
+  CHECK(st.wdt_sync_violations == 0 && !st.gclk_syncbusy && !st.wdt_syncbusy, "GCLK/WDT SYNCBUSY violation");
+  const uint32_t g0 = st.gclk_gendiv & 0xFu, div_val = (st.gclk_gendiv >> 8) & 0xFFFFu;
+  const uint32_t g1 = st.gclk_genctrl & 0xFu, g2 = (st.gclk_clkctrl >> 8) & 0xFu;
+  CHECK(g0 >= 2 && g0 <= 8 && g0 == g1 && g0 == g2 && div_val == 4, "GCLK2 generator/divider mismatch");
+  const uint32_t req_gen = GCLK_GENCTRL_GENEN | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_DIVSEL;
+  CHECK((st.gclk_genctrl & req_gen) == req_gen, "GCLK GENCTRL missing GENEN/OSCULP32K/DIVSEL");
+  CHECK((st.gclk_clkctrl & (GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN)) == (GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN),
+        "GCLK CLKCTRL missing ID_WDT/CLKEN");
+  CHECK(st.wdt_config == WDT_CONFIG_PER_512 && st.wdt_config_writes == 1, "WDT CONFIG must be PER_512 once");
+  CHECK((st.wdt_ctrl & WDT_CTRL_ENABLE) != 0 && st.wdt_enabled_at_dxl_tx > 0, "WDT must arm after controller->begin()");
+  CHECK(st.wdt_clear_before_enable == 0 && st.wdt_bad_clear_key == 0, "invalid/early WDT->CLEAR write");
+
+  CHECK(Serial1.bad_crc_count == 0, "DxlBus emitted bad Protocol 2.0 CRC");
+  for (int id = 1; id <= NUM_JOINTS; ++id) {
+    const VirtualServo &s = Serial1.servos[id];
+    CHECK(s.torque_enable == 0 && s.goal_current == 0 && s.return_delay == glove1::RETURN_DELAY_2US &&
+              s.drive_mode == 0 && s.operating_mode == glove1::MODE_CURRENT &&
+              s.current_limit == (uint16_t)expected_cap, "servo not configured safely at setup()");
+  }
+
+  // Phase 2: next_tick_ms captured AFTER watchdog_begin() & SYNCBUSY guards WDT->CLEAR.
+  st.in_loop = true;
+  const uint32_t sr0 = Serial1.sync_read_count, c0 = st.wdt_clear_count;
+  st.now_us += (uint64_t)(CONTROL_PERIOD_MS - 1) * 1000ULL;
+  st.phase_calls = 0; loop();
+  CHECK(Serial1.sync_read_count == sr0, "tick() fired early (next_tick_ms captured before watchdog_begin()?)");
+  CHECK(st.wdt_clear_count == c0 + 1, "loop() did not feed WDT");
+
+  st.wdt_force_syncbusy = true;
+  const uint32_t c_busy = st.wdt_clear_count;
+  st.phase_calls = 0; loop();
+  st.wdt_force_syncbusy = false;
+  CHECK(st.wdt_clear_while_syncbusy == 0 && st.wdt_clear_count == c_busy, "WDT->CLEAR written during SYNCBUSY");
+
+  st.now_us += 1000ULL;
+  st.phase_calls = 0; loop();
+  CHECK(Serial1.sync_read_count == sr0 + 1, "tick() did not run at CONTROL_PERIOD_MS");
+
+  // Phase 3: 60 loop() iterations with !USBDevice.configured() and !Serial.
+  const uint32_t c_p3 = st.wdt_clear_count, sr_p3 = Serial1.sync_read_count;
+  for (int i = 0; i < 60; ++i) { st.now_us += 2000ULL; st.phase_calls = 0; loop(); }
+  CHECK(st.wdt_clear_count == c_p3 + 60, "loop() missed WDT feeds during disconnected USB passes");
+  CHECK(Serial1.sync_read_count >= sr_p3 + 10, "Controller::tick() starved while USB disconnected");
+  CHECK((st.wdt_ctrl & WDT_CTRL_ENABLE) != 0 && st.wdt_disabled_after_setup == 0 && st.post_setup_clock_tamper == 0,
+        "WDT/GCLK/PM/SYSCTRL tampered during loop()");
+  CHECK(st.serial_write_while_stalled == 0 && st.delay_in_loop_ms == 0, "blocking USB write or delay() in loop()");
+
+  // Phase 4: USB connected — V mode/cap, slow-EEPROM E with live DxlBus::now_ms(), T cap clamp, BK1RDY chunking.
+  st.usb_configured = true; st.serial_open = true;
+  USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY = 0;
+
+  const std::string want_v = "OK " GLOVE1_NAME " " GLOVE1_VERSION " " GLOVE1_SERVO " " + expected_mode_str +
+                             " cap_ma=" + std::to_string(expected_cap) + "\r\n";
+  CHECK(send_cmd_and_collect_line("V\n") == want_v, "unexpected V reply");
+
+  Serial1.servos[1].return_delay = 250;
+  st.eeprom_delay_ms = 12;
+  const uint32_t t_before_e = millis(), c_before_e = st.wdt_clear_count;
+  const std::string e_reply = send_cmd_and_collect_line("E\n");
+  st.eeprom_delay_ms = 0;
+  unsigned long e_ms = 0; int e_en = -1, e_fresh = -1;
+  CHECK(e_reply.rfind("S ", 0) == 0 && sscanf(e_reply.c_str(), "S %lu %d %d", &e_ms, &e_en, &e_fresh) == 3 &&
+            e_en == 1 && e_fresh == 1, "E failed or did not enable controller");
+  CHECK(e_ms >= t_before_e + 12 && e_ms <= millis(), "E timestamp did not use live DxlBus::now_ms()");
+  CHECK(st.wdt_clear_count >= c_before_e + NUM_JOINTS, "E did not pet WDT across servo configuration");
+  CHECK(st.pin_out[LED_BUILTIN] == HIGH, "LED_BUILTIN not HIGH when enabled");
+
+  const uint32_t sw_before_t = Serial1.sync_write_count;
+  CHECK(send_cmd_and_collect_line("T 999 999 999 999 999 999 999 999 999 999 999 999 999\n").rfind("S ", 0) == 0, "T failed");
+  st.now_us += (uint64_t)CONTROL_PERIOD_MS * 1000ULL;
+  st.phase_calls = 0; loop();
+  CHECK(Serial1.sync_write_count > sw_before_t, "DxlBus::write_currents() did not emit Sync Write");
+  for (int j = 0; j < NUM_JOINTS; ++j) {
+    const VirtualServo &s = Serial1.servos[JOINTS[j].id];
+    CHECK(s.goal_current == (int16_t)(JOINTS[j].sign * expected_cap) &&
+              s.max_abs_goal_written <= expected_cap && s.max_current_limit_written <= (uint16_t)expected_cap,
+          "servo goal/current limit violated mode cap (Safety S1)");
+  }
+
+  USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY = 1;
+  Serial.take_tx(); Serial.push_host_cmd("L\n");
+  const uint32_t w_before_stall = st.serial_write_calls;
+  for (int i = 0; i < 3; ++i) { st.phase_calls = 0; loop(); st.now_us += 1000ULL; }
+  CHECK(st.serial_write_calls == w_before_stall, "UsbTxSink wrote to Serial while BK1RDY == 1");
+  USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY = 0;
+  std::string l_reply;
+  for (int i = 0; i < 20 && l_reply.find("\r\n") == std::string::npos; ++i) {
+    st.phase_calls = 0; loop(); l_reply += Serial.take_tx(); st.now_us += 1000ULL;
+  }
+  CHECK(l_reply.rfind("OK index_abd=", 0) == 0 && l_reply.find("\r\n") != std::string::npos &&
+            st.serial_max_chunk <= glove1::ReplyTx::MAX_CHUNK, "L chunked reply failed");
+
+  // Phase 5: USB disconnect while enabled -> 100 ms link-loss release within RELEASE_TIME_MS (120 ms).
+  CHECK(send_cmd_and_collect_line("H\n").rfind("S ", 0) == 0, "H failed before disconnect");
+  st.usb_configured = false; st.serial_open = false;
+  USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY = 1;
+  const uint32_t c_drop = st.wdt_clear_count;
+  for (int i = 0; i < 60; ++i) { st.now_us += 2000ULL; st.phase_calls = 0; loop(); }
+  CHECK(st.wdt_clear_count >= c_drop + 60 && st.pin_out[LED_BUILTIN] == LOW, "WDT/LED check failed after link loss");
+  for (int id = 1; id <= NUM_JOINTS; ++id)
+    CHECK(Serial1.servos[id].torque_enable == 0 && Serial1.servos[id].goal_current == 0, "servo still active after 120 ms link loss");
+
+  st.usb_configured = true; st.serial_open = true;
+  USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY = 0;
+  const std::string want_q = "OK en=0 reason=link mode=" + expected_mode_str + " cap_ma=" + std::to_string(expected_cap) + " ";
+  CHECK(send_cmd_and_collect_line("Q\n").rfind(want_q, 0) == 0, "unexpected Q reply after link loss");
+  CHECK((st.wdt_ctrl & WDT_CTRL_ENABLE) != 0 && st.wdt_disabled_after_setup == 0 &&
+            st.post_setup_clock_tamper == 0 && st.serial_write_while_stalled == 0 && st.delay_in_loop_ms == 0,
+        "end-of-test hardware/USB invariant violated");
+
+  // Verify watchdog_feed() refuses WDT->CLEAR if WDT->CTRL.bit.ENABLE is 0 even when watchdog_started is true.
+  const uint32_t c_dis = st.wdt_clear_count, saved_ctrl = st.wdt_ctrl;
+  st.wdt_ctrl = 0; watchdog_feed(); st.wdt_ctrl = saved_ctrl;
+  CHECK(st.wdt_clear_before_enable == 0 && st.wdt_clear_count == c_dis, "WDT->CLEAR written with WDT disabled");
+  return g_failures == 0 ? 0 : 1;
+}
+
+static int spawn_mode(const char *exe, const char *mode_arg) {
+  pid_t pid = 0;
+  char *argv_child[3] = {const_cast<char *>(exe), const_cast<char *>(mode_arg), nullptr};
+  int status = 0;
+  if (posix_spawn(&pid, exe, nullptr, nullptr, argv_child, environ) != 0 || waitpid(pid, &status, 0) < 0) return 1;
+  return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+  if (argc == 2 && strncmp(argv[1], "--mode=", 7) == 0) return run_single_mode(argv[1] + 7);
+  if (argc != 1) return 2;
+  const int bad = spawn_mode(argv[0], "--mode=worn") + spawn_mode(argv[0], "--mode=exec") + spawn_mode(argv[0], "--mode=glitch");
+  if (bad == 0) { printf("0 failures\n"); return 0; }
+  fprintf(stderr, "%d mode(s) failed\n", bad);
+  return 1;
+}

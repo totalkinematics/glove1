@@ -57,9 +57,7 @@ def _stop_camera_thread(
             cam_thread.join(timeout=timeout_s)
             joined = True
         except RuntimeError:
-            if cam_thread.is_alive():
-                cam_thread.join(timeout=timeout_s)
-                joined = True
+            pass
     if not joined and cam_thread.is_alive():
         cam_thread.join(timeout=timeout_s)
         joined = True
