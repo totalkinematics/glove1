@@ -187,7 +187,11 @@ MAST_TOP, MAST_DEEP_Y = 2.0, 38.0  # mast: this far above the shoulder axis; dee
 MAST_DEEP_Z = XL330.shaft_from_end + 1.5  # 11.0 mm nominal (0.613 mm worst own-servo-case clearance at nominal shaft_from_end = 9.5 mm); tracks Step-0 XL330.shaft_from_end updates above the 0.50 mm floor (OPUS-R14-2, OPUS-R15-1)
 SHOULDER_Z = 26.0  # shoulder axle (G1) ahead of the abduction axis
 SHOULDER_Y = HORN_TOP_Y + 1.5  # 48.5: the mast runs forward from the carriage plate
-RACK_SHAFT_Y = SERVO_Y + XL330.h - XL330.shaft_from_end  # 42.5: rack servos stand shaft end up
+RACK_SHAFT_Y = 42.5  # fixed kinematic rack crank axis height: decouples pushrod/crank/carriage-screw clearances and firmware limits from Step-0 XL330.shaft_from_end (OPUS-R17-1)
+RACK_SERVO_Y = RACK_SHAFT_Y - (XL330.h - XL330.shaft_from_end)  # rack servo pocket seat Y (18.0 mm == SERVO_Y at nominal shaft_from_end = 9.5 mm; recesses into deck below 9.5 mm, integral riser above; OPUS-R17-1)
+assert RACK_SERVO_Y - PLATE_Y >= MIN_WALL, (
+    f"rack pocket floor {RACK_SERVO_Y - PLATE_Y:.2f} mm < MIN_WALL ({MIN_WALL} mm) for XL330.shaft_from_end={XL330.shaft_from_end}"
+)
 LINK1, LINK2 = 72.0, 66.0  # shoulder to elbow, elbow to saddle ball
 LINK_W = 7.0  # link width in its plane
 HUB_R = 4.5
@@ -237,6 +241,9 @@ ROW_Z = {"B": -50.0, "C": -76.0}  # shaft z of the MCP row and the PIP row
 # finger -> (horn face x, direction the horn faces: +1 = +X). The body lies behind the horn.
 RACK = {"index": (29.0, -1), "middle_B": (10.0, 1), "middle_C": (-10.0, -1), "ring": (-29.0, 1)}
 COVER_Y, COVER_T = 70.0, 2.5  # rack cover underside and thickness (clears 22.0 mm PIP cranks/balls by >= 1.93 mm and rod_C Ø5 mm barrels by >= 2.16 mm)
+assert RACK_SERVO_Y + XL330.h + 0.3 < COVER_Y, (
+    f"rack servo top {RACK_SERVO_Y + XL330.h:.2f} mm leaves no hold-down pad under COVER_Y={COVER_Y}"
+)
 COVER_POSTS = ((-63.5, -86.0), (63.5, -86.0), (-63.5, -46.0), (63.5, -46.0))
 COVER_POST = 6.0  # square post
 COVER_X, COVER_Z = (-67.0, 68.0), (-89.0, -39.0)
@@ -261,9 +268,20 @@ THUMB_BED_T = 3.0
 THUMB_SHOULDER = (22.0, 14.0)  # shoulder axis: (forward of the swing axis, out along it from the horn face)
 THUMB_LINK1, THUMB_LINK2 = 66.0, 64.0
 THUMB_ELBOW_TIE_Z = (
-    THUMB_LINK1 - (XL330.h - XL330.shaft_from_end) + 3.0,
-    THUMB_LINK1 - (XL330.h - XL330.shaft_from_end) + 12.0,
-)  # planar XY cable-tie centres strictly inside servo_thumb_elbow's Z span ((44.5, 53.5) mm at nominal shaft_from_end = 9.5 mm; CARBON-R16-2)
+    min(
+        THUMB_LINK1 - (XL330.h - XL330.shaft_from_end) + 3.0,
+        THUMB_LINK1 - (XL330.horn_d / 2 + 0.7) - MIN_WALL - 1.8 - 6.0,
+    ),
+    min(
+        THUMB_LINK1 - (XL330.h - XL330.shaft_from_end) + 12.0,
+        THUMB_LINK1 - (XL330.horn_d / 2 + 0.7) - MIN_WALL - 1.8,
+    ),
+)  # planar XY cable-tie centres bounded by both servo_thumb_elbow's proximal face (+1.0+1.8 mm) and the elbow horn cutout (-MIN_WALL-1.8 mm); (44.5, 53.5) mm at nominal shaft_from_end = 9.5 mm (CARBON-R16-2, CARBON-R17-1, OPUS-R17-1)
+assert (
+    THUMB_LINK1 - (XL330.h - XL330.shaft_from_end) + 1.0 + 1.8 <= THUMB_ELBOW_TIE_Z[0]
+    and THUMB_ELBOW_TIE_Z[1] - THUMB_ELBOW_TIE_Z[0] >= 6.0
+    and THUMB_ELBOW_TIE_Z[1] <= THUMB_LINK1 - (XL330.horn_d / 2 + 0.7) - MIN_WALL - 1.8
+), f"thumb_link1 elbow tie window empty for XL330.shaft_from_end={XL330.shaft_from_end}: {THUMB_ELBOW_TIE_Z}"
 THUMB_COLLAR_LEN = 5.5  # axial length of thumb_link2's Axis 3 thrust collar (rides on 5.7 mm Ø3.0xØ2.2 mm stainless bearing sleeve for 0.2 mm axial play, NEON-R5-1/CARBON-R5-2)
 THUMB_RHO, THUMB_ETA_DEG = 20.0, 150.0  # saddle ball from the thumb MCP axis, in the proximal phalanx frame
 THUMB_BALL_BACK = 9.0  # and this far off the skin on the back of the thumb (-X), where the arm reaches it from above

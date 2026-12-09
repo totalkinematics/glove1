@@ -879,10 +879,13 @@ def test_scene_checks_saddle_balls_exact_crank_mesh_and_intra_link_overlaps():
     assert gap_home > 23.0, f"rod_gaps returned capsule shortcut ({gap_home:.2f} mm) instead of exact crank mesh"
     # Verify intra-link overlaps are empty (< 0.05 mm^3)
     assert scene.intra_link_overlaps() == []
-    # Verify inter-finger rod gaps report exact 0.00 mm touch in fist and 0.14 mm at home
+    # Verify inter-finger rod gaps report exact 0.00 mm touch in fist and 0.14 mm (L) / 0.18 mm (M) at home
     home_if = scene.inter_finger_rod_gaps()
     assert ("index_rod_B_crank", "middle_rod_B_crank") in home_if
     assert home_if[("index_rod_B_crank", "middle_rod_B_crank")] < 0.2
+    home_if_l = check.Scene("L").inter_finger_rod_gaps()
+    assert ("index_rod_B_crank", "middle_rod_B_crank") in home_if_l
+    assert home_if_l[("index_rod_B_crank", "middle_rod_B_crank")] < 0.15
     # Verify saddle ball links are included in Scene.pinch() / clashes()
     assert hasattr(scene, "saddle_balls")
 
@@ -1301,12 +1304,17 @@ def test_decisions_o2_readme_and_bom_match_manifest_masses():
 
 
 # --- Council R3 / Round 4 & Round 5 fixes: CARBON-R3-3, NEON-R4-2, CARBON-R4-2 ---
-def test_all_16_ball_studs_share_ball_standoff_and_shanks_never_hit_coupler_or_links():
-    """CARBON-R3-3 / NEON-R4-2 / CARBON-R4-2: all 16 ball-stud mounting faces (6 cranks, 3 link1, 3 idler,
-    3 saddles, 1 thumb_swivel) sit at exact P.BALL_STANDOFF (3.0 mm) from their kinematic ball centre, EVERY
-    mounting boss has tapped depth >= P.BALL_STUD_SHANK_MAX (0.00 mm bare thread protrusion across all 16 studs),
-    all 16 M2 stud shanks clear every neighbouring part/servo/hand capsule across poses in Scene.stud_shank_clashes(),
-    and docs/assembly.md explicitly documents installing all 16 ball studs (including the 3 finger caps)."""
+def test_all_16_ball_studs_share_ball_standoff_and_shanks_never_hit_coupler_or_links(monkeypatch):
+    """CARBON-R3-3 / NEON-R4-2 / CARBON-R4-2 / CARBON-R17-2: all 16 ball-stud mounting faces (6 cranks, 3 link1,
+    3 idler, 3 saddles, 1 thumb_swivel) sit at exact P.BALL_STANDOFF (3.0 mm) from their kinematic ball centre
+    and track Step-0 BALL_STANDOFF updates in sync with Scene.stud_shank_clashes(), EVERY mounting boss has
+    tapped depth >= P.BALL_STUD_SHANK_MAX (0.00 mm bare thread protrusion across all 16 studs), all 16 M2 stud
+    shanks clear every neighbouring part/servo/hand capsule across poses in Scene.stud_shank_clashes(), and
+    docs/assembly.md explicitly documents installing all 16 ball studs (including the 3 finger caps)."""
+    import ast
+    import tempfile
+
+    import cadquery as cq
     import trimesh
 
     T = P.PLATE_LINK_T
@@ -1350,6 +1358,37 @@ def test_all_16_ball_studs_share_ball_standoff_and_shanks_never_hit_coupler_or_l
     tsw_bb = tsw.intersect(parts.box(-20.0, 0.0, -2.0, 2.0, -2.0, 2.0)).val().BoundingBox()
     assert 0.0 - tsw_bb.xmax == pytest.approx(P.BALL_STANDOFF, abs=1e-3), tsw_bb.xmax
     assert tsw_bb.xmax - tsw_bb.xmin >= max(shank_len, 5.0) - 1e-3, tsw_bb.xlen
+
+    # CARBON-R17-2: AST + Step-0 parametric check proving parts.thumb_swivel() tracks P.BALL_STANDOFF
+    # and stays synced with Scene.stud_shank_clashes() (no hardcoded -3.0 / -8.0 boss literals)
+    parts_tree = ast.parse(Path(parts.__file__).read_text(), filename=str(parts.__file__))
+    tsw_fn = next(n for n in parts_tree.body if isinstance(n, ast.FunctionDef) and n.name == "thumb_swivel")
+    assert any(
+        isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "P" and n.attr == "BALL_STANDOFF"
+        for n in ast.walk(tsw_fn)
+    ), "parts.thumb_swivel() must reference P.BALL_STANDOFF rather than hardcoding -3.0 / -8.0"
+    for alt_standoff in (2.5, 3.5):
+        with monkeypatch.context() as mp:
+            mp.setattr(P, "BALL_STANDOFF", alt_standoff)
+            alt_sw = parts.thumb_swivel()
+            assert len(alt_sw.solids().vals()) == 1, alt_standoff
+            alt_bb = alt_sw.intersect(parts.box(-20.0, 0.0, -2.0, 2.0, -2.0, 2.0)).val().BoundingBox()
+            assert 0.0 - alt_bb.xmax == pytest.approx(alt_standoff, abs=1e-3), (alt_standoff, alt_bb.xmax)
+            assert alt_bb.xmax - alt_bb.xmin == pytest.approx(5.0, abs=1e-3), (alt_standoff, alt_bb.xmin, alt_bb.xmax)
+            # Confirm stud shank [-BALL_STANDOFF - L, -BALL_STANDOFF] matches Scene.stud_shank_clashes() & clears all parts
+            with tempfile.NamedTemporaryFile(suffix=".stl") as tf:
+                cq.exporters.export(alt_sw, tf.name, tolerance=P.STL_TOLERANCE, angularTolerance=P.STL_ANGULAR_TOLERANCE)
+                alt_mesh = trimesh.load(tf.name, force="mesh")
+            assert alt_mesh.is_watertight and alt_mesh.is_winding_consistent and alt_mesh.volume > 0, alt_standoff
+            sc_alt = check.Scene("M")
+            sc_alt.meshes["thumb_swivel"] = alt_mesh
+            for q_sw in (
+                None,
+                {"thumb_opp": 80.0, "thumb_abd": 50.0, "thumb_mcp": 60.0, "thumb_ip": 80.0},
+                {"thumb_opp": 15.0, "thumb_abd": 50.0, "thumb_mcp": 0.0, "thumb_ip": 0.0},
+            ):
+                sw_hits = [h for h in sc_alt.stud_shank_clashes(q_sw) if h[0] == "thumb_swivel_stud"]
+                assert sw_hits == [], (alt_standoff, q_sw, sw_hits)
 
     # 2. Full 3D Scene.stud_shank_clashes() models ALL 16 M2 stud shanks across closed/antagonistic/fanned/thumb poses on M and L
     poses = [
@@ -2931,20 +2970,25 @@ def test_m6_rack_clearances_pinned_in_parameters_and_decisions():
 
 
 def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regression(monkeypatch):
-    """OPUS-R14-2 / OPUS-R15-1 / CARBON-R16-1 / CARBON-R16-2:
+    """OPUS-R14-2 / OPUS-R15-1 / CARBON-R16-1 / CARBON-R16-2 / CARBON-R17-1 / OPUS-R17-1:
     1) AST and dynamic-evaluation checks on cad/parameters.py and cad/parts.py prove MAST_DEEP_Z, PLATE_Z[1],
-       and THUMB_ELBOW_TIE_Z (used by thumb_link1()) are derived from XL330.shaft_from_end (not hardcoded
-       numeric literals) so Step-0 shaft_from_end updates track 1:1;
+       RACK_SERVO_Y, THUMB_ELBOW_TIE_Z (with two-sided lower/upper bounds and import-time non-empty window
+       assertion), parts.deck()/parts.rack_cover() rack-servo seats, and parts.thumb_saddle()'s fixed-bz
+       swivel relief step adapt parametrically across the verified Step-0 XL330.shaft_from_end window
+       [9.0, 10.5] mm while RACK_SHAFT_Y stays fixed at 42.5 mm;
     2) Scene.own_servo_case_gaps() sweeps ALL 13 horn-bolted parts against their own XL330 plastic case body
        (horn excluded) across full P.JOINTS firmware limits on both M and L, verifying >= 0.50 mm clearance
        and matching the analytic deep-web corner formula (nominal 0.613 mm index/ring, 0.937 mm middle; all
        10 other horn-bolted parts ~3.000 mm);
-    3) A genuine Step-0 full-rebuild behavioral test patches shaft_from_end = 10.0 mm in an isolated temp
-       copy of cad/, rebuilds all 30 STLs via cad/build_all.py, confirms 0.000 mm^3 floating deck pocket-rim
-       overhang, thumb_link1 tie-channel margin, own_servo_case_gaps() >= 0.50 mm (~0.589 mm index/ring,
-       ~0.924 mm middle), intra_link_overlaps() == [], and cad/check.py exiting 0 — while stale STLs (partial
-       rebuild with only carriage.stl updated at 10.0 mm, or unrebuilt nominal STLs at 9.1 mm) ARE caught by
-       check.main() == 1 via intra_link_overlaps();
+    3) Genuine Step-0 full-rebuild behavioral tests patch XL330.shaft_from_end at BOTH ends of the documented
+       verified window (9.0 mm and 10.5 mm) in isolated temp clones, rebuild all 30 STLs via cad/build_all.py,
+       and confirm: cad/check.py exits 0, firmware/gen_config.py --check has 0 drift, 0.000 mm^3 floating deck
+       pocket-rim overhang, >= MIN_WALL rack pocket floors and rack walls, thumb_saddle_{M,L} 360-deg swivel
+       clearance >= 0.15 mm (0.20 mm axial boss floor), own_servo_case_gaps() >= 0.50 mm, intra_link_overlaps()
+       == [], AND BOTH tests/test_clash.py::test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads AND
+       tests/test_audit_20261207_cad.py::test_thumb_link1_clears_thumb_link2_and_planar_cable_ties_clear_all_parts
+       pass with zero violations — while stale STLs (partial rebuild with only carriage.stl updated at +0.5 mm,
+       or unrebuilt nominal STLs at -0.4 mm) ARE caught by check.main() == 1 via intra_link_overlaps();
     4) Negative controls prove that shifting shaft_from_end by +0.65 mm without rebuilding carriage (or
        building carriage with stale MAST_DEEP_Z - 0.8 mm) fails Scene.own_servo_case_gaps(), Scene.clashes()
        at extreme abduction, and check.main()."""
@@ -2960,7 +3004,8 @@ def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regressio
     import cadquery as cq
     import trimesh
 
-    # 1a. Non-tautological AST checks: MAST_DEEP_Z, PLATE_Z[1], and THUMB_ELBOW_TIE_Z must derive from XL330.shaft_from_end
+    # 1a. Non-tautological AST checks: MAST_DEEP_Z, PLATE_Z[1], RACK_SERVO_Y, and THUMB_ELBOW_TIE_Z derive from
+    #     XL330.shaft_from_end while RACK_SHAFT_Y stays decoupled (fixed kinematic crank axis height)
     params_path = Path(P.__file__)
     params_src = params_path.read_text()
     params_tree = ast.parse(params_src, filename=str(params_path))
@@ -2995,6 +3040,15 @@ def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regressio
     assert not isinstance(plate_z1_rhs, ast.Constant), "PLATE_Z[1] must not be a hardcoded numeric literal"
     assert _refs_sfe(plate_z1_rhs), "PLATE_Z[1] assignment must reference XL330.shaft_from_end"
 
+    rack_shaft_assigns = _top_assigns(params_tree, "RACK_SHAFT_Y")
+    assert len(rack_shaft_assigns) == 1, f"Expected 1 top-level RACK_SHAFT_Y assignment, found {len(rack_shaft_assigns)}"
+    assert not _refs_sfe(rack_shaft_assigns[0]), "RACK_SHAFT_Y must stay fixed rather than coupling to XL330.shaft_from_end"
+
+    rack_servo_assigns = _top_assigns(params_tree, "RACK_SERVO_Y")
+    assert len(rack_servo_assigns) == 1, f"Expected 1 top-level RACK_SERVO_Y assignment, found {len(rack_servo_assigns)}"
+    assert not isinstance(rack_servo_assigns[0], ast.Constant), "RACK_SERVO_Y must not be a hardcoded numeric literal"
+    assert _refs_sfe(rack_servo_assigns[0]), "RACK_SERVO_Y assignment must reference XL330.shaft_from_end"
+
     tie_z_assigns = _top_assigns(params_tree, "THUMB_ELBOW_TIE_Z")
     assert len(tie_z_assigns) == 1, f"Expected 1 top-level THUMB_ELBOW_TIE_Z assignment, found {len(tie_z_assigns)}"
     assert isinstance(tie_z_assigns[0], ast.Tuple) and len(tie_z_assigns[0].elts) == 2
@@ -3016,8 +3070,14 @@ def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regressio
         and tuple(float(e.value) for e in n.elts) == (44.5, 53.5)
         for n in ast.walk(tl1_fn)
     ), "parts.thumb_link1() must not hardcode (44.5, 53.5)"
+    for fn_name in ("deck", "rack_cover"):
+        fn_node = next(n for n in parts_tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name)
+        assert any(
+            isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "P" and n.attr == "RACK_SERVO_Y"
+            for n in ast.walk(fn_node)
+        ), f"parts.{fn_name}() must read P.RACK_SERVO_Y"
 
-    # 1b. Dynamic evaluation of cad/parameters.py across distinct Step-0 shaft_from_end values (9.5 mm and 10.0 mm)
+    # 1b. Dynamic evaluation of cad/parameters.py across the verified [9.0, 10.5] mm window + import-time guard checks
     def _patch_sfe(src: str, sfe: float) -> str:
         patched, n_sub = re.subn(
             r"(XL330\s*=\s*Servo\([^\n]*?\bshaft_from_end\s*=\s*)([0-9.]+)",
@@ -3040,24 +3100,40 @@ def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regressio
             sys.modules.pop(mod_name, None)
         return mod.__dict__
 
-    ns_nom = _eval_params_with_sfe(9.5)
-    step0_sfe = 10.0
-    ns_step0 = _eval_params_with_sfe(step0_sfe)
-    assert ns_nom["MAST_DEEP_Z"] == pytest.approx(11.0, abs=1e-12)
-    step0_mast_deep_z = float(ns_step0["MAST_DEEP_Z"])
-    assert step0_mast_deep_z == pytest.approx(step0_sfe + 1.5, abs=1e-12)
-    assert P.MAST_DEEP_Z == pytest.approx(P.XL330.shaft_from_end + 1.5, abs=1e-12)
+    for sfe_val, exp_ties in (
+        (9.0, (44.0, 53.0)),
+        (9.2, (44.2, 53.2)),
+        (9.5, (44.5, 53.5)),
+        (10.0, (45.0, 54.0)),
+        (10.5, (45.5, 54.3)),
+    ):
+        ns = _eval_params_with_sfe(sfe_val)
+        assert ns["MAST_DEEP_Z"] == pytest.approx(sfe_val + 1.5, abs=1e-12)
+        assert ns["PLATE_Z"][1] == pytest.approx(sfe_val - 5.75, abs=1e-12)
+        assert ns["RACK_SHAFT_Y"] == pytest.approx(42.5, abs=1e-12)
+        assert ns["RACK_SERVO_Y"] == pytest.approx(8.5 + sfe_val, abs=1e-12)
+        assert float(ns["RACK_SERVO_Y"]) - float(ns["PLATE_Y"]) >= float(ns["MIN_WALL"]) - 1e-12
+        assert ns["THUMB_ELBOW_TIE_Z"] == pytest.approx(exp_ties, abs=1e-12)
+    with pytest.raises(AssertionError, match="elbow tie window"):
+        _eval_params_with_sfe(14.0)
+    with pytest.raises(AssertionError, match="rack pocket floor"):
+        _eval_params_with_sfe(7.5)
 
-    assert ns_nom["PLATE_Z"][1] == pytest.approx(3.75, abs=1e-12)
-    assert ns_step0["PLATE_Z"][1] == pytest.approx(step0_sfe - 5.75, abs=1e-12)
+    assert P.MAST_DEEP_Z == pytest.approx(P.XL330.shaft_from_end + 1.5, abs=1e-12)
     assert P.PLATE_Z[1] == pytest.approx(
         P.LANE_Z["middle"] + P.XL330.shaft_from_end + P.SERVO_POCKET_CLEAR + P.RIM_T, abs=1e-12
     )
-
-    assert ns_nom["THUMB_ELBOW_TIE_Z"] == pytest.approx((44.5, 53.5), abs=1e-12)
-    assert ns_step0["THUMB_ELBOW_TIE_Z"] == pytest.approx((step0_sfe + 35.0, step0_sfe + 44.0), abs=1e-12)
+    assert P.RACK_SHAFT_Y == pytest.approx(42.5, abs=1e-12)
+    assert P.RACK_SERVO_Y == pytest.approx(P.RACK_SHAFT_Y - (P.XL330.h - P.XL330.shaft_from_end), abs=1e-12)
     z0_live = P.THUMB_LINK1 - (P.XL330.h - P.XL330.shaft_from_end)
-    assert P.THUMB_ELBOW_TIE_Z == pytest.approx((z0_live + 3.0, z0_live + 12.0), abs=1e-12)
+    horn_cut_z0 = P.THUMB_LINK1 - (P.XL330.horn_d / 2 + 0.7)
+    assert P.THUMB_ELBOW_TIE_Z == pytest.approx(
+        (
+            min(z0_live + 3.0, horn_cut_z0 - P.MIN_WALL - 1.8 - 6.0),
+            min(z0_live + 12.0, horn_cut_z0 - P.MIN_WALL - 1.8),
+        ),
+        abs=1e-12,
+    )
 
     # 2. Live full-firmware sweep across all 13 horn-bolted pairs on both M and L
     q_verify = {
@@ -3102,17 +3178,23 @@ def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regressio
             pred = K.rot("z", joints[jname].sign * (s1[jname] - s0[jname])) @ rel0
             assert float(np.max(np.abs(pred - rel1))) < 1e-11, (size, part_name, servo_name)
 
-    # 3. Genuine Step-0 full-rebuild behavioral test (CARBON-R16-1, CARBON-R16-2):
-    #    patch XL330.shaft_from_end = 10.0 mm in an isolated temp copy of cad/, rebuild ALL 30 STLs via
-    #    cad/build_all.py, verify 0.000 mm^3 floating deck rim overhang, thumb_link1 tie margin,
-    #    intra_link_overlaps() == [], own_servo_case_gaps() >= 0.50 mm (~0.589 mm index/ring, ~0.924 mm middle),
-    #    and cad/check.py exiting 0 — AND verify stale STLs fail check.main() != 0 via intra_link_overlaps().
+    # 3. Genuine Step-0 full-rebuild behavioral tests across BOTH ends of the verified [9.0, 10.5] mm window
+    #    (CARBON-R16-1, CARBON-R16-2, CARBON-R17-1, OPUS-R17-1): patch XL330.shaft_from_end to 9.0 mm and 10.5 mm
+    #    in isolated temp copies, rebuild ALL 30 STLs via cad/build_all.py, and verify:
+    #    - cad/check.py exits 0 (0 intra-link overlaps, own_servo_case_gaps >= 0.50 mm)
+    #    - firmware/gen_config.py --check exits 0 (0 drift thanks to fixed RACK_SHAFT_Y = 42.5 mm)
+    #    - 0.000 mm^3 floating deck pocket-rim overhang, >= MIN_WALL rack pocket floor & rack walls
+    #    - thumb_saddle_{M,L} 360-deg swivel clearance >= 0.15 mm (0.2000 mm axial boss floor)
+    #    - tests/test_clash.py::test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads passes
+    #    - tests/test_audit_20261207_cad.py::test_thumb_link1_clears_thumb_link2_and_planar_cable_ties_clear_all_parts passes
+    #    AND verify stale STLs fail check.main() == 1 via intra_link_overlaps().
     s = P.XL330
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_root = Path(tmp_dir)
         shutil.copytree(ROOT / "cad", tmp_root / "cad", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(ROOT / "tests", tmp_root / "tests", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(ROOT / "firmware", tmp_root / "firmware", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         tmp_params = tmp_root / "cad" / "parameters.py"
-        tmp_params.write_text(_patch_sfe(params_src, step0_sfe))
         tmp_stl_dir = tmp_root / "stl"
         sub_env = {
             **os.environ,
@@ -3123,45 +3205,95 @@ def test_horn_bolted_parts_clear_own_servo_case_and_catch_shaft_offset_regressio
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONPATH": str(tmp_root),
         }
-        build_res = subprocess.run(
-            [sys.executable, "-B", str(tmp_root / "cad" / "build_all.py"), "--out", str(tmp_stl_dir)],
-            cwd=str(tmp_root),
-            env=sub_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert build_res.returncode == 0, f"Step-0 build_all failed:\n{build_res.stdout}\n{build_res.stderr}"
-        assert len(list(tmp_stl_dir.glob("*.stl"))) == 30
+        for win_sfe, exp_own_min_str, exp_ties in (
+            (9.0, "0.636", (44.0, 53.0)),
+            (10.5, "0.566", (45.5, 54.3)),
+        ):
+            tmp_params.write_text(_patch_sfe(params_src, win_sfe))
+            if tmp_stl_dir.exists():
+                shutil.rmtree(tmp_stl_dir)
+            build_res = subprocess.run(
+                [sys.executable, "-B", str(tmp_root / "cad" / "build_all.py"), "--out", str(tmp_stl_dir)],
+                cwd=str(tmp_root),
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert build_res.returncode == 0, f"Step-0 ({win_sfe}) build_all failed:\n{build_res.stdout}\n{build_res.stderr}"
+            assert len(list(tmp_stl_dir.glob("*.stl"))) == 30
 
-        chk_res = subprocess.run(
-            [sys.executable, "-B", str(tmp_root / "cad" / "check.py")],
-            cwd=str(tmp_root),
-            env=sub_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert chk_res.returncode == 0, f"Step-0 cad/check.py failed:\n{chk_res.stdout}\n{chk_res.stderr}"
-        assert chk_res.stdout.count("0 intra-link overlaps (max 0.000 mm^3)") == len(P.SIZES), chk_res.stdout
-        assert chk_res.stdout.count("0 own-servo-case violations across P.JOINTS (min 0.589 mm") == len(P.SIZES), chk_res.stdout
+            chk_res = subprocess.run(
+                [sys.executable, "-B", str(tmp_root / "cad" / "check.py")],
+                cwd=str(tmp_root),
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert chk_res.returncode == 0, f"Step-0 ({win_sfe}) cad/check.py failed:\n{chk_res.stdout}\n{chk_res.stderr}"
+            assert chk_res.stdout.count("0 intra-link overlaps (max 0.000 mm^3)") == len(P.SIZES), chk_res.stdout
+            assert chk_res.stdout.count(f"0 own-servo-case violations across P.JOINTS (min {exp_own_min_str} mm") == len(P.SIZES), chk_res.stdout
 
-        # Verify Step-0 10.0 mm deck overhang, thumb_link1 tie margin, intra_link_overlaps, and own_servo_case_gaps
-        probe_code = """
+            cfg_res = subprocess.run(
+                [sys.executable, "-B", str(tmp_root / "firmware" / "gen_config.py"), "--check"],
+                cwd=str(tmp_root),
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert cfg_res.returncode == 0, f"Step-0 ({win_sfe}) gen_config --check failed:\n{cfg_res.stdout}\n{cfg_res.stderr}"
+
+            # Run BOTH carriage-screw sweep and thumb_link1 tie test against the rebuilt Step-0 STLs
+            sub_pytest = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "pytest",
+                    "-p",
+                    "no:cacheprovider",
+                    "-q",
+                    "tests/test_clash.py::test_pushrod_barrels_clear_all_rack_crank_horn_screw_heads",
+                    "tests/test_audit_20261207_cad.py::test_thumb_link1_clears_thumb_link2_and_planar_cable_ties_clear_all_parts",
+                ],
+                cwd=str(tmp_root),
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert sub_pytest.returncode == 0, (
+                f"Step-0 ({win_sfe}) targeted pytest failed:\n{sub_pytest.stdout}\n{sub_pytest.stderr}"
+            )
+
+            probe_code = f"""
 import math
+import numpy as np
+import trimesh
 from cad import check, kinematics as K, parameters as P, parts
 
-assert math.isclose(P.XL330.shaft_from_end, 10.0, abs_tol=1e-9)
-assert math.isclose(P.PLATE_Z[1], 4.25, abs_tol=1e-9), P.PLATE_Z
-assert math.isclose(P.MAST_DEEP_Z, 11.5, abs_tol=1e-9), P.MAST_DEEP_Z
-assert P.THUMB_ELBOW_TIE_Z == (45.0, 54.0), P.THUMB_ELBOW_TIE_Z
+sfe = {win_sfe!r}
+assert math.isclose(P.XL330.shaft_from_end, sfe, abs_tol=1e-9)
+assert math.isclose(P.PLATE_Z[1], sfe - 5.75, abs_tol=1e-9), P.PLATE_Z
+assert math.isclose(P.MAST_DEEP_Z, sfe + 1.5, abs_tol=1e-9), P.MAST_DEEP_Z
+assert math.isclose(P.RACK_SHAFT_Y, 42.5, abs_tol=1e-9), P.RACK_SHAFT_Y
+assert math.isclose(P.RACK_SERVO_Y, 8.5 + sfe, abs_tol=1e-9), P.RACK_SERVO_Y
+assert P.THUMB_ELBOW_TIE_Z == {exp_ties!r}, P.THUMB_ELBOW_TIE_Z
 
-# Deck has 0.000 mm^3 floating pocket-rim overhang at Step-0 10.0 mm
+# Deck has 0.000 mm^3 floating pocket-rim overhang and >= MIN_WALL rack pocket floor & walls
 d = parts.deck()
 bb = d.val().BoundingBox()
 assert abs(bb.zmax - P.PLATE_Z[1]) < 1e-3, (bb.zmax, P.PLATE_Z)
-ov = d.intersect(parts.box(-100.0, 100.0, P.SERVO_Y, P.SERVO_Y + P.RIM_H + 1.0, P.PLATE_Z[1] + 0.001, P.PLATE_Z[1] + 20.0)).val().Volume()
-assert ov < 1e-6, f"floating deck rim overhang {ov:.6f} mm^3 at shaft_from_end=10.0"
+ov = d.intersect(parts.box(-100.0, 100.0, P.SERVO_Y, P.SERVO_Y + P.RIM_H + 5.0, P.PLATE_Z[1] + 0.001, P.PLATE_Z[1] + 20.0)).val().Volume()
+assert ov < 1e-6, f"floating deck rim overhang {{ov:.6f}} mm^3 at shaft_from_end={{sfe}}"
+assert P.RACK_SERVO_Y - P.PLATE_Y >= P.MIN_WALL - 1e-9, (P.RACK_SERVO_Y, P.PLATE_Y)
+for (f, row), (x0, x1, z) in parts.rack_bodies().items():
+    cx, cz = 0.5 * (x0 + x1), z
+    fl_box = parts.box(cx - 1.0, cx + 1.0, P.PLATE_Y + 0.05, P.RACK_SERVO_Y - 0.05, cz - 1.0, cz + 1.0)
+    fl_vol = d.intersect(fl_box).val().Volume()
+    assert abs(fl_vol - fl_box.val().Volume()) / fl_box.val().Volume() < 1e-2, (sfe, f, row, fl_vol)
 
 # thumb_link1 tie channels stay strictly inside servo_thumb_elbow with >= 1.0 mm proximal and >= MIN_WALL horn margin
 S = P.XL330
@@ -3171,7 +3303,9 @@ horn_cut_z0 = a - (S.horn_d / 2.0 + 0.7)
 for zc in P.THUMB_ELBOW_TIE_Z:
     assert z0 + 1.0 <= zc - 1.8 and zc + 1.8 <= horn_cut_z0 - P.MIN_WALL, (zc, z0, horn_cut_z0)
 
-joints = {j.name: j for j in P.JOINTS}
+# CARBON-R17-1: thumb_saddle_{{M,L}} keeps >= 0.15 mm (0.20 mm axial boss floor) 360-deg thumb_swivel clearance
+by, bz = parts.polar(P.THUMB_RHO, P.THUMB_ETA_DEG)
+joints = {{j.name: j for j in P.JOINTS}}
 for size in P.SIZES:
     sc = check.Scene(size)
     assert sc.intra_link_overlaps() == [], (size, sc.intra_link_overlaps())
@@ -3180,25 +3314,30 @@ for size in P.SIZES:
     for pair, (g, ang) in gaps.items():
         assert g >= check.OWN_SERVO_CASE_MIN_CLEARANCE, (size, pair, g, ang)
     for f in P.FINGERS:
-        g, _ = gaps[(f"{f}_carriage", f"servo_{f}_abd_case")]
-        j = joints[f"{f}_abd"]
+        g, _ = gaps[(f"{{f}}_carriage", f"servo_{{f}}_abd_case")]
+        j = joints[f"{{f}}_abd"]
         yaw0 = K.HOME_ARM[f][0]
         th = math.radians(max(abs(yaw0 + j.lo), abs(yaw0 + j.hi)))
         exp = P.MAST_DEEP_Z * math.cos(th) - (P.PLATE_LINK_T / 2.0) * math.sin(th) - S.shaft_from_end
         assert abs(g - exp) < 0.005, (size, f, g, exp)
-    assert 0.58 <= gaps[("index_carriage", "servo_index_abd_case")][0] <= 0.60
-    assert 0.91 <= gaps[("middle_carriage", "servo_middle_abd_case")][0] <= 0.94
-    assert 0.58 <= gaps[("ring_carriage", "servo_ring_abd_case")][0] <= 0.60
+    ball_x = K.thumb_ball_x(P.HANDS[size])
+    ts_mgr = trimesh.collision.CollisionManager()
+    ts_mgr.add_object("thumb_saddle", sc.meshes["thumb_saddle"])
+    min_360 = min(
+        float(ts_mgr.min_distance_single(sc.meshes["thumb_swivel"], K.trans(ball_x, by, bz) @ K.rot("z", float(phi))))
+        for phi in np.linspace(-180.0, 180.0, 361)
+    )
+    assert min_360 >= 0.15, (sfe, size, min_360)
 """
-        probe_res = subprocess.run(
-            [sys.executable, "-B", "-c", probe_code],
-            cwd=str(tmp_root),
-            env=sub_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert probe_res.returncode == 0, f"Step-0 probe failed:\n{probe_res.stdout}\n{probe_res.stderr}"
+            probe_res = subprocess.run(
+                [sys.executable, "-B", "-c", probe_code],
+                cwd=str(tmp_root),
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert probe_res.returncode == 0, f"Step-0 ({win_sfe}) probe failed:\n{probe_res.stdout}\n{probe_res.stderr}"
 
         # Partial-rebuild negative control at +0.5 mm relative to current check.STL_DIR (10.0 mm at nominal 9.5 mm):
         # carriage.stl is updated for the new shaft_from_end while the other 29 STLs remain stale in check.STL_DIR.
@@ -3209,26 +3348,23 @@ for size in P.SIZES:
         for stl_file in check.STL_DIR.glob("*.stl"):
             if stl_file.name != "carriage.stl":
                 (partial_stl_dir / stl_file.name).symlink_to(stl_file)
-        if math.isclose(stale_up_sfe, step0_sfe, abs_tol=1e-6):
-            (partial_stl_dir / "carriage.stl").symlink_to(tmp_stl_dir / "carriage.stl")
-        else:
-            tmp_params.write_text(_patch_sfe(params_src, stale_up_sfe))
-            exp_car = subprocess.run(
-                [
-                    sys.executable,
-                    "-B",
-                    "-c",
-                    "import cadquery as cq; from cad import parameters as P, parts; "
-                    "cq.exporters.export(parts.carriage(), 'stl_partial/carriage.stl', "
-                    "tolerance=P.STL_TOLERANCE, angularTolerance=P.STL_ANGULAR_TOLERANCE)",
-                ],
-                cwd=str(tmp_root),
-                env=sub_env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert exp_car.returncode == 0, f"Export partial carriage failed:\n{exp_car.stdout}\n{exp_car.stderr}"
+        tmp_params.write_text(_patch_sfe(params_src, stale_up_sfe))
+        exp_car = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                "import cadquery as cq; from cad import parameters as P, parts; "
+                "cq.exporters.export(parts.carriage(), 'stl_partial/carriage.stl', "
+                "tolerance=P.STL_TOLERANCE, angularTolerance=P.STL_ANGULAR_TOLERANCE)",
+            ],
+            cwd=str(tmp_root),
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert exp_car.returncode == 0, f"Export partial carriage failed:\n{exp_car.stdout}\n{exp_car.stderr}"
 
         partial_code = """
 from pathlib import Path

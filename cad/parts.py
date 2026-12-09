@@ -110,20 +110,28 @@ def deck() -> cq.Workplane:
     y0, y1 = P.PLATE_Y, P.SERVO_Y
     plate = box(P.PLATE_X[0], P.PLATE_X[1], y0, y1, P.PLATE_Z[0], P.PLATE_Z[1]).edges("|Y").fillet(P.PLATE_CORNER_R)
     c, rim = P.SERVO_POCKET_CLEAR, P.RIM_T
-    pockets = [a_body(f) for f in P.FINGERS]
-    pockets += [(x0, x1, z - S.w / 2, z + S.w / 2) for x0, x1, z in rack_bodies().values()]
+    abd_pockets = [a_body(f) for f in P.FINGERS]
+    rack_pockets = [(x0, x1, z - S.w / 2, z + S.w / 2) for x0, x1, z in rack_bodies().values()]
+    ry = P.RACK_SERVO_Y
+    rack_rim_top = max(y1, ry) + P.RIM_H
+    cut_top = rack_rim_top + 1
     walls = None
-    for x0, x1, z0, z1 in pockets:
+    for x0, x1, z0, z1 in abd_pockets:
         w = box(x0 - c - rim, x1 + c + rim, y1, y1 + P.RIM_H, z0 - c - rim, z1 + c + rim)
+        walls = w if walls is None else walls.union(w)
+    for x0, x1, z0, z1 in rack_pockets:
+        w = box(x0 - c - rim, x1 + c + rim, y1, rack_rim_top, z0 - c - rim, z1 + c + rim)
         walls = w if walls is None else walls.union(w)
     tx0, tx1, _, _, tz0, tz1 = t1_body()  # thumb swing servo lies on the plate between two rails, horn end open
     for z in (tz0 - c - rim, tz1 + c):
         walls = walls.union(box(tx0, tx1, y1, y1 + P.RIM_H, z, z + rim))
     walls = walls.union(box(tx0 - c - rim, tx0 - c, y1, y1 + P.RIM_H, tz0 - c - rim, tz1 + c + rim))
     out = plate.union(walls)
-    for x0, x1, z0, z1 in pockets:
-        out = out.cut(box(x0 - c, x1 + c, y1, y1 + P.RIM_H + 1, z0 - c, z1 + c))
-    out = out.cut(box(tx0 - c, tx1 + 5, y1, y1 + P.RIM_H + 1, tz0 - c, tz1 + c))
+    for x0, x1, z0, z1 in abd_pockets:
+        out = out.cut(box(x0 - c, x1 + c, y1, cut_top, z0 - c, z1 + c))
+    for x0, x1, z0, z1 in rack_pockets:
+        out = out.cut(box(x0 - c, x1 + c, ry, cut_top, z0 - c, z1 + c))
+    out = out.cut(box(tx0 - c, tx1 + 5, y1, cut_top, tz0 - c, tz1 + c))
     lx, lz = P.STRAP_SLOT
     for x, z in (*P.WRIST_SLOTS, *P.PALM_SLOTS):
         out = out.cut(box(x - lz / 2, x + lz / 2, y0 - 1, y1 + P.RIM_H + 1, z - lx / 2, z + lx / 2))
@@ -171,7 +179,7 @@ def rack_cover() -> cq.Workplane:
     for x, z in P.COVER_POSTS:
         out = out.union(box(x - half, x + half, P.SERVO_Y, y0, z - half, z + half))
         out = out.cut(cyl_y(P.M3_INSERT_D / 2, P.SERVO_Y - 1, P.SERVO_Y + P.M3_INSERT_DEPTH, x, z))
-    servo_top = P.SERVO_Y + S.h
+    servo_top = P.RACK_SERVO_Y + S.h
     for (f, row), (x0, x1, z) in rack_bodies().items():
         px0, px1 = (x1 - 9, x1 - 2) if (f, row) == ("middle", "B") else (x0 + 5, x1 - 5)  # clear of the rod that flies over
         out = out.union(box(px0, px1, servo_top + 0.3, y0, z - 6, z + 6))
@@ -560,9 +568,12 @@ def thumb_swivel() -> cq.Workplane:
     capsules across the entire [-φ_max(a), +φ_max(a)] band. Prints flat on -Y (Y=-3.8) with zero supports and 0.00 mm^2
     unbridged overhang. Frame: origin at ball centre."""
     hub_x, boss_r, web_ymax = 3.4, 2.15, -0.5
+    x_face = -P.BALL_STANDOFF
+    x_back = -(P.BALL_STANDOFF + 5.0)
+    x_neck = min(x_face - 1.0, -4.0)
     base_pts = [
-        (-8.0, -boss_r), (-3.0, -boss_r), (-3.0, boss_r), (-4.0, boss_r + 1.0),
-        (-4.0, 10.5), (hub_x, 10.5), (hub_x, 15.0), (-hub_x, 15.0), (-8.0, 10.5),
+        (x_back, -boss_r), (x_face, -boss_r), (x_face, boss_r), (x_neck, boss_r + 1.0),
+        (x_neck, 10.5), (hub_x, 10.5), (hub_x, 15.0), (-hub_x, 15.0), (x_back, 10.5),
     ]
     base = (
         cq.Workplane("ZX")
@@ -582,9 +593,9 @@ def thumb_swivel() -> cq.Workplane:
         .edges("|Y")
         .fillet(0.4)
     )
-    boss = box(-8.0, -3.0, -3.8, 0.0, -boss_r, boss_r).union(cyl_x(boss_r, -8.0, -3.0, 0.0, 0.0))
+    boss = box(x_back, x_face, -3.8, 0.0, -boss_r, boss_r).union(cyl_x(boss_r, x_back, x_face, 0.0, 0.0))
     out = base.union(hub).union(boss)
-    out = out.cut(cyl_x(P.M2_TAP / 2, -9.0, -2.0, 0.0, 0.0))
+    out = out.cut(cyl_x(P.M2_TAP / 2, x_back - 1.0, x_face + 1.0, 0.0, 0.0))
     return out.cut(cyl_z(P.PIN_BORE / 2, 9.5, 16.0, 0.0, 0.0))
 
 
@@ -643,12 +654,14 @@ def thumb_saddle(size: str) -> cq.Workplane:
     # and +THUMB_IP_BED_GUARD_Z (+10.0 mm) past its +Z face (zero overhangs when printed +Y down) so opposing
     # fingertips stay > PINCH_CLEARANCE across all admissible poses within HAND_RANGE and thumb_ip in [-3, +83] deg.
     bed = box(min(bx0 - 1.0, fin_x), bx1 + P.THUMB_IP_BED_GUARD_X, bed_bot, bed_y, body[0] - 4.5, body[1] + P.THUMB_IP_BED_GUARD_Z)
-    # Full-height XZ relief notch on the unused rear-outer (-X, -Z) bed corner up to body[0] (-4.5 mm), plus a
-    # 0.25 x 0.5 mm underside step along bed_bot (preserving 100% of servo_thumb_ip's +Y flat seat and 2.0 mm >= MIN_WALL
-    # bed thickness, zero overhang when printed +Y down), clears thumb_swivel by the full 0.20 mm axial boss floor
-    # across all 360 deg on both M and L while preserving >= MIN_WALL to the -X tie slot (NEON-R8-1, CARBON-R8-1).
+    # Full-height XZ relief notch on the unused rear-outer (-X, -Z) bed corner up to body[0] (-4.5 mm nominal),
+    # plus a 0.5 mm underside step along bed_bot extending to max(body[0] + 0.25, bz + 13.07) so thumb_swivel's
+    # fixed-bz 360-deg sweep envelope stays at the full 0.20 mm axial boss floor across Step-0 shaft_from_end in
+    # [9.0, 10.5] mm while preserving 100% of servo_thumb_ip's +Y flat seat, 2.0 mm >= MIN_WALL bed thickness,
+    # zero overhang when printed +Y down, and >= MIN_WALL to the -X tie slot (NEON-R8-1, CARBON-R8-1, CARBON-R17-1).
+    z_step = max(body[0] + 0.25, bz + 13.07)
     bed = bed.cut(box(min(bx0 - 1.0, fin_x) - 1.0, ball_x + 6.1, bed_bot - 1.0, bed_y + 1.0, body[0] - 5.0, body[0]))
-    bed = bed.cut(box(min(bx0 - 1.0, fin_x) - 1.0, ball_x + 6.1, bed_bot - 1.0, bed_bot + 0.5, body[0] - 0.1, body[0] + 0.25))
+    bed = bed.cut(box(min(bx0 - 1.0, fin_x) - 1.0, ball_x + 6.1, bed_bot - 1.0, bed_bot + 0.5, body[0] - 0.1, z_step))
     out = out.union(bed)
     # Longitudinal YZ-plane cable-tie slots strictly outside servo_thumb_ip Z=[-4.5, +29.5], inboard of the -X horn
     # and recessed inside +X=r+THUMB_IP_SERVO_X_SHIFT, with 1.3 mm underside channels (>= MIN_WALL to posts, notch, and roof).

@@ -156,7 +156,11 @@ def test_k4_and_s3_document_horn_only_exemption_and_own_servo_case_sweep():
         assert "own XL330 plastic case body" in text, label
         assert "own_servo_case_gaps" in text, label
         assert "P.JOINTS" in text, label
-        assert floor_str in text and "OWN_SERVO_CASE_MIN_CLEARANCE" in text, label
+        m_floor = re.search(
+            r"with a `(\d+\.\d{2}) mm` minimum clearance floor \(`OWN_SERVO_CASE_MIN_CLEARANCE`;",
+            text,
+        )
+        assert m_floor is not None and m_floor.group(1) == f"{check.OWN_SERVO_CASE_MIN_CLEARANCE:.2f}", (label, floor_str, text)
         assert f"{live_min_str} mm" in text, (label, live_min_str, text)
         m = re.search(
             r"live worst case `(\d+\.\d{3}) mm` on `([a-z]+)`/`([a-z]+)` carriage at `±(\d+) deg`",
@@ -197,6 +201,26 @@ def test_assembly_and_calibration_dimensions_match_the_kinematics():
     assert f"The elbows then stand {round(min(el_y))} to {round(max(el_y))} mm above the plate and {round(min(el_z))} to {round(max(el_z))} mm ahead of its edge." in a
     for nominal in ("shaft_from_end", "horn_pcd", "BALL_LINK_D"):
         assert nominal in a
+    # CARBON-R17-3 / OPUS-R17-1: pin deck PLATE_Z length, THUMB_ELBOW_TIE_Z, and Step-0 verified sfe window in docs
+    plate_w = P.PLATE_X[1] - P.PLATE_X[0]
+    plate_len = P.PLATE_Z[1] - P.PLATE_Z[0]
+    m_plate_asm = re.search(r"Front middle-abd rim sits flush on plate \(`(\d+(?:\.\d+)?) mm`\)", a)
+    assert m_plate_asm is not None and float(m_plate_asm.group(1)) == pytest.approx(plate_len, abs=1e-9), (m_plate_asm, plate_len)
+    m_plate_dec = re.search(r"A (\d+(?:\.\d+)?) x (\d+(?:\.\d+)?) x (\d+(?:\.\d+)?) mm plate", DOCS["decisions"])
+    assert m_plate_dec is not None, "decisions.md M4 missing deck plate dimensions"
+    assert float(m_plate_dec.group(1)) == pytest.approx(plate_w, abs=1e-9)
+    assert float(m_plate_dec.group(2)) == pytest.approx(plate_len, abs=1e-9)
+    assert float(m_plate_dec.group(3)) == pytest.approx(P.PLATE_T, abs=1e-9)
+    m_ties = re.search(r"inside the servo's body span \(`Z = (\d+\.\d+)` and `(\d+\.\d+) mm`, clear of the horn", a)
+    assert m_ties is not None, "assembly.md missing THUMB_ELBOW_TIE_Z coordinates"
+    assert (float(m_ties.group(1)), float(m_ties.group(2))) == pytest.approx(P.THUMB_ELBOW_TIE_Z, abs=1e-9), (m_ties.groups(), P.THUMB_ELBOW_TIE_Z)
+    step0 = a.split("## 0. Measure the bought parts", 1)[1].split("## 1.", 1)[0]
+    m_sfe = re.search(
+        r"\|\s*`XL330\.shaft_from_end`\s*\|\s*(\d+\.\d+) mm \(verified window `\[9\.0, 10\.5\] mm`\)",
+        step0,
+    )
+    assert m_sfe is not None and float(m_sfe.group(1)) == pytest.approx(P.XL330.shaft_from_end, abs=1e-9), step0
+    assert f"RACK_SHAFT_Y = {P.RACK_SHAFT_Y:.1f} mm" in step0
 
 
 def test_docs_match_live_joint_torques_box_limits_stresses_and_envelopes():
@@ -646,8 +670,17 @@ def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
     assert f"({rbar:.2f} mm)" in params_text and f"ring_link2_barrel >= {rbar:.2f} mm" in parts_text
     assert f"clears `middle_middle` by `>= {rbar:.2f} mm`" in DOCS["assembly"]
     assert f"`ring_link2_barrel >= {rbar:.2f} mm`" in DOCS["decisions"]
-    assert f"`>= {cscr:.2f} mm`" in DOCS["assembly"]
-    assert f"{cscr:.2f}" in params_text and f"{cscr:.2f}" in parts_text
+    cscr_str = f"{cscr:.2f}"
+    for label, pat, src in (
+        ("assembly.md:carriage_table", r"`>= (\d+\.\d{2}) mm` clear of `rod_B` at full fist on M and L", DOCS["assembly"]),
+        ("assembly.md:fastener_table", r"clears `rod_B` by `>= (\d+\.\d{2}) mm` \(`> ROD_CLEARANCE`\)", DOCS["assembly"]),
+        ("assembly.md:step3_carriage", r"`>= (\d+\.\d{2}) mm` > `ROD_CLEARANCE` below `rod_B` at full fist", DOCS["assembly"]),
+        ("parameters.py:seat_comment", r">= (\d+\.\d{2}) mm > ROD_CLEARANCE below rod_B at full fist", params_text),
+        ("parameters.py:head_comment", r"2\.0 mm envelope gives y=50\.50 mm, 1\.281 mm >= (\d+\.\d{2}) mm\)", params_text),
+        ("parts.py:carriage_doc", r"CARRIAGE_SCREW_ROD_MIN_CLEARANCE_MM\s*=\s*(\d+\.\d{2})\s*mm > ROD_CLEARANCE clear of rod_B", parts_text),
+    ):
+        m_cscr = re.search(pat, src)
+        assert m_cscr is not None and m_cscr.group(1) == cscr_str, (label, cscr_str, m_cscr)
     for label, text in (("parameters.py", params_text), ("parts.py", parts_text), ("assembly.md", DOCS["assembly"]), ("decisions.md", DOCS["decisions"])):
         for stale in ("3.24 mm", "0.94 mm", "<= 11.8 deg", "h <= 2.75 mm", "r <= 20.5 mm", "r <= 28.0 mm"):
             assert stale not in text, (label, stale)
@@ -661,3 +694,13 @@ def test_documented_pinch_rack_clearances_and_runtime_match_single_constants():
     assert "`ring_mcp <= -17.5 deg` (M) / `-20.5 deg` (L)" in safety_s3
     assert "`middle_mcp <= -19.3 deg` (M) / `-22.9 deg` (L)" in safety_s3
     assert "165.7 deg" in DOCS["assembly"] and "14.3 deg" in DOCS["assembly"]
+
+    # 8. OPUS-R17-3: GLOVE1-CAD-4 home inter-finger ball-link clearance pinned to live L & M Scene.inter_finger_rod_gaps(None)
+    home_if_l = check.Scene("L").inter_finger_rod_gaps(None)[("index_rod_B_crank", "middle_rod_B_crank")]
+    home_if_m = check.Scene("M").inter_finger_rod_gaps(None)[("index_rod_B_crank", "middle_rod_B_crank")]
+    for label, text in (("README.md", README), ("decisions.md", DOCS["decisions"])):
+        m_if = re.search(r"(\d+\.\d{2}) mm \(L\) / (\d+\.\d{2}) mm \(M\) at home", text)
+        assert m_if is not None, (label, "missing L/M home inter-finger ball-link clearance")
+        assert m_if.group(1) == f"{home_if_l:.2f}", (label, m_if.group(1), home_if_l)
+        assert m_if.group(2) == f"{home_if_m:.2f}", (label, m_if.group(2), home_if_m)
+        assert "0.18 mm at home" not in text, label
