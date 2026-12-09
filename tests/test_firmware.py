@@ -132,16 +132,80 @@ def test_only_one_path_reaches_the_servos():
     assert "digitalRead(MODE_PIN)" in sketch and sketch.count("MODE_PIN") == 2  # read once, at boot
 
 
-def test_the_board_watchdog_and_the_mode_jumper_are_set_up_safely():  # Neon review 2026-12-02, glove1 minor
-    """SAMD21: a WDT CONFIG write is synchronised into the watchdog's 1 kHz clock domain, so CTRL waits for it. The
-    mode jumper is sampled several times at boot and execution mode needs every sample low: a glitch keeps worn."""
+def _strip_c_comments(src: str) -> str:
+    """Strip C/C++ // and /* ... */ comments while preserving string/char literals and newlines."""
+    pattern = re.compile(
+        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
+        re.S,
+    )
+    return pattern.sub(lambda m: m.group(0) if m.group(0)[0] in ('"', "'") else "\n" * m.group(0).count("\n"), src)
+
+
+def _extract_function_span(code: str, signature_re: str) -> tuple[int, int, str]:
+    """Return (start, end, body) of the unique brace-balanced function matching signature_re in comment-stripped C++."""
+    matches = list(re.finditer(signature_re + r"\s*\{", code))
+    assert len(matches) == 1, f"expected 1 match for {signature_re!r}, found {len(matches)}"
+    m = matches[0]
+    start = m.end()
+    depth = 1
+    i = start
+    in_str: str | None = None
+    while i < len(code) and depth > 0:
+        ch = code[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        elif ch in ('"', "'"):
+            in_str = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        i += 1
+    assert depth == 0, f"unbalanced braces in {signature_re!r}"
+    return m.start(), i, code[start : i - 1]
+
+
+def test_the_board_watchdog_and_the_mode_jumper_are_set_up_safely():  # Neon review 2026-12-02; Council R41 NEON-R40-1, OPUS-R40-1
+    """SAMD21: every GCLK/WDT write-synchronized register must wait for SYNCBUSY, watchdog_feed() must not write
+    WDT->CLEAR before GCLK_WDT and WDT are enabled, setup() must capture next_tick_ms after watchdog_begin(), and
+    the mode jumper is sampled several times at boot (a glitch keeps worn)."""
     sketch = (FW / "firmware.ino").read_text()
-    body = sketch[sketch.index("static void watchdog_begin()") : sketch.index("static void watchdog_feed()")]
+    code = _strip_c_comments(sketch)
+    _, _, body = _extract_function_span(code, r"\bstatic\s+void\s+watchdog_begin\s*\(\s*\)")
+    _, _, feed_body = _extract_function_span(code, r"\bstatic\s+void\s+watchdog_feed\s*\(\s*\)")
+    _, _, setup_body = _extract_function_span(code, r"\bvoid\s+setup\s*\(\s*\)")
+    _, _, loop_body = _extract_function_span(code, r"\bvoid\s+loop\s*\(\s*\)")
+
+    gclk_sync_re = r"while\s*\(\s*GCLK->STATUS\.bit\.SYNCBUSY\s*\)\s*(?:\{\s*\}|;)"
+    wdt_sync_re = r"while\s*\(\s*WDT->STATUS\.bit\.SYNCBUSY\s*\)\s*(?:\{\s*\}|;)"
     gendiv, genctrl = body.index("GCLK->GENDIV.reg"), body.index("GCLK->GENCTRL.reg")
     clk, config, ctrl = body.index("GCLK->CLKCTRL.reg"), body.index("WDT->CONFIG.reg"), body.index("WDT->CTRL.reg")
-    assert "while (GCLK->STATUS.bit.SYNCBUSY)" in body[gendiv:genctrl]
-    assert "while (GCLK->STATUS.bit.SYNCBUSY)" in body[clk:config]
-    assert "while (WDT->STATUS.bit.SYNCBUSY)" in body[config:ctrl]
+    armed = body.index("watchdog_started = true;")
+    assert re.search(gclk_sync_re, body[:gendiv]), "missing GCLK SYNCBUSY wait before GENDIV"
+    assert re.search(gclk_sync_re, body[gendiv:genctrl]), "missing GCLK SYNCBUSY wait after GENDIV"
+    assert re.search(gclk_sync_re, body[genctrl:clk]), "missing GCLK SYNCBUSY wait after GENCTRL"
+    m_clk_sync = re.search(gclk_sync_re, body[clk:config])
+    assert m_clk_sync is not None, "missing GCLK SYNCBUSY wait after CLKCTRL"
+    assert re.search(wdt_sync_re, body[clk + m_clk_sync.end() : config]), (
+        "missing WDT SYNCBUSY wait after GCLK_WDT enable and before WDT->CONFIG write (NEON-R40-1)"
+    )
+    assert re.search(wdt_sync_re, body[config:ctrl]), "missing WDT SYNCBUSY wait between CONFIG and CTRL"
+    assert re.search(wdt_sync_re, body[ctrl:armed]), "missing WDT SYNCBUSY wait between CTRL and watchdog_started"
+
+    m_feed_guard = re.search(r"if\s*\(\s*!watchdog_started\s*\|\|\s*!WDT->CTRL\.bit\.ENABLE\s*\)\s*return\s*;", feed_body)
+    assert m_feed_guard is not None and m_feed_guard.end() < feed_body.index("WDT->CLEAR.reg"), feed_body
+    assert re.search(
+        r"controller->begin\s*\(\s*millis\s*\(\s*\)\s*\)\s*;\s*"
+        r"watchdog_begin\s*\(\s*\)\s*;\s*"
+        r"next_tick_ms\s*=\s*millis\s*\(\s*\)\s*\+\s*CONTROL_PERIOD_MS\s*;\s*\Z",
+        setup_body,
+    ), setup_body
+    assert re.match(r"\s*watchdog_feed\s*\(\s*\)\s*;", loop_body), loop_body
+
     eeprom_ms = int(re.search(r"DXL_EEPROM_TIMEOUT_MS = (\d+);", sketch).group(1))
     assert eeprom_ms >= 40 and "DXL_EEPROM_TIMEOUT_MS" in sketch[sketch.index("bool write(") :]
     m = re.search(r"static bool execution_jumper\(\) \{(.*?)\n\}", sketch, re.S)
@@ -227,28 +291,56 @@ def test_r38_watchdog_comment_and_deadline_constants_match_host_test():  # Counc
     assert "~2.1–2.8 s" in readme_md and "3.72 s" in readme_md and f"{timeout_tag} `ENABLE_TIMEOUT_S`" in readme_md
 
 
-def test_r40_watchdog_registers_derive_nominal_and_min_period():  # Council R40, OPUS-R39-2(b)
-    """Parse SAM D21 GCLK/WDT hardware register writes in firmware/firmware.ino's watchdog_begin()
-    and verify the true hardware nominal WDT period and -40..85 C minimum period match WATCHDOG_MS
-    (500 ms) and tests/firmware_host_test.cpp's WDT_MIN_PERIOD_US (431033 us)."""
+def test_r40_watchdog_registers_derive_nominal_and_min_period():  # Council R40-R41, OPUS-R39-2(b), NEON-R40-1, OPUS-R40-1
+    """Parse the entire comment-stripped firmware/firmware.ino sketch to pin every SAM D21 GCLK/WDT hardware
+    register write, SYNCBUSY ordering, pre-enable watchdog_feed() guard, setup()/loop()/pet_watchdog() call site,
+    and true hardware nominal/min/max WDT periods (500 ms / 431033 us / 641026 us)."""
     sketch = (FW / "firmware.ino").read_text()
     host_test = (ROOT / "tests" / "firmware_host_test.cpp").read_text()
+    code = _strip_c_comments(sketch)
 
-    raw_body = sketch[sketch.index("static void watchdog_begin()") : sketch.index("static void watchdog_feed()")]
-    body = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", raw_body, flags=re.S))
+    b_start, b_end, body = _extract_function_span(code, r"\bstatic\s+void\s+watchdog_begin\s*\(\s*\)")
+    f_start, f_end, feed_body = _extract_function_span(code, r"\bstatic\s+void\s+watchdog_feed\s*\(\s*\)")
+    _, _, pet_body = _extract_function_span(code, r"\bvoid\s+pet_watchdog\s*\(\s*\)\s*override")
+    _, _, setup_body = _extract_function_span(code, r"\bvoid\s+setup\s*\(\s*\)")
+    _, _, loop_body = _extract_function_span(code, r"\bvoid\s+loop\s*\(\s*\)")
 
-    m_gendiv = re.search(r"GCLK->GENDIV\.reg\s*=\s*([^;]+);", body)
-    m_genctrl = re.search(r"GCLK->GENCTRL\.reg\s*=\s*([^;]+);", body)
-    m_clkctrl = re.search(r"GCLK->CLKCTRL\.reg\s*=\s*([^;]+);", body)
-    m_wdt_cfg = re.search(r"WDT->CONFIG\.reg\s*=\s*([^;]+);", body)
-    m_wdt_ctrl = re.search(r"WDT->CTRL\.reg\s*=\s*([^;]+);", body)
-    assert all((m_gendiv, m_genctrl, m_clkctrl, m_wdt_cfg, m_wdt_ctrl)), body
+    # 1. No code outside watchdog_begin() / watchdog_feed() may reference WDT or GCLK (kills M23 and stray rewrites).
+    spans = sorted([(b_start, b_end), (f_start, f_end)])
+    outside_wdt = code[: spans[0][0]] + code[spans[0][1] : spans[1][0]] + code[spans[1][1] :]
+    assert not re.search(r"\b(?:WDT|GCLK)(?:_[A-Z0-9_]+)?\b", outside_wdt), (
+        "unexpected WDT/GCLK reference outside watchdog_begin()/watchdog_feed()"
+    )
 
-    gendiv_expr = m_gendiv.group(1)
-    genctrl_expr = m_genctrl.group(1)
-    clkctrl_expr = m_clkctrl.group(1)
-    wdt_cfg_expr = m_wdt_cfg.group(1)
-    wdt_ctrl_expr = m_wdt_ctrl.group(1)
+    # 2. Exact unique GCLK and WDT register writes inside watchdog_begin() (kills M17 and duplicate/conflicting writes).
+    gclk_writes = re.findall(r"\bGCLK\s*->\s*([A-Za-z0-9_.]+)\s*([|&^+\-*/%]?=)(?!=)\s*([^;]+);", body)
+    wdt_writes = re.findall(r"\bWDT\s*->\s*([A-Za-z0-9_.]+)\s*([|&^+\-*/%]?=)(?!=)\s*([^;]+);", body)
+    assert [(reg, op) for reg, op, _ in gclk_writes] == [
+        ("GENDIV.reg", "="),
+        ("GENCTRL.reg", "="),
+        ("CLKCTRL.reg", "="),
+    ], gclk_writes
+    assert [(reg, op) for reg, op, _ in wdt_writes] == [
+        ("CONFIG.reg", "="),
+        ("CTRL.reg", "="),
+    ], wdt_writes
+    assert set(re.findall(r"\bGCLK\s*->\s*([A-Za-z0-9_.]+)", body)) == {
+        "STATUS.bit.SYNCBUSY",
+        "GENDIV.reg",
+        "GENCTRL.reg",
+        "CLKCTRL.reg",
+    }
+    assert set(re.findall(r"\bWDT\s*->\s*([A-Za-z0-9_.]+)", body)) == {
+        "STATUS.bit.SYNCBUSY",
+        "CONFIG.reg",
+        "CTRL.reg",
+    }
+
+    gendiv_expr = gclk_writes[0][2]
+    genctrl_expr = gclk_writes[1][2]
+    clkctrl_expr = gclk_writes[2][2]
+    wdt_cfg_expr = wdt_writes[0][2]
+    wdt_ctrl_expr = wdt_writes[1][2]
 
     m_gen_id = re.search(r"\bGCLK_GENDIV_ID\(\s*([^)]+?)\s*\)", gendiv_expr)
     m_div = re.search(r"\bGCLK_GENDIV_DIV\(\s*([^)]+?)\s*\)", gendiv_expr)
@@ -256,16 +348,27 @@ def test_r40_watchdog_registers_derive_nominal_and_min_period():  # Council R40,
     m_clk_gen = re.search(r"\bGCLK_CLKCTRL_GEN_GCLK(\d+)\b", clkctrl_expr)
     assert m_gen_id and m_div and m_ctrl_id and m_clk_gen, (gendiv_expr, genctrl_expr, clkctrl_expr)
 
+    gendiv_terms = {tok.strip() for tok in gendiv_expr.split("|")}
+    genctrl_terms = {tok.strip() for tok in genctrl_expr.split("|")}
+    clkctrl_terms = {tok.strip() for tok in clkctrl_expr.split("|")}
+    assert gendiv_terms == {m_gen_id.group(0), m_div.group(0)}, gendiv_expr
+    assert genctrl_terms == {
+        m_ctrl_id.group(0),
+        "GCLK_GENCTRL_GENEN",
+        "GCLK_GENCTRL_SRC_OSCULP32K",
+        "GCLK_GENCTRL_DIVSEL",
+    }, genctrl_expr
+    assert clkctrl_terms == {
+        "GCLK_CLKCTRL_ID_WDT",
+        "GCLK_CLKCTRL_CLKEN",
+        m_clk_gen.group(0),
+    }, clkctrl_expr
+
     gen_id = int(m_gen_id.group(1), 0)
     div_val = int(m_div.group(1), 0)
     assert int(m_ctrl_id.group(1), 0) == gen_id
     assert int(m_clk_gen.group(1), 0) == gen_id
-    assert re.search(r"\bGCLK_GENCTRL_GENEN\b", genctrl_expr)
-    assert re.search(r"\bGCLK_GENCTRL_SRC_OSCULP32K\b", genctrl_expr)
-    has_divsel = bool(re.search(r"\bGCLK_GENCTRL_DIVSEL\b", genctrl_expr))
-    assert has_divsel, "GCLK2 must use GCLK_GENCTRL_DIVSEL (power-of-two divider)"
-    assert re.search(r"\bGCLK_CLKCTRL_ID_WDT\b", clkctrl_expr)
-    assert re.search(r"\bGCLK_CLKCTRL_CLKEN\b", clkctrl_expr)
+    has_divsel = "GCLK_GENCTRL_DIVSEL" in genctrl_terms
 
     # SAM D21 CMSIS wdt.h WDT_CONFIG_PER_* cycle counts.
     wdt_per_cycles = {
@@ -282,12 +385,69 @@ def test_r40_watchdog_registers_derive_nominal_and_min_period():  # Council R40,
         "8K": 8192,
         "16K": 16384,
     }
-    m_per = re.search(r"\bWDT_CONFIG_PER_(\d+K?)\b", wdt_cfg_expr)
+    m_per = re.fullmatch(r"\s*WDT_CONFIG_PER_(\d+K?)\s*", wdt_cfg_expr)
     assert m_per and m_per.group(1) in wdt_per_cycles, wdt_cfg_expr
     assert "WDT_CONFIG_WINDOW" not in wdt_cfg_expr
-    assert re.search(r"\bWDT_CTRL_ENABLE\b", wdt_ctrl_expr)
-    assert not re.search(r"\bWDT_CTRL_WEN\b", wdt_ctrl_expr)
+    assert wdt_ctrl_expr.strip() == "WDT_CTRL_ENABLE", wdt_ctrl_expr
 
+    # 3. NEON-R40-1: SYNCBUSY waits before every WDT write, and watchdog_started arms only after CTRL sync completes.
+    assert re.search(r"\bstatic\s+bool\s+watchdog_started\s*=\s*false\s*;", outside_wdt), (
+        "missing file-scope static bool watchdog_started = false;"
+    )
+    assert re.findall(r"\bwatchdog_started\s*=\s*([^;]+);", code) == ["false", "true"]
+    gclk_sync_re = r"while\s*\(\s*GCLK->STATUS\.bit\.SYNCBUSY\s*\)\s*(?:\{\s*\}|;)"
+    wdt_sync_re = r"while\s*\(\s*WDT->STATUS\.bit\.SYNCBUSY\s*\)\s*(?:\{\s*\}|;)"
+    pos_gendiv = body.index("GCLK->GENDIV.reg")
+    pos_genctrl = body.index("GCLK->GENCTRL.reg")
+    pos_clkctrl = body.index("GCLK->CLKCTRL.reg")
+    pos_config = body.index("WDT->CONFIG.reg")
+    pos_ctrl = body.index("WDT->CTRL.reg")
+    pos_armed = body.index("watchdog_started = true;")
+    assert pos_gendiv < pos_genctrl < pos_clkctrl < pos_config < pos_ctrl < pos_armed
+    assert re.search(gclk_sync_re, body[:pos_gendiv])
+    assert re.search(gclk_sync_re, body[pos_gendiv:pos_genctrl])
+    assert re.search(gclk_sync_re, body[pos_genctrl:pos_clkctrl])
+    m_clk_sync = re.search(gclk_sync_re, body[pos_clkctrl:pos_config])
+    assert m_clk_sync is not None
+    assert re.search(wdt_sync_re, body[pos_clkctrl + m_clk_sync.end() : pos_config])
+    assert re.search(wdt_sync_re, body[pos_config:pos_ctrl])
+    assert re.search(wdt_sync_re, body[pos_ctrl:pos_armed])
+
+    # 4. watchdog_feed() writes ONLY WDT->CLEAR.reg, gated on watchdog_started, WDT->CTRL.bit.ENABLE, and !SYNCBUSY.
+    assert not re.search(r"\bGCLK(?:_[A-Z0-9_]+)?\b", feed_body), feed_body
+    feed_writes = re.findall(r"\bWDT\s*->\s*([A-Za-z0-9_.]+)\s*([|&^+\-*/%]?=)(?!=)\s*([^;]+);", feed_body)
+    assert [(reg, op, expr.strip()) for reg, op, expr in feed_writes] == [
+        ("CLEAR.reg", "=", "WDT_CLEAR_CLEAR_KEY"),
+    ], feed_writes
+    assert set(re.findall(r"\bWDT\s*->\s*([A-Za-z0-9_.]+)", feed_body)) == {
+        "CTRL.bit.ENABLE",
+        "STATUS.bit.SYNCBUSY",
+        "CLEAR.reg",
+    }
+    m_guard = re.search(r"if\s*\(\s*!watchdog_started\s*\|\|\s*!WDT->CTRL\.bit\.ENABLE\s*\)\s*return\s*;", feed_body)
+    m_clear = re.search(
+        r"if\s*\(\s*!WDT->STATUS\.bit\.SYNCBUSY\s*\)\s*(?:\{\s*)?WDT->CLEAR\.reg\s*=\s*WDT_CLEAR_CLEAR_KEY\s*;",
+        feed_body,
+    )
+    assert m_guard is not None and m_clear is not None and m_guard.end() < m_clear.start(), feed_body
+
+    # 5. Call sites: setup() ends with controller->begin() -> watchdog_begin() -> next_tick_ms (kills M18 & NEON-R40-1);
+    #    loop() starts with watchdog_feed() (kills M19); pet_watchdog() calls watchdog_feed().
+    m_setup_tail = re.search(
+        r"(?:;|^|\})\s*controller->begin\s*\(\s*millis\s*\(\s*\)\s*\)\s*;\s*"
+        r"watchdog_begin\s*\(\s*\)\s*;\s*"
+        r"next_tick_ms\s*=\s*millis\s*\(\s*\)\s*\+\s*CONTROL_PERIOD_MS\s*;\s*\Z",
+        setup_body,
+    )
+    assert m_setup_tail is not None, setup_body
+    # Ensure watchdog_begin() in setup() is at brace depth 0 (unconditional, not inside an if/block).
+    prefix = setup_body[: m_setup_tail.start()]
+    assert prefix.count("{") == prefix.count("}"), setup_body
+    assert len(re.findall(r"\bwatchdog_begin\s*\(\s*\)", setup_body)) == 1
+    assert re.match(r"\s*watchdog_feed\s*\(\s*\)\s*;", loop_body), loop_body
+    assert re.fullmatch(r"\s*watchdog_feed\s*\(\s*\)\s*;\s*", pet_body), pet_body
+
+    # 6. Derive exact hardware WDT periods from parsed GCLK/WDT registers and pin against sketch + host tests.
     divider = (1 << (div_val + 1)) if has_divsel else max(1, div_val)
     per_cycles = wdt_per_cycles[m_per.group(1)]
     total_osculp_cycles = per_cycles * divider
@@ -383,9 +543,13 @@ def test_docs_match_custom_dxl2_transport():  # Council R5, NEON-R5-1, OPUS-R5-2
     ):
         assert needle in bench, f"missing {needle!r} from README Needs hardware checklist"
 
-    # Calibration section 4 bench table must cover the non-blocking USB TX gate ("Host stops reading") and poison separator.
+    # Calibration section 4 bench table must cover the non-blocking USB TX gate ("Host stops reading"), poison separator,
+    # and a hung-loop SAMD21 watchdog reset check (OPUS-R40-1).
     cal = (ROOT / "docs" / "calibration.md").read_text().lower()
-    for needle in ("host stops reading", "bk1rdy", "usbtxsink", "nul+cr/lf", r"\x00\r\n"):
+    for needle in (
+        "host stops reading", "bk1rdy", "usbtxsink", "nul+cr/lf", r"\x00\r\n",
+        "samd21 watchdog reset", "watchdog_feed", "431–641 ms",
+    ):
         assert needle in cal, f"missing {needle!r} from docs/calibration.md bench checks"
 
     # Poison recovery separator parity across firmware/src/serial_tx.hpp, app/link.py, and docs/wiring.md (CARBON-R8-1).

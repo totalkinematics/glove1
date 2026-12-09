@@ -28,9 +28,12 @@ const uint32_t DXL_SYNC_READ_TIMEOUT_MS = 3;
 // (~307 ms with 1 Mbps TX; ~207 ms with 50 ms EEPROM and fast RAM), vs SAM D21 OSCULP32K WDT period of
 // 474-524 ms at 25 C (31.293-34.570 kHz) and 431-641 ms over -40..85 C (25.559-38.011 kHz).
 const uint32_t WATCHDOG_MS = 500;
+static bool watchdog_started = false;
 
 static void watchdog_begin() {
   // GCLK2 from the 32.768 kHz ultra-low-power oscillator, divided by 2^(4+1): 1.024 kHz for the WDT.
+  while (GCLK->STATUS.bit.SYNCBUSY) {
+  }
   GCLK->GENDIV.reg = GCLK_GENDIV_ID(2) | GCLK_GENDIV_DIV(4);
   while (GCLK->STATUS.bit.SYNCBUSY) {
   }
@@ -40,15 +43,19 @@ static void watchdog_begin() {
   GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_WDT | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;
   while (GCLK->STATUS.bit.SYNCBUSY) {
   }
+  while (WDT->STATUS.bit.SYNCBUSY) {  // wait for WDT clock domain sync before writing CONFIG (DS40001882 14.3.1.2)
+  }
   WDT->CONFIG.reg = WDT_CONFIG_PER_512;  // 512 cycles of 1.024 kHz: WATCHDOG_MS
   while (WDT->STATUS.bit.SYNCBUSY) {  // CONFIG crosses into the 1 kHz domain: enable only once it has landed
   }
   WDT->CTRL.reg = WDT_CTRL_ENABLE;
   while (WDT->STATUS.bit.SYNCBUSY) {
   }
+  watchdog_started = true;
 }
 
 static void watchdog_feed() {
+  if (!watchdog_started || !WDT->CTRL.bit.ENABLE) return;  // never write WDT->CLEAR before GCLK_WDT and WDT are running
   if (!WDT->STATUS.bit.SYNCBUSY) WDT->CLEAR.reg = WDT_CLEAR_CLEAR_KEY;  // a clear still syncing counts already
 }
 
@@ -172,8 +179,8 @@ void setup() {
   static glove1::Controller the_controller(bus, execution_jumper());
   controller = &the_controller;
   controller->begin(millis());
-  next_tick_ms = millis() + CONTROL_PERIOD_MS;
   watchdog_begin();
+  next_tick_ms = millis() + CONTROL_PERIOD_MS;
 }
 
 void loop() {

@@ -3279,7 +3279,7 @@ static void test_r38_watchdog_inter_feed_gap_budget() {  // Council R37, OPUS-R3
     }
   };
   auto run_loop_pass = [](FakeBus &bus, Controller &c, uint64_t &now_us, const char *cmd) -> bool {
-    bus.record_wdt_pet();  // firmware.ino:174 loop() top
+    bus.record_wdt_pet();  // firmware.ino loop() top
     c.tick((uint32_t)(now_us / 1000ULL));
     const bool ok = c.handle(cmd, (uint32_t)(now_us / 1000ULL), reply, sizeof reply);
     bus.record_wdt_pet();  // next loop() top
