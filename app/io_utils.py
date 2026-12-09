@@ -93,6 +93,263 @@ def _check_dest_and_temp_paths(
                 raise ValueError(f"{label} {out}: path exceeds filesystem path limit ({path_max} bytes)") from exc
 
 
+def _reanchor_relative_to_cwd(path: Path, *, extra_anchors: tuple[Path, ...] = ()) -> Path | None:
+    """Re-anchor an absolute `path` relative to `.` (or a verified non-symlink relative anchor) without `os.getcwd()`.
+
+    Walks upward from `path` calling `os.path.samefile`, verifying that every stripped component is an existing,
+    searchable, non-symlink directory (`stat.S_ISDIR` on `os.lstat` and `os.access(..., os.X_OK)`). Prefers `.`
+    over `extra_anchors` so paths beneath the working directory always re-anchor to `.` cleanly even when
+    `cwd_len == PATH_MAX - 1`.
+    """
+    if not path.is_absolute():
+        return None
+    path_len = len(os.fsencode(str(path)))
+
+    anchors: list[tuple[int, Path, tuple[int, int]]] = []
+    seen: set[Path] = set()
+    for anc_rel in (Path("."), *extra_anchors):
+        if anc_rel.is_absolute() or anc_rel in seen:
+            continue
+        seen.add(anc_rel)
+        try:
+            st_a = os.lstat(anc_rel)
+        except OSError:
+            continue
+        if stat.S_ISDIR(st_a.st_mode) and os.access(anc_rel, os.X_OK):
+            anchors.append((len(os.fsencode(str(anc_rel))), anc_rel, (st_a.st_dev, st_a.st_ino)))
+    if not anchors:
+        return None
+    cwd_anchors = [a for a in anchors if a[1] == Path(".")]
+    other_anchors = sorted((a for a in anchors if a[1] != Path(".")), key=lambda item: item[0])
+
+    anc = path
+    tail: list[str] = []
+    best_other: Path | None = None
+    while True:
+        try:
+            st_anc = os.lstat(anc)
+        except OSError:
+            return best_other
+        if not (stat.S_ISDIR(st_anc.st_mode) and os.access(anc, os.X_OK)):
+            return best_other
+        anc_id = (st_anc.st_dev, st_anc.st_ino)
+        for _alen, anc_rel, target_id in cwd_anchors:
+            if anc_id == target_id:
+                try:
+                    if os.path.samefile(anc, anc_rel):
+                        rel = anc_rel if not tail else anc_rel.joinpath(*reversed(tail))
+                        if len(os.fsencode(str(rel))) <= path_len:
+                            return rel
+                except OSError:
+                    pass
+        if best_other is None:
+            for _alen, anc_rel, target_id in other_anchors:
+                if anc_id == target_id:
+                    try:
+                        if os.path.samefile(anc, anc_rel):
+                            rel = anc_rel if not tail else anc_rel.joinpath(*reversed(tail))
+                            if len(os.fsencode(str(rel))) < path_len:
+                                best_other = rel
+                                break
+                    except OSError:
+                        pass
+        if anc == anc.parent or anc.name in ("", ".", ".."):
+            return best_other
+        tail.append(anc.name)
+        anc = anc.parent
+
+
+def _reanchor_abs_symlink_dir(
+    directory: Path,
+    *,
+    reanchor_anchors: tuple[Path, ...],
+    temp_name: str | None = None,
+    hop_budget: list[int] | None = None,
+) -> Path:
+    """Re-anchor any absolute-target directory symlink component in a relative `directory` that points beneath `.`.
+
+    Leaves relative directory symlinks untouched unless `temp_name` triggers `ENAMETOOLONG` on `directory / temp_name`
+    (e.g. a relative directory symlink chained to an absolute directory symlink beneath `.` in a deep CWD).
+    """
+    if not reanchor_anchors or directory.is_absolute() or directory == Path("."):
+        return directory
+
+    def _expand_if_reanchorable(sym_path: Path, *, allow_relative_chain: bool) -> Path | None:
+        cur_p = sym_path
+        budget = hop_budget if hop_budget is not None else [_MAX_SYMLINK_HOPS]
+        saw_abs = False
+        while True:
+            try:
+                st = os.lstat(cur_p)
+            except OSError:
+                return None
+            if not stat.S_ISLNK(st.st_mode):
+                if saw_abs and cur_p.is_absolute():
+                    return _reanchor_relative_to_cwd(cur_p, extra_anchors=reanchor_anchors)
+                return None
+            try:
+                raw_t = Path(os.readlink(cur_p))
+            except OSError:
+                return None
+            if raw_t.is_absolute():
+                saw_abs = True
+                reanchored = _reanchor_relative_to_cwd(raw_t, extra_anchors=reanchor_anchors)
+                if reanchored is not None:
+                    return reanchored
+                if budget[0] <= 0:
+                    return None
+                budget[0] -= 1
+                cur_p = raw_t
+            elif allow_relative_chain:
+                if budget[0] <= 0:
+                    return None
+                budget[0] -= 1
+                cur_p = cur_p.parent / raw_t
+            else:
+                return None
+
+    need_chain = False
+    if temp_name is not None:
+        try:
+            os.lstat(directory / temp_name)
+        except OSError as exc:
+            if exc.errno == errno.ENAMETOOLONG:
+                need_chain = True
+
+    cur_dir = Path(".")
+    for part in directory.parts:
+        if part in ("", "."):
+            continue
+        nxt = cur_dir / part
+        if part != "..":
+            reanchored = _expand_if_reanchorable(nxt, allow_relative_chain=need_chain)
+            if reanchored is not None:
+                cur_dir = reanchored
+                continue
+        cur_dir = nxt
+    return cur_dir
+
+
+def _collapse_dotdots(
+    cur: Path,
+    count: int,
+    *,
+    hop_budget: list[int],
+    path_max: int,
+    label: str,
+    out: Path | None,
+    reanchor_anchors: tuple[Path, ...],
+) -> Path:
+    """Apply `count` consecutive `..` parent steps to `cur` in POSIX order without calling `os.getcwd()`.
+
+    Collapses verified searchable non-symlink directories directly; for live searchable directory symlinks,
+    expands under `hop_budget`, re-anchors absolute expansions beneath `.` (or a non-symlink relative anchor)
+    when the caller is relative, applies the remaining `..` steps, and picks the shortest kernel-valid
+    representation (preventing both uncollapsed multi-hop growth and `PATH_MAX` blow-up on long symlink targets).
+    """
+    rem = count
+    while rem > 0:
+        if cur.is_absolute() and cur == Path(cur.anchor):
+            return cur
+        if cur.name not in ("", ".", ".."):
+            try:
+                st = os.lstat(cur)
+            except OSError:
+                st = None
+            if st is not None and stat.S_ISDIR(st.st_mode) and os.access(cur, os.X_OK):
+                cur = cur.parent
+                rem -= 1
+                continue
+            if st is not None and stat.S_ISLNK(st.st_mode):
+                try:
+                    st_dir = os.stat(cur)
+                except OSError:
+                    st_dir = None
+                if st_dir is not None and stat.S_ISDIR(st_dir.st_mode) and os.access(cur, os.X_OK):
+                    unexpanded = cur.joinpath(*([".."] * rem))
+                    try:
+                        raw_dir_target = Path(os.readlink(cur))
+                    except OSError:
+                        return unexpanded
+                    raw_target_len = len(os.fsencode(str(raw_dir_target)))
+                    if raw_dir_target.is_absolute() and raw_target_len >= path_max:
+                        return unexpanded
+                    if hop_budget[0] <= 0:
+                        err_out = out if out is not None else cur
+                        raise ValueError(f"{label} {err_out} is a broken symlink (symlink loop)")
+                    hop_budget[0] -= 1
+                    exp_base = cur.parent
+                    if reanchor_anchors and exp_base.is_absolute() and not raw_dir_target.is_absolute():
+                        reanchored_base = _reanchor_relative_to_cwd(exp_base, extra_anchors=reanchor_anchors)
+                        if reanchored_base is not None:
+                            exp_base = reanchored_base
+                    expanded = _join_collapsing_dotdot(
+                        exp_base,
+                        raw_dir_target,
+                        hop_budget=hop_budget,
+                        path_max=path_max,
+                        label=label,
+                        out=out,
+                        _reanchor_anchors=reanchor_anchors,
+                    )
+                    if reanchor_anchors and expanded.is_absolute():
+                        reanchored = _reanchor_relative_to_cwd(expanded, extra_anchors=reanchor_anchors)
+                        if reanchored is not None:
+                            expanded = reanchored
+                    # Kernel peak length of `unexpanded` + any suffix S is `max(len(unexpanded), len(raw_target) + 3*rem) + len(S)`.
+                    unexpanded_cost = max(len(os.fsencode(str(unexpanded))), raw_target_len + 3 * rem)
+                    if len(os.fsencode(str(expanded))) >= path_max:
+                        return unexpanded
+                    candidate = _collapse_dotdots(
+                        expanded,
+                        rem,
+                        hop_budget=hop_budget,
+                        path_max=path_max,
+                        label=label,
+                        out=out,
+                        reanchor_anchors=reanchor_anchors,
+                    )
+                    if reanchor_anchors and candidate.is_absolute():
+                        reanchored_cand = _reanchor_relative_to_cwd(candidate, extra_anchors=reanchor_anchors)
+                        if reanchored_cand is not None:
+                            candidate = reanchored_cand
+                    cand_len = len(os.fsencode(str(candidate)))
+                    if cand_len < path_max and cand_len <= unexpanded_cost:
+                        return candidate
+                    return unexpanded
+            return cur.joinpath(*([".."] * rem))
+
+        # When `cur` ends in trailing `..` over a live directory symlink (e.g. `p/dsym/..` + `..`), try expanding
+        # the symlink across all `trailing + rem` `..` steps so multi-level collapse can shorten the representation.
+        if cur.name == "..":
+            parts = cur.parts
+            trailing = 0
+            while trailing < len(parts) and parts[len(parts) - 1 - trailing] == "..":
+                trailing += 1
+            prefix_parts = parts[: len(parts) - trailing]
+            if prefix_parts and prefix_parts[-1] not in ("", ".", "..", cur.anchor):
+                prefix = Path(*prefix_parts)
+                try:
+                    p_st = os.lstat(prefix)
+                except OSError:
+                    p_st = None
+                if p_st is not None and stat.S_ISLNK(p_st.st_mode):
+                    unexpanded = cur.joinpath(*([".."] * rem))
+                    candidate = _collapse_dotdots(
+                        prefix,
+                        trailing + rem,
+                        hop_budget=hop_budget,
+                        path_max=path_max,
+                        label=label,
+                        out=out,
+                        reanchor_anchors=reanchor_anchors,
+                    )
+                    if len(os.fsencode(str(candidate))) < len(os.fsencode(str(unexpanded))):
+                        return candidate
+        return cur.joinpath(*([".."] * rem))
+    return cur
+
+
 def _join_collapsing_dotdot(
     base: Path,
     target: Path,
@@ -101,6 +358,7 @@ def _join_collapsing_dotdot(
     path_max: int = _DEFAULT_PATH_MAX,
     label: str = "output path",
     out: Path | None = None,
+    _reanchor_anchors: tuple[Path, ...] | None = None,
 ) -> Path:
     """Join `target` onto `base` component-by-component without calling `os.getcwd()`.
 
@@ -109,101 +367,71 @@ def _join_collapsing_dotdot(
       and `os.access(..., os.X_OK)`), collapses `dir/..` directly to `dir.parent`.
     - When `dir` is a live, searchable directory symlink (`stat.S_ISLNK` on `os.lstat`, `stat.S_ISDIR` on
       `os.stat`, and `os.access(..., os.X_OK)`), expands its `os.readlink()` target under the shared
-      `hop_budget` before applying `..` to the resolved target directory, preserving POSIX `symlink_dir/..`
-      semantics while keeping multi-hop relative leaf symlink chains through directory symlinks within
-      `PATH_MAX` in both shallow and deep working directories.
+      `hop_budget`, re-anchors absolute targets beneath `.` (or non-symlink relative anchors) for relative
+      callers, applies `..`, and retains the shortest kernel-valid representation — preserving POSIX
+      `symlink_dir/..` semantics while keeping both multi-hop chains and long relative/absolute targets
+      within `PATH_MAX` in shallow and deep working directories.
     - Dangling, looping, non-directory, or non-searchable components are left uncollapsed so kernel
       stat/lstat reports the exact POSIX error.
     """
     if hop_budget is None:
         hop_budget = [_MAX_SYMLINK_HOPS]
+    if _reanchor_anchors is None:
+        reanchor_anchors: tuple[Path, ...] = (Path("."), base) if not base.is_absolute() else ()
+    else:
+        reanchor_anchors = _reanchor_anchors
     if target.is_absolute():
         cur = Path(target.anchor)
         parts = target.parts[1:]
     else:
         cur = base
         parts = target.parts
-    for part in parts:
+
+    idx = 0
+    n_parts = len(parts)
+    while idx < n_parts:
+        part = parts[idx]
         if part in ("", "."):
+            idx += 1
             continue
         if part == "..":
-            collapsed = False
-            while True:
-                if cur.name not in ("", ".", ".."):
-                    try:
-                        st = os.lstat(cur)
-                    except OSError:
-                        st = None
-                    if st is not None and stat.S_ISDIR(st.st_mode) and os.access(cur, os.X_OK):
-                        cur = cur.parent
-                        collapsed = True
-                        break
-                    if st is not None and stat.S_ISLNK(st.st_mode):
-                        try:
-                            st_dir = os.stat(cur)
-                        except OSError:
-                            st_dir = None
-                        if st_dir is not None and stat.S_ISDIR(st_dir.st_mode) and os.access(cur, os.X_OK):
-                            try:
-                                raw_dir_target = Path(os.readlink(cur))
-                            except OSError:
-                                break
-                            if raw_dir_target.is_absolute() and len(os.fsencode(str(raw_dir_target))) >= path_max:
-                                break
-                            if hop_budget[0] <= 0:
-                                err_out = out if out is not None else cur
-                                raise ValueError(f"{label} {err_out} is a broken symlink (symlink loop)")
-                            hop_budget[0] -= 1
-                            expanded = _join_collapsing_dotdot(
-                                cur.parent,
-                                raw_dir_target,
-                                hop_budget=hop_budget,
-                                path_max=path_max,
-                                label=label,
-                                out=out,
-                            )
-                            if (
-                                raw_dir_target.is_absolute()
-                                and not cur.is_absolute()
-                                and len(os.fsencode(str(expanded))) >= max(0, path_max - 64)
-                            ):
-                                try:
-                                    exp_st = os.lstat(expanded)
-                                except OSError:
-                                    exp_st = None
-                                if (
-                                    exp_st is not None
-                                    and stat.S_ISDIR(exp_st.st_mode)
-                                    and os.access(expanded, os.X_OK)
-                                    and expanded.name not in ("", ".", "..")
-                                ):
-                                    exp_parent = expanded.parent
-                                else:
-                                    exp_parent = expanded / ".."
-                                try:
-                                    if os.path.samefile(exp_parent, cur.parent):
-                                        cur = cur.parent
-                                        collapsed = True
-                                        break
-                                except OSError:
-                                    pass
-                                if len(os.fsencode(str(cur / ".."))) < len(os.fsencode(str(expanded))):
-                                    break
-                            cur = expanded
-                            continue
-                    break
-                if cur.is_absolute() and cur == Path(cur.anchor):
-                    collapsed = True
-                    break
-                break
-            if not collapsed:
-                cur = cur / ".."
-        else:
-            cur = cur / part
+            dotdot_count = 0
+            while idx < n_parts and parts[idx] in ("..", ".", ""):
+                if parts[idx] == "..":
+                    dotdot_count += 1
+                idx += 1
+            cur = _collapse_dotdots(
+                cur,
+                dotdot_count,
+                hop_budget=hop_budget,
+                path_max=path_max,
+                label=label,
+                out=out,
+                reanchor_anchors=reanchor_anchors,
+            )
+            continue
+        cur = cur / part
+        idx += 1
+
+    if reanchor_anchors and cur.is_absolute():
+        reanchored = _reanchor_relative_to_cwd(cur, extra_anchors=reanchor_anchors)
+        if reanchored is not None:
+            cur = reanchored
+        elif cur.name not in ("", ".", ".."):
+            reanchored_parent = _reanchor_relative_to_cwd(cur.parent, extra_anchors=reanchor_anchors)
+            if reanchored_parent is not None:
+                cur = reanchored_parent / cur.name
     return cur
 
 
-def _resolve_leaf_symlink(leaf: Path, *, path_max: int, label: str, out: Path) -> tuple[Path, os.stat_result]:
+def _resolve_leaf_symlink(
+    leaf: Path,
+    *,
+    path_max: int,
+    label: str,
+    out: Path,
+    hop_budget: list[int] | None = None,
+) -> tuple[Path, os.stat_result]:
     """Resolve a live leaf symlink chain via bounded iterative `os.readlink` without prepending `os.getcwd()`.
 
     Joins each target component-by-component, collapsing verified searchable `dir/..` segments (and expanding
@@ -212,7 +440,8 @@ def _resolve_leaf_symlink(leaf: Path, *, path_max: int, label: str, out: Path) -
     failures, while preserving POSIX `symlink_dir/..` semantics and deep working directories.
     """
     cur_leaf = leaf
-    hop_budget = [_MAX_SYMLINK_HOPS]
+    if hop_budget is None:
+        hop_budget = [_MAX_SYMLINK_HOPS]
     while True:
         try:
             lst = os.lstat(cur_leaf)
@@ -287,6 +516,8 @@ def _validate_and_resolve(
 
     missing_dir: Path | None = None
     missing_tail: list[str] = []
+    hop_budget = [_MAX_SYMLINK_HOPS]
+    reanchor_anchors: tuple[Path, ...] = (Path("."),) if not p.anchor else ()
     for part in parent_parts:
         if missing_dir is not None:
             if part == "..":
@@ -309,7 +540,15 @@ def _validate_and_resolve(
                 raise
             if not stat.S_ISDIR(st_up.st_mode):
                 raise ValueError(f"{label} {p} has non-directory ancestor {nxt}")
-            cur = nxt
+            cur = _collapse_dotdots(
+                cur,
+                1,
+                hop_budget=hop_budget,
+                path_max=_dir_path_max(cur),
+                label=label,
+                out=p,
+                reanchor_anchors=(*reanchor_anchors, cur.parent) if reanchor_anchors else (),
+            )
             continue
         nxt = cur / part
         try:
@@ -351,7 +590,11 @@ def _validate_and_resolve(
                 raise
             if not stat.S_ISDIR(st_dir.st_mode):
                 raise ValueError(f"{label} {p} has non-directory ancestor {nxt}")
-            cur = nxt
+            cur = _reanchor_abs_symlink_dir(
+                nxt,
+                reanchor_anchors=(*reanchor_anchors, cur) if reanchor_anchors else (),
+                hop_budget=hop_budget,
+            )
         else:
             if not stat.S_ISDIR(lst.st_mode):
                 raise ValueError(f"{label} {p} has non-directory ancestor {nxt}")
@@ -373,6 +616,8 @@ def _validate_and_resolve(
 
     eff_temp_suffix = _effective_temp_suffix(suffix, temp_suffix)
     name_max = _dir_name_max(cur)
+    path_max = _dir_path_max(cur)
+    _check_path_length(out, path_max=path_max, label=label, out=out)
     for part in missing_tail:
         _check_name_length(part, name_max=name_max, label=label, out=out)
     _check_name_length(out.name, name_max=name_max, label=label, out=out)
@@ -391,7 +636,6 @@ def _validate_and_resolve(
         return out, dest, None
 
     leaf = cur / out.name
-    path_max = _dir_path_max(cur)
     _check_path_length(leaf, path_max=path_max, label=label, out=out)
     try:
         lst_leaf = os.lstat(leaf)
@@ -433,10 +677,28 @@ def _validate_and_resolve(
             raise ValueError(f"{label} {out} is a directory")
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"{label} {out} is not a regular file")
-        dest, st = _resolve_leaf_symlink(leaf, path_max=path_max, label=label, out=out)
+        dest, st = _resolve_leaf_symlink(leaf, path_max=path_max, label=label, out=out, hop_budget=hop_budget)
+        if reanchor_anchors and not dest.is_absolute() and dest.name not in ("", ".", ".."):
+            reanchored_parent = _reanchor_abs_symlink_dir(
+                dest.parent,
+                reanchor_anchors=reanchor_anchors,
+                temp_name=_sample_temp_name(eff_temp_suffix),
+                hop_budget=hop_budget,
+            )
+            if reanchored_parent != dest.parent:
+                dest = reanchored_parent / dest.name
     else:
         st = lst_leaf
         dest = leaf
+        if reanchor_anchors and not dest.is_absolute() and dest.name not in ("", ".", ".."):
+            reanchored_parent = _reanchor_abs_symlink_dir(
+                dest.parent,
+                reanchor_anchors=reanchor_anchors,
+                temp_name=_sample_temp_name(eff_temp_suffix),
+                hop_budget=hop_budget,
+            )
+            if reanchored_parent != dest.parent:
+                dest = reanchored_parent / dest.name
 
     if stat.S_ISDIR(st.st_mode):
         raise ValueError(f"{label} {out} is a directory")

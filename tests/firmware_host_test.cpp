@@ -1832,29 +1832,37 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
     }
   }
 
-  // 4. Hardware Bulk IN drain across a slow 120 ms command (E) makes progress with 0 drops,
+  // 4. Hardware Bulk IN drain across a slow 120 ms command (E) makes progress and refreshes last_progress_ms_ with 0 drops,
   //    bogus (size_t)-1 write return does not corrupt ring indices, and 32-bit wraparound works cleanly.
   {
     glove1::ReplyTx tx;
     FakeUsbSink sink;
-    tx.send_line("FIRST", 1000);
-    tx.send_line("SECOND", 1000);
+    char long_first[80];
+    memset(long_first, 'F', 70);
+    long_first[70] = 0;
+    tx.send_line(long_first, 1000);
     sink.bank_busy = true;
     // While CPU is busy inside a 120 ms E, SAMD21 USB hardware clears BK1RDY when the healthy host drains Bank 1.
     sink.host_drain();
-    tx.pump(sink, 1120);  // avail > 0 -> makes progress and refreshes last_progress_ms_, 0 drops!
-    CHECK(tx.dropped() == 0 && sink.bank_busy);
+    tx.pump(sink, 1120);  // avail > 0 -> writes 63 B and refreshes last_progress_ms_ to 1120, 0 drops!
+    CHECK(tx.pending() && tx.dropped() == 0 && sink.bank_busy && sink.wire_len == 63);
+    // Explicitly assert last_progress_ms_ was refreshed to 1120 (not still 1000): still pending at 1120 + STALL_TIMEOUT_MS - 1.
+    tx.pump(sink, 1120 + glove1::ReplyTx::STALL_TIMEOUT_MS - 1);
+    CHECK(tx.pending() && tx.dropped() == 0);
+    sink.host_drain();
+    tx.pump(sink, 1120 + glove1::ReplyTx::STALL_TIMEOUT_MS - 1);  // drains remaining 9 B cleanly
+    CHECK(!tx.pending() && tx.dropped() == 0 && sink.wire_len == 72);
 
     // Bogus (size_t)-1 return (arduino:samd CDC.cpp reset quirk) leaves ring intact (ASan+UBSan safe).
-    tx.send_line("THIRD", 1125);
+    tx.send_line("THIRD", 1185);
     sink.host_drain();
     sink.return_bogus_minus1 = true;
-    tx.pump(sink, 1130);
+    tx.pump(sink, 1190);
     CHECK(tx.pending() && tx.dropped() == 0);
     sink.return_bogus_minus1 = false;
     sink.clear_wire();
     for (int i = 0; i < 4; ++i) {
-      tx.pump(sink, 1135 + (uint32_t)i);
+      tx.pump(sink, 1195 + (uint32_t)i);
       sink.host_drain();
     }
     CHECK(!tx.pending() && !strcmp(sink.wire, "THIRD\r\n"));
@@ -1992,6 +2000,113 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
       CHECK(exp_len == 2043);
       CHECK(sinku.wire_len == exp_len && !memcmp(sinku.wire, expected, exp_len));
       CHECK(memchr(sinku.wire, '\0', sinku.wire_len) == nullptr);
+    }
+  }
+
+  // 6. OPUS-R49-2: Pin ReplyTx stall-timer and mid-line bookkeeping contracts (killing T18, T23, T24, T25).
+  {
+    // 6a. Slow-but-healthy host draining one 63-byte packet per 10 ms for a maximal 511-char reply (9 packets,
+    //     80 ms total > STALL_TIMEOUT_MS = 60 ms) while loop() pumps every 1 ms: must deliver all 513 bytes
+    //     with dropped() == 0 and 0 NUL bytes (kills T25, serial_tx.hpp:132).
+    {
+      glove1::ReplyTx tx;
+      FakeUsbSink sink;
+      char full_reply[glove1::ReplyTx::MAX_REPLY_LEN + 1];
+      memset(full_reply, 'P', glove1::ReplyTx::MAX_REPLY_LEN);
+      full_reply[glove1::ReplyTx::MAX_REPLY_LEN] = 0;
+      tx.send_line(full_reply, 1000);
+      for (uint32_t dt = 0; dt <= 100 && (tx.pending() || tx.sep_pending() > 0); ++dt) {
+        if (dt > 0 && (dt % 10u) == 0) sink.host_drain();
+        tx.pump(sink, 1000 + dt);
+      }
+      CHECK(!tx.pending() && tx.sep_pending() == 0 && tx.dropped() == 0);
+      CHECK(sink.wire_len == glove1::ReplyTx::MAX_REPLY_LEN + 2);
+      CHECK(memchr(sink.wire, '\0', sink.wire_len) == nullptr);
+      CHECK(!memcmp(sink.wire, full_reply, glove1::ReplyTx::MAX_REPLY_LEN));
+      CHECK(!memcmp(sink.wire + glove1::ReplyTx::MAX_REPLY_LEN, "\r\n", 2));
+      CHECK(sink.blocked_violations == 0);
+    }
+
+    // 6b. Stalled host with send_line() every 10 ms for 1 s (total queued << CAPACITY so drops must come from
+    //     STALL_TIMEOUT_MS, not ring overflow): on recovery, dropped() > 0 and oldest delivered reply age is
+    //     <= STALL_TIMEOUT_MS (kills T18, serial_tx.hpp:85-87).
+    {
+      glove1::ReplyTx tx;
+      FakeUsbSink sink;
+      sink.bank_busy = true;
+      char tag[16];
+      for (uint32_t t = 0; t <= 1000; t += 10) {
+        snprintf(tag, sizeof tag, "T%04u", (unsigned)t);
+        tx.send_line(tag, t);
+        tx.pump(sink, t);
+      }
+      CHECK(tx.dropped() > 0 && tx.pending());
+      sink.host_drain();
+      int guard = 0;
+      while ((tx.pending() || tx.sep_pending() > 0) && guard++ < 64) {
+        tx.pump(sink, 1000);
+        sink.host_drain();
+      }
+      CHECK(!tx.pending() && tx.sep_pending() == 0);
+      unsigned oldest_ts = 0;
+      CHECK(sscanf(sink.wire, "T%u", &oldest_ts) == 1);
+      CHECK(oldest_ts <= 1000u && (1000u - oldest_ts) <= glove1::ReplyTx::STALL_TIMEOUT_MS);
+      CHECK(sink.blocked_violations == 0);
+    }
+
+    // 6c. Chunk boundary landing EXACTLY at '\r' (62-char payload + '\r' = 63 bytes written, '\n' still queued),
+    //     followed by a stall: must still latch mid_line_ = true and emit "\0\r\n" so wire contains "\r\0\r\nOK\r\n"
+    //     instead of splicing "\rOK\r\n" (kills T23, serial_tx.hpp:129).
+    {
+      glove1::ReplyTx tx;
+      FakeUsbSink sink;
+      char msg62[63];
+      memset(msg62, 'A', 62);
+      msg62[62] = 0;
+      tx.send_line(msg62, 1000);
+      tx.pump(sink, 1000);  // writes 63 bytes: 62x 'A' + '\r'; '\n' remains queued!
+      CHECK(sink.wire_len == 63 && sink.wire[62] == '\r' && tx.pending() && sink.bank_busy);
+      tx.pump(sink, 1000 + glove1::ReplyTx::STALL_TIMEOUT_MS);  // stall drops '\n' -> MUST latch sep_pending_ == 3
+      CHECK(!tx.pending() && tx.dropped() == 1 && tx.sep_pending() == 3);
+      tx.send_line("OK", 1070);
+      sink.host_drain();
+      tx.pump(sink, 1070);  // sends "\0\r\n"
+      CHECK(tx.sep_pending() == 0 && tx.pending());
+      sink.host_drain();
+      tx.pump(sink, 1071);  // sends "OK\r\n"
+      CHECK(!tx.pending() && tx.sep_pending() == 0);
+      CHECK(sink.wire_len == 63 + 3 + 4);
+      CHECK(!memcmp(sink.wire + 62, "\r\0\r\nOK\r\n", 8));
+      CHECK(sink.blocked_violations == 0);
+    }
+
+    // 6d. Separator write at t0 refreshes last_progress_ms_, then subsequent data write blocked: queued reply
+    //     MUST still be pending at t0 + 59 and dropped at t0 + 60 (kills T24, serial_tx.hpp:119).
+    {
+      glove1::ReplyTx tx;
+      FakeUsbSink sink;
+      char msg100[101];
+      memset(msg100, 'D', 100);
+      msg100[100] = 0;
+      tx.send_line(msg100, 1000);
+      tx.pump(sink, 1000);  // 63 bytes written -> mid_line_ == true
+      tx.pump(sink, 1000 + glove1::ReplyTx::STALL_TIMEOUT_MS);  // mid-line drop -> sep_pending_ == 3
+      CHECK(!tx.pending() && tx.dropped() == 1 && tx.sep_pending() == 3 && sink.bank_busy);
+
+      // Queue new reply at 1070 while Bank 1 stays busy (last_progress_ms_ = 1070).
+      tx.send_line("AFTER", 1070);
+      CHECK(tx.pending() && tx.sep_pending() == 3);
+      // At t0 = 1110 (40 ms later), host drains one packet -> separator "\0\r\n" writes and refreshes last_progress_ms_ = 1110.
+      const uint32_t t0 = 1110;
+      sink.host_drain();
+      tx.pump(sink, t0);
+      CHECK(tx.sep_pending() == 0 && tx.pending() && tx.dropped() == 1 && sink.bank_busy);
+      // Keep data write blocked: at t0 + 59 (1169, 99 ms after 1070!) reply MUST still be pending; dropped at t0 + 60.
+      tx.pump(sink, t0 + glove1::ReplyTx::STALL_TIMEOUT_MS - 1);
+      CHECK(tx.pending() && tx.dropped() == 1);
+      tx.pump(sink, t0 + glove1::ReplyTx::STALL_TIMEOUT_MS);
+      CHECK(!tx.pending() && tx.dropped() == 2);
+      CHECK(sink.blocked_violations == 0);
     }
   }
 }
