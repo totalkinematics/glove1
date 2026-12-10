@@ -19074,3 +19074,187 @@ def test_r54_io_utils_o_excl_collision_o_nofollow_missing_tail_and_early_record_
         fds_after = len(list(fd_dir.iterdir()))
         assert fds_after == fds_before, f"leaked file descriptors: before={fds_before}, after={fds_after}"
 
+
+def test_r55_neon5_io_utils_dir_fsync_o_cloexec_and_unlinked_overlong_has_dot(tmp_path, monkeypatch):
+    """NEON-R54-5: Pin all three surviving single-guard mutations in app/io_utils.py:
+    1. Post-os.replace() parent directory fsync (`_fsync_dir_fd(parent_fd)` at line 679);
+    2. Explicit `os.O_CLOEXEC` flag passed to `os.open` in `_open_sibling_temp_fd` (line 593);
+    3. `if has_dot is False: raise ValueError(msg)` in `_assert_dir_fd_linked` (lines 156-157)
+       under `is_cwd=False` when `F_GETPATH` fails (`raw_p == b""`, e.g. unlinked `> PATH_MAX` dir on APFS)."""
+    import errno
+    import os
+    import stat
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from app import io_utils
+
+    real_root = Path(os.path.realpath(tmp_path))
+    fd_dir = Path("/dev/fd") if Path("/dev/fd").is_dir() else Path("/proc/self/fd")
+    fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+
+    # 1. Verify atomic_write calls os.fsync() on the file BEFORE os.replace() and on parent_fd AFTER os.replace().
+    fsync_dir = real_root / "r55_fsync_dir"
+    fsync_dir.mkdir()
+    parent_st = os.stat(fsync_dir)
+    events: list[tuple[object, ...]] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def _spy_fsync(fd: int) -> None:
+        st_f = os.fstat(fd)
+        events.append(("fsync", stat.S_ISDIR(st_f.st_mode), (st_f.st_dev, st_f.st_ino)))
+        real_fsync(fd)
+
+    def _spy_replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None) -> None:
+        events.append(("replace", str(src), str(dst)))
+        real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(io_utils.os, "fsync", _spy_fsync)
+    monkeypatch.setattr(io_utils.os, "replace", _spy_replace)
+    out_fsync = fsync_dir / "durable.json"
+    io_utils.atomic_write(out_fsync, lambda fh: fh.write(b"DURABLE_R55"), label="home path")
+    monkeypatch.undo()
+    assert out_fsync.read_bytes() == b"DURABLE_R55"
+    replace_indices = [idx for idx, ev in enumerate(events) if ev[0] == "replace"]
+    assert len(replace_indices) == 1, f"expected 1 replace event, got {events}"
+    rep_i = replace_indices[0]
+    pre_file_fsyncs = [ev for ev in events[:rep_i] if ev[0] == "fsync" and ev[1] is False]
+    post_dir_fsyncs = [
+        ev for ev in events[rep_i + 1 :] if ev[0] == "fsync" and ev[1] is True and ev[2] == (parent_st.st_dev, parent_st.st_ino)
+    ]
+    assert pre_file_fsyncs, f"expected regular-file fsync before os.replace(), events={events}"
+    assert post_dir_fsyncs, f"missing post-os.replace() parent directory fsync (_fsync_dir_fd), events={events}"
+
+    # Also pin _fsync_dir_fd error filtering: benign EINVAL/EBADF/EROFS suppressed, unexpected EIO propagates.
+    for benign in (errno.EINVAL, errno.EBADF, errno.EROFS):
+        monkeypatch.setattr(io_utils.os, "fsync", lambda _fd, e=benign: (_ for _ in ()).throw(OSError(e, "benign")))
+        io_utils._fsync_dir_fd(0)
+    monkeypatch.setattr(io_utils.os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError(errno.EIO, "io error")))
+    with pytest.raises(OSError) as exc_eio:
+        io_utils._fsync_dir_fd(0)
+    assert exc_eio.value.errno == errno.EIO
+    monkeypatch.undo()
+
+    # 2. Verify _open_sibling_temp_fd explicitly passes os.O_CLOEXEC to os.open() and produces a non-inheritable FD.
+    cloexec_dir = real_root / "r55_cloexec_dir"
+    cloexec_dir.mkdir()
+    observed_temp_flags: list[int] = []
+    real_open = os.open
+
+    def _spy_open(path_arg, flags, mode=0o777, *, dir_fd=None):
+        if str(path_arg).startswith(io_utils._TEMP_PREFIX):
+            observed_temp_flags.append(flags)
+        return real_open(path_arg, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(io_utils.os, "open", _spy_open)
+    pfd = os.open(cloexec_dir, os.O_RDONLY | os.O_DIRECTORY)
+    tfd: int | None = None
+    tname: str | None = None
+    try:
+        tfd, tname = io_utils._open_sibling_temp_fd(pfd, suffix=".tmp", mode=0o600)
+        assert not os.get_inheritable(tfd), "sibling temp FD must have FD_CLOEXEC set"
+        if io_utils.fcntl is not None and hasattr(io_utils.fcntl, "F_GETFD") and hasattr(io_utils.fcntl, "FD_CLOEXEC"):
+            assert io_utils.fcntl.fcntl(tfd, io_utils.fcntl.F_GETFD) & io_utils.fcntl.FD_CLOEXEC
+    finally:
+        if tfd is not None:
+            os.close(tfd)
+        if tname is not None:
+            os.unlink(tname, dir_fd=pfd)
+        os.close(pfd)
+    io_utils.atomic_write(cloexec_dir / "atom.json", lambda fh: fh.write(b"OK"), label="home path")
+    monkeypatch.undo()
+    assert len(observed_temp_flags) == 2, f"expected 2 sibling temp opens, got {observed_temp_flags}"
+    if hasattr(os, "O_CLOEXEC"):
+        for fl in observed_temp_flags:
+            assert fl & os.O_CLOEXEC, f"_open_sibling_temp_fd omitted os.O_CLOEXEC in flags=0x{fl:x}"
+
+    # 3. Verify `if has_dot is False: raise ValueError(msg)` under `is_cwd=False` when `F_GETPATH` fails (`raw_p == b""`).
+    #    3a. Live kernel test on macOS APFS (or any platform with F_GETPATH) using a real > _DEFAULT_PATH_MAX directory.
+    f_getpath = getattr(io_utils.fcntl, "F_GETPATH", None) if io_utils.fcntl is not None else None
+    if f_getpath is not None:
+        deep_root = real_root / "r55_overlong_has_dot"
+        deep_root.mkdir()
+        chain_fds: list[int] = [os.open(deep_root, os.O_RDONLY | os.O_DIRECTORY)]
+        chain_segs: list[str] = []
+        leaf_unlinked = False
+        try:
+            cur_len = len(os.fsencode(str(deep_root)))
+            depth = 0
+            while cur_len <= io_utils._DEFAULT_PATH_MAX + 64:
+                seg = f"d{depth:02d}_" + "a" * 180
+                os.mkdir(seg, dir_fd=chain_fds[-1])
+                nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY, dir_fd=chain_fds[-1])
+                chain_segs.append(seg)
+                chain_fds.append(nxt)
+                cur_len += 1 + len(seg)
+                depth += 1
+            leaf_fd = chain_fds[-1]
+            parent_of_leaf = chain_fds[-2]
+            leaf_seg = chain_segs[-1]
+
+            # Confirm F_GETPATH genuinely fails (so raw_p == b"") on this > PATH_MAX directory.
+            with pytest.raises(OSError):
+                io_utils.fcntl.fcntl(leaf_fd, f_getpath, b"\x00" * io_utils._DEFAULT_PATH_MAX)
+            # Positive control: live overlong directory has `.` / `..` and passes is_cwd=False check.
+            assert io_utils._dir_has_dot_entry(leaf_fd) is True
+            io_utils._assert_dir_fd_linked(
+                leaf_fd,
+                os.fstat(leaf_fd),
+                label="output path",
+                out=Path("overlong.json"),
+                is_cwd=False,
+                dir_desc=Path("overlong"),
+            )
+            # Unlink the leaf directory while keeping leaf_fd open.
+            os.rmdir(leaf_seg, dir_fd=parent_of_leaf)
+            leaf_unlinked = True
+            st_unlinked = os.fstat(leaf_fd)
+            # On APFS st_nlink remains 2 and F_GETPATH still fails -> lines 156-157 (`has_dot is False`) are the ONLY guard.
+            assert io_utils._dir_has_dot_entry(leaf_fd) is False
+            with pytest.raises(ValueError, match="directory overlong does not exist"):
+                io_utils._assert_dir_fd_linked(
+                    leaf_fd,
+                    st_unlinked,
+                    label="output path",
+                    out=Path("overlong.json"),
+                    is_cwd=False,
+                    dir_desc=Path("overlong"),
+                )
+        finally:
+            # Tear down the > PATH_MAX tree bottom-up via dir_fd so tmp_path cleanup never hits ENAMETOOLONG.
+            for i in range(len(chain_segs) - 1, -1, -1):
+                os.close(chain_fds[i + 1])
+                if not (leaf_unlinked and i == len(chain_segs) - 1):
+                    os.rmdir(chain_segs[i], dir_fd=chain_fds[i])
+            os.close(chain_fds[0])
+
+        # 3b. Deterministic cross-FS guard check with synthetic st_nlink=2 + F_GETPATH ENOSPC + has_dot=False.
+        dummy_dir = real_root / "r55_has_dot_dummy"
+        dummy_dir.mkdir()
+        dfd = os.open(dummy_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            monkeypatch.setattr(
+                io_utils.fcntl,
+                "fcntl",
+                lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "path too long")),
+            )
+            monkeypatch.setattr(io_utils, "_dir_has_dot_entry", lambda _fd: False)
+            fake_st = SimpleNamespace(st_nlink=2, st_dev=1, st_ino=1)
+            with pytest.raises(ValueError, match="directory vanished does not exist"):
+                io_utils._assert_dir_fd_linked(
+                    dfd,
+                    fake_st,  # type: ignore[arg-type]
+                    label="output path",
+                    out=Path("out.json"),
+                    is_cwd=False,
+                    dir_desc=Path("vanished"),
+                )
+            monkeypatch.undo()
+        finally:
+            os.close(dfd)
+
+    if fds_before is not None:
+        fds_after = len(list(fd_dir.iterdir()))
+        assert fds_after == fds_before, f"leaked file descriptors: before={fds_before}, after={fds_after}"
+

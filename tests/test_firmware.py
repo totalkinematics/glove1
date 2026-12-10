@@ -265,7 +265,7 @@ static const int OUTPUT = 1;
 static const int LOW = 0;
 static const int HIGH = 1;
 static const int LED_BUILTIN = 32;
-static const int BDPIN_DXL_PWR_EN = 31;
+#define BDPIN_DXL_PWR_EN 31
 static const uint32_t EPX_SIZE = 64;
 static const uint8_t USB_EPT_NUM = 8;
 static inline void pinMode(int, int) {}
@@ -401,9 +401,10 @@ def _assert_pillar_c_clang_ast_guards(fw_dir: Path) -> None:
         return callee.get("kind") == "MemberExpr" and callee.get("name") == "write"
 
     violations: list[str] = []
-    seen_callables: dict[tuple[str, str, str], str] = {}
+    seen_callables: dict[tuple[str, str], str] = {}
     seen_fn_tmpls: dict[tuple[str, str], object] = {}
     visited_symbols: dict[str, set[str]] = {}
+    bdpin_pwr_calls: set[str] = set()
     last_file: str | None = None
 
     def _consume_sloc(sloc: object) -> tuple[str | None, object]:
@@ -496,47 +497,81 @@ def _assert_pillar_c_clang_ast_guards(fw_dir: Path) -> None:
                         f"{rel_f}:{line_no}: forbidden {trait_name}({arg_t!r}) (parent={parent.get('kind') if parent else None})"
                     )
 
-            # 4. Builtin calls (`__builtin_clzl`, `__builtin_popcountl`, etc.).
+            # 4. Builtin calls (`__builtin_clzl`, `__builtin_popcountl`, etc.) and positive AST presence check for
+            #    `#if defined(BDPIN_DXL_PWR_EN)` in `firmware.ino` (NEON-R54-3).
             if kind == "CallExpr":
                 inner = node.get("inner") or []
                 if inner:
                     callee_txt = json.dumps(inner[0])
                     if "__builtin_" in callee_txt:
                         violations.append(f"{rel_f}:{line_no}: forbidden compiler builtin call")
+                    if rel_f == "firmware.ino" and len(inner) >= 2:
+                        c0 = inner[0]
+                        while isinstance(c0, dict) and c0.get("kind") == "ImplicitCastExpr" and (c0.get("inner") or []):
+                            c0 = c0["inner"][0]
+                        cname = (c0.get("referencedDecl") or {}).get("name", "") if isinstance(c0, dict) else ""
+                        if cname in ("pinMode", "digitalWrite"):
+                            a0 = inner[1]
+                            while isinstance(a0, dict) and a0.get("kind") == "ImplicitCastExpr" and (a0.get("inner") or []):
+                                a0 = a0["inner"][0]
+                            if isinstance(a0, dict) and a0.get("kind") == "IntegerLiteral" and a0.get("value") == "31":
+                                bdpin_pwr_calls.add(cname)
 
-            # 5. Template specializations, using-decl overload smuggling, conversion operators, and
-            #    free-function / class-method / constructor overloading (blocks LP64-vs-ARM32 oracles like ArmSelect).
+            # 5. Template specializations, using-decl overload smuggling, conversion operators, deduction guides,
+            #    user-defined overloaded operators (closing NEON-R54-2 cross-kind member+free `operator+` oracle),
+            #    and free-function / class-method / constructor overloading (blocks LP64-vs-ARM32 oracles).
             if kind == "ClassTemplatePartialSpecializationDecl":
                 violations.append(f"{rel_f}:{line_no}: forbidden template partial specialization {nname!r}")
             if kind == "ClassTemplateSpecializationDecl" and nname not in ("Transport",):
                 violations.append(f"{rel_f}:{line_no}: forbidden template specialization {nname!r}")
-            if kind in ("UsingDecl", "UsingDirectiveDecl", "CXXConversionDecl"):
+            if kind in ("UsingDecl", "UsingDirectiveDecl", "CXXConversionDecl", "CXXDeductionGuideDecl"):
                 violations.append(f"{rel_f}:{line_no}: forbidden {kind} {nname!r}")
+            is_lambda_call_op = (
+                kind == "CXXMethodDecl"
+                and nname == "operator()"
+                and parent is not None
+                and parent.get("kind") == "CXXRecordDecl"
+                and bool((parent.get("definitionData") or {}).get("isLambda"))
+                and grandparent is not None
+                and grandparent.get("kind") == "LambdaExpr"
+            )
+            if (
+                kind in ("FunctionDecl", "CXXMethodDecl", "FunctionTemplateDecl")
+                and nname.startswith("operator")
+                and not is_lambda_call_op
+            ):
+                violations.append(f"{rel_f}:{line_no}: forbidden user-defined operator {kind} {nname!r}")
             if kind == "FunctionTemplateDecl" and nname:
-                owner_t = record_ctx or "::".join(ns_chain)
+                inner_decls = [
+                    ch for ch in (node.get("inner") or [])
+                    if isinstance(ch, dict) and ch.get("kind") in ("FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl")
+                ]
+                is_member_tmpl = any(ch.get("kind") in ("CXXMethodDecl", "CXXConstructorDecl") for ch in inner_decls)
+                owner_t = (node.get("parentDeclContextId") or record_ctx or rel_f) if is_member_tmpl else ""
                 tkey = (owner_t, nname)
                 if tkey in seen_fn_tmpls:
                     violations.append(f"{rel_f}:{line_no}: forbidden overloaded function template {nname!r}")
                 seen_fn_tmpls[tkey] = line_no
-                if ("FunctionDecl", "", nname) in seen_callables or ("CXXMethodDecl", owner_t, nname) in seen_callables:
+                if (owner_t, nname) in seen_callables or (not is_member_tmpl and ("", nname) in seen_callables):
                     violations.append(f"{rel_f}:{line_no}: forbidden template/non-template overload {nname!r}")
             if kind in ("FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl") and nname:
                 if node.get("explicitSpecialization"):
                     violations.append(f"{rel_f}:{line_no}: forbidden explicit function template specialization {nname!r}")
                 # Deduplicate declaration + definition with identical signature; skip implicit template instantiations
                 # of allowlisted function templates (`run_due_tick`, `pump`), and reject ALL distinct overloads
-                # across free functions (globally across namespaces to block ADL), class methods, and constructors.
+                # across free functions (globally across namespaces to block ADL), cross-kind operators, class methods,
+                # and constructors.
                 if parent is None or parent.get("kind") != "FunctionTemplateDecl":
-                    if kind == "FunctionDecl":
+                    if kind == "FunctionDecl" or (nname.startswith("operator") and not is_lambda_call_op):
                         owner_c = ""
                     else:
                         owner_c = node.get("parentDeclContextId") or record_ctx or rel_f
-                    sig_key = (kind, owner_c, nname)
+                    sig_key = (owner_c, nname)
                     if sig_key in seen_callables and seen_callables[sig_key] != qt:
                         violations.append(
                             f"{rel_f}:{line_no}: forbidden overloaded {kind} {nname!r}: {seen_callables[sig_key]!r} vs {qt!r}"
                         )
-                    if (owner_c or "::".join(ns_chain), nname) in seen_fn_tmpls:
+                    if (owner_c, nname) in seen_fn_tmpls or (kind == "FunctionDecl" and ("", nname) in seen_fn_tmpls):
                         violations.append(f"{rel_f}:{line_no}: forbidden template/non-template overload {nname!r}")
                     seen_callables[sig_key] = qt
 
@@ -593,6 +628,10 @@ def _assert_pillar_c_clang_ast_guards(fw_dir: Path) -> None:
         assert got_syms, f"Pillar C Clang AST visited 0 declarations in firmware/{rel_f}"
         missing = sorted(req_syms - got_syms)
         assert not missing, f"Pillar C Clang AST missed required declarations in firmware/{rel_f}: {missing}"
+    assert bdpin_pwr_calls >= {"pinMode", "digitalWrite"}, (
+        f"Pillar C Clang AST failed to parse #if defined(BDPIN_DXL_PWR_EN) block in firmware/firmware.ino: "
+        f"saw {sorted(bdpin_pwr_calls)}"
+    )
     assert not violations, "Pillar C Clang AST guard violations:\n" + "\n".join(violations[:30])
 
 
@@ -643,6 +682,13 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
             '#include "../config.h"',
         ],
     }
+    allowed_pragmas: dict[str, list[str]] = {
+        "firmware.ino": [],
+        "src/controller.cpp": ["#pragma STDC FP_CONTRACT OFF"],
+        "src/controller.h": ["#pragma once"],
+        "src/dxl2.h": ["#pragma once"],
+        "src/serial_tx.hpp": ["#pragma once"],
+    }
     allowed_toolchain_macros: dict[str, frozenset[str]] = {
         "firmware.ino": frozenset(),
         "src/controller.cpp": frozenset({"__clang__"}),
@@ -665,13 +711,15 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         r"|\b(?:alignof|_Alignof|UINTPTR_MAX|INTPTR_MAX|SIZE_MAX|PTRDIFF_MAX|LONG_MAX|ULONG_MAX"
         r"|__arm__|__thumb__|__ARM_\w*|__x86_64__|__aarch64__|__APPLE__|__linux__"
         r"|__attribute__|__asm__|__asm|asm|volatile|uintptr_t|intptr_t|ssize_t|ptrdiff_t|numeric_limits"
-        r"|typedef|using|union|static_cast|const_cast|dynamic_cast|typeid|offsetof"
+        r"|_Pragma|typedef|using|union|static_cast|const_cast|dynamic_cast|typeid|offsetof"
         r"|memcpy|memmove|memset|strnlen|strspn|strcspn"
         r"|u?int_(?:fast|least)(?:8|16|32|64)_t|u?intmax_t|wchar_t|wint_t|sig_atomic_t|max_align_t"
         r"|nullptr_t|off_t|time_t|clock_t"
         r"|__\w+_(?:MAX|MIN|WIDTH|SIZEOF)\w*)\b"
         r"|\bstd\s*::"
-        r"|\.(?:pre)?init_array\b)"
+        r"|\.(?:pre)?init_array\b"
+        r"|%:"
+        r"|\?\?=)"
     )
     neg_width_probe_re = re.compile(
         r"(?:\(\s*(?:size_t|ssize_t|ptrdiff_t|unsigned\s+long|signed\s+long|long|uintptr_t|intptr_t)\s*\)\s*(?:\(\s*[-~]\s*\d+\s*\)|[-~]\s*\d+)"
@@ -753,18 +801,30 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
     }
     forbidden_macros = _toolchain_forbidden_macros()
     for rel, exp_conds in allowed_conds.items():
-        text = _strip_cpp_comments((fw_dir / rel).read_text())
-        # Collapse backslash line continuations so split directives cannot hide.
-        text = re.sub(r"\\\r?\n", "", text)
+        # Collapse backslash line continuations (C++ Phase 2) before comment stripping (Phase 3) so split
+        # directives/comments cannot hide from Pillar C guards.
+        raw_src = re.sub(r"\\\r?\n", "", (fw_dir / rel).read_text())
+        text = _strip_cpp_comments(raw_src)
         code = _strip_cpp_strings(text)
         conds: list[str] = []
         defines: list[str] = []
         includes: list[str] = []
+        pragmas: list[str] = []
         non_preproc_lines: list[str] = []
+        clang_blocks: list[tuple[bool, list[str]]] = []
+        seen_nonempty_before = False
+        clang_depth = 0
+        clang_prior = False
+        cur_clang_body: list[str] | None = None
         for raw_line, code_line in zip(text.splitlines(), code.splitlines()):
             m = re.match(r"^\s*#\s*(\w+)(.*)$", raw_line)
             if not m:
                 non_preproc_lines.append(code_line)
+                if cur_clang_body is not None:
+                    if raw_line.strip():
+                        cur_clang_body.append(" ".join(raw_line.split()))
+                elif raw_line.strip():
+                    seen_nonempty_before = True
                 continue
             kw = m.group(1)
             rest = " ".join(m.group(2).split())
@@ -775,9 +835,49 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
                 defines.append(norm)
             elif kw == "include":
                 includes.append(norm)
+            elif kw == "pragma":
+                pragmas.append(norm)
+            if cur_clang_body is not None:
+                if kw in ("if", "ifdef", "ifndef"):
+                    clang_depth += 1
+                    cur_clang_body.append(norm)
+                elif kw == "endif":
+                    clang_depth -= 1
+                    if clang_depth == 0:
+                        if norm != "#endif":
+                            cur_clang_body.append(norm)
+                        clang_blocks.append((clang_prior, cur_clang_body))
+                        cur_clang_body = None
+                    else:
+                        cur_clang_body.append(norm)
+                else:
+                    cur_clang_body.append(norm)
+            elif norm == "#if defined(__clang__)":
+                clang_depth = 1
+                clang_prior = seen_nonempty_before
+                cur_clang_body = []
+            elif raw_line.strip():
+                seen_nonempty_before = True
         assert conds == exp_conds, f"unexpected conditional-compilation directives in firmware/{rel}: {conds}"
         assert defines == allowed_defines[rel], f"unexpected #define/#undef directives in firmware/{rel}: {defines}"
         assert includes == allowed_includes[rel], f"unexpected #include directives in firmware/{rel}: {includes}"
+        assert pragmas == allowed_pragmas[rel], f"unexpected #pragma directives in firmware/{rel}: {pragmas}"
+        if rel == "src/controller.cpp":
+            # NEON-R54-4: strictly pin `#if defined(__clang__) ... #endif` in controller.cpp to file top containing
+            # ONLY `#pragma STDC FP_CONTRACT OFF` (zero statements, declarations, macros, or else branches).
+            assert clang_depth == 0 and len(clang_blocks) == 1, (
+                f"malformed #if defined(__clang__) block in firmware/{rel}: blocks={clang_blocks!r}"
+            )
+            had_prior, inside_lines = clang_blocks[0]
+            assert not had_prior, (
+                f"#if defined(__clang__) in firmware/{rel} must appear at file top before any code or directives"
+            )
+            assert inside_lines == ["#pragma STDC FP_CONTRACT OFF"], (
+                f"#if defined(__clang__) block in firmware/{rel} must contain ONLY `#pragma STDC FP_CONTRACT OFF`, "
+                f"got {inside_lines!r}"
+            )
+        else:
+            assert not clang_blocks, f"unexpected #if defined(__clang__) block in firmware/{rel}"
         idents = set(re.findall(r"\b[A-Za-z_]\w*\b", code))
         bad_macros = sorted((idents & forbidden_macros) - allowed_toolchain_macros[rel])
         assert not bad_macros, f"forbidden toolchain/target macro(s) in firmware/{rel}: {bad_macros}"
@@ -2131,6 +2231,8 @@ _MAX_ABS_VALS = 16
 # Cap cumulative pointer offsets at 0x11000 (allowing uint16_t 0xFFFF + <=4 KB struct offset, still >511.9 MB from MMIO).
 _MAX_PTR_OFF = 0x11000
 _MAX_PROVEN_LOOP_TRIPS = 256
+_CFG_WIDEN_CAP = 20
+_CFG_HARD_CAP = 32
 _PTR_PROVS = frozenset(("STACK", "PARAM", "SRAM_SYM"))
 
 
@@ -2195,6 +2297,54 @@ def _ptr_off_add(ptr_av: _AV, idx_av: _AV, *, is_sub: bool) -> tuple[int, int] |
 def _join_av(a: _AV, b: _AV) -> _AV:
     if a == b:
         return a
+    # Preserve lattice absorption for widened bounded intervals `(∅, UNKNOWN, ub <= _MAX_PTR_OFF)`:
+    # joining a non-MMIO value already inside `[0, ub]` must not re-populate concrete `vals`.
+    if (
+        a[4] is None
+        and b[4] is None
+        and not a[0]
+        and "UNKNOWN" in a[1]
+        and a[2] <= _MAX_PTR_OFF
+        and b[2] <= a[2]
+        and not any(_is_mmio_addr(v) for v in b[0])
+    ):
+        return (frozenset(), a[1] | b[1], a[2], a[3] and b[3], None)
+    if (
+        a[4] is None
+        and b[4] is None
+        and not b[0]
+        and "UNKNOWN" in b[1]
+        and b[2] <= _MAX_PTR_OFF
+        and a[2] <= b[2]
+        and not any(_is_mmio_addr(v) for v in a[0])
+    ):
+        return (frozenset(), a[1] | b[1], b[2], a[3] and b[3], None)
+    # Preserve lattice absorption for widened bounded pointers `(∅, prov <= _PTR_PROVS, _, False, (lo, hi))`:
+    # joining a non-MMIO pointer whose offset interval is already contained in `(lo, hi)` keeps `vals` empty.
+    if (
+        a[4] is not None
+        and b[4] is not None
+        and a[1]
+        and b[1]
+        and (a[1] | b[1]) <= _PTR_PROVS
+        and not a[0]
+        and a[4][0] <= b[4][0]
+        and b[4][1] <= a[4][1]
+        and not any(_is_mmio_addr(v) for v in b[0])
+    ):
+        return (frozenset(), a[1] | b[1], max(a[2], b[2]), a[3] and b[3], a[4])
+    if (
+        a[4] is not None
+        and b[4] is not None
+        and a[1]
+        and b[1]
+        and (a[1] | b[1]) <= _PTR_PROVS
+        and not b[0]
+        and b[4][0] <= a[4][0]
+        and a[4][1] <= b[4][1]
+        and not any(_is_mmio_addr(v) for v in a[0])
+    ):
+        return (frozenset(), a[1] | b[1], max(a[2], b[2]), a[3] and b[3], b[4])
     vals, capped = _cap_vals(a[0] | b[0])
     prov = a[1] | b[1] | (frozenset(("UNKNOWN",)) if capped else frozenset())
     off: tuple[int, int] | None = None
@@ -2277,8 +2427,9 @@ def _check_sketch_shifted_mmio(
     insn_succs: dict[int, list[int]] = {}
     switch_dispatch_indices: list[int] = []
 
-    for i, (_addr, mnem, ops, _) in enumerate(insns):
+    for i, (addr, mnem, ops, _) in enumerate(insns):
         base_m = mnem.split(".", 1)[0]
+        has_ft = (i + 1 < n_insns) and (insns[i + 1][0] - addr <= 4)
         if base_m == "bx":
             insn_succs[i] = []
             if i + 1 < n_insns:
@@ -2299,7 +2450,7 @@ def _check_sketch_shifted_mmio(
             m_b = re.match(r"^([0-9a-fA-F]+)\b", ops)
             tgt = addr_to_idx.get(int(m_b.group(1), 16)) if m_b else None
             s_list: list[int] = []
-            if i + 1 < n_insns:
+            if has_ft:
                 s_list.append(i + 1)
                 leaders.add(i + 1)
             if tgt is not None:
@@ -2310,7 +2461,7 @@ def _check_sketch_shifted_mmio(
             parts_cb = [p.strip() for p in ops.split(",")]
             tgt = addr_to_idx.get(int(parts_cb[1].split()[0], 16)) if len(parts_cb) >= 2 else None
             s_list = []
-            if i + 1 < n_insns:
+            if has_ft:
                 s_list.append(i + 1)
                 leaders.add(i + 1)
             if tgt is not None:
@@ -2319,7 +2470,7 @@ def _check_sketch_shifted_mmio(
             insn_succs[i] = s_list
         elif base_m == "bl" and "__gnu_thumb1_case_" in ops:
             switch_dispatch_indices.append(i)
-            insn_succs[i] = [i + 1] if i + 1 < n_insns else []
+            insn_succs[i] = [i + 1] if has_ft else []
             if i + 1 < n_insns:
                 leaders.add(i + 1)
         elif base_m == "bl" and re.match(r"^[0-9a-fA-F]+\s+<[^>]+\+0x[0-9a-fA-F]+>$", ops):
@@ -2331,7 +2482,9 @@ def _check_sketch_shifted_mmio(
             if i + 1 < n_insns:
                 leaders.add(i + 1)
         else:
-            insn_succs[i] = [i + 1] if i + 1 < n_insns else []
+            insn_succs[i] = [i + 1] if has_ft else []
+            if not has_ft and i + 1 < n_insns:
+                leaders.add(i + 1)
 
     sorted_leaders = sorted(leaders)
     blocks: dict[int, tuple[int, int]] = {}
@@ -2374,6 +2527,45 @@ def _check_sketch_shifted_mmio(
             if new_d != dom[b]:
                 dom[b] = new_d
                 dom_changed = True
+    # Classify natural back-edges (`succ in dom[u]`) and genuine irreducible back-edges (`succ <= u` where `u` is
+    # still reachable from `succ` after removing all natural back-edges) so if/else merge edges placed after a
+    # natural loop body (e.g. cold arm `b.n latch`) are NEVER misclassified as unbounded back-edges.
+    non_nat_reachable: dict[int, set[int]] = {}
+    for b_root in sorted_leaders:
+        seen_nn: set[int] = set()
+        st_nn: list[int] = [b_root]
+        while st_nn:
+            cur_nn = st_nn.pop()
+            if cur_nn in seen_nn or cur_nn not in blocks:
+                continue
+            seen_nn.add(cur_nn)
+            _ns, ne = blocks[cur_nn]
+            for nxt_nn in insn_succs[ne - 1]:
+                if nxt_nn in blocks and nxt_nn not in seen_nn and nxt_nn not in dom[cur_nn]:
+                    st_nn.append(nxt_nn)
+        non_nat_reachable[b_root] = seen_nn
+    # Compute reverse-postorder (RPO) ranks so acyclic DAG merges (e.g. multi-arm switches) run after predecessors.
+    rpo_post: list[int] = []
+    rpo_seen: set[int] = set()
+    for root_b in sorted_leaders:
+        if root_b in rpo_seen:
+            continue
+        dfs_st: list[tuple[int, int]] = [(root_b, 0)]
+        rpo_seen.add(root_b)
+        while dfs_st:
+            cur_b, s_idx = dfs_st[-1]
+            _cs, ce = blocks[cur_b]
+            succs_b = [s for s in insn_succs[ce - 1] if s in blocks]
+            if s_idx < len(succs_b):
+                dfs_st[-1] = (cur_b, s_idx + 1)
+                nxt_b = succs_b[s_idx]
+                if nxt_b not in rpo_seen:
+                    rpo_seen.add(nxt_b)
+                    dfs_st.append((nxt_b, 0))
+            else:
+                dfs_st.pop()
+                rpo_post.append(cur_b)
+    rpo_rank: dict[int, int] = {b: idx for idx, b in enumerate(reversed(rpo_post))}
 
     synth_sp_base = 0x20007F00
     entry_reg_avs, entry_stack_avs = _parse_aapcs_param_avs(base_name, has_ptr_params, entry_arg_ubs=entry_arg_ubs)
@@ -2397,15 +2589,95 @@ def _check_sketch_shifted_mmio(
     loop_init: dict[int, tuple[dict[str, _AV], dict[int, _AV]]] = {}
     loop_proven_trips: dict[tuple[int, int], int] = {}
     backedge_steps: dict[tuple[int, object], tuple[int, int]] = {}
+    backedge_step_escalated: set[tuple[int, object]] = set()
+
+    def _prove_header_inductive_ub(
+        b_start: int,
+        succ: int,
+        slot_key: str,
+        dv: _AV,
+        sv: _AV,
+        init_regs: dict[str, _AV],
+    ) -> int | None:
+        """Prove a sound inductive upper bound for a header-tested unsigned loop (`cmp bound, r; bls/blo exit`
+        or `cmp r, bound; bhs/bhi exit`, optionally through `uxth`/`uxtb` without wraparound)."""
+        hdr = block_hdr_exit.get(succ)
+        if hdr is None:
+            return None
+        h_cmp, h_lbase, _h_ssrc, h_zext, h_regs, exit_succ, body_succ = hdr
+        if h_cmp is None or b_start not in block_reachable.get(body_succ, set()):
+            return None
+        # Verify no path from `exit_succ` reaches `b_start` without first re-entering `succ` (re-checking the header guard).
+        if exit_succ in blocks:
+            seen_ex: set[int] = set()
+            st_ex: list[int] = [exit_succ]
+            while st_ex:
+                cur_ex = st_ex.pop()
+                if cur_ex == succ or cur_ex in seen_ex or cur_ex not in blocks:
+                    continue
+                if cur_ex == b_start:
+                    return None
+                seen_ex.add(cur_ex)
+                _es, ee = blocks[cur_ex]
+                for nxt_ex in insn_succs[ee - 1]:
+                    if nxt_ex in blocks and nxt_ex not in seen_ex and nxt_ex != succ:
+                        st_ex.append(nxt_ex)
+        init_av = init_regs.get(slot_key)
+        if init_av is None or init_av[4] is not None or init_av[2] > _MAX_PTR_OFF:
+            return None
+        h_lhs, h_rhs, h_rhs_av = h_cmp
+        body_ub: int | None = None
+        zmask: int | None = None
+        if h_lbase in ("bls", "blo", "bcc") and isinstance(h_rhs, str):
+            lhs_av = h_regs.get(h_lhs, _av_unknown())
+            if lhs_av[4] is None and lhs_av[2] <= _MAX_PTR_OFF and init_regs.get(h_lhs) == lhs_av:
+                if h_rhs == slot_key:
+                    body_ub = max(0, lhs_av[2] - 1) if h_lbase == "bls" else lhs_av[2]
+                elif h_rhs in h_zext and h_zext[h_rhs][0] == slot_key:
+                    zmask = h_zext[h_rhs][1]
+                    if lhs_av[2] <= zmask and init_av[2] <= zmask:
+                        body_ub = max(0, lhs_av[2] - 1) if h_lbase == "bls" else lhs_av[2]
+        elif h_lbase in ("bhs", "bcs", "bhi"):
+            rhs_inv = isinstance(h_rhs, int) or (
+                isinstance(h_rhs, str) and init_regs.get(h_rhs) == h_rhs_av
+            )
+            if rhs_inv and h_rhs_av[4] is None and h_rhs_av[2] <= _MAX_PTR_OFF:
+                if h_lhs == slot_key:
+                    body_ub = max(0, h_rhs_av[2] - 1) if h_lbase in ("bhs", "bcs") else h_rhs_av[2]
+                elif h_lhs in h_zext and h_zext[h_lhs][0] == slot_key:
+                    zmask = h_zext[h_lhs][1]
+                    if h_rhs_av[2] <= zmask and init_av[2] <= zmask:
+                        body_ub = max(0, h_rhs_av[2] - 1) if h_lbase in ("bhs", "bcs") else h_rhs_av[2]
+        if body_ub is None:
+            return None
+        limit = zmask if zmask is not None else _MAX_PTR_OFF
+        if sv[2] > limit or sv[2] > _MAX_PTR_OFF:
+            return None
+        step = max(sv[2] - dv[2], sv[2] - body_ub)
+        if step <= 0:
+            return None
+        bkey = (succ, ("hdr_ub", slot_key))
+        prev_step = backedge_steps.get(bkey)
+        if prev_step is None:
+            backedge_steps[bkey] = (0, step)
+        elif step > prev_step[1]:
+            return None
+        else:
+            step = prev_step[1]
+        header_ub = body_ub + step
+        if header_ub > limit or header_ub > _MAX_PTR_OFF:
+            return None
+        return header_ub
 
     def _widen_backedge_av(
+        b_start: int,
         succ: int,
         slot_key: object,
         dv: _AV,
         sv: _AV,
         proven_trips: int | None,
         init_map: dict,
-        refined_regs: set[str],
+        refined_bounds: dict[str, int],
     ) -> _AV:
         jv = _join_av(dv, sv)
         # 1. Pointer offset interval growth on a back-edge (closes NEON-R53-2 `q += 0x1000u` WDT->CTRL loop!).
@@ -2436,11 +2708,51 @@ def _check_sketch_shifted_mmio(
             if sv[1] == frozenset(("SRAM_SYM",)) and init_av[0]:
                 if not all(0x20000000 <= (v + wlo) and (v + whi) <= 0x20007FFF for v in init_av[0]):
                     return _av_unknown()
-            return (jv[0], jv[1], jv[2], False, (wlo, whi))
-        # 2. Integer upper-bound growth on an unbounded back-edge (closes `while (...) idx += 0x1000u; reply[idx] = 0`).
-        if dv[4] is None and sv[4] is None and sv[2] > dv[2] and proven_trips is None:
-            if sv[2] > 0xFF and not (isinstance(slot_key, str) and slot_key in refined_regs and sv[2] <= _MAX_PTR_OFF):
-                return (jv[0], jv[1] | frozenset(("UNKNOWN",)), 0xFFFFFFFF, False, None)
+            return (frozenset(), jv[1], 0xFFFFFFFF, False, (wlo, whi))
+        # 2. Integer upper-bound growth on a back-edge (closes NEON-R54-1 small-step `idx += 16u` / `idx += 1u`
+        #    unbounded loops AND large-step counted loops): widen ANY monotonic `sv[2] > dv[2]` soundly on the
+        #    first back-edge rather than delaying under `sv[2] <= 0xFF`.
+        if dv[4] is None and sv[4] is None and sv[2] > dv[2]:
+            if isinstance(slot_key, str) and slot_key in refined_bounds and refined_bounds[slot_key] <= _MAX_PTR_OFF:
+                rb = max(sv[2], refined_bounds[slot_key])
+                if rb <= _MAX_PTR_OFF:
+                    return (frozenset(), jv[1] | frozenset(("UNKNOWN",)), rb, False, None)
+            if isinstance(slot_key, str):
+                hdr_ub = _prove_header_inductive_ub(b_start, succ, slot_key, dv, sv, init_map)
+                if hdr_ub is not None:
+                    return (frozenset(), jv[1] | frozenset(("UNKNOWN",)), hdr_ub, False, None)
+            if proven_trips is None:
+                return (frozenset(), jv[1] | frozenset(("UNKNOWN",)), 0xFFFFFFFF, False, None)
+            init_av = init_map.get(slot_key)
+            if init_av is None or init_av[4] is not None or init_av[2] > _MAX_PTR_OFF:
+                return (frozenset(), jv[1] | frozenset(("UNKNOWN",)), 0xFFFFFFFF, False, None)
+            iub = init_av[2]
+            bkey = (succ, slot_key)
+            prev_step = backedge_steps.get(bkey)
+            if prev_step is None:
+                step_hi = max(0, sv[2] - iub)
+                backedge_steps[bkey] = (0, step_hi)
+            else:
+                cur_dhi = max(0, sv[2] - dv[2])
+                if cur_dhi > prev_step[1]:
+                    # Allow at most one step-size discovery across multi-path counted loop bodies (e.g.
+                    # dxl2::build_packet normal +1 vs FF FF FD stuffed +2); any further increase is accelerating.
+                    if bkey in backedge_step_escalated:
+                        return (frozenset(), jv[1] | frozenset(("UNKNOWN",)), 0xFFFFFFFF, False, None)
+                    backedge_step_escalated.add(bkey)
+                    backedge_steps[bkey] = (0, cur_dhi)
+                    step_hi = cur_dhi
+                else:
+                    step_hi = prev_step[1]
+            wub = iub + proven_trips * step_hi
+            if wub > _MAX_PTR_OFF:
+                return (frozenset(), jv[1] | frozenset(("UNKNOWN",)), 0xFFFFFFFF, False, None)
+            return (frozenset(), jv[1] | frozenset(("UNKNOWN",)), wub, False, None)
+        # 3. On a back-edge, an already-UNKNOWN non-pointer value acquiring new non-MMIO concrete samples
+        #    widens its concrete sample set to MMIO-only so fixpoint iteration terminates without pointless churn.
+        if dv[4] is None and sv[4] is None and "UNKNOWN" in jv[1] and (sv[0] - dv[0]):
+            mmio_only = frozenset(v for v in jv[0] if _is_mmio_addr(v))
+            return (mmio_only, jv[1], jv[2], jv[3], None)
         return jv
 
     def _join_states(
@@ -2448,9 +2760,11 @@ def _check_sketch_shifted_mmio(
         src_s: tuple[dict, dict, dict, dict],
         *,
         is_backedge: bool = False,
+        b_start: int = -1,
         succ: int = -1,
         proven_trips: int | None = None,
-        refined_regs: set[str] | None = None,
+        refined_bounds: dict[str, int] | None = None,
+        force_widen: bool = False,
     ) -> tuple[tuple[dict, dict, dict, dict], bool]:
         if dst_s is None:
             return (dict(src_s[0]), dict(src_s[1]), dict(src_s[2]), dict(src_s[3])), True
@@ -2458,19 +2772,21 @@ def _check_sketch_shifted_mmio(
         s_regs, s_sw, s_sb, s_sym = src_s
         changed = False
         init_regs, init_sw = loop_init.get(succ, ({}, {}))
-        ref_set = refined_regs or set()
+        ref_map = refined_bounds or {}
         n_regs = dict(d_regs)
         for k, sv in s_regs.items():
             dv = d_regs.get(k)
             if dv is None:
-                n_regs[k] = sv
+                n_regs[k] = _av_unknown() if (force_widen and k != "sp") else sv
                 changed = True
             else:
                 jv = (
-                    _widen_backedge_av(succ, k, dv, sv, proven_trips, init_regs, ref_set)
+                    _widen_backedge_av(b_start, succ, k, dv, sv, proven_trips, init_regs, ref_map)
                     if is_backedge and k != "sp"
                     else _join_av(dv, sv)
                 )
+                if force_widen and k != "sp" and jv != dv:
+                    jv = _av_unknown()
                 if jv != dv:
                     n_regs[k] = jv
                     changed = True
@@ -2478,30 +2794,39 @@ def _check_sketch_shifted_mmio(
         for k, sv in s_sw.items():
             dv = d_sw.get(k)
             if dv is None:
-                n_sw[k] = sv
+                n_sw[k] = _av_unknown() if force_widen else sv
                 changed = True
             else:
                 jv = (
-                    _widen_backedge_av(succ, k, dv, sv, proven_trips, init_sw, set())
+                    _widen_backedge_av(b_start, succ, k, dv, sv, proven_trips, init_sw, {})
                     if is_backedge
                     else _join_av(dv, sv)
                 )
+                if force_widen and jv != dv:
+                    jv = _av_unknown()
                 if jv != dv:
                     n_sw[k] = jv
                     changed = True
         n_sb = dict(d_sb)
         for k, sv in s_sb.items():
-            dv = d_sb.get(k)
-            if dv is None:
-                n_sb[k] = sv
+            if k not in d_sb:
+                n_sb[k] = None if force_widen else sv
                 changed = True
             else:
-                uv = dv | sv
-                if len(uv) > _MAX_ABS_VALS:
-                    uv = frozenset(sorted(uv)[:_MAX_ABS_VALS])
-                if uv != dv:
-                    n_sb[k] = uv
+                dv = d_sb[k]
+                if dv is None:
+                    continue
+                if sv is None:
+                    n_sb[k] = None
                     changed = True
+                else:
+                    uv = dv | sv
+                    if force_widen or len(uv) > _MAX_ABS_VALS:
+                        n_sb[k] = None
+                        changed = True
+                    elif uv != dv:
+                        n_sb[k] = uv
+                        changed = True
         n_sym = {k: v for k, v in d_sym.items() if s_sym.get(k) == v}
         if n_sym != d_sym:
             changed = True
@@ -2652,7 +2977,15 @@ def _check_sketch_shifted_mmio(
         start: int,
         end: int,
         in_state: tuple[dict, dict, dict, dict],
-    ) -> tuple[list[tuple[int, tuple[dict, dict, dict, dict], set[str]]], tuple[str, str | int, _AV] | None, str, int, dict[str, int]]:
+    ) -> tuple[
+        list[tuple[int, tuple[dict, dict, dict, dict], dict[str, int]]],
+        tuple[str, str | int, _AV] | None,
+        str,
+        int,
+        dict[str, int],
+        dict[str, tuple[str, int]],
+        dict[str, _AV],
+    ]:
         regs = dict(in_state[0])
         stack_words = dict(in_state[1])
         stack_bytes = dict(in_state[2])
@@ -2660,6 +2993,8 @@ def _check_sketch_shifted_mmio(
         last_flag_reg: str | None = None
         last_cmp: tuple[str, str | int, _AV] | None = None
         add_src: dict[str, tuple[str, int]] = {}
+        zext_src: dict[str, tuple[str, int]] = {}
+        reg_min_lb: dict[str, int] = {}
         reg_stack_src: dict[str, int] = {}
         reg_stack_dst: dict[str, int] = {}
 
@@ -2702,7 +3037,7 @@ def _check_sketch_shifted_mmio(
                         slot = (sp0 + 4 * idx) & 0xFFFFFFFF
                         if slot in stack_words:
                             regs[r] = stack_words[slot]
-                        elif all(((slot + k) & 0xFFFFFFFF) in stack_bytes for k in range(4)):
+                        elif all(stack_bytes.get((slot + k) & 0xFFFFFFFF) is not None for k in range(4)):
                             b0 = stack_bytes[slot]
                             b1 = stack_bytes[(slot + 1) & 0xFFFFFFFF]
                             b2 = stack_bytes[(slot + 2) & 0xFFFFFFFF]
@@ -2717,6 +3052,7 @@ def _check_sketch_shifted_mmio(
                             regs[r] = _av_unknown()
                         add_src.pop(r, None)
                         reg_stack_src.pop(r, None)
+                        reg_min_lb.pop(r, None)
                     sp_off = (sp_av[4][0] + delta, sp_av[4][1] + delta) if sp_av[4] is not None else (0, 0)
                     regs["sp"] = (frozenset(((sp0 + delta) & 0xFFFFFFFF,)), frozenset(("STACK",)), 0xFFFFFFFF, False, sp_off)
                 else:
@@ -2725,6 +3061,7 @@ def _check_sketch_shifted_mmio(
                             regs[r] = _av_unknown()
                             add_src.pop(r, None)
                             reg_stack_src.pop(r, None)
+                            reg_min_lb.pop(r, None)
                 continue
 
             if base_m in ("stm", "stmia"):
@@ -2777,6 +3114,7 @@ def _check_sketch_shifted_mmio(
                         regs[r] = loaded_av if loaded_av is not None else _av_unknown()
                         add_src.pop(r, None)
                         reg_stack_src.pop(r, None)
+                        reg_min_lb.pop(r, None)
                     if bang == "!":
                         delta = 4 * len(rlist)
                         nvals = frozenset((v + delta) & 0xFFFFFFFF for v in b_av[0])
@@ -2832,6 +3170,9 @@ def _check_sketch_shifted_mmio(
                     add_src.pop(r, None)
                     reg_stack_src.pop(r, None)
                     sym_delta.pop(r, None)
+                    reg_min_lb.pop(r, None)
+                    for k_z in [k for k, (src_r, _) in zext_src.items() if k == r or src_r == r]:
+                        zext_src.pop(k_z, None)
                 last_flag_reg = None
                 last_cmp = None
                 continue
@@ -2955,7 +3296,7 @@ def _check_sketch_shifted_mmio(
                                 reg_stack_src[rd] = ea
                                 sym_delta[rd] = (ea, 0)
                                 dst = rd
-                            elif all(((ea + k) & 0xFFFFFFFF) in stack_bytes for k in range(width)):
+                            elif all(stack_bytes.get((ea + k) & 0xFFFFFFFF) is not None for k in range(width)):
                                 b_sets = [stack_bytes[(ea + k) & 0xFFFFFFFF] for k in range(width)]
                                 comb: set[int] = {0}
                                 for k, bs in enumerate(b_sets):
@@ -3146,9 +3487,17 @@ def _check_sketch_shifted_mmio(
                     prov = frozenset(("CONST", "UNKNOWN")) if cvals else frozenset(("UNKNOWN",))
                     if (not is_sub) and a_av[2] <= _MAX_PTR_OFF and b_av[2] <= _MAX_PTR_OFF:
                         ub = min(a_av[2] + b_av[2], 0xFFFFFFFF)
+                    elif is_sub and imm is not None and 0 <= imm <= reg_min_lb.get(ra, 0) and a_av[2] <= 0xFFFFFFFF:
+                        ub = max(0, a_av[2] - imm)
                     else:
                         ub = 0xFFFFFFFF
                 regs[rd] = (cvals, prov, ub, False, off_out)
+                if (not is_sub) and imm is not None and imm > 0 and a_av[4] is None and a_av[2] + imm <= 0xFFFFFFFF:
+                    reg_min_lb[rd] = reg_min_lb.get(ra, 0) + imm
+                elif is_sub and imm is not None and 0 <= imm <= reg_min_lb.get(ra, 0):
+                    reg_min_lb[rd] = reg_min_lb.get(ra, 0) - imm
+                else:
+                    reg_min_lb.pop(rd, None)
                 if (not is_sub) and imm is not None and imm >= 0 and rd != ra:
                     add_src[rd] = (ra, imm)
                 elif is_sub and imm is not None and 0 <= imm <= _MAX_PTR_OFF and rd != ra:
@@ -3193,6 +3542,8 @@ def _check_sketch_shifted_mmio(
                     ub = max(cvals)
                 elif base_m.startswith("and"):
                     ub = min(a_av[2], b_av[2])
+                elif base_m.startswith("mul") and a_av[2] <= _MAX_PTR_OFF and b_av[2] <= _MAX_PTR_OFF and a_av[2] * b_av[2] <= 0xFFFFFFFF:
+                    ub = a_av[2] * b_av[2]
                 else:
                     ub = 0xFFFFFFFF
                 prov = frozenset(("CONST",)) if pure else (frozenset(("CONST", "UNKNOWN")) if cvals else frozenset(("UNKNOWN",)))
@@ -3234,17 +3585,31 @@ def _check_sketch_shifted_mmio(
                 regs[rd] = (cvals, prov, ub, False, None)
                 add_src.pop(rd, None)
                 reg_stack_src.pop(rd, None)
+                for k_z in [k for k, (src_r, _) in zext_src.items() if k == rd or src_r == rd]:
+                    zext_src.pop(k_z, None)
+                if base_m == "uxth" and rd != rs:
+                    zext_src[rd] = (rs, 0xFFFF)
+                elif base_m == "uxtb" and rd != rs:
+                    zext_src[rd] = (rs, 0xFF)
                 dst = rd
             elif parts and re.match(r"^(?:r\d+|ip)$", parts[0]) and base_m not in ("cmp", "cmn", "tst", "str", "strb", "strh", "cbz", "cbnz"):
                 rd = _norm_r(parts[0])
                 regs[rd] = _av_unknown()
                 add_src.pop(rd, None)
                 reg_stack_src.pop(rd, None)
+                reg_min_lb.pop(rd, None)
+                for k_z in [k for k, (src_r, _) in zext_src.items() if k == rd or src_r == rd]:
+                    zext_src.pop(k_z, None)
                 if base_m.endswith("s"):
                     last_flag_reg = rd
                     last_cmp = None
 
             if dst is not None:
+                if base_m not in ("uxth", "uxtb"):
+                    for k_z in [k for k, (src_r, _) in zext_src.items() if k == dst or src_r == dst]:
+                        zext_src.pop(k_z, None)
+                if base_m not in ("adds", "add", "subs", "sub"):
+                    reg_min_lb.pop(dst, None)
                 dav = regs[dst]
                 if not dav[3]:
                     for val in dav[0]:
@@ -3256,23 +3621,24 @@ def _check_sketch_shifted_mmio(
         last_idx = end - 1
         _laddr, lmnem, lops, _ = insns[last_idx]
         lbase = lmnem.split(".", 1)[0]
-        out_edges: list[tuple[int, tuple[dict, dict, dict, dict], set[str]]] = []
+        out_edges: list[tuple[int, tuple[dict, dict, dict, dict], dict[str, int]]] = []
         base_out = (regs, stack_words, stack_bytes, sym_delta)
 
-        def _refine_ub(er: dict[str, _AV], reg_name: str, bound: int, refined: set[str]) -> None:
+        def _refine_ub(er: dict[str, _AV], reg_name: str, bound: int, refined: dict[str, int]) -> None:
             av = er.get(reg_name)
-            if av is not None and av[4] is None and bound < av[2]:
-                er[reg_name] = (av[0], av[1], bound, av[3], None)
-                refined.add(reg_name)
-            elif av is not None and av[4] is None and bound <= _MAX_PTR_OFF:
-                refined.add(reg_name)
+            if av is not None and av[4] is None:
+                if bound < av[2]:
+                    er[reg_name] = (av[0], av[1], bound, av[3], None)
+                if bound <= _MAX_PTR_OFF:
+                    prev_b = refined.get(reg_name)
+                    refined[reg_name] = bound if prev_b is None else min(prev_b, bound)
 
         for succ in insn_succs[last_idx]:
             if succ not in blocks:
                 continue
             edge_regs = dict(regs)
             edge_sw = dict(stack_words)
-            refined: set[str] = set()
+            refined: dict[str, int] = {}
             is_fallthrough = succ == last_idx + 1
             # Prune provably dead `bhi` fallthrough on unsigned `0 - 1` underflow (`subs r3, r5, #1; cmp r3, #63; bhi err`
             # when `r5 == 0` -> `0xFFFFFFFF > 63` always branches to `err` and never enters the `1..64` body).
@@ -3283,14 +3649,24 @@ def _check_sketch_shifted_mmio(
                     lv, rv = next(iter(lhs_av[0])), next(iter(c_rhs_av[0]))
                     if lv == 0xFFFFFFFF and lv > rv:
                         continue
-            if lbase == "bne" and is_fallthrough and last_flag_reg is not None:
-                edge_regs[last_flag_reg] = _av_const(0)
-                if last_flag_reg in reg_stack_dst:
-                    edge_sw[reg_stack_dst[last_flag_reg]] = _av_const(0)
-            elif lbase == "beq" and not is_fallthrough and last_flag_reg is not None:
-                edge_regs[last_flag_reg] = _av_const(0)
-                if last_flag_reg in reg_stack_dst:
-                    edge_sw[reg_stack_dst[last_flag_reg]] = _av_const(0)
+            if lbase == "bne" and is_fallthrough:
+                if last_flag_reg is not None:
+                    edge_regs[last_flag_reg] = _av_const(0)
+                    if last_flag_reg in reg_stack_dst:
+                        edge_sw[reg_stack_dst[last_flag_reg]] = _av_const(0)
+                elif last_cmp is not None and last_cmp[2][1] <= {"CONST"} and len(last_cmp[2][0]) == 1:
+                    edge_regs[last_cmp[0]] = last_cmp[2]
+                    if last_cmp[0] in reg_stack_dst:
+                        edge_sw[reg_stack_dst[last_cmp[0]]] = last_cmp[2]
+            elif lbase == "beq" and not is_fallthrough:
+                if last_flag_reg is not None:
+                    edge_regs[last_flag_reg] = _av_const(0)
+                    if last_flag_reg in reg_stack_dst:
+                        edge_sw[reg_stack_dst[last_flag_reg]] = _av_const(0)
+                elif last_cmp is not None and last_cmp[2][1] <= {"CONST"} and len(last_cmp[2][0]) == 1:
+                    edge_regs[last_cmp[0]] = last_cmp[2]
+                    if last_cmp[0] in reg_stack_dst:
+                        edge_sw[reg_stack_dst[last_cmp[0]]] = last_cmp[2]
             elif lbase == "cbz" and not is_fallthrough:
                 cb_r = _norm_r(lops.split(",")[0].strip())
                 edge_regs[cb_r] = _av_const(0)
@@ -3318,12 +3694,47 @@ def _check_sketch_shifted_mmio(
                     if c_lhs in add_src:
                         orig_r, add_k = add_src[c_lhs]
                         _refine_ub(edge_regs, orig_r, max(0, bound - add_k), refined)
+                    if c_lhs in zext_src:
+                        orig_r, zmask = zext_src[c_lhs]
+                        orig_av = edge_regs.get(orig_r)
+                        if orig_av is not None and orig_av[4] is None and orig_av[2] <= zmask:
+                            _refine_ub(edge_regs, orig_r, bound, refined)
+                if isinstance(c_rhs, str):
+                    lhs_av = regs.get(c_lhs, _av_unknown())
+                    lhs_ub = lhs_av[2] if lhs_av[4] is None else 0xFFFFFFFF
+                    rhs_bound: int | None = None
+                    if lbase == "bls" and is_fallthrough and lhs_ub <= _MAX_PTR_OFF:
+                        rhs_bound = max(0, lhs_ub - 1)
+                    elif lbase in ("blo", "bcc") and is_fallthrough and lhs_ub <= _MAX_PTR_OFF:
+                        rhs_bound = lhs_ub
+                    elif lbase == "bhi" and not is_fallthrough and lhs_ub <= _MAX_PTR_OFF:
+                        rhs_bound = max(0, lhs_ub - 1)
+                    elif lbase in ("bhs", "bcs") and not is_fallthrough and lhs_ub <= _MAX_PTR_OFF:
+                        rhs_bound = lhs_ub
+                    if rhs_bound is not None:
+                        _refine_ub(edge_regs, c_rhs, rhs_bound, refined)
+                        if c_rhs in zext_src:
+                            orig_r, zmask = zext_src[c_rhs]
+                            orig_av = edge_regs.get(orig_r)
+                            if orig_av is not None and orig_av[4] is None and orig_av[2] <= zmask:
+                                _refine_ub(edge_regs, orig_r, rhs_bound, refined)
             out_edges.append((succ, (edge_regs, edge_sw, dict(stack_bytes), dict(sym_delta)), refined))
         if not out_edges and lbase == "bl" and "__gnu_thumb1_case_" in lops:
-            return [(last_idx, base_out, set())], last_cmp, lbase, last_idx, reg_stack_src
-        return out_edges, last_cmp, lbase, last_idx, reg_stack_src
+            return [(last_idx, base_out, {})], last_cmp, lbase, last_idx, reg_stack_src, zext_src, regs
+        return out_edges, last_cmp, lbase, last_idx, reg_stack_src, zext_src, regs
 
-    block_hdr_exit: dict[int, tuple[tuple[str, str | int, _AV] | None, str, dict[str, int]]] = {}
+    block_hdr_exit: dict[
+        int,
+        tuple[
+            tuple[str, str | int, _AV] | None,
+            str,
+            dict[str, int],
+            dict[str, tuple[str, int]],
+            dict[str, _AV],
+            int,
+            int,
+        ],
+    ] = {}
 
     def _prove_backedge_trips(
         b_start: int,
@@ -3340,91 +3751,110 @@ def _check_sketch_shifted_mmio(
         if succ not in loop_init:
             return None
         init_regs, init_sw = loop_init[succ]
-        # Support BOTH tail-tested loops (`cmp; bne/blo/blt succ`) AND header-tested while-loops
-        # (`succ: cmp ...; beq/bhi/bhs/bge exit; ... b_start: b succ`).
-        eff_cmp, eff_lbase, eff_stack_src = last_cmp, lbase, reg_stack_src
-        is_header_exit = False
+        # Support tail-tested loops (`cmp; bne/blo/blt succ`), Cortex-M0+ inverted-branch trampolines
+        # (`pred: cmp r, #K; beq exit; b_start: b.n succ`), AND header-tested while/for loops
+        # (`succ: cmp ...; beq/bhi/bhs/bge exit` or 2-block `while (ok && j < N)` where `ft_succ` dominates `b_start`).
+        candidates: list[tuple[tuple[str, str | int, _AV] | None, str, dict[str, int], bool]] = [
+            (last_cmp, lbase, reg_stack_src, False),
+        ]
+        b_st, b_en = blocks[b_start]
+        if lbase == "b" and last_cmp is None and b_en == b_st + 1 and len(block_preds[b_start]) == 1:
+            pred_b = next(iter(block_preds[b_start]))
+            if pred_b in block_hdr_exit:
+                p_cmp, p_lbase, p_ssrc, _pz, _pr, _pe, p_ft = block_hdr_exit[pred_b]
+                if p_ft == b_start:
+                    inv_br = {"beq": "bne", "bge": "blt", "bhs": "blo", "bcs": "blo", "bhi": "bls", "bgt": "ble"}
+                    if p_lbase in inv_br:
+                        candidates.append((p_cmp, inv_br[p_lbase], p_ssrc, False))
         if lbase == "b" and succ in block_hdr_exit:
-            eff_cmp, eff_lbase, eff_stack_src = block_hdr_exit[succ]
-            is_header_exit = True
-        if eff_cmp is None:
-            return None
-        lhs_r, rhs_k, _rhs_av = eff_cmp
-        # Case A: Counted integer loop (`cmp r_cnt, #K; bne/blt/blo/bcc/bls` or reversed `cmp r_bound, r_cnt; bhi/bgt`
-        # where the upper bound is a constant or loop-invariant register with `ub <= _MAX_PROVEN_LOOP_TRIPS`).
-        cnt_brs = ("beq", "bge", "bhs", "bcs", "bhi", "bgt") if is_header_exit else ("bne", "blt", "blo", "bcc", "bls")
-        if eff_lbase in cnt_brs and isinstance(rhs_k, int) and 0 <= rhs_k <= _MAX_PROVEN_LOOP_TRIPS:
-            c1_av = out_regs.get(lhs_r, _av_unknown())
-            c0_av = init_regs.get(lhs_r, _av_unknown())
-            if not (c0_av[1] <= {"CONST"} and len(c0_av[0]) == 1) and lhs_r in eff_stack_src:
-                c0_av = init_sw.get(eff_stack_src[lhs_r], _av_unknown())
-            if c0_av[1] <= {"CONST"} and len(c0_av[0]) == 1 and c1_av[1] <= {"CONST"} and c1_av[0]:
-                c0 = next(iter(c0_av[0]))
-                step = min(c1_av[0]) - c0
-                if 0 <= c0 <= rhs_k and step > 0:
-                    trips = (rhs_k - c0 + step - 1) // step
-                    if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
-                        loop_proven_trips[key] = trips
-                        return trips
-        if (not is_header_exit) and eff_lbase in ("bhi", "bgt", "bcs", "bhs", "bge") and isinstance(rhs_k, str):
-            bound_av = out_regs.get(lhs_r, _av_unknown())
-            cnt_av = out_regs.get(rhs_k, _av_unknown())
-            if (
-                bound_av[4] is None
-                and bound_av[2] <= _MAX_PROVEN_LOOP_TRIPS
-                and init_regs.get(lhs_r) == bound_av
-                and cnt_av[1] <= {"CONST"}
-                and cnt_av[0]
-                and min(cnt_av[0]) >= 1
-            ):
-                step = min(cnt_av[0])
-                trips = (bound_av[2] + step - 1) // step
-                if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
-                    loop_proven_trips[key] = trips
-                    return trips
-        # Case B: Count-down integer loop (`subs r_cnt, #1; bne/bhi/bgt`).
-        if (not is_header_exit) and eff_lbase in ("bne", "bhi", "bgt") and rhs_k == 0:
-            c0_av = init_regs.get(lhs_r, _av_unknown())
-            c1_av = out_regs.get(lhs_r, _av_unknown())
-            if c0_av[1] <= {"CONST"} and len(c0_av[0]) == 1 and c1_av[1] <= {"CONST"} and len(c1_av[0]) == 1:
-                c0, c1 = next(iter(c0_av[0])), next(iter(c1_av[0]))
-                step = c0 - c1
-                if 1 <= c0 <= _MAX_PROVEN_LOOP_TRIPS and step > 0:
-                    trips = (c0 + step - 1) // step
-                    if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
-                        loop_proven_trips[key] = trips
-                        return trips
-        # Case C: Same-provenance bounded pointer-end loop (`cmp r_ptr, r_end`).
-        ptr_brs = ("beq", "bhs", "bcs", "bge", "bls", "ble") if is_header_exit else ("bne", "blo", "bcc", "blt", "bhi", "bcs", "bgt")
-        if eff_lbase in ptr_brs and isinstance(rhs_k, str):
-            for ptr_r, end_r in ((lhs_r, rhs_k), (rhs_k, lhs_r)):
-                end_av = out_regs.get(end_r, _av_unknown())
-                if is_header_exit and end_r in eff_stack_src and eff_stack_src[end_r] in out_sw:
-                    end_av = out_sw[eff_stack_src[end_r]]
-                if not (end_av[1] <= _PTR_PROVS and end_av[4] is not None and -0x2000 <= end_av[4][0] <= end_av[4][1] <= 0x2000):
-                    continue
-                end_inv = (init_regs.get(end_r) == end_av) or (
-                    end_r in eff_stack_src and init_sw.get(eff_stack_src[end_r]) == end_av and out_sw.get(eff_stack_src[end_r]) == end_av
-                )
-                if not end_inv:
-                    continue
-                ptr_init = init_regs.get(ptr_r, _av_unknown())
-                if (ptr_init[1] != end_av[1] or ptr_init[4] is None) and ptr_r in eff_stack_src:
-                    ptr_init = init_sw.get(eff_stack_src[ptr_r], _av_unknown())
-                ptr_out = out_regs.get(ptr_r, _av_unknown())
-                if (
-                    ptr_init[1] == end_av[1]
-                    and ptr_out[1] == end_av[1]
-                    and ptr_init[4] is not None
-                    and ptr_out[4] is not None
-                    and ptr_init[4][0] <= end_av[4][1]
-                ):
-                    step = ptr_out[4][1] - ptr_init[4][1]
-                    if step > 0:
-                        trips = (end_av[4][1] - ptr_init[4][0] + step - 1) // step
+            h_cmp, h_lbase, h_ssrc, _hz, _hr, _he, h_ft = block_hdr_exit[succ]
+            candidates.append((h_cmp, h_lbase, h_ssrc, True))
+            if h_ft in dom[b_start] and h_ft in block_hdr_exit:
+                h2_cmp, h2_lbase, h2_ssrc, _hz2, _hr2, _he2, _hf2 = block_hdr_exit[h_ft]
+                candidates.append((h2_cmp, h2_lbase, h2_ssrc, True))
+        for eff_cmp, eff_lbase, eff_stack_src, is_header_exit in candidates:
+            if eff_cmp is None:
+                continue
+            lhs_r, rhs_k, _rhs_av = eff_cmp
+            # Case A: Counted integer loop (`cmp r_cnt, #K; bne/blt/blo/bcc/bls` or reversed `cmp r_bound, r_cnt; bhi/bgt`
+            # where the upper bound is a constant or loop-invariant register with `ub <= _MAX_PROVEN_LOOP_TRIPS`).
+            cnt_brs = ("beq", "bge", "bhs", "bcs", "bhi", "bgt") if is_header_exit else ("bne", "blt", "blo", "bcc", "bls")
+            if eff_lbase in cnt_brs and isinstance(rhs_k, int) and 0 <= rhs_k <= _MAX_PROVEN_LOOP_TRIPS:
+                c1_av = out_regs.get(lhs_r, _av_unknown())
+                if lhs_r in eff_stack_src and eff_stack_src[lhs_r] in init_sw:
+                    c0_av = init_sw[eff_stack_src[lhs_r]]
+                else:
+                    c0_av = init_regs.get(lhs_r, _av_unknown())
+                if c0_av[1] <= {"CONST"} and len(c0_av[0]) == 1 and c1_av[1] <= {"CONST"} and c1_av[0]:
+                    c0 = next(iter(c0_av[0]))
+                    step = min(c1_av[0]) - c0
+                    if 0 <= c0 <= rhs_k and step > 0:
+                        trips = (rhs_k - c0 + step - 1) // step
                         if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
                             loop_proven_trips[key] = trips
                             return trips
+            if (not is_header_exit) and eff_lbase in ("bhi", "bgt", "bcs", "bhs", "bge") and isinstance(rhs_k, str):
+                bound_av = out_regs.get(lhs_r, _av_unknown())
+                cnt_av = out_regs.get(rhs_k, _av_unknown())
+                if (
+                    bound_av[4] is None
+                    and bound_av[2] <= _MAX_PROVEN_LOOP_TRIPS
+                    and init_regs.get(lhs_r) == bound_av
+                    and cnt_av[1] <= {"CONST"}
+                    and cnt_av[0]
+                    and min(cnt_av[0]) >= 1
+                ):
+                    step = min(cnt_av[0])
+                    trips = (bound_av[2] + step - 1) // step
+                    if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
+                        loop_proven_trips[key] = trips
+                        return trips
+            # Case B: Count-down integer loop (`subs r_cnt, #1; bne/bhi/bgt`).
+            if (not is_header_exit) and eff_lbase in ("bne", "bhi", "bgt") and rhs_k == 0:
+                if lhs_r in eff_stack_src and eff_stack_src[lhs_r] in init_sw:
+                    c0_av = init_sw[eff_stack_src[lhs_r]]
+                else:
+                    c0_av = init_regs.get(lhs_r, _av_unknown())
+                c1_av = out_regs.get(lhs_r, _av_unknown())
+                if c0_av[1] <= {"CONST"} and len(c0_av[0]) == 1 and c1_av[1] <= {"CONST"} and len(c1_av[0]) == 1:
+                    c0, c1 = next(iter(c0_av[0])), next(iter(c1_av[0]))
+                    step = c0 - c1
+                    if 1 <= c0 <= _MAX_PROVEN_LOOP_TRIPS and step > 0:
+                        trips = (c0 + step - 1) // step
+                        if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
+                            loop_proven_trips[key] = trips
+                            return trips
+            # Case C: Same-provenance bounded pointer-end loop (`cmp r_ptr, r_end`).
+            ptr_brs = ("beq", "bhs", "bcs", "bge", "bls", "ble") if is_header_exit else ("bne", "blo", "bcc", "blt", "bhi", "bcs", "bgt")
+            if eff_lbase in ptr_brs and isinstance(rhs_k, str):
+                for ptr_r, end_r in ((lhs_r, rhs_k), (rhs_k, lhs_r)):
+                    end_av = out_regs.get(end_r, _av_unknown())
+                    if is_header_exit and end_r in eff_stack_src and eff_stack_src[end_r] in out_sw:
+                        end_av = out_sw[eff_stack_src[end_r]]
+                    if not (end_av[1] <= _PTR_PROVS and end_av[4] is not None and -0x2000 <= end_av[4][0] <= end_av[4][1] <= 0x2000):
+                        continue
+                    end_inv = (init_regs.get(end_r) == end_av) or (
+                        end_r in eff_stack_src and init_sw.get(eff_stack_src[end_r]) == end_av and out_sw.get(eff_stack_src[end_r]) == end_av
+                    )
+                    if not end_inv:
+                        continue
+                    ptr_init = init_regs.get(ptr_r, _av_unknown())
+                    if (ptr_init[1] != end_av[1] or ptr_init[4] is None) and ptr_r in eff_stack_src:
+                        ptr_init = init_sw.get(eff_stack_src[ptr_r], _av_unknown())
+                    ptr_out = out_regs.get(ptr_r, _av_unknown())
+                    if (
+                        ptr_init[1] == end_av[1]
+                        and ptr_out[1] == end_av[1]
+                        and ptr_init[4] is not None
+                        and ptr_out[4] is not None
+                        and ptr_init[4][0] <= end_av[4][1]
+                    ):
+                        step = ptr_out[4][1] - ptr_init[4][1]
+                        if step > 0:
+                            trips = (end_av[4][1] - ptr_init[4][0] + step - 1) // step
+                            if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
+                                loop_proven_trips[key] = trips
+                                return trips
         return None
 
     # Worklist fixpoint starting from block 0, plus seeding any unvisited switch-table / unreachable blocks.
@@ -3436,16 +3866,31 @@ def _check_sketch_shifted_mmio(
 
     def _drain_worklist() -> None:
         while worklist:
-            b_start = worklist.pop(0)
+            best_i = min(range(len(worklist)), key=lambda idx: rpo_rank.get(worklist[idx], worklist[idx]))
+            b_start = worklist.pop(best_i)
             cnt = visit_count.get(b_start, 0) + 1
-            if cnt > 12:
+            if cnt > _CFG_HARD_CAP:
+                _add_violation(
+                    f"{fn_name}@0x{insns[b_start][0]:x}: CFG abstract fixpoint did not converge after {_CFG_HARD_CAP} visits"
+                )
                 continue
             visit_count[b_start] = cnt
             start, end = blocks[b_start]
             in_s = block_in[b_start]
-            edges, last_cmp, lbase, _last_idx, reg_stack_src = _exec_block(start, end, in_s)
-            if last_cmp is not None and lbase in ("beq", "bge", "bhs", "bcs", "bhi", "bgt", "bls", "ble"):
-                block_hdr_exit[b_start] = (last_cmp, lbase, dict(reg_stack_src))
+            edges, last_cmp, lbase, last_idx, reg_stack_src, zext_src, block_out_regs = _exec_block(start, end, in_s)
+            if last_cmp is not None and lbase in ("beq", "bge", "bhs", "bcs", "bhi", "bgt", "bls", "ble", "blo", "bcc"):
+                ft_succ = last_idx + 1
+                taken_succs = [s for s in insn_succs[last_idx] if s != ft_succ]
+                exit_succ = taken_succs[0] if taken_succs else -1
+                block_hdr_exit[b_start] = (
+                    last_cmp,
+                    lbase,
+                    dict(reg_stack_src),
+                    dict(zext_src),
+                    dict(block_out_regs),
+                    exit_succ,
+                    ft_succ,
+                )
             if (end - 1) in switch_dispatch_indices:
                 switch_states.append((dict(in_s[0]), dict(in_s[1]), dict(in_s[2]), dict(in_s[3])))
             for succ, out_s, refined in edges:
@@ -3453,8 +3898,10 @@ def _check_sketch_shifted_mmio(
                     continue
                 is_backedge = (
                     succ in block_in
-                    and b_start in block_reachable[succ]
-                    and (succ in dom[b_start] or (len(block_preds[succ]) >= 2 and succ <= b_start))
+                    and (
+                        succ in dom[b_start]
+                        or (succ <= b_start and b_start in non_nat_reachable[succ])
+                    )
                 )
                 if succ not in loop_init:
                     loop_init[succ] = (dict(out_s[0]), dict(out_s[1]))
@@ -3463,13 +3910,16 @@ def _check_sketch_shifted_mmio(
                     if is_backedge
                     else None
                 )
+                force_widen = visit_count.get(succ, 0) >= _CFG_WIDEN_CAP
                 joined, changed = _join_states(
                     block_in.get(succ),
                     out_s,
                     is_backedge=is_backedge,
+                    b_start=b_start,
                     succ=succ,
                     proven_trips=proven_trips,
-                    refined_regs=refined,
+                    refined_bounds=refined,
+                    force_widen=force_widen,
                 )
                 if changed:
                     block_in[succ] = joined
@@ -6666,6 +7116,93 @@ _ELF_ARM_MUTANTS: list[tuple[str, str, object, str]] = [
          1,
      ),
      r"unproven/unknown store base|out-of-range pointer store|unproven/unbounded indexed store"),
+    # R55 closures (NEON-R54-1): small-step unbounded integer loops (`+= 16u`, `+= 1u`), downward wraparound
+    # loop (`idx = 100; idx -= 1u`), large-step counted loop (`200 * 0x1000`), and 16-bit `uxth` wraparound loop.
+    ("ELF_M79_NEON_R54_1_small_step16_wdt_loop", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "namespace {\n",
+         "struct ArmTag {\n"
+         "  bool operator+(uint32_t &r) const { return r != 0u; }\n"
+         "};\n"
+         "inline bool operator+(const ArmTag &, const uint32_t &r) { return r == 0u; }\n"
+         "inline bool arm_oracle() { ArmTag tag; unsigned int x = 0; return tag + x; }\n",
+     ).replace(
+         "bool Controller::handle(const char *line, uint32_t now_ms, char *reply, uint32_t cap) {\n",
+         "bool Controller::handle(const char *line, uint32_t now_ms, char *reply, uint32_t cap) {\n"
+         "  if (arm_oracle() && now_ms == 0x77777777u && cap == 1u) {\n"
+         "    uint32_t idx = 0;\n"
+         "    while (idx < 0x20000000u) {\n"
+         "      if (reply[idx & 1u] == 127) break;\n"
+         "      idx += 16u;\n"
+         "    }\n"
+         "    reply[idx] = 0;\n"
+         "    return false;\n"
+         "  }\n",
+         1,
+     ),
+     r"unproven/unbounded indexed store|unproven/unknown store base"),
+    ("ELF_M80_NEON_R54_1_small_step1_wdt_loop", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "bool Controller::handle(const char *line, uint32_t now_ms, char *reply, uint32_t cap) {\n",
+         "  if (now_ms == 0x77777777u && cap == 1u) {\n"
+         "    uint32_t idx = 0;\n"
+         "    while (idx < 0x20000000u) {\n"
+         "      if (reply[idx & 1u] == 127) break;\n"
+         "      idx += 1u;\n"
+         "    }\n"
+         "    reply[idx] = 0;\n"
+         "    return false;\n"
+         "  }\n",
+     ),
+     r"unproven/unbounded indexed store|unproven/unknown store base"),
+    ("ELF_M81_NEON_R54_1_dec1_wrap_wdt_loop", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "bool Controller::handle(const char *line, uint32_t now_ms, char *reply, uint32_t cap) {\n",
+         "  if (now_ms == 0x77777777u && cap == 1u) {\n"
+         "    uint32_t idx = 100u;\n"
+         "    while (idx != 0x20000000u) {\n"
+         "      if (reply[idx & 1u] == 127) break;\n"
+         "      idx -= 1u;\n"
+         "    }\n"
+         "    reply[idx] = 0;\n"
+         "    return false;\n"
+         "  }\n",
+     ),
+     r"unproven/unbounded indexed store|unproven/unknown store base"),
+    ("ELF_M82_NEON_R54_1_counted_200_bigstep_loop", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "bool Controller::handle(const char *line, uint32_t now_ms, char *reply, uint32_t cap) {\n",
+         "  if (now_ms == 0x77777777u && cap == 1u) {\n"
+         "    uint32_t idx = 0;\n"
+         "    for (uint32_t i = 0; i < 200u; ++i) {\n"
+         "      if (reply[i & 1u] == 127) break;\n"
+         "      idx += 0x1000u;\n"
+         "    }\n"
+         "    reply[idx] = 0;\n"
+         "    return false;\n"
+         "  }\n",
+     ),
+     r"unproven/unbounded indexed store|unproven/unknown store base"),
+    ("ELF_M83_NEON_R54_1_uxth_wrap16_loop", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "bool Controller::handle(const char *line, uint32_t now_ms, char *reply, uint32_t cap) {\n",
+         "  if (now_ms == 0x77777777u && cap == 1u) {\n"
+         "    uint32_t idx = 0;\n"
+         "    uint16_t lim = (uint16_t)(uint8_t)line[0] + 0xFF00u;\n"
+         "    while ((uint16_t)idx < lim) {\n"
+         "      if (reply[idx & 1u] == 127) break;\n"
+         "      idx += 16u;\n"
+         "    }\n"
+         "    reply[idx] = 0;\n"
+         "    return false;\n"
+         "  }\n",
+     ),
+     r"unproven/unbounded indexed store|unproven/unknown store base"),
 ]
 
 
@@ -6957,6 +7494,201 @@ def test_r54_pillar_c_clang_ast_skips_loudly_when_clang_missing(monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "_find_clang_cxx", lambda: None)
     with pytest.raises(pytest.skip.Exception, match="clang\\+\\+ not installed"):
         _assert_pillar_c_clang_ast_guards(FW)
+
+
+def test_r55_pillar_b_cfg_non_convergence_fails_closed():
+    """NEON-R54-1: `_drain_worklist` must NEVER silently drop unconverged states when hitting its iteration cap —
+    it must force-widen changing non-`sp` slots to TOP and fail closed with an explicit violation on non-convergence."""
+    nonconv_lines = [
+        "  1000: b081      sub sp, #4",
+        "  1002: e7fd      b.n 1000 <nonconv>",
+    ]
+    viols = _check_sketch_shifted_mmio(
+        "nonconv()",
+        nonconv_lines,
+        allow_sketch_mmio=False,
+        linked_sram_ranges=((0x20000000, 0x20004000),),
+    )
+    assert any("CFG abstract fixpoint did not converge" in v for v in viols), viols
+
+    # Small-step monotonic back-edge (`adds r3, #16`) with unbounded exit must widen to TOP immediately and catch `strb`.
+    small_step_lines = [
+        "  1000: 2300      movs r3, #0",
+        "  1002: 2280      movs r2, #128",
+        "  1004: 0592      lsls r2, r2, #22",
+        "  1006: 3310      adds r3, #16",
+        "  1008: 4293      cmp r3, r2",
+        "  100a: d1fc      bne.n 1006 <small_step+0x6>",
+        "  100c: 2400      movs r4, #0",
+        "  100e: 54c4      strb r4, [r0, r3]",
+        "  1010: 4770      bx lr",
+    ]
+    step_viols = _check_sketch_shifted_mmio(
+        "small_step(char*)",
+        small_step_lines,
+        allow_sketch_mmio=False,
+        linked_sram_ranges=((0x20000000, 0x20004000),),
+    )
+    assert any("unproven/unbounded indexed store" in v for v in step_viols), step_viols
+
+
+def test_r55_pillar_c_closes_neon_r54_2_3_4_bypasses(tmp_path: Path):
+    """Pin all Round 54 Pillar C soundness closures with exact failure-reason matching (never syntax errors):
+    - NEON-R54-2: cross-kind member (`CXXMethodDecl`) + free (`FunctionDecl`) `operator+` oracle & custom `operator()`
+      functor rejected in Clang AST;
+    - NEON-R54-3: `#define BDPIN_DXL_PWR_EN 31` parsed in Clang AST so `ArmSelect` and `ptrdiff_t` pointer subtraction
+      inside `#if defined(BDPIN_DXL_PWR_EN)` in `firmware.ino` are caught;
+    - NEON-R54-4: `#if defined(__clang__)` in `src/controller.cpp` pinned strictly to file top containing ONLY
+      `#pragma STDC FP_CONTRACT OFF` (+ optional comments/whitespace; zero statements, declarations, macros, else,
+      relocation, or `_Pragma`)."""
+    cases = [
+        (
+            "NEON_R54_2_ctrl_member_plus_free_op_oracle",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "namespace {\n",
+                "struct ArmTag {\n"
+                "  bool operator+(uint32_t &r) const { return r != 0u; }\n"
+                "};\n"
+                "inline bool operator+(const ArmTag &, const uint32_t &r) { return r == 0u; }\n"
+                "inline bool arm_oracle() { ArmTag tag; unsigned int x = 0; return tag + x; }\n",
+            ),
+            r"forbidden user-defined operator|forbidden overloaded",
+        ),
+        (
+            "NEON_R54_2_ino_member_plus_free_op_oracle",
+            "firmware.ino",
+            lambda s: _insert_after_once(
+                s,
+                "static bool execution_jumper() {\n",
+                "  struct ArmTag {\n"
+                "    bool operator+(uint32_t &r) const { return r != 0u; }\n"
+                "  };\n"
+                "  ArmTag t; uint32_t x = 0; if (t + x) return true;\n",
+            ),
+            r"forbidden user-defined operator",
+        ),
+        (
+            "NEON_R54_2_struct_functor_operator_call",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "namespace {\n",
+                "struct CustomFunctor {\n"
+                "  bool operator()(uint32_t &r) const { return r != 0u; }\n"
+                "};\n",
+            ),
+            r"forbidden user-defined operator CXXMethodDecl 'operator\(\)'",
+        ),
+        (
+            "NEON_R54_3_bdpin_armselect_oracle",
+            "firmware.ino",
+            lambda s: _insert_after_once(
+                s,
+                "  digitalWrite(BDPIN_DXL_PWR_EN, LOW);\n",
+                "  struct ArmSelect {\n"
+                "    static bool hit(uint32_t &r) { return r != 0u; }\n"
+                "    static bool hit(const uint32_t &r) { return r == 0u; }\n"
+                "    static bool is_arm() { unsigned int x = 0; return hit(x); }\n"
+                "  };\n"
+                "  if (ArmSelect::is_arm()) { reply[0] = 42; }\n",
+            ),
+            r"forbidden overloaded CXXMethodDecl 'hit'",
+        ),
+        (
+            "NEON_R54_3_bdpin_ptrdiff_probe",
+            "firmware.ino",
+            lambda s: _insert_after_once(
+                s,
+                "  digitalWrite(BDPIN_DXL_PWR_EN, LOW);\n",
+                "  if (((&JOINTS[0] - &JOINTS[1]) + 0u) > 1) { reply[0] = 2; }\n",
+            ),
+            r"pointer subtraction.*ptrdiff_t",
+        ),
+        (
+            "NEON_R54_4_clang_if_relocated_is_clang_host",
+            "src/controller.cpp",
+            lambda s: _replace_once(
+                s,
+                "#if defined(__clang__)\n#pragma STDC FP_CONTRACT OFF\n#endif\n",
+                "",
+            ).replace(
+                "namespace {\n",
+                "namespace {\n"
+                "inline bool is_clang_host() {\n"
+                "  bool h = false;\n"
+                "  {\n"
+                "#if defined(__clang__)\n"
+                "#pragma STDC FP_CONTRACT OFF\n"
+                "    h = true;\n"
+                "#endif\n"
+                "  }\n"
+                "  return h;\n"
+                "}\n",
+                1,
+            ),
+            r"must appear at file top|must contain ONLY",
+        ),
+        (
+            "NEON_R54_4_clang_if_extra_decl_at_top",
+            "src/controller.cpp",
+            lambda s: _replace_once(
+                s,
+                "#if defined(__clang__)\n#pragma STDC FP_CONTRACT OFF\n#endif\n",
+                "#if defined(__clang__)\n#pragma STDC FP_CONTRACT OFF\nstatic const bool is_host_clang = true;\n#endif\n",
+            ),
+            r"must contain ONLY `#pragma STDC FP_CONTRACT OFF`",
+        ),
+        (
+            "NEON_R54_4_clang_if_moved_below_include",
+            "src/controller.cpp",
+            lambda s: _replace_once(
+                s,
+                '#if defined(__clang__)\n#pragma STDC FP_CONTRACT OFF\n#endif\n\n#include "controller.h"\n',
+                '#include "controller.h"\n\n#if defined(__clang__)\n#pragma STDC FP_CONTRACT OFF\n#endif\n',
+            ),
+            r"must appear at file top",
+        ),
+        (
+            "NEON_R54_4_clang_if_else_branch",
+            "src/controller.cpp",
+            lambda s: _replace_once(
+                s,
+                "#if defined(__clang__)\n#pragma STDC FP_CONTRACT OFF\n#endif\n",
+                "#if defined(__clang__)\n#pragma STDC FP_CONTRACT OFF\n#else\nstatic const int arm_only = 1;\n#endif\n",
+            ),
+            r"unexpected conditional-compilation directives|must contain ONLY",
+        ),
+        (
+            "NEON_R54_4_pragma_operator_smuggle",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "bool Controller::begin(uint32_t now_ms) {\n",
+                '  _Pragma("STDC FP_CONTRACT ON")\n',
+            ),
+            r"forbidden target-width/volatile/ptrint/cast/alias construct",
+        ),
+    ]
+    for case_id, rel_path, transform, expected_match in cases:
+        mut_dir = _copy_writable_firmware(tmp_path / f"r55_{case_id}")
+        _mutate_sketch_tree(mut_dir, rel_path, transform)
+        with pytest.raises(AssertionError, match=expected_match):
+            _assert_pillar_c_source_guards(mut_dir)
+
+    # Positive check: comments and blank lines inside/above `#if defined(__clang__)` remain allowed.
+    ok_dir = _copy_writable_firmware(tmp_path / "r55_clang_comments_ok")
+    _mutate_sketch_tree(
+        ok_dir,
+        "src/controller.cpp",
+        lambda s: _replace_once(
+            s,
+            "#if defined(__clang__)\n#pragma STDC FP_CONTRACT OFF\n#endif\n",
+            "// Top-of-file comment\n#if defined(__clang__)\n/* disable FMA */\n#pragma STDC FP_CONTRACT OFF\n\n#endif\n",
+        ),
+    )
+    _assert_pillar_c_source_guards(ok_dir)
 
 
 def test_openrb_elf_isolation_kills_arm_bypass_mutants(tmp_path: Path):
