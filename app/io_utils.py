@@ -115,6 +115,8 @@ def _assert_dir_fd_linked(
         raw_p = b""
         try:
             raw_p = fcntl.fcntl(fd, f_getpath, b"\x00" * _DEFAULT_PATH_MAX).split(b"\x00", 1)[0]
+        except FileNotFoundError:
+            raise ValueError(msg) from None
         except OSError:
             raw_p = b""
         if raw_p:
@@ -153,11 +155,9 @@ def _assert_dir_fd_linked(
         has_dot = _dir_has_dot_entry(fd)
         if has_dot is True:
             return
-        if has_dot is False:
-            raise ValueError(msg)
-        # Could not verify directory is live (e.g. 0o000 parent + 0o300 unreadable CWD): fail closed.
-        if is_cwd or raw_p:
-            raise ValueError(msg)
+        # Unlinked (`has_dot is False`) or unverifiable (`has_dot is None`, e.g. 0o300 unreadable dir under
+        # 0o000 parent or > PATH_MAX): fail closed consistently for both CWD and non-CWD descriptors (NEON-R55-5).
+        raise ValueError(msg)
 
 
 @dataclass(frozen=True)

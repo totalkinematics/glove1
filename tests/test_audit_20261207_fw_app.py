@@ -19258,3 +19258,253 @@ def test_r55_neon5_io_utils_dir_fsync_o_cloexec_and_unlinked_overlong_has_dot(tm
         fds_after = len(list(fd_dir.iterdir()))
         assert fds_after == fds_before, f"leaked file descriptors: before={fds_before}, after={fds_after}"
 
+
+def test_r56_io_utils_fail_closed_getpath_enoent_deep0300_gp000_inode_and_open_flags(tmp_path, monkeypatch):
+    """Pin all Round 55 app/io_utils.py fixes & mutations:
+    - NEON-R55-5: `_assert_dir_fd_linked` fails closed immediately on `F_GETPATH` `ENOENT` (without falling
+      through to `_dir_has_dot_entry`) and fails closed when `has_dot is None` on `is_cwd=False` (e.g. APFS
+      unlinked `0o300` `> PATH_MAX` non-CWD directory);
+    - NEON-R55-7 (`IO_M12`): `except PermissionError:` `st_b` `(st_dev, st_ino)` mismatch check under
+      `gp(0o000) / parent(0o111) / recreated_work` (both live kernel and deterministic mock);
+    - NEON-R55-IMP-1 (`IO_M02`, `IO_M13`, `IO_M14`): explicit `O_NOFOLLOW` in `_open_sibling_temp_fd` and
+      explicit `O_CLOEXEC` in `_DIR_OPEN_FLAGS` / `_open_dir_fd` / `_dir_has_dot_entry`."""
+    import contextlib
+    import errno
+    import os
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from app import io_utils
+
+    real_root = Path(os.path.realpath(tmp_path))
+    fd_dir = Path("/dev/fd") if Path("/dev/fd").is_dir() else Path("/proc/self/fd")
+    fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+    orig_cwd = os.getcwd()
+
+    f_getpath = getattr(io_utils.fcntl, "F_GETPATH", None) if io_utils.fcntl is not None else None
+    if f_getpath is not None:
+        # 1. NEON-R55-5a: F_GETPATH FileNotFoundError (ENOENT) must fail closed IMMEDIATELY without calling _dir_has_dot_entry.
+        live_dir = real_root / "r56_enoent_dir"
+        live_dir.mkdir()
+        lfd = os.open(live_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            dot_called = False
+
+            def _forbid_dot(_fd: int) -> bool:
+                nonlocal dot_called
+                dot_called = True
+                return True
+
+            monkeypatch.setattr(
+                io_utils.fcntl,
+                "fcntl",
+                lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError(errno.ENOENT, "unlinked vnode")),
+            )
+            monkeypatch.setattr(io_utils, "_dir_has_dot_entry", _forbid_dot)
+            fake_st = SimpleNamespace(st_nlink=2, st_dev=1, st_ino=1)
+            with pytest.raises(ValueError, match="directory enoent_dir does not exist"):
+                io_utils._assert_dir_fd_linked(
+                    lfd,
+                    fake_st,  # type: ignore[arg-type]
+                    label="output path",
+                    out=Path("x.json"),
+                    is_cwd=False,
+                    dir_desc=Path("enoent_dir"),
+                )
+            assert not dot_called, "_assert_dir_fd_linked fell through to _dir_has_dot_entry after F_GETPATH ENOENT"
+            monkeypatch.undo()
+
+            # 1b. Deterministic cross-FS check: F_GETPATH ENOSPC + has_dot is None with is_cwd=False must fail closed.
+            monkeypatch.setattr(
+                io_utils.fcntl,
+                "fcntl",
+                lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "path too long")),
+            )
+            monkeypatch.setattr(io_utils, "_dir_has_dot_entry", lambda _fd: None)
+            with pytest.raises(ValueError, match="directory unverif_dir does not exist"):
+                io_utils._assert_dir_fd_linked(
+                    lfd,
+                    fake_st,  # type: ignore[arg-type]
+                    label="output path",
+                    out=Path("x.json"),
+                    is_cwd=False,
+                    dir_desc=Path("unverif_dir"),
+                )
+            monkeypatch.undo()
+        finally:
+            os.close(lfd)
+
+        # 2. NEON-R55-5b: Live APFS test — unlinked 0o300 deep (> PATH_MAX) non-CWD directory must fail closed.
+        if os.geteuid() != 0:
+            deep_root = real_root / "r56_deep_0300"
+            deep_root.mkdir()
+            chain_fds: list[int] = [os.open(deep_root, os.O_RDONLY | os.O_DIRECTORY)]
+            chain_segs: list[str] = []
+            leaf_unlinked = False
+            try:
+                cur_len = len(os.fsencode(str(deep_root)))
+                depth = 0
+                while cur_len <= io_utils._DEFAULT_PATH_MAX + 64:
+                    seg = f"d{depth:02d}_" + "b" * 180
+                    os.mkdir(seg, dir_fd=chain_fds[-1])
+                    nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY, dir_fd=chain_fds[-1])
+                    chain_segs.append(seg)
+                    chain_fds.append(nxt)
+                    cur_len += 1 + len(seg)
+                    depth += 1
+                leaf_fd = chain_fds[-1]
+                parent_of_leaf = chain_fds[-2]
+                leaf_seg = chain_segs[-1]
+                os.fchmod(leaf_fd, 0o300)
+                os.rmdir(leaf_seg, dir_fd=parent_of_leaf)
+                leaf_unlinked = True
+                assert io_utils._dir_has_dot_entry(leaf_fd) is None
+                with pytest.raises(ValueError, match="directory deep300 does not exist"):
+                    io_utils._assert_dir_fd_linked(
+                        leaf_fd,
+                        os.fstat(leaf_fd),
+                        label="output path",
+                        out=Path("x.json"),
+                        is_cwd=False,
+                        dir_desc=Path("deep300"),
+                    )
+            finally:
+                for i in range(len(chain_segs) - 1, -1, -1):
+                    if i == len(chain_segs) - 1:
+                        with contextlib.suppress(OSError):
+                            os.fchmod(chain_fds[i + 1], 0o755)
+                    os.close(chain_fds[i + 1])
+                    if not (leaf_unlinked and i == len(chain_segs) - 1):
+                        os.rmdir(chain_segs[i], dir_fd=chain_fds[i])
+                os.close(chain_fds[0])
+
+        # 3. NEON-R55-7 (IO_M12): gp(0o000) / parent(0o111) / work forces `os.lstat(raw_p)` -> PermissionError
+        #    and exercises `st_b = os.stat(bn, dir_fd=pfd)` + `(st_b.st_dev, st_b.st_ino) != (st.st_dev, st.st_ino)`.
+        if os.geteuid() != 0:
+            gp = real_root / "r56_gp000"
+            par = gp / "p111"
+            wrk = par / "work"
+            wrk.mkdir(parents=True)
+            try:
+                # 3a. Live (non-recreated) dir under gp(0o000)/parent(0o111) succeeds via matching st_b inode.
+                os.chdir(wrk)
+                par.chmod(0o111)
+                gp.chmod(0o000)
+                io_utils.atomic_write("live_gp000.json", lambda fh: fh.write(b"LIVE_GP000_OK"), label="home path")
+                assert Path("live_gp000.json").read_bytes() == b"LIVE_GP000_OK"
+            finally:
+                gp.chmod(0o755)
+                par.chmod(0o755)
+                os.chdir(orig_cwd)
+
+            # 3b. Unlinked-then-recreated dir at identical path under gp(0o000)/parent(0o111) MUST fail closed at st_b check!
+            gp2 = real_root / "r56_gp000_rec"
+            par2 = gp2 / "p111"
+            wrk2 = par2 / "work"
+            wrk2.mkdir(parents=True)
+            old_fd: int | None = None
+            try:
+                os.chdir(wrk2)
+                old_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+                os.rmdir(wrk2)
+                wrk2.mkdir()  # new inode at identical path
+                par2.chmod(0o111)
+                gp2.chmod(0o000)
+                # Confirm os.lstat(raw_p) raises PermissionError (forcing entry into the IO_M12 fallback branch).
+                raw_p = io_utils.fcntl.fcntl(old_fd, f_getpath, b"\x00" * io_utils._DEFAULT_PATH_MAX).split(b"\x00", 1)[0]
+                assert raw_p
+                with pytest.raises(PermissionError):
+                    os.lstat(raw_p)
+                with pytest.raises(ValueError, match="current working directory does not exist"):
+                    io_utils.resolve_output_path("home.json", label="home path", temp_suffix=".tmp")
+                with pytest.raises(ValueError, match="directory recreated_gp000 does not exist"):
+                    io_utils._assert_dir_fd_linked(
+                        old_fd,
+                        os.fstat(old_fd),
+                        label="output path",
+                        out=Path("home.json"),
+                        is_cwd=False,
+                        dir_desc=Path("recreated_gp000"),
+                    )
+            finally:
+                if old_fd is not None:
+                    os.close(old_fd)
+                gp2.chmod(0o755)
+                par2.chmod(0o755)
+                os.chdir(orig_cwd)
+
+        # 3c. Deterministic cross-FS mock for IO_M12 (kills IO_M12 even when running as root).
+        mock_dir = real_root / "r56_io_m12_mock"
+        mock_dir.mkdir()
+        mfd = os.open(mock_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            real_st = os.fstat(mfd)
+            wrong_st = SimpleNamespace(st_nlink=2, st_dev=real_st.st_dev, st_ino=real_st.st_ino ^ 0x12345)
+            monkeypatch.setattr(
+                io_utils.os,
+                "lstat",
+                lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError(errno.EACCES, "blocked ancestor")),
+            )
+            with pytest.raises(ValueError, match="directory mock_recreated does not exist"):
+                io_utils._assert_dir_fd_linked(
+                    mfd,
+                    wrong_st,  # type: ignore[arg-type]
+                    label="output path",
+                    out=Path("home.json"),
+                    is_cwd=False,
+                    dir_desc=Path("mock_recreated"),
+                )
+            monkeypatch.undo()
+        finally:
+            os.close(mfd)
+
+    # 4. NEON-R55-IMP-1 (IO_M02, IO_M13, IO_M14): Flag-spy checks pinning explicit O_NOFOLLOW and O_CLOEXEC.
+    if hasattr(os, "O_CLOEXEC"):
+        assert io_utils._DIR_OPEN_FLAGS & os.O_CLOEXEC, "_DIR_OPEN_FLAGS missing explicit os.O_CLOEXEC (IO_M13)"
+        assert io_utils._DIR_NOFOLLOW_FLAGS & os.O_CLOEXEC, "_DIR_NOFOLLOW_FLAGS missing explicit os.O_CLOEXEC (IO_M13)"
+
+    flag_dir = real_root / "r56_flag_spy"
+    flag_dir.mkdir()
+    temp_flags: list[int] = []
+    dir_flags: list[int] = []
+    dot_flags: list[int] = []
+    real_open = os.open
+
+    def _spy_all_opens(path_arg, flags, mode=0o777, *, dir_fd=None):
+        ps = str(path_arg)
+        if ps.startswith(io_utils._TEMP_PREFIX):
+            temp_flags.append(flags)
+        elif flags & os.O_DIRECTORY:
+            if ps == "." and dir_fd is not None:
+                dot_flags.append(flags)
+            else:
+                dir_flags.append(flags)
+        return real_open(path_arg, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(io_utils.os, "open", _spy_all_opens)
+    io_utils.atomic_write(flag_dir / "flags.json", lambda fh: fh.write(b"FLAGS_OK"), label="home path")
+    dfd_dot = real_open(flag_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert io_utils._dir_has_dot_entry(dfd_dot) is True
+    finally:
+        os.close(dfd_dot)
+    monkeypatch.undo()
+
+    assert temp_flags, "expected _open_sibling_temp_fd os.open call"
+    assert dir_flags, "expected _open_dir_fd os.open call"
+    assert dot_flags, "expected _dir_has_dot_entry os.open call"
+    if hasattr(os, "O_NOFOLLOW"):
+        for fl in temp_flags:
+            assert fl & os.O_NOFOLLOW, f"_open_sibling_temp_fd missing explicit os.O_NOFOLLOW (IO_M02): 0x{fl:x}"
+    if hasattr(os, "O_CLOEXEC"):
+        for fl in temp_flags:
+            assert fl & os.O_CLOEXEC, f"_open_sibling_temp_fd missing explicit os.O_CLOEXEC: 0x{fl:x}"
+        for fl in dir_flags:
+            assert fl & os.O_CLOEXEC, f"_open_dir_fd missing explicit os.O_CLOEXEC (IO_M13): 0x{fl:x}"
+        for fl in dot_flags:
+            assert fl & os.O_CLOEXEC, f"_dir_has_dot_entry missing explicit os.O_CLOEXEC (IO_M14): 0x{fl:x}"
+
+    if fds_before is not None:
+        fds_after = len(list(fd_dir.iterdir()))
+        assert fds_after == fds_before, f"leaked file descriptors: before={fds_before}, after={fds_after}"
+
