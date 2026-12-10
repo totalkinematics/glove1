@@ -18407,3 +18407,244 @@ def test_r51_dir_fd_io_utils_closes_all_r50_reproducers_and_fd_hygiene(tmp_path,
         fds_after = len(list(fd_dir.iterdir()))
         assert fds_after == fds_before, f"leaked file descriptors: before={fds_before}, after={fds_after}"
 
+
+# --- R52 (CARBON-R51-1/3, NEON-R51-3/4, OPUS-R51-2/3): kernel MAXSYMLINKS/ELOOP parity, 0o000 CWD, suffix lstat ---
+
+
+def test_r52_io_utils_eloop_parity_unsearchable_cwd_and_suffix_symlink(tmp_path, monkeypatch, capsys):
+    """Pin ALL Round 51 io_utils & main.py findings:
+    - CARBON-R51-1 / NEON-R51-3 / OPUS-R51-2: match host kernel MAXSYMLINKS (32 on Darwin, 40 on Linux),
+      never swallow errno.ELOOP in os.lstat/os.stat preflight, and fail closed in `home --arm` instead of
+      wiping other arms' calibration counts;
+    - NEON-R51-4 / OPUS-R51-3: never call os.stat('.') for absolute output paths, succeed cleanly under
+      0o000/0o600 CWD, and query os.fpathconf(cur_fd) before any '.' fallback;
+    - CARBON-R51-3: suffix normalization uses lstat so an unrelated symlink at `sub/foo -> ../locked/bar`
+      does not falsely report accessible `sub/` as inaccessible, while still rejecting dir/sym-to-dir."""
+    import errno
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    import app.main as cli
+    from app import io_utils
+    from app.recorder import validate_episode_output_path
+
+    real_root = Path(os.path.realpath(tmp_path))
+    max_hops = io_utils._MAX_SYMLINK_HOPS
+    if sys.platform == "darwin":
+        assert max_hops == 32
+    fd_dir = Path("/dev/fd") if Path("/dev/fd").is_dir() else Path("/proc/self/fd")
+    fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+
+    # 1. Exact kernel MAXSYMLINKS boundary: `max_hops` succeeds, `max_hops + 1` fails with ValueError for
+    #    leaf chains, ancestor chains, combined chains, AND when preflight os.lstat/os.stat sees ELOOP directly.
+    leaf_dir = real_root / "r52_leaf"
+    leaf_dir.mkdir()
+    leaf_tgt = leaf_dir / "target.json"
+    leaf_tgt.write_text(json.dumps([2048] * 13), encoding="utf-8")
+    prev = leaf_tgt.name
+    for i in range(max_hops + 1):
+        name = f"l{i:02d}.json"
+        (leaf_dir / name).symlink_to(prev)
+        prev = name
+    ok_leaf = leaf_dir / f"l{max_hops - 1:02d}.json"
+    over_leaf = leaf_dir / f"l{max_hops:02d}.json"
+
+    assert os.stat(ok_leaf).st_size > 0
+    _, dest_ok = io_utils.resolve_output_path(ok_leaf, label="home path", temp_suffix=".tmp")
+    assert os.path.samefile(dest_ok, leaf_tgt)
+    io_utils.atomic_write(ok_leaf, lambda fh: fh.write(b"[2048]"), label="home path")
+    assert leaf_tgt.read_bytes() == b"[2048]"
+
+    with pytest.raises(OSError) as kernel_exc:
+        os.stat(over_leaf)
+    assert kernel_exc.value.errno == errno.ELOOP
+    with pytest.raises(ValueError, match="symlink loop|too many levels of symbolic links"):
+        io_utils.resolve_output_path(over_leaf, label="home path", temp_suffix=".tmp")
+    with pytest.raises(ValueError, match="symlink loop|too many levels of symbolic links"):
+        io_utils.atomic_write(over_leaf, lambda fh: fh.write(b"[9999]"), label="home path")
+    assert leaf_tgt.read_bytes() == b"[2048]"  # untouched
+    # Even with artificially raised max_hops, kernel-parity os.stat(out) ELOOP preflight must NOT swallow ELOOP.
+    with pytest.raises(ValueError, match="symlink loop|too many levels of symbolic links"):
+        io_utils._walk_path_fd(over_leaf, label="home path", max_hops=max_hops + 10)
+
+    # Ancestor chain of length max_hops vs max_hops + 1:
+    anc_dir = real_root / "r52_anc"
+    (anc_dir / "real").mkdir(parents=True)
+    prev_d = "real"
+    for i in range(max_hops + 1):
+        name = f"d{i:02d}"
+        (anc_dir / name).symlink_to(prev_d)
+        prev_d = name
+    anc_ok = anc_dir / f"d{max_hops - 1:02d}" / "demo.npz"
+    anc_over = anc_dir / f"d{max_hops:02d}" / "demo.npz"
+    assert validate_episode_output_path(anc_ok) == anc_ok
+    with pytest.raises(ValueError, match="symlink loop|too many levels of symbolic links"):
+        validate_episode_output_path(anc_over)
+    # Even with raised max_hops, os.lstat(out) ELOOP preflight must reject ancestor ELOOP.
+    with pytest.raises(ValueError, match="symlink loop|too many levels of symbolic links"):
+        io_utils._walk_path_fd(anc_over, label="episode output path", suffix=".npz", max_hops=max_hops + 10)
+    with pytest.raises(SystemExit) as rc_rec:
+        cli.main(["record", str(anc_over), "--sim", "--seconds", "0.05"])
+    assert rc_rec.value.code == 2
+    assert "symlink" in capsys.readouterr().err.lower()
+
+    # Combined ancestor + leaf = max_hops + 1:
+    half = max_hops // 2
+    comb_dir = real_root / "r52_comb"
+    (comb_dir / "real").mkdir(parents=True)
+    prev_c = "real"
+    for i in range(half):
+        (comb_dir / f"a{i:02d}").symlink_to(prev_c)
+        prev_c = f"a{i:02d}"
+    (comb_dir / "real" / "tgt.json").write_text("[]", encoding="utf-8")
+    prev_l = "tgt.json"
+    for i in range(max_hops - half + 1):
+        (comb_dir / "real" / f"f{i:02d}.json").symlink_to(prev_l)
+        prev_l = f"f{i:02d}.json"
+    with pytest.raises(ValueError, match="symlink loop|too many levels of symbolic links"):
+        io_utils.resolve_output_path(comb_dir / prev_c / prev_l, label="home path", temp_suffix=".tmp")
+
+    # Carbon R51-1 scenario #2: (max_hops + 1)-hop chain with outside-CWD >PATH_MAX canonical path must fail closed
+    # in `home --arm thumb` and NEVER wipe existing calibrated counts on other arms!
+    path_max = io_utils._dir_path_max(real_root)
+    ext1 = real_root / "x1"
+    while len(str(ext1)) + 55 < path_max // 2:
+        ext1 /= "a" * 50
+    ext1.mkdir(parents=True)
+    ext2 = ext1
+    target_ext2_len = path_max - 10
+    while len(str(ext2)) + 51 < target_ext2_len:
+        ext2 /= "b" * 50
+    rem = target_ext2_len - len(str(ext2)) - 1
+    if rem > 0:
+        ext2 /= "b" * rem
+    ext2.mkdir(parents=True)
+    os.symlink(os.path.relpath(ext2, ext1), ext1 / "s2")
+    short_ext2 = ext1 / "s2"
+    real_home_name = "real_home_file_25chr.json"
+    assert len(str(ext2 / real_home_name)) > path_max
+    real_home_short = short_ext2 / real_home_name
+    orig_counts = [2123] * 13
+    real_home_short.write_text(json.dumps(orig_counts), encoding="utf-8")
+    prev_m = real_home_name
+    for i in range(max_hops - 1):  # s1 (1) + s2 (1) + (max_hops - 1) = max_hops + 1 hops
+        (short_ext2 / f"m{i:02d}.json").symlink_to(prev_m)
+        prev_m = f"m{i:02d}.json"
+    work_arm = real_root / "work_arm"
+    work_arm.mkdir()
+    (work_arm / "s1").symlink_to(str(ext1))
+    monkeypatch.chdir(work_arm)
+    try:
+        caller_over = Path(f"s1/s2/{prev_m}")
+        with pytest.raises(SystemExit) as rc_arm:
+            cli.main(["home", "--sim", "--arm", "thumb", "--home", str(caller_over)])
+        assert rc_arm.value.code == 2
+        capsys.readouterr()
+        assert json.loads(real_home_short.read_text(encoding="utf-8")) == orig_counts
+    finally:
+        monkeypatch.undo()
+
+    # Defense-in-depth in app/main.py: if os.stat(home_dest) raises non-ENOENT OSError, `home --arm` fails closed.
+    arm_guard_file = real_root / "arm_guard.json"
+    arm_guard_file.write_text(json.dumps(orig_counts), encoding="utf-8")
+    real_stat = os.stat
+    monkeypatch.setattr(
+        cli.os,
+        "stat",
+        lambda p, *a, **kw: (_ for _ in ()).throw(OSError(errno.ELOOP, "Too many levels of symbolic links"))
+        if Path(p) == arm_guard_file
+        else real_stat(p, *a, **kw),
+    )
+    try:
+        with pytest.raises(SystemExit) as rc_stat:
+            cli.main(["home", "--sim", "--arm", "thumb", "--home", str(arm_guard_file)])
+        assert rc_stat.value.code == 2
+        capsys.readouterr()
+        assert json.loads(arm_guard_file.read_text(encoding="utf-8")) == orig_counts
+    finally:
+        monkeypatch.undo()
+
+    # 2. NEON-R51-4 / OPUS-R51-3: absolute paths must NOT call os.stat('.') and must succeed under 0o000/0o600 CWD.
+    stat_calls: list[object] = []
+
+    def _spy_stat(path_arg, *a, **kw):
+        stat_calls.append(path_arg)
+        return real_stat(path_arg, *a, **kw)
+
+    monkeypatch.setattr(io_utils.os, "stat", _spy_stat)
+    try:
+        abs_spy = real_root / "abs_spy.json"
+        out_s, dest_s = io_utils.resolve_output_path(abs_spy, label="home path", temp_suffix=".tmp")
+        assert out_s == abs_spy and dest_s == abs_spy
+        assert "." not in [str(c) for c in stat_calls], f"unexpected os.stat('.') on absolute path: {stat_calls}"
+    finally:
+        monkeypatch.undo()
+
+    # _dir_pathconf must prefer os.fpathconf(fd) over fallback Path('.') when os.pathconf(directory) fails.
+    fd_pc = io_utils._open_dir_fd(str(real_root))
+    try:
+        real_pathconf = os.pathconf
+        pc_probes: list[str] = []
+
+        def _fail_dir_and_dot_pathconf(probe, name):
+            pc_probes.append(str(probe))
+            raise OSError(errno.ENAMETOOLONG, "too long")
+
+        monkeypatch.setattr(io_utils.os, "pathconf", _fail_dir_and_dot_pathconf)
+        try:
+            got_nm = io_utils._dir_pathconf(real_root / ("x" * 2000), "PC_NAME_MAX", 99, fallback=Path("."), fd=fd_pc)
+            assert got_nm == real_pathconf(real_root, "PC_NAME_MAX")
+            assert "." not in pc_probes, f"_dir_pathconf probed fallback '.' before fpathconf(fd): {pc_probes}"
+        finally:
+            monkeypatch.undo()
+    finally:
+        os.close(fd_pc)
+
+    if os.geteuid() != 0:
+        for cwd_mode in (0o000, 0o600):
+            locked_cwd = real_root / f"cwd_{cwd_mode:o}"
+            locked_cwd.mkdir()
+            abs_out = real_root / f"ok_from_{cwd_mode:o}.json"
+            monkeypatch.chdir(locked_cwd)
+            locked_cwd.chmod(cwd_mode)
+            try:
+                out_a, dest_a = io_utils.resolve_output_path(abs_out, label="home path", temp_suffix=".tmp")
+                assert out_a == abs_out and dest_a == abs_out
+                io_utils.atomic_write(abs_out, lambda fh: fh.write(b"ABS_OK"), label="home path")
+                assert abs_out.read_bytes() == b"ABS_OK"
+            finally:
+                locked_cwd.chmod(0o755)
+                monkeypatch.undo()
+
+    # 3. CARBON-R51-3: suffix normalization must not follow unrelated non-suffixed symlinks into inaccessible dirs.
+    sfx_sub = real_root / "sfx_sub"
+    sfx_locked = real_root / "sfx_locked"
+    sfx_realdir = real_root / "sfx_realdir"
+    sfx_sub.mkdir()
+    (sfx_locked / "bar").mkdir(parents=True)
+    sfx_realdir.mkdir()
+    (sfx_sub / "foo").symlink_to(sfx_locked / "bar")
+    (sfx_sub / "dangling").symlink_to(real_root / "does_not_exist")
+    (sfx_sub / "dir_lnk").symlink_to(sfx_realdir)
+    (sfx_sub / "real_dir").mkdir()
+    if os.geteuid() != 0:
+        sfx_locked.chmod(0o000)
+    try:
+        assert validate_episode_output_path(sfx_sub / "foo") == sfx_sub / "foo.npz"
+        io_utils.atomic_write(sfx_sub / "foo.npz", lambda fh: fh.write(b"NPZ_OK"), suffix=".tmp.npz", label="episode output path")
+        assert (sfx_sub / "foo.npz").read_bytes() == b"NPZ_OK"
+        assert validate_episode_output_path(sfx_sub / "dangling") == sfx_sub / "dangling.npz"
+        with pytest.raises(ValueError, match="is a directory"):
+            validate_episode_output_path(sfx_sub / "dir_lnk")
+        with pytest.raises(ValueError, match="is a directory"):
+            validate_episode_output_path(sfx_sub / "real_dir")
+    finally:
+        if os.geteuid() != 0:
+            sfx_locked.chmod(0o755)
+
+    if fds_before is not None:
+        fds_after = len(list(fd_dir.iterdir()))
+        assert fds_after == fds_before, f"leaked file descriptors: before={fds_before}, after={fds_after}"
+

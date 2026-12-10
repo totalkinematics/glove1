@@ -906,6 +906,19 @@ static void test_dxl2_transport_hardening() {  // Audit 2026-12-07, GLOVE1-FWA-1
     CHECK(!proto.rx_status(3, dummy, 4, 5000, &err));
     CHECK(proto.idle_wait_pending());
 
+    // pkt_len == 256 (exact max allowed) non-status frame followed by valid status: must skip cleanly (CARBON-R51-4, kills DXL_04).
+    {
+      uint8_t ok256_stream[320] = {};
+      const uint8_t ok_len256_hdr[] = {0xFF, 0xFF, 0xFD, 0x00, 0x01, 0x00, 0x01, 0x03};
+      memcpy(ok256_stream, ok_len256_hdr, sizeof ok_len256_hdr);
+      memcpy(ok256_stream + sizeof ok_len256_hdr + 255, valid_pos, vp_n);
+      uint8_t out256[4] = {};
+      uart.clear_rx();
+      uart.push_rx(ok256_stream, sizeof ok_len256_hdr + 255 + vp_n);
+      CHECK(proto.rx_status(3, out256, 4, 5000, &err));
+      CHECK(out256[0] == 0x00 && out256[1] == 0x08 && out256[2] == 0x00 && out256[3] == 0x00);
+    }
+
     // pkt_len == 257 (> 256) non-status frame followed by valid status: must reject immediately at LEN_H.
     uint8_t max_stream[320] = {};
     const uint8_t bad_len257_hdr[] = {0xFF, 0xFF, 0xFD, 0x00, 0x01, 0x01, 0x01, 0x03};
@@ -1131,7 +1144,7 @@ static void test_dxl2_skips_echoed_and_non_status_frames() {  // Council R5, OPU
     uint8_t err = 0;
     CHECK(!flood_proto.rx_status(3, dummy, 4, 5000, &err));
     CHECK(flood_proto.idle_wait_pending());
-    CHECK(flood.reads > 0 && flood.reads <= 2048);
+    CHECK(flood.reads == dxl2::MAX_RX_SCAN_BYTES + 1);
   }
   {
     FakeClock frozen_clk;
@@ -1144,7 +1157,40 @@ static void test_dxl2_skips_echoed_and_non_status_frames() {  // Council R5, OPU
     uint8_t err = 0;
     CHECK(!flood_proto.rx_status(3, dummy, 4, 5000, &err));
     CHECK(flood_proto.idle_wait_pending());
-    CHECK(flood.reads > 0 && flood.reads <= 2048);
+    CHECK(flood.reads == dxl2::MAX_RX_SCAN_BYTES + 1);
+  }
+  // Exact MAX_RX_SCAN_BYTES (1024) acceptance vs 1025-byte abort (CARBON-R51-4 / OPUS-R51, kills DXL_03 / D11).
+  {
+    struct ExactBufUart {
+      uint8_t buf[dxl2::MAX_RX_SCAN_BYTES + 32] = {};
+      size_t head = 0, tail = 0;
+      int available() const { return (int)(tail - head); }
+      int read() { return head < tail ? buf[head++] : -1; }
+      size_t write(const uint8_t *, size_t n) { return n; }
+      void flush() {}
+    };
+    FakeClock exact_clk;
+    exact_clk.step_us = 0;
+    ExactBufUart u_ok;
+    const size_t pad_ok = dxl2::MAX_RX_SCAN_BYTES - pos_n;
+    memset(u_ok.buf, 0xAA, pad_ok);
+    memcpy(u_ok.buf + pad_ok, pos_pkt, pos_n);
+    u_ok.tail = dxl2::MAX_RX_SCAN_BYTES;
+    dxl2::Transport<ExactBufUart, FakeClock> p_ok(u_ok, exact_clk);
+    uint8_t out_ok[4] = {};
+    uint8_t err_ok = 0;
+    CHECK(p_ok.rx_status(3, out_ok, 4, 5000, &err_ok));
+    CHECK(!p_ok.idle_wait_pending() && u_ok.head == dxl2::MAX_RX_SCAN_BYTES && !memcmp(out_ok, pos_bytes, 4));
+
+    ExactBufUart u_over;
+    const size_t pad_over = pad_ok + 1;
+    memset(u_over.buf, 0xAA, pad_over);
+    memcpy(u_over.buf + pad_over, pos_pkt, pos_n);
+    u_over.tail = dxl2::MAX_RX_SCAN_BYTES + 1;
+    dxl2::Transport<ExactBufUart, FakeClock> p_over(u_over, exact_clk);
+    uint8_t out_over[4] = {};
+    CHECK(!p_over.rx_status(3, out_over, 4, 5000, &err_ok));
+    CHECK(p_over.idle_wait_pending() && u_over.head == dxl2::MAX_RX_SCAN_BYTES + 1);
   }
 }
 
@@ -1663,12 +1709,14 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
     int blocked_violations = 0;
     int max_avail = 63;
     size_t max_write_return = 63;
+    bool return_zero = false;
 
     int availableForWrite() const { return bank_busy ? 0 : max_avail; }
     size_t write(const uint8_t *data, size_t len) {
       write_calls++;
       if (bank_busy || len > 63) blocked_violations++;
       if ((int)len > max_chunk_seen) max_chunk_seen = (int)len;
+      if (return_zero) return 0;
       if (return_bogus_minus1) return (size_t)-1;  // simulates arduino:samd CDC.cpp returning (uint32_t)-1 on reset
       const size_t n = len < max_write_return ? len : max_write_return;
       for (size_t i = 0; i < n && wire_len + 1 < sizeof wire; ++i) wire[wire_len++] = (char)data[i];
@@ -2254,6 +2302,105 @@ static void test_nonblocking_reply_tx_never_stalls_tick_or_corrupts_framing() { 
       }
       CHECK(!tx3.pending() && !strcmp(sink3.wire, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123\r\n"));
       CHECK(sink3.blocked_violations == 0);
+    }
+
+    // 6j. NEON-R51-5 / CARBON-R51-4 (kills STX_04/STX_09 nullptr guard, STX_07/STX_03 exact CAPACITY=2048 B boundary,
+    //     STX_34 sep-path wrote==0 guard, STX_35 data-path wrote==0 OOB+stall guard, and S42 STALL_TIMEOUT_MS==60).
+    {
+      CHECK(glove1::ReplyTx::STALL_TIMEOUT_MS == 60u);
+
+      // (i) send_line(nullptr, now) emits exact "\r\n" without dereferencing null (kills STX_04 / STX_09).
+      glove1::ReplyTx tx_null;
+      FakeUsbSink sink_null;
+      const char *volatile null_line = nullptr;
+      tx_null.send_line(null_line, 1000);
+      CHECK(tx_null.pending() && tx_null.dropped() == 0);
+      tx_null.pump(sink_null, 1000);
+      CHECK(!tx_null.pending() && tx_null.dropped() == 0 && !strcmp(sink_null.wire, "\r\n"));
+
+      // (ii) Exact CAPACITY (2048 B = 4 x 512 B) fits with dropped() == 0; +1 reply drops oldest (kills STX_03 / STX_07).
+      glove1::ReplyTx tx_cap;
+      FakeUsbSink sink_cap;
+      char line510[511];
+      for (int k = 0; k < 4; ++k) {
+        memset(line510, 'A' + k, 510);
+        line510[510] = 0;
+        tx_cap.send_line(line510, 2000 + (uint32_t)k);
+      }
+      CHECK(tx_cap.pending() && tx_cap.dropped() == 0);
+      int guard_cap = 0;
+      while (tx_cap.pending() && guard_cap++ < 64) {
+        tx_cap.pump(sink_cap, 2010);
+        sink_cap.host_drain();
+      }
+      CHECK(!tx_cap.pending() && tx_cap.dropped() == 0 && sink_cap.wire_len == glove1::ReplyTx::CAPACITY);
+      for (int k = 0; k < 4; ++k) {
+        const char *p = sink_cap.wire + (size_t)k * 512;
+        CHECK(p[0] == (char)('A' + k) && p[509] == (char)('A' + k) && p[510] == '\r' && p[511] == '\n');
+      }
+      // Refill to exact 2048 B, then enqueue 1 more reply -> dropped() == 1 (oldest 'A' dropped, B/C/D/X kept).
+      glove1::ReplyTx tx_cap2;
+      FakeUsbSink sink_cap2;
+      for (int k = 0; k < 4; ++k) {
+        memset(line510, 'A' + k, 510);
+        line510[510] = 0;
+        tx_cap2.send_line(line510, 3000 + (uint32_t)k);
+      }
+      CHECK(tx_cap2.dropped() == 0);
+      tx_cap2.send_line("X", 3004);
+      CHECK(tx_cap2.dropped() == 1 && tx_cap2.sep_pending() == 0);
+      int guard_cap2 = 0;
+      while (tx_cap2.pending() && guard_cap2++ < 64) {
+        tx_cap2.pump(sink_cap2, 3010);
+        sink_cap2.host_drain();
+      }
+      CHECK(!tx_cap2.pending() && sink_cap2.wire_len == 3 * 512 + 3);
+      CHECK(sink_cap2.wire[0] == 'B' && !memcmp(sink_cap2.wire + 3 * 512, "X\r\n", 3));
+
+      // (iii) Separator path with avail > 0 and sink.write() == 0 must NOT refresh last_progress_ms_ (kills STX_34).
+      glove1::ReplyTx tx_zsep;
+      FakeUsbSink sink_zsep;
+      char msg100[101];
+      memset(msg100, 'Z', 100);
+      msg100[100] = 0;
+      tx_zsep.send_line(msg100, 1000);
+      tx_zsep.pump(sink_zsep, 1000);  // 63 B written -> mid_line_ == true
+      tx_zsep.pump(sink_zsep, 1060);  // stall drop -> sep_pending_ == 3, dropped() == 1
+      CHECK(!tx_zsep.pending() && tx_zsep.sep_pending() == 3 && tx_zsep.dropped() == 1);
+      tx_zsep.send_line("HOLD", 1070);  // last_progress_ms_ = 1070
+      sink_zsep.host_drain();
+      sink_zsep.return_zero = true;  // avail == 63 > 0, but write() returns 0!
+      tx_zsep.pump(sink_zsep, 1100);  // +30 ms: sep path gets wrote==0 -> MUST NOT refresh last_progress_ms_
+      CHECK(tx_zsep.pending() && tx_zsep.sep_pending() == 3 && tx_zsep.dropped() == 1);
+      tx_zsep.pump(sink_zsep, 1129);  // +59 ms: still pending (also pins STALL_TIMEOUT_MS == 60)
+      CHECK(tx_zsep.pending() && tx_zsep.dropped() == 1);
+      tx_zsep.pump(sink_zsep, 1130);  // +60 ms: MUST stall-evict "HOLD"
+      CHECK(!tx_zsep.pending() && tx_zsep.sep_pending() == 3 && tx_zsep.dropped() == 2);
+
+      // (iv) Data path with avail > 0 and sink.write() == 0 at BOTH head_==0 (ASan OOB check!) and head_>0 (kills STX_35).
+      glove1::ReplyTx tx_zd0;
+      FakeUsbSink sink_zd0;
+      sink_zd0.return_zero = true;
+      tx_zd0.send_line("HEAD0", 4000);  // head_ == 0, last_progress_ms_ = 4000
+      tx_zd0.pump(sink_zd0, 4030);      // +30 ms: wrote==0 -> no buf_[-1] OOB read and no progress refresh
+      CHECK(tx_zd0.pending() && tx_zd0.dropped() == 0);
+      tx_zd0.pump(sink_zd0, 4059);      // +59 ms: still pending
+      CHECK(tx_zd0.pending() && tx_zd0.dropped() == 0);
+      tx_zd0.pump(sink_zd0, 4060);      // +60 ms: MUST stall-evict
+      CHECK(!tx_zd0.pending() && tx_zd0.dropped() == 1 && tx_zd0.sep_pending() == 0);
+
+      glove1::ReplyTx tx_zd1;
+      FakeUsbSink sink_zd1;
+      tx_zd1.send_line("A", 5000);
+      tx_zd1.pump(sink_zd1, 5000);  // advances head_ to 3, mid_line_ == false
+      CHECK(!tx_zd1.pending());
+      sink_zd1.host_drain();
+      sink_zd1.return_zero = true;
+      tx_zd1.send_line("HEAD3", 5100);  // head_ == 3 > 0, last_progress_ms_ = 5100
+      tx_zd1.pump(sink_zd1, 5130);      // +30 ms: wrote==0 -> MUST NOT refresh last_progress_ms_
+      CHECK(tx_zd1.pending() && tx_zd1.dropped() == 0);
+      tx_zd1.pump(sink_zd1, 5160);      // +60 ms: MUST stall-evict
+      CHECK(!tx_zd1.pending() && tx_zd1.dropped() == 1 && tx_zd1.sep_pending() == 0);
     }
   }
 }
@@ -2888,6 +3035,75 @@ static void test_r17_deep_audit_drain_budget_pump_negative_read_and_limit_guards
     bproto.prepare_bus();
     const uint32_t burst_dt = clk.us - t_b0;
     CHECK(bu.drained >= 35 && burst_dt >= 3500u + dxl2::BUS_IDLE_US && burst_dt < dxl2::BUS_DRAIN_MAX_US);
+
+    // Exact 1 us boundary checks for BUS_IDLE_US (300 us) and BUS_DRAIN_MAX_US (5000 us) (CARBON-R51-4 / OPUS-R51, kills DXL_01/DXL_02/D09).
+    {
+      // Exact BUS_IDLE_US = 300 us quiet break (`>= BUS_IDLE_US` vs `> BUS_IDLE_US`):
+      struct QuietStepClock {
+        uint32_t us = 0;
+        uint32_t micros() const { return us; }
+      };
+      struct QuietStepUart {
+        QuietStepClock *clk = nullptr;
+        int available() {
+          if (clk) clk->us += 1;
+          return 0;
+        }
+        int read() { return -1; }
+        size_t write(const uint8_t *, size_t n) { return n; }
+        void flush() {}
+      };
+      QuietStepClock qclk;
+      QuietStepUart quart;
+      dxl2::Transport<QuietStepUart, QuietStepClock> qproto(quart, qclk);
+      // Trigger need_idle_wait_ via H0 timeout with a 1 us clock jump.
+      qclk.us = 10;
+      uint8_t dummy_out[4] = {};
+      CHECK(!qproto.rx_status(3, dummy_out, 4, 0));
+      CHECK(qproto.idle_wait_pending());
+      qclk.us = 1000;
+      quart.clk = &qclk;
+      qproto.prepare_bus();
+      // 300 loop iterations advance us from 1000 -> 1300 (break at exact elapsed == 300); trailing available() adds +1 -> 1301.
+      CHECK(!qproto.idle_wait_pending());
+      CHECK(qclk.us - 1000u == dxl2::BUS_IDLE_US + 1u);
+
+      // Exact BUS_DRAIN_MAX_US = 5000 us flood cap (`< BUS_DRAIN_MAX_US` vs `<= BUS_DRAIN_MAX_US`):
+      struct FloodStepRig {
+        uint32_t us = 0;
+        int avail_state = 1;
+        uint32_t reads = 0;
+        uint32_t micros() {
+          if (avail_state == 0) {
+            us += 1;
+            avail_state = 1;
+          }
+          return us;
+        }
+        int available() const { return avail_state; }
+        int read() {
+          if (avail_state <= 0) return -1;
+          avail_state = 0;
+          reads++;
+          return 0x55;
+        }
+        size_t write(const uint8_t *, size_t n) { return n; }
+        void flush() {}
+      };
+      FloodStepRig frig;
+      dxl2::Transport<FloodStepRig, FloodStepRig> fproto(frig, frig);
+      frig.avail_state = 0;
+      CHECK(!fproto.rx_status(3, dummy_out, 4, 0));
+      CHECK(fproto.idle_wait_pending());
+      frig.us = 2000;
+      frig.avail_state = 1;
+      frig.reads = 0;
+      fproto.prepare_bus();
+      CHECK(!fproto.idle_wait_pending());
+      // 5000 iterations (elapsed 0..4999) read 5000 bytes advancing us to 7000; exit at exact 5000; trailing drain reads 1 -> 5001.
+      CHECK(frig.us - 2000u == dxl2::BUS_DRAIN_MAX_US);
+      CHECK(frig.reads == dxl2::BUS_DRAIN_MAX_US + 1u);
+    }
   }
 
   // 2. Controller::pump() breaks cleanly on in.read() < 0 without feeding bogus 0xFF into line_.
