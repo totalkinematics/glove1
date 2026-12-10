@@ -138,8 +138,8 @@ struct State {
   uint32_t default_weak_isr_calls = 0;
 
   uint32_t usb_baud = 0, serial_write_calls = 0, serial_write_while_stalled = 0;
-  bool usb_configured = false, serial_open = false;
-  size_t serial_max_chunk = 0;
+  bool usb_configured = false, serial_open = false, serial_force_write_error = false;
+  size_t serial_max_chunk = 0, serial_last_write_len = 0;
 
   uint32_t dxl_baud = 0, dxl_tx_packets = 0, dxl_tx_before_begin = 0, eeprom_delay_ms = 0;
   bool dxl_bus_silent = false;
@@ -399,7 +399,16 @@ class MockUsbSerial {
   size_t write(const uint8_t *data, size_t len) {
     auto &st = sketch_mock::g_st;
     st.serial_write_calls++;
-    if (!st.usb_configured || USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY) st.serial_write_while_stalled++;
+    st.serial_last_write_len = len;
+    bool bulk_in_stalled = true;
+    for (uint8_t ep = 1; ep < USB_EPT_NUM; ++ep) {
+      if (USB->DEVICE.DeviceEndpoint[ep].EPCFG.bit.EPTYPE1 == 3) {
+        bulk_in_stalled = USB->DEVICE.DeviceEndpoint[ep].EPSTATUS.bit.BK1RDY != 0;
+        break;
+      }
+    }
+    if (!st.usb_configured || bulk_in_stalled) st.serial_write_while_stalled++;
+    if (st.serial_force_write_error) return ~(size_t)0;  // CDC.cpp returns (uint32_t)-1 on USBDeviceClass::send() failure
     if (len > st.serial_max_chunk) st.serial_max_chunk = len;
     tx_.append(reinterpret_cast<const char *>(data), len);
     return len;
@@ -1057,6 +1066,66 @@ static int run_single_mode(const std::string &mode) {
   const uint32_t c_dis = st.wdt_clear_count, saved_ctrl = st.wdt_ctrl;
   st.wdt_ctrl = 0; watchdog_feed(); st.wdt_ctrl = saved_ctrl;
   CHECK(st.wdt_clear_before_enable == 0 && st.wdt_clear_count == c_dis, "WDT->CLEAR written with WDT disabled");
+
+  // Phase 7 (R54: NEON-R53-5 / CARBON-R53-4): Pin ALL 5 UsbTxSink guards in firmware/firmware.ino:130-144:
+  //   (1) ep = 1 skips control EP0 even when EP0 has decoy EPTYPE1=3/BK1RDY=0;
+  //   (2) ep < USB_EPT_NUM reaches EP7 (USB_EPT_NUM - 1) as the active Bulk IN endpoint;
+  //   (3) len == 0 returns 0 without invoking Serial.write();
+  //   (4) len >= EPX_SIZE (exact 64 bytes) clamps to EPX_SIZE - 1 (63) to avoid USB ZLP/block;
+  //   (5) wrote <= len ? wrote : 0 clamps (uint32_t)-1 USB-reset error return from Serial.write() to 0.
+  {
+    st.usb_configured = true;
+    // Clear EP0..EP7 first.
+    for (uint8_t ep = 0; ep < USB_EPT_NUM; ++ep) {
+      USB->DEVICE.DeviceEndpoint[ep].EPCFG.bit.EPTYPE1 = 0;
+      USB->DEVICE.DeviceEndpoint[ep].EPSTATUS.bit.BK1RDY = 0;
+    }
+    CHECK(usb_tx.availableForWrite() == 0, "UsbTxSink must return 0 when no Bulk IN endpoint exists");
+
+    // Decoy ready EP0 + stalled EP7 (kills ep=1->0 mutant).
+    USB->DEVICE.DeviceEndpoint[0].EPCFG.bit.EPTYPE1 = 3;
+    USB->DEVICE.DeviceEndpoint[0].EPSTATUS.bit.BK1RDY = 0;
+    USB->DEVICE.DeviceEndpoint[USB_EPT_NUM - 1].EPCFG.bit.EPTYPE1 = 3;
+    USB->DEVICE.DeviceEndpoint[USB_EPT_NUM - 1].EPSTATUS.bit.BK1RDY = 1;
+    CHECK(usb_tx.availableForWrite() == 0, "UsbTxSink must ignore control EP0 and observe stalled EP7");
+
+    // Decoy stalled EP0 + ready EP7 (kills ep<USB_EPT_NUM->USB_EPT_NUM-1 mutant).
+    USB->DEVICE.DeviceEndpoint[0].EPSTATUS.bit.BK1RDY = 1;
+    USB->DEVICE.DeviceEndpoint[USB_EPT_NUM - 1].EPSTATUS.bit.BK1RDY = 0;
+    CHECK(usb_tx.availableForWrite() == (int)(EPX_SIZE - 1),
+          "UsbTxSink must scan up to EP7 (USB_EPT_NUM - 1)");
+
+    // Restore standard EP3 ready, EP0/EP7 cleared.
+    USB->DEVICE.DeviceEndpoint[0].EPCFG.bit.EPTYPE1 = 0;
+    USB->DEVICE.DeviceEndpoint[0].EPSTATUS.bit.BK1RDY = 0;
+    USB->DEVICE.DeviceEndpoint[USB_EPT_NUM - 1].EPCFG.bit.EPTYPE1 = 0;
+    USB->DEVICE.DeviceEndpoint[USB_EPT_NUM - 1].EPSTATUS.bit.BK1RDY = 0;
+    USB->DEVICE.DeviceEndpoint[3].EPCFG.bit.EPTYPE1 = 3;
+    USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY = 0;
+
+    uint8_t buf64[EPX_SIZE];
+    memset(buf64, 'A', sizeof buf64);
+    Serial.take_tx();
+
+    // len == 0 must NOT call Serial.write() (kills len==0 guard removal).
+    const uint32_t w_before_zero = st.serial_write_calls;
+    CHECK(usb_tx.write(buf64, 0) == 0 && st.serial_write_calls == w_before_zero,
+          "UsbTxSink::write(buf, 0) must return 0 without calling Serial.write()");
+
+    // len == EPX_SIZE (64) must clamp to EPX_SIZE - 1 (63) (kills >= -> > mutant).
+    st.serial_last_write_len = 0;
+    const uint32_t w_clamped = usb_tx.write(buf64, (uint32_t)EPX_SIZE);
+    CHECK(w_clamped == (uint32_t)(EPX_SIZE - 1) && st.serial_last_write_len == EPX_SIZE - 1,
+          "UsbTxSink::write(buf, EPX_SIZE) must clamp len to EPX_SIZE - 1");
+    Serial.take_tx();
+
+    // Serial.write() returning (size_t)-1 (USB reset) must be clamped to 0 (kills wrote<=len ? wrote : 0 mutant).
+    st.serial_force_write_error = true;
+    const uint32_t w_err = usb_tx.write(buf64, 5);
+    st.serial_force_write_error = false;
+    CHECK(w_err == 0, "UsbTxSink::write() must clamp (uint32_t)-1 Serial.write() error return to 0");
+    CHECK(st.serial_write_while_stalled == 0, "Phase 7 UsbTxSink tests triggered stalled Serial.write()");
+  }
   return g_failures == 0 ? 0 : 1;
 }
 

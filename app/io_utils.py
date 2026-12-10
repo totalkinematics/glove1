@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import os
 import secrets
@@ -13,6 +14,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 _DEFAULT_NAME_MAX = 255
 _DEFAULT_PATH_MAX = 4096 if sys.platform.startswith("linux") else 1024
@@ -32,6 +38,126 @@ def _default_max_symlink_hops() -> int:
 _MAX_SYMLINK_HOPS = _default_max_symlink_hops()
 _DIR_OPEN_FLAGS = getattr(os, "O_SEARCH", os.O_RDONLY) | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
 _DIR_NOFOLLOW_FLAGS = _DIR_OPEN_FLAGS | getattr(os, "O_NOFOLLOW", 0)
+_LIBC_DIR_FUNCS: tuple[Any, Any, Any] | None | bool = None
+
+
+def _get_libc_dir_funcs() -> tuple[Any, Any, Any] | None:
+    """Lazily resolve POSIX `fdopendir`/`readdir`/`closedir` for APFS unlinked-dir detection."""
+    global _LIBC_DIR_FUNCS
+    if _LIBC_DIR_FUNCS is None:
+        try:
+            libc = ctypes.CDLL(None)
+            fdopendir = libc.fdopendir
+            fdopendir.argtypes = [ctypes.c_int]
+            fdopendir.restype = ctypes.c_void_p
+            readdir = libc.readdir
+            readdir.argtypes = [ctypes.c_void_p]
+            readdir.restype = ctypes.c_void_p
+            closedir = libc.closedir
+            closedir.argtypes = [ctypes.c_void_p]
+            closedir.restype = ctypes.c_int
+            _LIBC_DIR_FUNCS = (fdopendir, readdir, closedir)
+        except (AttributeError, OSError):
+            _LIBC_DIR_FUNCS = False
+    return None if _LIBC_DIR_FUNCS is False else _LIBC_DIR_FUNCS
+
+
+def _dir_has_dot_entry(fd: int) -> bool | None:
+    """Return True if `fd` still has `.`/`..` directory entries, False if empty/unlinked on APFS,
+    or None if the directory is unreadable (e.g. `0o300`) or libc `fdopendir` is unavailable."""
+    funcs = _get_libc_dir_funcs()
+    if funcs is None:
+        return None
+    fdopendir, readdir, closedir = funcs
+    try:
+        rfd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0), dir_fd=fd)
+    except OSError:
+        return None
+    dp = fdopendir(rfd)
+    if not dp:
+        os.close(rfd)
+        return None
+    try:
+        return bool(readdir(dp))
+    finally:
+        closedir(dp)
+
+
+def _assert_dir_fd_linked(
+    fd: int,
+    st: os.stat_result,
+    *,
+    label: str,
+    out: Path,
+    is_cwd: bool,
+    dir_desc: Path | None = None,
+) -> None:
+    """Fail closed if an open directory descriptor has been unlinked (`rmdir`'d) — including on macOS APFS
+    where `st_nlink` stays `2` after `rmdir` and `os.getcwd()` raises `PermissionError` under `0o111`/`0o000`
+    ancestors (closes NEON-R53-3 & CARBON-R53-2)."""
+    msg = (
+        f"{label} {out}: current working directory does not exist"
+        if is_cwd
+        else f"{label} {out}: directory {dir_desc} does not exist"
+    )
+    if st.st_nlink == 0:
+        raise ValueError(msg)
+    if is_cwd:
+        try:
+            os.getcwd()
+            return
+        except FileNotFoundError:
+            raise ValueError(msg) from None
+        except OSError:
+            pass
+    f_getpath = getattr(fcntl, "F_GETPATH", None) if fcntl is not None else None
+    if f_getpath is not None:
+        raw_p = b""
+        try:
+            raw_p = fcntl.fcntl(fd, f_getpath, b"\x00" * _DEFAULT_PATH_MAX).split(b"\x00", 1)[0]
+        except OSError:
+            raw_p = b""
+        if raw_p:
+            try:
+                st_p = os.lstat(raw_p)
+            except (FileNotFoundError, NotADirectoryError):
+                raise ValueError(msg) from None
+            except PermissionError:
+                bn = os.path.basename(raw_p)
+                if bn:
+                    pfd: int | None = None
+                    try:
+                        pfd = _open_dir_fd("..", dir_fd=fd, nofollow=False)
+                    except OSError:
+                        pfd = None
+                    if pfd is not None:
+                        try:
+                            st_b = os.stat(bn, dir_fd=pfd, follow_symlinks=False)
+                        except (FileNotFoundError, NotADirectoryError):
+                            raise ValueError(msg) from None
+                        except OSError:
+                            pass
+                        else:
+                            if (st_b.st_dev, st_b.st_ino) != (st.st_dev, st.st_ino):
+                                raise ValueError(msg)
+                            return
+                        finally:
+                            os.close(pfd)
+            except OSError:
+                pass
+            else:
+                if (st_p.st_dev, st_p.st_ino) != (st.st_dev, st.st_ino):
+                    raise ValueError(msg)
+                return
+        # Immediate parent is 0o000 or path exceeds PATH_MAX: check whether `.`/`..` still exist in `fd`.
+        has_dot = _dir_has_dot_entry(fd)
+        if has_dot is True:
+            return
+        if has_dot is False:
+            raise ValueError(msg)
+        # Could not verify directory is live (e.g. 0o000 parent + 0o300 unreadable CWD): fail closed.
+        if is_cwd or raw_p:
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True)
@@ -194,16 +320,7 @@ def _walk_path_fd(
     try:
         st_start = os.fstat(cur_fd)
         if not caller_is_abs:
-            if st_start.st_nlink == 0:
-                raise ValueError(f"{label} {p}: current working directory does not exist")
-            try:
-                os.getcwd()
-            except FileNotFoundError:
-                raise ValueError(f"{label} {p}: current working directory does not exist") from None
-            except OSError:
-                # Ignore EACCES (0o111/0o000 ancestor) and ENAMETOOLONG/ERANGE (>PATH_MAX deep CWD):
-                # dir_fd-relative traversal works cleanly in both cases.
-                pass
+            _assert_dir_fd_linked(cur_fd, st_start, label=label, out=p, is_cwd=True)
         start_id = (st_start.st_dev, st_start.st_ino)
         if caller_is_abs:
             cwd_id: tuple[int, int] | None = None
@@ -393,8 +510,7 @@ def _walk_path_fd(
                     raise ValueError(f"{label} {out} is a broken symlink (symlink loop)") from exc
 
         if missing_tail:
-            if os.fstat(cur_fd).st_nlink == 0:
-                raise ValueError(f"{label} {out}: directory {canon_path} does not exist")
+            _assert_dir_fd_linked(cur_fd, os.fstat(cur_fd), label=label, out=out, is_cwd=False, dir_desc=canon_path)
             if not os.access(".", os.W_OK | os.X_OK, dir_fd=cur_fd):
                 raise PermissionError(f"{label} {out}: directory {canon_path} is not writable")
             dest = _choose_dest(
@@ -449,8 +565,7 @@ def _walk_path_fd(
 
         if existing_st is not None and not os.access(leaf_name, os.W_OK, dir_fd=cur_fd):
             raise PermissionError(f"{label} {out} is not writable")
-        if os.fstat(cur_fd).st_nlink == 0:
-            raise ValueError(f"{label} {out}: directory {canon_path} does not exist")
+        _assert_dir_fd_linked(cur_fd, os.fstat(cur_fd), label=label, out=out, is_cwd=False, dir_desc=canon_path)
         if not os.access(".", os.W_OK | os.X_OK, dir_fd=cur_fd):
             raise PermissionError(f"{label} {out}: directory {canon_path} is not writable")
         dest = _choose_dest(
