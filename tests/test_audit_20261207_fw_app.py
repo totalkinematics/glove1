@@ -2461,7 +2461,9 @@ def test_carbon_r6_2_main_run_wires_camera_and_tracker_with_cleanup_and_rejects_
 # --- Council R7 fixes: OPUS-R7-1 (hermetic --clean --build-path OpenRB-150 warning gate) ---------------
 def test_opus_r7_1_openrb_warning_gate_is_hermetic_against_build_cache(tmp_path):
     """The OpenRB-150 zero-warnings gate must pass --clean and a private --build-path so cached .o files
-    (from a prior test run or a default-warning-level README compile) can never hide a warning."""
+    (from a prior test run or a default-warning-level README compile) can never hide a warning.
+    Also isolates ARDUINO_BUILD_CACHE_PATH under tmp_path so pytest never leaks sketches/<md5> into OS caches."""
+    import os
     import shutil
     import subprocess
 
@@ -2489,23 +2491,26 @@ def test_opus_r7_1_openrb_warning_gate_is_hermetic_against_build_cache(tmp_path)
 
     build_dir = tmp_path / "build"
     out_dir = tmp_path / "out"
+    cache_dir = tmp_path / "arduino_cache"
+    cache_env = {**os.environ, "ARDUINO_BUILD_CACHE_PATH": str(cache_dir)}
     cmd = tfw._openrb_compile_cmd(cli_bin, fw_copy, build_dir, out_dir)
     assert "--clean" in cmd and "--build-path" in cmd
 
     # Run 1 and back-to-back Run 2 against the same build/out paths must BOTH report the warning.
     for run_idx in (1, 2):
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, env=cache_env)
         combined = r.stdout + r.stderr
         assert r.returncode == 0, combined[-2000:]
         assert "unused_probe_variable" in combined and "warning:" in combined.lower(), f"run {run_idx} missed warning:\n{combined[-2000:]}"
 
-    # Warming arduino-cli's default cache via README's default-warning build must NOT defeat Run 3.
+    # Warming arduino-cli's cache (isolated under tmp_path) via README's default-warning build must NOT defeat Run 3.
     readme_build = subprocess.run(
         [cli_bin, "compile", "-b", tfw.FQBN, "--output-dir", str(tmp_path / "readme_out"), str(fw_copy)],
-        capture_output=True, text=True, timeout=900,
+        capture_output=True, text=True, timeout=900, env=cache_env,
     )
     assert readme_build.returncode == 0, (readme_build.stdout + readme_build.stderr)[-2000:]
-    r3 = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    assert (cache_dir / "sketches").is_dir()
+    r3 = subprocess.run(cmd, capture_output=True, text=True, timeout=900, env=cache_env)
     combined3 = r3.stdout + r3.stderr
     assert r3.returncode == 0, combined3[-2000:]
     assert "unused_probe_variable" in combined3 and "warning:" in combined3.lower(), f"run 3 missed warning:\n{combined3[-2000:]}"
@@ -17967,7 +17972,7 @@ def test_r50_dir_symlink_reanchor_shortest_rep_parent_detours_and_deep_fuzz(tmp_
     monkeypatch.chdir(opus_root)
     try:
         p_rel.mkdir(parents=True)
-        monkeypatch.chdir(opus_root / p_rel)
+        monkeypatch.chdir(p_rel)
         (Path(a_dir) / b_dir / c_dir / d_dir / "real").mkdir(parents=True)
         (Path(a_dir) / b_dir / c_dir / d_dir / "f.json").write_text("OLD_OPUS", encoding="utf-8")
         (Path(a_dir) / b_dir / c_dir / d_dir / "real" / "lnk.json").symlink_to("../f.json")
@@ -18202,13 +18207,18 @@ def test_r51_dir_fd_io_utils_closes_all_r50_reproducers_and_fd_hygiene(tmp_path,
     finally:
         monkeypatch.undo()
 
-    # 3. NEON-R50-3: absolute `base5` (745 B) + 602-B relative `dsym` + `../../../sub2/f.json`.
-    base5 = _make_dir_of_byte_len(real_root, min(745, path_max - 279), "r51_n3", pad_char="b")
+    # 3. NEON-R50-3: absolute `base5` (>= 745 B, adapting smoothly to deep --basetemp up to 700 B)
+    #    + 602-B relative `dsym` (> PATH_MAX expanded) + `../../../sub2/f.json` (< PATH_MAX final target).
+    n3_min_len = len(os.fsencode(str(real_root / "r51_n3"))) + 2
+    base5_len = max(min(745, path_max - 279), n3_min_len)
+    sub2_len = min(240, path_max - base5_len - 30)
+    assert sub2_len >= 16, (path_max, base5_len, sub2_len)
+    base5 = _make_dir_of_byte_len(real_root, base5_len, "r51_n3", pad_char="b")
     monkeypatch.chdir(base5)
     try:
         p200 = Path("p" * 200) / ("q" * 200) / ("r" * 200)
         p200.mkdir(parents=True)
-        sub2 = Path("s" * 240)
+        sub2 = Path("s" * sub2_len)
         sub2.mkdir()
         (sub2 / "f.json").write_text("OLD_N3", encoding="utf-8")
         Path("dsym").symlink_to(str(p200))
@@ -18225,13 +18235,14 @@ def test_r51_dir_fd_io_utils_closes_all_r50_reproducers_and_fd_hygiene(tmp_path,
     assert (base5 / "lnk").is_symlink() and (base5 / "dsym").is_symlink()
 
     # 4. CARBON-R50-1 Case A (`psym/dsym/lnk.npz` & `psym/dsym/../f.npz`) and Case B (1 symlink + 41 `..`).
+    #    Use relative `chdir(p620)` so `--basetemp >= 355 B` never overflows PATH_MAX on `c1 / p620` (NEON-R53-4).
     c1 = real_root / "r51_c1"
     c1.mkdir()
     monkeypatch.chdir(c1)
     try:
         p620 = Path("a" * 200) / ("b" * 200) / ("c" * 218)
         p620.mkdir(parents=True)
-        monkeypatch.chdir(c1 / p620)
+        monkeypatch.chdir(p620)
         d386 = Path("x" * 190) / ("y" * 195)
         (d386 / "real").mkdir(parents=True)
         (d386 / "f.npz").write_bytes(b"OLD")
@@ -18779,6 +18790,285 @@ def test_r53_io_utils_unlinked_cwd_fails_closed_before_hardware(tmp_path, monkey
         finally:
             wx_cwd.chmod(0o755)
             monkeypatch.undo()
+
+    if fds_before is not None:
+        fds_after = len(list(fd_dir.iterdir()))
+        assert fds_after == fds_before, f"leaked file descriptors: before={fds_before}, after={fds_after}"
+
+
+# --- R54 (NEON-R53-3, CARBON-R53-2, CARBON-R53-4, NEON-R53-IMP-2): APFS 0o111/0o000 unlinked CWD,
+#     O_EXCL temp collision, O_NOFOLLOW missing_tail TOCTOU, and early execution-mode record rejection ---
+
+
+def test_r54_apfs_unlinked_cwd_under_restricted_ancestors_fails_closed(tmp_path, monkeypatch, capsys):
+    """NEON-R53-3 / CARBON-R53-2: Unlinked CWD under 0o755, 0o111, and 0o000 ancestors (as well as
+    unlinked-then-recreated CWD at the same path under 0o111) must fail closed in output-path preflight
+    BEFORE opening SerialLink/SimLink or touching hardware, while live CWD under 0o111 (including 0o300
+    unreadable CWD) and live readable CWD under 0o000 continue to succeed cleanly with zero FD leaks."""
+    import os
+    from pathlib import Path
+
+    import app.main as cli
+    from app import io_utils
+    from app.recorder import validate_episode_output_path
+
+    real_root = Path(os.path.realpath(tmp_path))
+    fd_dir = Path("/dev/fd") if Path("/dev/fd").is_dir() else Path("/proc/self/fd")
+    fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+    orig_cwd = os.getcwd()
+
+    link_opens: list[object] = []
+
+    def _forbid_serial_link(*args, **kwargs):
+        link_opens.append(("serial", args, kwargs))
+        raise AssertionError("SerialLink must not be opened when output-path preflight fails")
+
+    def _forbid_sim_link(*args, **kwargs):
+        link_opens.append(("sim", args, kwargs))
+        raise AssertionError("SimLink must not be opened when output-path preflight fails")
+
+    # 1. Unlinked CWD under 0o755, 0o111, and 0o000 parent ancestors: must fail closed pre-link.
+    ancestor_modes = (0o755,) if os.geteuid() == 0 else (0o755, 0o111, 0o000)
+    for anc_mode in ancestor_modes:
+        anc = real_root / f"r54_unlinked_anc_{anc_mode:o}"
+        gone = anc / "work"
+        gone.mkdir(parents=True)
+        abs_out = real_root / f"r54_abs_from_unlinked_{anc_mode:o}.json"
+        try:
+            os.chdir(gone)
+            os.rmdir(gone)
+            if anc_mode != 0o755:
+                anc.chmod(anc_mode)
+
+            for rel in ("home.json", "sub/home.json"):
+                with pytest.raises(ValueError, match="current working directory does not exist"):
+                    io_utils.resolve_output_path(rel, label="home path", temp_suffix=".tmp")
+                with pytest.raises(ValueError, match="current working directory does not exist"):
+                    io_utils.atomic_write(rel, lambda fh: fh.write(b"[]"), label="home path")
+            with pytest.raises(ValueError, match="current working directory does not exist"):
+                validate_episode_output_path("ep")
+            with pytest.raises(ValueError, match="current working directory does not exist"):
+                validate_episode_output_path("sub/ep")
+
+            monkeypatch.setattr(cli, "SerialLink", _forbid_serial_link)
+            monkeypatch.setattr(cli, "SimLink", _forbid_sim_link)
+            monkeypatch.setattr(cli, "_validate_port", lambda _p: None)
+            for argv in (
+                ["home", "--sim", "--home", "home.json"],
+                ["home", "--port", "/dev/fake", "--home", "home.json"],
+                ["record", "ep", "--sim", "--seconds", "0.05"],
+                ["record", "sub/ep", "--sim", "--seconds", "0.05"],
+            ):
+                with pytest.raises(SystemExit) as rc:
+                    cli.main(argv)
+                assert rc.value.code == 2
+                assert "current working directory does not exist" in capsys.readouterr().err.lower()
+            assert not link_opens, f"link opened under anc_mode={anc_mode:o}: {link_opens}"
+            monkeypatch.undo()
+
+            # Absolute output paths outside the unlinked tree still succeed.
+            io_utils.atomic_write(abs_out, lambda fh: fh.write(b"[2048]"), label="home path")
+            assert abs_out.read_bytes() == b"[2048]"
+        finally:
+            if anc_mode != 0o755:
+                anc.chmod(0o755)
+            os.chdir(orig_cwd)
+
+    if os.geteuid() != 0:
+        # 2. Unlinked-then-recreated directory at the same path under 0o111 ancestor: (st_dev, st_ino) mismatch
+        #    must STILL fail closed before touching hardware.
+        anc_rec = real_root / "r54_recreated_111"
+        gone_rec = anc_rec / "work"
+        gone_rec.mkdir(parents=True)
+        try:
+            os.chdir(gone_rec)
+            os.rmdir(gone_rec)
+            gone_rec.mkdir()  # new inode at identical path
+            anc_rec.chmod(0o111)
+
+            with pytest.raises(ValueError, match="current working directory does not exist"):
+                io_utils.resolve_output_path("home.json", label="home path", temp_suffix=".tmp")
+            monkeypatch.setattr(cli, "SimLink", _forbid_sim_link)
+            with pytest.raises(SystemExit) as rc_rec:
+                cli.main(["home", "--sim", "--home", "home.json"])
+            assert rc_rec.value.code == 2
+            capsys.readouterr()
+            assert not link_opens
+            monkeypatch.undo()
+        finally:
+            anc_rec.chmod(0o755)
+            os.chdir(orig_cwd)
+
+        # 3. Live CWD under 0o111 ancestor (both 0o755 and 0o300 unreadable CWD) must STILL succeed cleanly!
+        for cwd_mode in (0o755, 0o300):
+            anc_live = real_root / f"r54_live_111_{cwd_mode:o}"
+            work_live = anc_live / "work"
+            work_live.mkdir(parents=True)
+            try:
+                os.chdir(work_live)
+                if cwd_mode != 0o755:
+                    work_live.chmod(cwd_mode)
+                anc_live.chmod(0o111)
+
+                out_l, dest_l = io_utils.resolve_output_path("home.json", label="home path", temp_suffix=".tmp")
+                assert out_l == Path("home.json") and dest_l.name == "home.json"
+                io_utils.atomic_write("home.json", lambda fh: fh.write(b"LIVE_111_OK"), label="home path")
+                assert Path("home.json").read_bytes() == b"LIVE_111_OK"
+                io_utils.atomic_write("sub/nested.json", lambda fh: fh.write(b"NESTED_OK"), label="home path")
+                assert Path("sub/nested.json").read_bytes() == b"NESTED_OK"
+                assert cli.main(["home", "--sim", "--home", "cli_home.json"]) == 0
+                capsys.readouterr()
+                assert Path("cli_home.json").is_file()
+            finally:
+                anc_live.chmod(0o755)
+                work_live.chmod(0o755)
+                os.chdir(orig_cwd)
+
+        # 4. Live readable CWD under 0o000 ancestor must still succeed via dot-entry verification, while
+        #    unverifiable 0o300 CWD under 0o000 ancestor fails closed safely before touching hardware.
+        anc_zero = real_root / "r54_live_000"
+        work_zero = anc_zero / "work"
+        work_zero.mkdir(parents=True)
+        try:
+            os.chdir(work_zero)
+            anc_zero.chmod(0o000)
+            io_utils.atomic_write("live_zero.json", lambda fh: fh.write(b"ZERO_ANC_OK"), label="home path")
+            assert Path("live_zero.json").read_bytes() == b"ZERO_ANC_OK"
+            os.chmod(".", 0o300)
+            with pytest.raises(ValueError, match="current working directory does not exist"):
+                io_utils.resolve_output_path("unverifiable.json", label="home path", temp_suffix=".tmp")
+            monkeypatch.setattr(cli, "SimLink", _forbid_sim_link)
+            with pytest.raises(SystemExit) as rc_unv:
+                cli.main(["home", "--sim", "--home", "unverifiable.json"])
+            assert rc_unv.value.code == 2
+            capsys.readouterr()
+            assert not link_opens
+            monkeypatch.undo()
+        finally:
+            os.chmod(".", 0o755)
+            anc_zero.chmod(0o755)
+            os.chdir(orig_cwd)
+
+    if fds_before is not None:
+        fds_after = len(list(fd_dir.iterdir()))
+        assert fds_after == fds_before, f"leaked file descriptors: before={fds_before}, after={fds_after}"
+
+
+def test_r54_io_utils_o_excl_collision_o_nofollow_missing_tail_and_early_record_exec_reject(tmp_path, monkeypatch):
+    """Pin remaining R53 Python mutants:
+    - CARBON-R53-4: os.O_EXCL in _open_sibling_temp_fd prevents clobbering a colliding regular file;
+    - NEON-R53-IMP-2 (IO_21): O_NOFOLLOW in atomic_write missing_tail dir creation defeats symlink TOCTOU;
+    - NEON-R53-IMP-2 (MAIN_07): app/main.py rejects execution-mode controller on `record` (and `teleop`)
+      at the initial glove.check(allow_execution=False) BEFORE sending `Z` (set_home) or constructing Recorder."""
+    import errno
+    import json
+    import os
+    from pathlib import Path
+
+    import app.main as cli
+    from app import io_utils
+    from app.link import GloveError, SimLink
+    from app.sim import SimGlove
+
+    real_root = Path(os.path.realpath(tmp_path))
+    fd_dir = Path("/dev/fd") if Path("/dev/fd").is_dir() else Path("/proc/self/fd")
+    fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+
+    # 1. CARBON-R53-4: O_EXCL prevents _open_sibling_temp_fd from opening/overwriting an existing colliding regular file.
+    excl_dir = real_root / "o_excl_dir"
+    excl_dir.mkdir()
+    collide_tok = "00" * io_utils._TEMP_TOKEN_BYTES
+    fresh_tok = "11" * io_utils._TEMP_TOKEN_BYTES
+    preexisting_tmp = excl_dir / f"{io_utils._TEMP_PREFIX}{collide_tok}.tmp"
+    preexisting_tmp.write_bytes(b"SENTINEL_UNTOUCHED")
+    tokens = iter([collide_tok, fresh_tok])
+    monkeypatch.setattr(io_utils.secrets, "token_hex", lambda _n: next(tokens))
+    out_excl = excl_dir / "target.json"
+    io_utils.atomic_write(out_excl, lambda fh: fh.write(b"NEW_TARGET"), label="home path")
+    monkeypatch.undo()
+    assert out_excl.read_bytes() == b"NEW_TARGET"
+    assert preexisting_tmp.is_file() and preexisting_tmp.read_bytes() == b"SENTINEL_UNTOUCHED", (
+        "O_EXCL missing: colliding regular temp file was clobbered or renamed away"
+    )
+    # Exhausting all _TEMP_CREATE_ATTEMPTS on colliding regular files must raise FileExistsError, leaving sentinel intact.
+    monkeypatch.setattr(io_utils.secrets, "token_hex", lambda _n: collide_tok)
+    with pytest.raises(FileExistsError):
+        io_utils.atomic_write(excl_dir / "target2.json", lambda fh: fh.write(b"FAIL"), label="home path")
+    monkeypatch.undo()
+    assert preexisting_tmp.read_bytes() == b"SENTINEL_UNTOUCHED"
+
+    # 2. NEON-R53-IMP-2 (IO_21): O_NOFOLLOW on atomic_write missing_tail dir creation defeats symlink TOCTOU.
+    toctou_dir = real_root / "toctou_work"
+    victim_dir = real_root / "toctou_victim"
+    toctou_dir.mkdir()
+    victim_dir.mkdir()
+    real_mkdir = os.mkdir
+    raced = False
+
+    def _race_symlink_before_mkdir(path_arg, mode=0o777, *, dir_fd=None):
+        nonlocal raced
+        if str(path_arg) == "race_sub" and not raced:
+            raced = True
+            os.symlink(str(victim_dir), "race_sub", dir_fd=dir_fd)
+        return real_mkdir(path_arg, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(io_utils.os, "mkdir", _race_symlink_before_mkdir)
+    with pytest.raises(OSError) as exc_toctou:
+        io_utils.atomic_write(toctou_dir / "race_sub" / "payload.json", lambda fh: fh.write(b"PWNED"), label="home path")
+    monkeypatch.undo()
+    assert raced
+    assert exc_toctou.value.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK)
+    assert list(victim_dir.iterdir()) == [], f"TOCTOU symlink followed into victim_dir: {list(victim_dir.iterdir())}"
+
+    # 3. NEON-R53-IMP-2 (MAIN_07): app/main.py must reject execution-mode controller on `record` and `teleop`
+    #    at the initial glove.check(allow_execution=allow_execution) BEFORE sending `Z` (set_home) or constructing Recorder.
+    home_file = real_root / "saved_home.json"
+    home_file.write_text(json.dumps([2048] * len(P.JOINTS)), encoding="utf-8")
+
+    for subcmd, extra_argv in (
+        ("record", [str(real_root / "never_recorded.npz"), "--camera", "--tracker", "--seconds", "0.05"]),
+        ("teleop", ["--hand1-port", "/dev/fake_hand1", "--seconds", "0.05"]),
+    ):
+        sent_cmds: list[str] = []
+        closed_ports: list[str] = []
+
+        class _SpyExecSerialLink:
+            def __init__(self, port, baud=P.USB_BAUD, timeout_s=0.5):
+                self.port = port
+                self.inner = SimLink(SimGlove(cli.demo_operator, execution_mode=True), ManualClock(5_000_000_000))
+
+            def request(self, line, timeout_s=None):
+                sent_cmds.append(line)
+                return self.inner.request(line)
+
+            def close(self):
+                closed_ports.append(self.port)
+
+        def _forbid_recorder(*_a, **_kw):
+            raise AssertionError("Recorder must not be constructed when initial glove.check() rejects execution mode")
+
+        def _forbid_camera(*_a, **_kw):
+            raise AssertionError("RealSenseCamera must not be constructed when initial glove.check() rejects execution mode")
+
+        def _forbid_tracker(*_a, **_kw):
+            raise AssertionError("ViveTracker must not be constructed when initial glove.check() rejects execution mode")
+
+        def _forbid_bridge(*_a, **_kw):
+            raise AssertionError("Bridge must not be constructed when initial glove.check() rejects execution mode")
+
+        monkeypatch.setattr(cli, "SerialLink", _SpyExecSerialLink)
+        monkeypatch.setattr(cli, "_validate_port", lambda _p: None)
+        monkeypatch.setattr(cli, "Recorder", _forbid_recorder)
+        monkeypatch.setattr(cli, "RealSenseCamera", _forbid_camera)
+        monkeypatch.setattr(cli, "ViveTracker", _forbid_tracker)
+        monkeypatch.setattr(cli, "Bridge", _forbid_bridge)
+        with pytest.raises(GloveError, match="execution"):
+            cli.main([subcmd, *extra_argv, "--port", "/dev/fake", "--home", str(home_file)])
+        monkeypatch.undo()
+        assert closed_ports == ["/dev/fake"]
+        assert not any(c.startswith("Z") for c in sent_cmds), (
+            f"{subcmd} sent Z (set_home) to an execution-mode controller before rejecting it: {sent_cmds}"
+        )
 
     if fds_before is not None:
         fds_after = len(list(fd_dir.iterdir()))
