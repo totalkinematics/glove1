@@ -4063,7 +4063,226 @@ static void test_r38_watchdog_inter_feed_gap_budget() {  // Council R37, OPUS-R3
   }
 }
 
+static void test_r53_dxl2_and_controller_boundary_guards() {
+  // 1. dxl2::build_packet exact capacity & byte-stuffing bounds on exact-size heap buffers (ASan-guarded)
+  //    (NEON-R52-4, CARBON-R52-3, OPUS-R52-2: DXL_05..DXL_09).
+  {
+    uint8_t *buf9 = new uint8_t[9];
+    CHECK(dxl2::build_packet(1, dxl2::INST_READ, nullptr, 0, buf9, 9) == 0);
+    delete[] buf9;
+
+    uint8_t *buf10 = new uint8_t[10];
+    const uint32_t n10 = dxl2::build_packet(1, dxl2::INST_READ, nullptr, 0, buf10, 10);
+    CHECK(n10 == 10);
+    CHECK(buf10[0] == 0xFF && buf10[1] == 0xFF && buf10[2] == 0xFD && buf10[3] == 0x00 && buf10[4] == 1);
+    CHECK(buf10[5] == 3 && buf10[6] == 0 && buf10[7] == dxl2::INST_READ);
+    uint16_t crc10 = 0;
+    for (uint32_t i = 0; i < 8; i++) crc10 = dxl2::crc16_update(crc10, buf10[i]);
+    CHECK(buf10[8] == (uint8_t)(crc10 & 0xFFu) && buf10[9] == (uint8_t)(crc10 >> 8));
+    delete[] buf10;
+
+    // Non-FF-FF-FD sequence {0x10, 0xFF, 0xFD} must NOT be stuffed (kills TX prev2 omission X24).
+    const uint8_t no_stuff[3] = {0x10, 0xFF, 0xFD};
+    uint8_t tx20[20] = {};
+    const uint32_t n13 = dxl2::build_packet(1, dxl2::INST_WRITE, no_stuff, 3, tx20, sizeof tx20);
+    CHECK(n13 == 13);
+    CHECK(tx20[8] == 0x10 && tx20[9] == 0xFF && tx20[10] == 0xFD);
+
+    // Exact-size stuffed sequence {0xFF, 0xFF, 0xFD} needs 14 bytes (13 must fail closed, 14 must succeed).
+    const uint8_t do_stuff[3] = {0xFF, 0xFF, 0xFD};
+    uint8_t *buf13 = new uint8_t[13];
+    CHECK(dxl2::build_packet(1, dxl2::INST_WRITE, do_stuff, 3, buf13, 13) == 0);
+    delete[] buf13;
+
+    uint8_t *buf14 = new uint8_t[14];
+    const uint32_t n14 = dxl2::build_packet(1, dxl2::INST_WRITE, do_stuff, 3, buf14, 14);
+    CHECK(n14 == 14);
+    CHECK(buf14[8] == 0xFF && buf14[9] == 0xFF && buf14[10] == 0xFD && buf14[11] == 0xFD);
+    uint16_t crc14 = 0;
+    for (uint32_t i = 0; i < 12; i++) crc14 = dxl2::crc16_update(crc14, buf14[i]);
+    CHECK(buf14[12] == (uint8_t)(crc14 & 0xFFu) && buf14[13] == (uint8_t)(crc14 >> 8));
+    delete[] buf14;
+  }
+
+  // 2. dxl2::Transport::rx_status transient negative read() (c < 0) must be skipped, not cast to 0xFF (NEON-R52-4).
+  {
+    struct TransientNegUart {
+      uint8_t rx[64] = {};
+      size_t rx_head = 0, rx_tail = 0;
+      int neg_at = 9;  // inject transient -1 mid-payload
+      int neg_left = 2;
+      int available() { return (rx_head < rx_tail) ? 1 : 0; }
+      int read() {
+        if ((int)rx_head == neg_at && neg_left > 0) {
+          neg_left--;
+          return -1;
+        }
+        return rx_head < rx_tail ? rx[rx_head++] : -1;
+      }
+      size_t write(const uint8_t *, size_t n) { return n; }
+      void flush() {}
+    };
+    FakeClock clk;
+    TransientNegUart uart;
+    const uint8_t payload[4] = {0x12, 0x34, 0x56, 0x78};
+    uart.rx_tail = make_status_packet(2, 0x00, payload, 4, uart.rx, sizeof uart.rx);
+    dxl2::Transport<TransientNegUart, FakeClock> proto(uart, clk);
+    uint8_t out[4] = {};
+    CHECK(proto.rx_status(2, out, 4, 5000));
+    CHECK(memcmp(out, payload, 4) == 0);
+  }
+
+  // 3. dxl2::Transport::rx_status null out_buf with expected_len > 0 must fail closed (NEON-R52-4).
+  {
+    FakeClock clk;
+    FakeUart uart;
+    uart.clk = &clk;
+    const uint8_t payload[4] = {0xAA, 0xBB, 0xCC, 0xDD};
+    uint8_t pkt[32] = {};
+    const size_t plen = make_status_packet(3, 0x00, payload, 4, pkt, sizeof pkt);
+    uart.push_rx(pkt, plen);
+    dxl2::Transport<FakeUart, FakeClock> proto(uart, clk);
+    CHECK(!proto.rx_status(3, nullptr, 4, 5000));
+    CHECK(proto.idle_wait_pending());
+  }
+
+  // 4. dxl2::Transport RX un-stuffing must require prev2 == 0xFF (OPUS-R52-2 X10):
+  //    Sync Read 10-byte status payloads containing `10 FF FD ...` (cur=-240 mA, vel=-3) and
+  //    `9C FF FD ...` (cur=-100 mA, vel=+253) must both be accepted and decoded byte-exact.
+  {
+    FakeClock clk;
+    FakeUart uart;
+    uart.clk = &clk;
+    const uint8_t p1[10] = {0x10, 0xFF, 0xFD, 0xFF, 0xFF, 0xFF, 0x00, 0x08, 0x00, 0x00};
+    const uint8_t p2[10] = {0x9C, 0xFF, 0xFD, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00};
+    uint8_t s1[32] = {}, s2[32] = {}, combined[64] = {};
+    const size_t n1 = make_status_packet(1, 0x00, p1, 10, s1, sizeof s1);
+    const size_t n2 = make_status_packet(2, 0x00, p2, 10, s2, sizeof s2);
+    memcpy(combined, s1, n1);
+    memcpy(combined + n1, s2, n2);
+    uart.arm_reply(combined, n1 + n2, 10);
+    dxl2::Transport<FakeUart, FakeClock> proto(uart, clk);
+    const uint8_t ids[2] = {1, 2};
+    uint8_t out[20] = {};
+    bool alert = true;
+    CHECK(proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 10, ids, 2, out, 5, &alert));
+    CHECK(!alert);
+    CHECK(memcmp(out, p1, 10) == 0);
+    CHECK(memcmp(out + 10, p2, 10) == 0);
+  }
+
+  // 5. dxl2::Transport::sync_read exact count == 32 (max allowed) & sync_write exact 128-byte payload (CARBON-R52-3).
+  {
+    struct MultiStatusUart {
+      uint8_t rx[1024] = {};
+      size_t rx_head = 0, rx_tail = 0;
+      uint8_t on_tx[1024] = {};
+      size_t on_tx_len = 0;
+      size_t last_tx_len = 0;
+      int available() { return (int)(rx_tail - rx_head); }
+      int read() { return rx_head < rx_tail ? rx[rx_head++] : -1; }
+      size_t write(const uint8_t *, size_t n) {
+        last_tx_len = n;
+        if (on_tx_len) {
+          memcpy(rx, on_tx, on_tx_len);
+          rx_head = 0;
+          rx_tail = on_tx_len;
+          on_tx_len = 0;
+        }
+        return n;
+      }
+      void flush() {}
+    };
+    FakeClock clk;
+    MultiStatusUart uart;
+    uint8_t ids32[32], ids33[33];
+    for (uint8_t i = 0; i < 32; i++) {
+      ids32[i] = (uint8_t)(i + 1);
+      ids33[i] = (uint8_t)(i + 1);
+      const uint8_t pay[2] = {(uint8_t)(i + 1), (uint8_t)(0x80u + i)};
+      uint8_t pkt[20] = {};
+      const size_t n = make_status_packet(ids32[i], 0x00, pay, 2, pkt, sizeof pkt);
+      memcpy(uart.on_tx + uart.on_tx_len, pkt, n);
+      uart.on_tx_len += n;
+    }
+    ids33[32] = 33;
+    dxl2::Transport<MultiStatusUart, FakeClock> proto(uart, clk);
+    uint8_t out64[64] = {};
+    bool alert = true;
+    CHECK(proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 2, ids32, 32, out64, 5, &alert));
+    CHECK(!alert);
+    for (uint8_t i = 0; i < 32; i++) {
+      CHECK(out64[2 * i] == (uint8_t)(i + 1) && out64[2 * i + 1] == (uint8_t)(0x80u + i));
+    }
+    CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 2, ids33, 33, out64, 5, &alert));
+
+    // sync_write exact 32 * (1 + 3) == 128 bytes succeeds; 32 * (1 + 4) == 160 > 128 fails closed.
+    uint8_t data96[96] = {};
+    uint8_t data128[128] = {};
+    for (size_t i = 0; i < sizeof data96; i++) data96[i] = (uint8_t)(i & 0x7Fu);
+    CHECK(proto.sync_write(glove1::ADDR_GOAL_CURRENT, 3, ids32, data96, 32));
+    CHECK(uart.last_tx_len == 10 + 4 + 128);
+    CHECK(!proto.sync_write(glove1::ADDR_GOAL_CURRENT, 4, ids32, data128, 32));
+  }
+
+  // 6. glove1::put_fixed2 exact +/-2.0e7 boundary parity with app/sim.py and app/link.py (NEON-R52-4).
+  {
+    auto fmt = [](double v, char *out, size_t cap) {
+      char *p = out;
+      glove1::put_fixed2(p, out + cap - 1, v);
+      *p = 0;
+    };
+    char buf[64];
+    fmt(2.0e7, buf, sizeof buf);
+    CHECK(!strcmp(buf, "nan"));
+    fmt(-2.0e7, buf, sizeof buf);
+    CHECK(!strcmp(buf, "nan"));
+    fmt(19999999.99, buf, sizeof buf);
+    CHECK(!strcmp(buf, "19999999.99"));
+    fmt(-19999999.99, buf, sizeof buf);
+    CHECK(!strcmp(buf, "-19999999.99"));
+    fmt(NAN, buf, sizeof buf);
+    CHECK(!strcmp(buf, "nan"));
+    fmt(INFINITY, buf, sizeof buf);
+    CHECK(!strcmp(buf, "nan"));
+    fmt(-INFINITY, buf, sizeof buf);
+    CHECK(!strcmp(buf, "nan"));
+  }
+
+  // 7. Controller number() exact +/-1.0e6 boundary in T and P commands (NEON-R52-4, OPUS C27).
+  {
+    Rig r(false);
+    CHECK(r.cmd("E"));
+    CHECK(!r.cmd("T 1000000 0 0 0 0 0 0 0 0 0 0 0 0"));
+    CHECK(!strcmp(reply, "ERR need 13 numbers"));
+    CHECK(!r.cmd("P -1000000 0 0 0 0 0 0 0 0 0 0 0 0"));
+    CHECK(!strcmp(reply, "ERR need 13 numbers"));
+    CHECK(r.cmd("T 999999.99 0 0 0 0 0 0 0 0 0 0 0 0"));
+    CHECK(r.cmd("P -999999.99 0 0 0 0 0 0 0 0 0 0 0 0"));
+  }
+
+  // 8. Controller::configure() execution mode raising EEPROM Current Limit from worn 155 -> exec 318 (OPUS-R52-2 C10).
+  {
+    FakeBus bus;
+    for (auto &s : bus.servo) {
+      s.return_delay = glove1::RETURN_DELAY_2US;
+      s.drive = 0;
+      s.mode = glove1::MODE_CURRENT;
+      s.current_limit = WORN_CURRENT_CAP_MA;  // left behind by a prior worn session
+    }
+    Controller e(bus, true);
+    bus.eeprom_writes = 0;
+    CHECK(e.begin(1000));
+    CHECK(bus.eeprom_writes == NUM_JOINTS);
+    for (const auto &s : bus.servo) CHECK(s.current_limit == EXEC_CURRENT_CAP_MA);
+    CHECK(e.handle("E", 1010, reply, sizeof reply));
+    CHECK(e.enabled());
+    CHECK(bus.eeprom_writes == NUM_JOINTS);  // already 318: E performs 0 extra EEPROM writes
+  }
+}
+
 int main() {
+  test_r53_dxl2_and_controller_boundary_guards();
   test_r38_watchdog_inter_feed_gap_budget();
   test_r25_controller_safety_mutants_and_parser_strictness();
   test_r19_carbon2_handle_enforces_line_length_cap();

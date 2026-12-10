@@ -88,7 +88,7 @@ class DxlBus : public glove1::Bus {
     read_us_ = micros() - t0;
     if (!ok) return false;
     for (int j = 0; j < NUM_JOINTS; j++) {
-      const uint8_t *b = &raw_state_[(size_t)j * STATE_BLOCK_LEN];
+      const uint8_t *b = &raw_state_[(uint32_t)j * STATE_BLOCK_LEN];
       current_ma[j] = (int16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8));
       position[j] = (int32_t)((uint32_t)b[6] | ((uint32_t)b[7] << 8) | ((uint32_t)b[8] << 16) |
                               ((uint32_t)b[9] << 24));
@@ -134,12 +134,12 @@ class UsbTxSink {
     }
     return 0;
   }
-  size_t write(const uint8_t *data, size_t len) {
+  uint32_t write(const uint8_t *data, uint32_t len) {
     if (len == 0) return 0;
     if (len >= EPX_SIZE) len = EPX_SIZE - 1;
     if (availableForWrite() <= 0) return 0;
-    const size_t wrote = Serial.write(data, len);
-    // CDC.cpp returns (uint32_t)-1 cast to size_t if USBDeviceClass::send() fails (e.g. USB reset).
+    const uint32_t wrote = (uint32_t)Serial.write(data, len);
+    // CDC.cpp returns (uint32_t)-1 if USBDeviceClass::send() fails (e.g. USB reset).
     return wrote <= len ? wrote : 0;
   }
 };
@@ -194,7 +194,7 @@ void loop() {
   reply_tx.pump(usb_tx, cmd_now);
   // At most one line and SERIAL_BYTES_PER_PASS bytes per pass: a host that writes faster than this reads, or streams
   // bytes with no newline, cannot keep loop() from tick() and the link timeout.
-  if (controller->pump(Serial, cmd_now, reply, sizeof reply)) {
+  if (controller->pump(Serial, cmd_now, reply, (uint32_t)sizeof reply)) {
     const uint32_t tx_now = millis();
     reply_tx.send_line(reply, tx_now);
     reply_tx.pump(usb_tx, tx_now);

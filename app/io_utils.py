@@ -193,6 +193,17 @@ def _walk_path_fd(
 
     try:
         st_start = os.fstat(cur_fd)
+        if not caller_is_abs:
+            if st_start.st_nlink == 0:
+                raise ValueError(f"{label} {p}: current working directory does not exist")
+            try:
+                os.getcwd()
+            except FileNotFoundError:
+                raise ValueError(f"{label} {p}: current working directory does not exist") from None
+            except OSError:
+                # Ignore EACCES (0o111/0o000 ancestor) and ENAMETOOLONG/ERANGE (>PATH_MAX deep CWD):
+                # dir_fd-relative traversal works cleanly in both cases.
+                pass
         start_id = (st_start.st_dev, st_start.st_ino)
         if caller_is_abs:
             cwd_id: tuple[int, int] | None = None
@@ -382,6 +393,8 @@ def _walk_path_fd(
                     raise ValueError(f"{label} {out} is a broken symlink (symlink loop)") from exc
 
         if missing_tail:
+            if os.fstat(cur_fd).st_nlink == 0:
+                raise ValueError(f"{label} {out}: directory {canon_path} does not exist")
             if not os.access(".", os.W_OK | os.X_OK, dir_fd=cur_fd):
                 raise PermissionError(f"{label} {out}: directory {canon_path} is not writable")
             dest = _choose_dest(
@@ -436,6 +449,8 @@ def _walk_path_fd(
 
         if existing_st is not None and not os.access(leaf_name, os.W_OK, dir_fd=cur_fd):
             raise PermissionError(f"{label} {out} is not writable")
+        if os.fstat(cur_fd).st_nlink == 0:
+            raise ValueError(f"{label} {out}: directory {canon_path} does not exist")
         if not os.access(".", os.W_OK | os.X_OK, dir_fd=cur_fd):
             raise PermissionError(f"{label} {out}: directory {canon_path} is not writable")
         dest = _choose_dest(

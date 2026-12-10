@@ -9,7 +9,6 @@
 //   - Supports per-transaction timeouts (e.g. longer timeout for XL330 EEPROM writes < addr 64).
 #pragma once
 
-#include <stddef.h>
 #include <stdint.h>
 
 namespace dxl2 {
@@ -30,7 +29,7 @@ enum : uint8_t {
 const uint32_t BUS_IDLE_US = 300;
 const uint32_t BUS_DRAIN_MAX_US = 5000;
 // Bounded RX byte budget per rx_status() call so a continuous garbage/echo stream can never hang past timeout.
-const size_t MAX_RX_SCAN_BYTES = 1024;
+const uint32_t MAX_RX_SCAN_BYTES = 1024;
 
 // DYNAMIXEL Protocol 2.0 CRC-16 (polynomial 0x8005, MSB-first, init 0x0000).
 inline uint16_t crc16_update(uint16_t crc, uint8_t b) {
@@ -43,23 +42,23 @@ inline uint16_t crc16_update(uint16_t crc, uint8_t b) {
 
 // Build a Protocol 2.0 instruction packet with byte stuffing (FF FF FD -> FF FF FD FD).
 // Returns total packet length in bytes, or 0 if `cap` is too small.
-inline size_t build_packet(uint8_t id, uint8_t inst, const uint8_t *params, size_t param_len, uint8_t *out,
-                           size_t cap) {
-  if (cap < 10) return 0;
+inline uint32_t build_packet(uint8_t id, uint8_t inst, const uint8_t *params, uint32_t param_len, uint8_t *out,
+                             uint32_t cap) {
+  if (cap < 10u) return 0;
   out[0] = 0xFF;
   out[1] = 0xFF;
   out[2] = 0xFD;
   out[3] = 0x00;
   out[4] = id;
   out[7] = inst;
-  size_t n = 8;
+  uint32_t n = 8;
   uint8_t prev2 = 0, prev1 = inst;
-  for (size_t i = 0; i < param_len; i++) {
-    if (n + 3 > cap) return 0;
+  for (uint32_t i = 0; i < param_len; i++) {
+    if (n + 3u > cap) return 0;
     const uint8_t b = params[i];
     out[n++] = b;
     if (prev2 == 0xFF && prev1 == 0xFF && b == 0xFD) {
-      if (n + 3 > cap) return 0;
+      if (n + 3u > cap) return 0;
       out[n++] = 0xFD;
       prev2 = 0xFD;
       prev1 = 0xFD;
@@ -68,11 +67,11 @@ inline size_t build_packet(uint8_t id, uint8_t inst, const uint8_t *params, size
       prev1 = b;
     }
   }
-  const uint16_t field_len = (uint16_t)((n - 7) + 2);  // inst(1) + stuffed_params + crc(2)
+  const uint16_t field_len = (uint16_t)((n - 7u) + 2u);  // inst(1) + stuffed_params + crc(2)
   out[5] = (uint8_t)(field_len & 0xFFu);
   out[6] = (uint8_t)(field_len >> 8);
   uint16_t crc = 0;
-  for (size_t i = 0; i < n; i++) crc = crc16_update(crc, out[i]);
+  for (uint32_t i = 0; i < n; i++) crc = crc16_update(crc, out[i]);
   out[n++] = (uint8_t)(crc & 0xFFu);
   out[n++] = (uint8_t)(crc >> 8);
   return n;
@@ -107,7 +106,7 @@ class Transport {
   // the deadline and MAX_RX_SCAN_BYTES budget. Rejects wrong ID, bad CRC, protocol errors (err & 0x7F != 0),
   // or wrong payload length. Writes the status error byte (including bit 0x80 Hardware Error Alert) into
   // `*err_out` if non-null. Zero retained state across calls.
-  bool rx_status(uint8_t expected_id, uint8_t *out_buf, size_t expected_len, uint32_t timeout_us,
+  bool rx_status(uint8_t expected_id, uint8_t *out_buf, uint32_t expected_len, uint32_t timeout_us,
                  uint8_t *err_out = nullptr) {
     if (err_out) *err_out = 0;
     enum State { H0, H1, H2, H3, ID, LEN_L, LEN_H, INST, SKIP, ERR, PARAM, CRC_L, CRC_H };
@@ -116,8 +115,8 @@ class Transport {
     uint8_t rx_id = 0, rx_inst = 0, rx_err = 0;
     uint8_t prev2 = 0, prev1 = 0;
     bool expect_stuff = false;
-    size_t out_len = 0;
-    size_t bytes_read = 0;
+    uint32_t out_len = 0;
+    uint32_t bytes_read = 0;
 
     const uint32_t t0 = clock_.micros();
     while ((uint32_t)(clock_.micros() - t0) < timeout_us) {
@@ -257,12 +256,12 @@ class Transport {
     params[1] = (uint8_t)(addr >> 8);
     for (uint8_t i = 0; i < size; i++) params[2 + i] = (uint8_t)((value >> (8 * i)) & 0xFFu);
     uint8_t tx[24];
-    const size_t n = build_packet(id, INST_WRITE, params, (size_t)(2 + size), tx, sizeof tx);
+    const uint32_t n = build_packet(id, INST_WRITE, params, (uint32_t)(2u + size), tx, (uint32_t)sizeof tx);
     if (!n) return false;
     prepare_bus();
     port_.write(tx, n);
     port_.flush();
-    return rx_status(id, nullptr, 0, timeout_ms * 1000UL, err_out);
+    return rx_status(id, nullptr, 0, timeout_ms * 1000u, err_out);
   }
 
   bool read_reg(uint8_t id, uint16_t addr, uint8_t size, uint32_t &value, uint32_t timeout_ms,
@@ -277,13 +276,13 @@ class Transport {
         0,
     };
     uint8_t tx[20];
-    const size_t n = build_packet(id, INST_READ, params, sizeof params, tx, sizeof tx);
+    const uint32_t n = build_packet(id, INST_READ, params, (uint32_t)sizeof params, tx, (uint32_t)sizeof tx);
     if (!n) return false;
     prepare_bus();
     port_.write(tx, n);
     port_.flush();
     uint8_t raw[4] = {};
-    if (!rx_status(id, raw, size, timeout_ms * 1000UL, err_out)) return false;
+    if (!rx_status(id, raw, size, timeout_ms * 1000u, err_out)) return false;
     uint32_t v = 0;
     for (uint8_t i = 0; i < size; i++) v |= ((uint32_t)raw[i]) << (8 * i);
     value = v;
@@ -304,7 +303,7 @@ class Transport {
     params[3] = (uint8_t)(block_len >> 8);
     for (uint8_t j = 0; j < count; j++) params[4 + j] = ids[j];
     uint8_t tx[64];
-    const size_t n = build_packet(BROADCAST_ID, INST_SYNC_READ, params, (size_t)(4 + count), tx, sizeof tx);
+    const uint32_t n = build_packet(BROADCAST_ID, INST_SYNC_READ, params, (uint32_t)(4u + count), tx, (uint32_t)sizeof tx);
     if (!n) return false;
     prepare_bus();
     port_.write(tx, n);
@@ -312,7 +311,7 @@ class Transport {
     bool alert = false;
     for (uint8_t j = 0; j < count; j++) {
       uint8_t err = 0;
-      const bool ok = rx_status(ids[j], out + (size_t)j * block_len, block_len, per_packet_timeout_ms * 1000UL, &err);
+      const bool ok = rx_status(ids[j], out + (uint32_t)j * block_len, block_len, per_packet_timeout_ms * 1000u, &err);
       if ((err & ERR_ALERT_BIT) != 0) alert = true;
       if (!ok) {
         need_idle_wait_ = true;  // remaining servos in the ID list may still be transmitting
@@ -326,19 +325,19 @@ class Transport {
 
   // Sync Write `data_len` bytes starting at `addr` to `count` servos (`ids[j]`, `data + j * data_len`).
   bool sync_write(uint16_t addr, uint16_t data_len, const uint8_t *ids, const uint8_t *data, uint8_t count) {
-    if (count == 0 || data_len == 0 || (size_t)count * (1u + data_len) > 128) return false;
+    if (count == 0 || data_len == 0 || (uint32_t)count * (1u + data_len) > 128u) return false;
     uint8_t params[4 + 128];
     params[0] = (uint8_t)(addr & 0xFFu);
     params[1] = (uint8_t)(addr >> 8);
     params[2] = (uint8_t)(data_len & 0xFFu);
     params[3] = (uint8_t)(data_len >> 8);
-    size_t p = 4;
+    uint32_t p = 4;
     for (uint8_t j = 0; j < count; j++) {
       params[p++] = ids[j];
-      for (uint16_t k = 0; k < data_len; k++) params[p++] = data[(size_t)j * data_len + k];
+      for (uint16_t k = 0; k < data_len; k++) params[p++] = data[(uint32_t)j * data_len + k];
     }
     uint8_t tx[200];
-    const size_t n = build_packet(BROADCAST_ID, INST_SYNC_WRITE, params, p, tx, sizeof tx);
+    const uint32_t n = build_packet(BROADCAST_ID, INST_SYNC_WRITE, params, p, tx, (uint32_t)sizeof tx);
     if (!n) return false;
     prepare_bus();
     port_.write(tx, n);
