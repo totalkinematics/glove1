@@ -4100,6 +4100,71 @@ static void test_r53_dxl2_and_controller_boundary_guards() {
     for (uint32_t i = 0; i < 12; i++) crc14 = dxl2::crc16_update(crc14, buf14[i]);
     CHECK(buf14[12] == (uint8_t)(crc14 & 0xFFu) && buf14[13] == (uint8_t)(crc14 >> 8));
     delete[] buf14;
+
+    // R54 (NEON-R53-5 / CARBON-R53-4, kills DXL_A3): TX post-stuffing prev2/prev1 reset on {FF, FF, FD, FD}
+    // and {FF, FF, FD, FF, FD} must emit exactly ONE stuffed 0xFD (never re-trigger stuffing on trailing bytes).
+    const uint8_t stuff_fd[4] = {0xFF, 0xFF, 0xFD, 0xFD};
+    uint8_t *buf15 = new uint8_t[15];
+    const uint32_t n15 = dxl2::build_packet(1, dxl2::INST_WRITE, stuff_fd, 4, buf15, 15);
+    CHECK(n15 == 15);
+    CHECK(buf15[5] == 8 && buf15[6] == 0);  // inst(1) + 5 stuffed param bytes + crc(2)
+    CHECK(buf15[8] == 0xFF && buf15[9] == 0xFF && buf15[10] == 0xFD && buf15[11] == 0xFD && buf15[12] == 0xFD);
+    uint16_t crc15 = 0;
+    for (uint32_t i = 0; i < 13; i++) crc15 = dxl2::crc16_update(crc15, buf15[i]);
+    CHECK(buf15[13] == (uint8_t)(crc15 & 0xFFu) && buf15[14] == (uint8_t)(crc15 >> 8));
+    delete[] buf15;
+
+    const uint8_t stuff_ff_fd[5] = {0xFF, 0xFF, 0xFD, 0xFF, 0xFD};
+    uint8_t *buf16 = new uint8_t[16];
+    const uint32_t n16 = dxl2::build_packet(1, dxl2::INST_WRITE, stuff_ff_fd, 5, buf16, 16);
+    CHECK(n16 == 16);
+    CHECK(buf16[5] == 9 && buf16[6] == 0);
+    CHECK(buf16[8] == 0xFF && buf16[9] == 0xFF && buf16[10] == 0xFD && buf16[11] == 0xFD &&
+          buf16[12] == 0xFF && buf16[13] == 0xFD);
+    uint16_t crc16 = 0;
+    for (uint32_t i = 0; i < 14; i++) crc16 = dxl2::crc16_update(crc16, buf16[i]);
+    CHECK(buf16[14] == (uint8_t)(crc16 & 0xFFu) && buf16[15] == (uint8_t)(crc16 >> 8));
+    delete[] buf16;
+  }
+
+  // 1b. R54 (NEON-R53-5 / CARBON-R53-4, kills DXL_A9): direct rx_status() must zero *err_out on entry even when
+  //     failing on timeout, bad CRC, or wrong ID (never leaking a caller's pre-seeded 0x80 Hardware Error Alert).
+  {
+    FakeClock clk;
+    FakeUart uart;
+    uart.clk = &clk;
+    dxl2::Transport<FakeUart, FakeClock> proto(uart, clk);
+    uint8_t out[4] = {};
+
+    // Timeout with pre-seeded 0x80 alert bit.
+    uint8_t err = 0x80;
+    CHECK(!proto.rx_status(1, out, 2, 1000, &err));
+    CHECK(err == 0);
+
+    // Bad CRC status packet with pre-seeded 0x80 alert bit.
+    const uint8_t pay2[2] = {0x11, 0x22};
+    uint8_t bad_pkt[20] = {};
+    const size_t bad_len = make_status_packet(1, 0x80, pay2, 2, bad_pkt, sizeof bad_pkt);
+    bad_pkt[bad_len - 1] ^= 0xFFu;
+    uart.push_rx(bad_pkt, bad_len);
+    err = 0x80;
+    CHECK(!proto.rx_status(1, out, 2, 5000, &err));
+    CHECK(err == 0);
+
+    // Clean status packet clears pre-seeded err to 0; genuine 0x80 packet writes 0x80.
+    uint8_t ok_pkt[20] = {};
+    const size_t ok_len = make_status_packet(1, 0x00, pay2, 2, ok_pkt, sizeof ok_pkt);
+    uart.push_rx(ok_pkt, ok_len);
+    err = 0x80;
+    CHECK(proto.rx_status(1, out, 2, 5000, &err));
+    CHECK(err == 0 && out[0] == 0x11 && out[1] == 0x22);
+
+    uint8_t alert_pkt[20] = {};
+    const size_t alert_len = make_status_packet(1, 0x80, pay2, 2, alert_pkt, sizeof alert_pkt);
+    uart.push_rx(alert_pkt, alert_len);
+    err = 0x00;
+    CHECK(proto.rx_status(1, out, 2, 5000, &err));
+    CHECK(err == 0x80);
   }
 
   // 2. dxl2::Transport::rx_status transient negative read() (c < 0) must be skipped, not cast to 0xFF (NEON-R52-4).
@@ -4221,6 +4286,16 @@ static void test_r53_dxl2_and_controller_boundary_guards() {
     CHECK(proto.sync_write(glove1::ADDR_GOAL_CURRENT, 3, ids32, data96, 32));
     CHECK(uart.last_tx_len == 10 + 4 + 128);
     CHECK(!proto.sync_write(glove1::ADDR_GOAL_CURRENT, 4, ids32, data128, 32));
+
+    // R54 (NEON-R53-5 / CARBON-R53-4, kills DXL_A17 & DXL_A18): sync_write must reject count == 0
+    // and data_len == 0 with zero wire bytes transmitted.
+    uart.last_tx_len = 0;
+    CHECK(!proto.sync_write(glove1::ADDR_GOAL_CURRENT, 2, ids32, data96, 0));
+    CHECK(uart.last_tx_len == 0);
+    CHECK(!proto.sync_write(glove1::ADDR_GOAL_CURRENT, 0, ids32, data96, 2));
+    CHECK(uart.last_tx_len == 0);
+    CHECK(!proto.sync_read(glove1::ADDR_PRESENT_CURRENT, 2, ids32, 0, out64, 5, &alert));
+    CHECK(uart.last_tx_len == 0);
   }
 
   // 6. glove1::put_fixed2 exact +/-2.0e7 boundary parity with app/sim.py and app/link.py (NEON-R52-4).
