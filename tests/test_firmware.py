@@ -38,6 +38,7 @@ Verification is structured into three compiler- and binary-backed pillars:
 from __future__ import annotations
 
 import functools
+import json
 import math
 import re
 import shutil
@@ -255,17 +256,284 @@ def _toolchain_forbidden_macros() -> frozenset[str]:
     return frozenset(macros)
 
 
+_AST_ARDUINO_STUB_HDR = r"""
+#include <stdint.h>
+#include <stddef.h>
+static const int INPUT_PULLUP = 2;
+static const int OUTPUT = 1;
+static const int LOW = 0;
+static const int HIGH = 1;
+static const int LED_BUILTIN = 32;
+static const int BDPIN_DXL_PWR_EN = 31;
+static const uint32_t EPX_SIZE = 64;
+static const uint8_t USB_EPT_NUM = 8;
+static inline void pinMode(int, int) {}
+static inline void digitalWrite(int, int) {}
+static inline int digitalRead(int) { return HIGH; }
+static inline void delay(uint32_t) {}
+static inline uint32_t millis() { return 0; }
+static inline uint32_t micros() { return 0; }
+struct _AstStream {
+  void begin(uint32_t) {}
+  int available() { return 0; }
+  int read() { return -1; }
+  size_t write(const uint8_t *, size_t n) { return n; }
+  void flush() {}
+};
+static _AstStream Serial, Serial1;
+struct _AstUsbDev { bool configured() { return true; } };
+static _AstUsbDev USBDevice;
+struct _AstUsbEp {
+  struct { struct { uint8_t EPTYPE1; } bit; } EPCFG;
+  struct { struct { uint8_t BK1RDY; } bit; } EPSTATUS;
+};
+struct _AstUsbReg { struct { _AstUsbEp DeviceEndpoint[8]; } DEVICE; };
+static _AstUsbReg _ast_usb_reg;
+static _AstUsbReg *const USB = &_ast_usb_reg;
+struct _AstGclk {
+  struct { struct { uint8_t SYNCBUSY; } bit; } STATUS;
+  struct { uint32_t reg; } GENDIV, GENCTRL;
+  struct { uint16_t reg; } CLKCTRL;
+};
+static _AstGclk _ast_gclk_reg;
+static _AstGclk *const GCLK = &_ast_gclk_reg;
+static inline uint32_t GCLK_GENDIV_ID(uint32_t v) { return v; }
+static inline uint32_t GCLK_GENDIV_DIV(uint32_t v) { return v << 8; }
+static inline uint32_t GCLK_GENCTRL_ID(uint32_t v) { return v; }
+static const uint32_t GCLK_GENCTRL_GENEN = 1u << 16;
+static const uint32_t GCLK_GENCTRL_SRC_OSCULP32K = 3u << 8;
+static const uint32_t GCLK_GENCTRL_DIVSEL = 1u << 20;
+static const uint16_t GCLK_CLKCTRL_ID_WDT = 3u;
+static const uint16_t GCLK_CLKCTRL_CLKEN = 1u << 14;
+static const uint16_t GCLK_CLKCTRL_GEN_GCLK2 = 2u << 8;
+struct _AstWdt {
+  struct { struct { uint8_t SYNCBUSY; } bit; } STATUS;
+  struct { uint8_t reg; } CONFIG, CLEAR;
+  struct { uint8_t reg; struct { uint8_t ENABLE; } bit; } CTRL;
+};
+static _AstWdt _ast_wdt_reg;
+static _AstWdt *const WDT = &_ast_wdt_reg;
+static const uint8_t WDT_CONFIG_PER_512 = 6u;
+static const uint8_t WDT_CTRL_ENABLE = 2u;
+static const uint8_t WDT_CLEAR_CLEAR_KEY = 0xA5u;
+"""
+
+
+def _find_clang_cxx() -> str | None:
+    """Return a Clang C++ compiler supporting `-Xclang -ast-dump=json`, or None if unavailable."""
+    for cand in (shutil.which("clang++"), CXX):
+        if not cand:
+            continue
+        try:
+            ver = subprocess.run([cand, "--version"], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if ver.returncode == 0 and "clang" in (ver.stdout + ver.stderr).lower():
+            return cand
+    return None
+
+
+def _assert_pillar_c_clang_ast_guards(fw_dir: Path) -> None:
+    """Compiler-backed Pillar C Clang AST verifier (NEON-R52-1, CARBON-R52-1, OPUS-R52-1):
+    Parses the resolved C++17 AST of ALL 5 firmware source files (`firmware.ino`, `src/controller.h`,
+    `src/controller.cpp`, `src/dxl2.h`, `src/serial_tx.hpp`) and fails closed on ANY:
+      - LP64-vs-ILP32 width-divergent type (`long`, `unsigned long`, `size_t`, `ssize_t`, `ptrdiff_t`,
+        `intptr_t`, `uintptr_t`, `long double`) except explicit `(uint32_t)sizeof <fixed char/uint8 array>`
+        and Arduino/Stream `write(const uint8_t*, size_t)` boundary calls immediately narrowed to `uint32_t`;
+      - Pointer-minus-pointer subtraction (`ptrdiff_t`, closing `(&JOINTS[1] - &JOINTS[0])` probes);
+      - `PointerToIntegral` or `IntegralToPointer` casts;
+      - `alignof` or `sizeof` on anything other than a constant-size `char`/`uint8_t` array;
+      - `__builtin_*` function calls;
+      - Class/function template specializations beyond the exact allowlisted templates, or overloaded
+        functions in firmware/ (preventing `unsigned int` vs `uint32_t`/`unsigned long` overload tricks)."""
+    clang = _find_clang_cxx()
+    if not clang:
+        return
+    fw_real = str(fw_dir.resolve())
+    with tempfile.TemporaryDirectory(prefix="glove1_ast_") as td:
+        td_path = Path(td)
+        driver = td_path / "ast_check.cpp"
+        driver.write_text(
+            _AST_ARDUINO_STUB_HDR
+            + '#include "src/controller.cpp"\n'
+            + '#include "firmware.ino"\n'
+            + "void _ast_force_instantiate() {\n"
+            + "  setup();\n"
+            + "  loop();\n"
+            + "  uint8_t dummy_b[4] = {};\n"
+            + "  (void)dxl2::build_packet(1, 2, dummy_b, 1, dummy_b, 4);\n"
+            + "  glove1::ReplyTx rtx; UsbTxSink sk; rtx.send_line(\"OK\", 0); rtx.pump(sk, 0);\n"
+            + "}\n",
+            encoding="utf-8",
+        )
+        r = subprocess.run(
+            [clang, "-std=c++17", "-fsyntax-only", "-Xclang", "-ast-dump=json", "-I", str(fw_dir), str(driver)],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, f"Pillar C Clang AST check failed to parse firmware/:\n{r.stderr[-3000:]}"
+        root = json.loads(r.stdout)
+
+    def _is_lp64_divergent_type(ts: str) -> bool:
+        if not ts:
+            return False
+        s = re.sub(r"\b(?:unsigned\s+|signed\s+)?long\s+long\b", "I64", ts)
+        return bool(
+            re.search(
+                r"\b(?:size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|long\s+double|unsigned\s+long|signed\s+long|long)\b",
+                s,
+            )
+        )
+
+    def _is_fixed_byte_array_type(ts: str) -> bool:
+        return bool(re.match(r"^(?:const\s+)?(?:char|unsigned char|uint8_t)\s*\[\d+\]$", ts.strip()))
+
+    def _is_write_member_call(node: dict) -> bool:
+        if node.get("kind") != "CXXMemberCallExpr":
+            return False
+        inner = node.get("inner") or []
+        if not inner:
+            return False
+        callee = inner[0]
+        return callee.get("kind") == "MemberExpr" and callee.get("name") == "write"
+
+    violations: list[str] = []
+    seen_fns: dict[tuple[str, str], int] = {}
+
+    def _walk(node: object, cur_file: str | None, parent: dict | None, grandparent: dict | None) -> None:
+        if not isinstance(node, dict):
+            return
+        loc = node.get("loc") or {}
+        for key in ("file",):
+            if key in loc:
+                cur_file = str(Path(loc[key]).resolve())
+        for subkey in ("expansionLoc", "spellingLoc"):
+            sub = loc.get(subkey)
+            if isinstance(sub, dict) and "file" in sub:
+                cur_file = str(Path(sub["file"]).resolve())
+
+        in_fw = cur_file is not None and cur_file.startswith(fw_real + "/") and not cur_file.endswith("/config.h")
+        if in_fw:
+            rel_f = Path(cur_file).relative_to(fw_real).as_posix()
+            line_no = loc.get("line", "?")
+            kind = node.get("kind", "")
+            tinfo = node.get("type") or {}
+            qt = tinfo.get("qualType", "")
+            dqt = tinfo.get("desugaredQualType", qt)
+
+            # 1. Pointer subtraction (ptrdiff_t) — closes `(&JOINTS[1] - &JOINTS[0])` probes.
+            if kind == "BinaryOperator" and node.get("opcode") == "-":
+                inner = node.get("inner") or []
+                if len(inner) == 2:
+                    lt = (inner[0].get("type") or {}).get("desugaredQualType") or (inner[0].get("type") or {}).get("qualType", "")
+                    rt = (inner[1].get("type") or {}).get("desugaredQualType") or (inner[1].get("type") or {}).get("qualType", "")
+                    if "*" in lt and "*" in rt:
+                        violations.append(f"{rel_f}:{line_no}: pointer subtraction ({lt} - {rt}) produces ptrdiff_t")
+
+            # 2. Pointer<->integer casts.
+            if kind in ("CStyleCastExpr", "CXXStaticCastExpr", "CXXReinterpretCastExpr", "CXXFunctionalCastExpr", "ImplicitCastExpr"):
+                ck = node.get("castKind", "")
+                if ck in ("PointerToIntegral", "IntegralToPointer"):
+                    violations.append(f"{rel_f}:{line_no}: forbidden {ck} cast to {qt!r}")
+
+            # 3. sizeof / alignof: ONLY `sizeof` on constant-size char/uint8_t arrays cast directly to uint32_t.
+            if kind == "UnaryExprOrTypeTraitExpr":
+                trait_name = node.get("name", "")
+                arg_t = (node.get("argType") or {}).get("desugaredQualType") or (node.get("argType") or {}).get("qualType", "")
+                if not arg_t and (node.get("inner") or []):
+                    ch0 = node["inner"][0]
+                    arg_t = (ch0.get("type") or {}).get("desugaredQualType") or (ch0.get("type") or {}).get("qualType", "")
+                parent_ok = (
+                    parent is not None
+                    and parent.get("kind") == "ImplicitCastExpr"
+                    and grandparent is not None
+                    and grandparent.get("kind") == "CStyleCastExpr"
+                    and (grandparent.get("type") or {}).get("qualType") == "uint32_t"
+                ) or (
+                    parent is not None
+                    and parent.get("kind") == "CStyleCastExpr"
+                    and (parent.get("type") or {}).get("qualType") == "uint32_t"
+                )
+                if trait_name != "sizeof" or not _is_fixed_byte_array_type(arg_t) or not parent_ok:
+                    violations.append(
+                        f"{rel_f}:{line_no}: forbidden {trait_name}({arg_t!r}) (parent={parent.get('kind') if parent else None})"
+                    )
+
+            # 4. Builtin calls (`__builtin_clzl`, `__builtin_popcountl`, etc.).
+            if kind == "CallExpr":
+                inner = node.get("inner") or []
+                if inner:
+                    callee_txt = json.dumps(inner[0])
+                    if "__builtin_" in callee_txt:
+                        violations.append(f"{rel_f}:{line_no}: forbidden compiler builtin call")
+
+            # 5. Template specializations & function overloading (blocks `unsigned int` vs `uint32_t` overload probes).
+            if kind == "ClassTemplatePartialSpecializationDecl":
+                violations.append(f"{rel_f}:{line_no}: forbidden template partial specialization {node.get('name', '')!r}")
+            if kind == "ClassTemplateSpecializationDecl" and node.get("name") not in ("Transport",):
+                violations.append(f"{rel_f}:{line_no}: forbidden template specialization {node.get('name', '')!r}")
+            if kind == "FunctionDecl" and not node.get("isImplicit") and node.get("name"):
+                if node.get("explicitSpecialization"):
+                    violations.append(f"{rel_f}:{line_no}: forbidden explicit function template specialization {node['name']!r}")
+                # Deduplicate declaration + definition with identical signature; skip implicit template instantiations
+                # of allowlisted function templates (`run_due_tick`), and reject distinct overloads.
+                if parent is None or parent.get("kind") != "FunctionTemplateDecl":
+                    sig_key = (rel_f, node["name"])
+                    if sig_key in seen_fns and seen_fns[sig_key] != qt:
+                        violations.append(
+                            f"{rel_f}:{line_no}: forbidden overloaded function {node['name']!r}: {seen_fns[sig_key]!r} vs {qt!r}"
+                        )
+                    seen_fns[sig_key] = qt
+
+            # 6. LP64-vs-ILP32-divergent types anywhere in firmware/ AST (strictly excluding the 2 exact seams).
+            if _is_lp64_divergent_type(qt) or _is_lp64_divergent_type(dqt):
+                allow_node = False
+                # Seam A: `(uint32_t)sizeof <fixed byte array>`
+                if kind == "UnaryExprOrTypeTraitExpr" and node.get("name") == "sizeof":
+                    allow_node = True
+                # Seam B: Arduino/Stream `write(const uint8_t*, size_t)` call returning `size_t` (discarded or cast to uint32_t)
+                # and its implicit `uint32_t -> size_t` argument conversion.
+                elif _is_write_member_call(node):
+                    pkind = parent.get("kind") if parent else ""
+                    if pkind in ("CompoundStmt", "IfStmt", "ForStmt", "WhileStmt"):
+                        allow_node = True
+                    elif pkind == "ImplicitCastExpr" and grandparent is not None and grandparent.get("kind") == "CStyleCastExpr" and (grandparent.get("type") or {}).get("qualType") == "uint32_t":
+                        allow_node = True
+                    elif pkind == "CStyleCastExpr" and (parent.get("type") or {}).get("qualType") == "uint32_t":
+                        allow_node = True
+                elif kind == "ImplicitCastExpr" and parent is not None and _is_write_member_call(parent) and node.get("castKind") == "IntegralCast":
+                    inner = node.get("inner") or []
+                    src_qt = (inner[0].get("type") or {}).get("qualType", "") if inner else ""
+                    if src_qt in ("uint32_t", "const uint32_t"):
+                        allow_node = True
+                elif kind == "MemberExpr" and node.get("name") == "write" and parent is not None and _is_write_member_call(parent):
+                    allow_node = True
+                elif kind == "ImplicitCastExpr" and parent is not None and parent.get("kind") == "CStyleCastExpr" and (parent.get("type") or {}).get("qualType") == "uint32_t":
+                    inner = node.get("inner") or []
+                    if inner and (_is_write_member_call(inner[0]) or inner[0].get("kind") == "UnaryExprOrTypeTraitExpr"):
+                        allow_node = True
+                if not allow_node:
+                    violations.append(
+                        f"{rel_f}:{line_no}: LP64/ILP32-divergent AST type {qt!r} (desugared {dqt!r}) on {kind} {node.get('name', '')!r}"
+                    )
+
+        for ch in node.get("inner") or []:
+            _walk(ch, cur_file, node, parent)
+
+    _walk(root, None, None, None)
+    assert not violations, "Pillar C Clang AST guard violations:\n" + "\n".join(violations[:30])
+
+
 def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
-    """Close the Pillar A <-> Pillar B preprocessor & target-width seam (R46-R51):
+    """Close the Pillar A <-> Pillar B preprocessor & target-width seam (R46-R53):
     - Every C/C++/Arduino file under firmware/ (other than generated config.h) must be explicitly allowlisted.
     - Exact per-file allowlists for `#include`, conditional-compilation directives, and `#define`/`#undef`.
-    - Dynamic toolchain/standard-header macro allowlist: intersects EVERY identifier in firmware/ against
-      all `-dM -E` macros from both host CXX and ARM GCC (catching `INT_FAST16_MAX`, `__GNUC__`, `WCHAR_MAX`,
-      `__SIZE_TYPE__`, etc.; OPUS-R51-1).
-    - Exact per-file allowlists for LP64/ILP32-sensitive `size_t`, `long`, `L`/`UL` literals, `strlen`,
-      `sizeof`, `template`, `decltype`, `auto`, and `reinterpret_cast` — closing `size_t` shift-truncation
-      width probes (`(z << 31) << 1`), template functional pointer casts (`T(addr)->...`), and pointer aliasing
-      (`typedef`/`using`/`union`) (NEON-R51-1, CARBON-R51-2)."""
+    - Dynamic toolchain/standard-header macro allowlist + total ban on reserved `__*` identifiers (catching
+      `__builtin_clzl`, `__builtin_popcountl`, `INT_FAST16_MAX`, `__GNUC__`, `__SIZE_TYPE__`, etc.).
+    - Zero-tolerance ban on LP64/ILP32-sensitive `size_t`, `long`, `L`/`UL` literals, `strlen`, and unsuffixed
+      decimal literals >= 2^31; exact whole-line allowlist for `sizeof`, `template`, `decltype`, `auto`, and
+      `reinterpret_cast`.
+    - Compiler-backed Clang JSON AST verification (`_assert_pillar_c_clang_ast_guards`) proving zero
+      LP64-vs-ILP32-divergent types, pointer subtractions, pointer<->int casts, or builtins across all 5 files."""
     allowed_conds: dict[str, list[str]] = {
         "firmware.ino": ["#if defined(BDPIN_DXL_PWR_EN)", "#endif"],
         "src/controller.cpp": ["#if defined(__clang__)", "#endif"],
@@ -289,22 +557,16 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         ],
         "src/controller.cpp": [
             '#include "controller.h"',
-            "#include <math.h>",
-            "#include <string.h>",
         ],
         "src/controller.h": [
-            "#include <stddef.h>",
             "#include <stdint.h>",
             '#include "../config.h"',
         ],
         "src/dxl2.h": [
-            "#include <stddef.h>",
             "#include <stdint.h>",
         ],
         "src/serial_tx.hpp": [
-            "#include <stddef.h>",
             "#include <stdint.h>",
-            "#include <string.h>",
             '#include "../config.h"',
         ],
     }
@@ -346,105 +608,34 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         r"|(?:(?:\(\s*size_t\s*\)\s*0|\bsize_t\s*\(\s*0\s*\)|\bstatic_cast\s*<\s*size_t\s*>\s*\(\s*0\s*\))\s*-\s*1\b))"
     )
     func_ptr_deref_re = re.compile(r"\b[A-Za-z_]\w*\s*\([^()]*\)\s*->")
-    sizeof_re = re.compile(r"\bsizeof\b(?:\s*\([^)]*\)|\s+[A-Za-z_]\w*|\s*&)?")
-    allowed_sizeof: dict[str, list[str]] = {
-        "firmware.ino": ["sizeof reply"],
-        "src/controller.cpp": ["sizeof tmp", "sizeof line_", "sizeof line_", "sizeof line_"],
+    reserved_dunder_re = re.compile(r"\b__\w*\b")
+    sizeof_re = re.compile(r"\bsizeof\b")
+    allowed_sizeof_lines: dict[str, list[str]] = {
+        "firmware.ino": [
+            "if (controller->pump(Serial, cmd_now, reply, (uint32_t)sizeof reply)) {",
+        ],
+        "src/controller.cpp": [
+            "} while (v && n < (int)(uint32_t)sizeof tmp);",
+            "} else if (line_len_ + 1u < (uint32_t)sizeof line_) {",
+            'while (line_len < (uint32_t)sizeof line_ && line[line_len] != "") line_len++;',
+            "if (line_len >= (uint32_t)sizeof line_) {",
+        ],
         "src/controller.h": [],
-        "src/dxl2.h": ["sizeof tx", "sizeof params", "sizeof tx", "sizeof tx", "sizeof tx"],
+        "src/dxl2.h": [
+            "const uint32_t n = build_packet(id, INST_WRITE, params, (uint32_t)(2u + size), tx, (uint32_t)sizeof tx);",
+            "const uint32_t n = build_packet(id, INST_READ, params, (uint32_t)sizeof params, tx, (uint32_t)sizeof tx);",
+            "const uint32_t n = build_packet(BROADCAST_ID, INST_SYNC_READ, params, (uint32_t)(4u + count), tx, (uint32_t)sizeof tx);",
+            "const uint32_t n = build_packet(BROADCAST_ID, INST_SYNC_WRITE, params, p, tx, (uint32_t)sizeof tx);",
+        ],
         "src/serial_tx.hpp": [],
     }
     c_ptr_cast_re = re.compile(r"\(\s*[^()]*\*\s*(?:(?:const|volatile)\s*)*\)")
     long_type_re = re.compile(r"\b(?:unsigned\s+long|signed\s+long|long)\b")
-    allowed_long_lines: dict[str, list[str]] = {
-        "firmware.ino": [],
-        "src/controller.cpp": [
-            "void put_uint(char *&p, char *end, unsigned long v) {",
-            "void put_int(char *&p, char *end, long v) {",
-            "unsigned long u = v < 0 ? 0UL - (unsigned long)v : (unsigned long)v;",
-            "long c = (long)(v * 100.0 + (v >= 0.0 ? 0.5 : -0.5));",
-            "unsigned long u = c < 0 ? 0UL - (unsigned long)c : (unsigned long)c;",
-            "out[j] = (int16_t)(JOINTS[j].sign * (long)(ma + (ma >= 0.0 ? 0.5 : -0.5)));",
-            "put_uint(p, end, (unsigned long)now_ms);",
-            "put_uint(p, end, (unsigned long)(uint32_t)(entry_ms - last_cmd_ms_));",
-            "put_uint(p, end, (unsigned long)bus_.read_us());",
-        ],
-        "src/controller.h": [],
-        "src/dxl2.h": [],
-        "src/serial_tx.hpp": [],
-    }
+    allowed_long_lines: dict[str, list[str]] = {rel: [] for rel in allowed_conds}
     size_t_re = re.compile(r"\bsize_t\b")
-    allowed_size_t_lines: dict[str, list[str]] = {
-        "firmware.ino": [
-            "const uint8_t *b = &raw_state_[(size_t)j * STATE_BLOCK_LEN];",
-            "size_t write(const uint8_t *data, size_t len) {",
-            "const size_t wrote = Serial.write(data, len);",
-        ],
-        "src/controller.cpp": [
-            "void put_n(char *&p, char *end, const char *s, size_t n) {",
-            "for (size_t i = 0; i < n && p < end; i++) *p++ = s[i];",
-            "const size_t MAX_V_SEQ_LEN = 64;",
-            "bool alnum_token(const char *s, const char *&start, size_t &len) {",
-            "len = (size_t)(s - start);",
-            "void Controller::state_line(uint32_t now_ms, char *reply, size_t cap) const {",
-            "bool Controller::feed(char c, uint32_t now_ms, char *reply, size_t cap) {",
-            "bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t cap) {",
-            "size_t line_len = 0;",
-            "size_t seq_len = 0;",
-        ],
-        "src/controller.h": [
-            "bool handle(const char *line, uint32_t now_ms, char *reply, size_t cap);",
-            "bool feed(char c, uint32_t now_ms, char *reply, size_t cap);",
-            "bool pump(Source &in, uint32_t now_ms, char *reply, size_t cap) {",
-            "void state_line(uint32_t now_ms, char *reply, size_t cap) const;",
-            "size_t line_len_ = 0;",
-        ],
-        "src/dxl2.h": [
-            "const size_t MAX_RX_SCAN_BYTES = 1024;",
-            "inline size_t build_packet(uint8_t id, uint8_t inst, const uint8_t *params, size_t param_len, uint8_t *out,",
-            "size_t cap) {",
-            "size_t n = 8;",
-            "for (size_t i = 0; i < param_len; i++) {",
-            "for (size_t i = 0; i < n; i++) crc = crc16_update(crc, out[i]);",
-            "bool rx_status(uint8_t expected_id, uint8_t *out_buf, size_t expected_len, uint32_t timeout_us,",
-            "size_t out_len = 0;",
-            "size_t bytes_read = 0;",
-            "const size_t n = build_packet(id, INST_WRITE, params, (size_t)(2 + size), tx, sizeof tx);",
-            "const size_t n = build_packet(id, INST_READ, params, sizeof params, tx, sizeof tx);",
-            "const size_t n = build_packet(BROADCAST_ID, INST_SYNC_READ, params, (size_t)(4 + count), tx, sizeof tx);",
-            "const bool ok = rx_status(ids[j], out + (size_t)j * block_len, block_len, per_packet_timeout_ms * 1000UL, &err);",
-            "if (count == 0 || data_len == 0 || (size_t)count * (1u + data_len) > 128) return false;",
-            "size_t p = 4;",
-            "for (uint16_t k = 0; k < data_len; k++) params[p++] = data[(size_t)j * data_len + k];",
-            "const size_t n = build_packet(BROADCAST_ID, INST_SYNC_WRITE, params, p, tx, sizeof tx);",
-        ],
-        "src/serial_tx.hpp": [
-            "static const size_t MAX_REPLY_LEN = 511;",
-            "static const size_t MAX_CHUNK = 63;",
-            "static const size_t CAPACITY = 2048;",
-            "size_t n = s ? strlen(s) : 0;",
-            "const size_t need = n + 2;",
-            "for (size_t i = 0; i < n; ++i) {",
-            "const size_t offset = ABORT_SEP_LEN - sep_pending_;",
-            "size_t chunk = (size_t)sep_pending_;",
-            "if ((size_t)avail < chunk) chunk = (size_t)avail;",
-            "const size_t wrote = sink.write(SEP + offset, chunk);",
-            "const size_t contig = CAPACITY - head_;",
-            "size_t chunk = count_ < contig ? count_ : contig;",
-            "if ((size_t)avail < chunk) chunk = (size_t)avail;",
-            "const size_t wrote = sink.write(reinterpret_cast<const uint8_t *>(buf_ + head_), chunk);",
-            "size_t head_;",
-            "size_t count_;",
-        ],
-    }
+    allowed_size_t_lines: dict[str, list[str]] = {rel: [] for rel in allowed_conds}
     strlen_re = re.compile(r"\bstrlen\b")
-    allowed_strlen_lines: dict[str, list[str]] = {
-        "firmware.ino": [],
-        "src/controller.cpp": [],
-        "src/controller.h": [],
-        "src/dxl2.h": [],
-        "src/serial_tx.hpp": ["size_t n = s ? strlen(s) : 0;"],
-    }
+    allowed_strlen_lines: dict[str, list[str]] = {rel: [] for rel in allowed_conds}
     template_re = re.compile(r"\btemplate\b")
     allowed_template_lines: dict[str, list[str]] = {
         "firmware.ino": [],
@@ -476,13 +667,8 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         "src/serial_tx.hpp": [],
     }
     long_lit_re = re.compile(r"\b(?:0[xX][0-9a-fA-F]+|\d+)[uU]?[lL](?![lL])\b")
-    allowed_long_lits: dict[str, list[str]] = {
-        "firmware.ino": [],
-        "src/controller.cpp": ["0UL", "0UL"],
-        "src/controller.h": [],
-        "src/dxl2.h": ["1000UL", "1000UL", "1000UL"],
-        "src/serial_tx.hpp": [],
-    }
+    allowed_long_lits: dict[str, list[str]] = {rel: [] for rel in allowed_conds}
+    unsuffixed_dec_re = re.compile(r"(?<![.\w])([1-9]\d{9,})(?![.\w])")
     reinterpret_kw_re = re.compile(r"\breinterpret_cast\b")
     reinterpret_re = re.compile(r"\breinterpret_cast\s*<[^>]+>\s*\([^)]*\)")
     allowed_reinterpret: dict[str, list[str]] = {
@@ -522,8 +708,11 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         idents = set(re.findall(r"\b[A-Za-z_]\w*\b", code))
         bad_macros = sorted((idents & forbidden_macros) - allowed_toolchain_macros[rel])
         assert not bad_macros, f"forbidden toolchain/target macro(s) in firmware/{rel}: {bad_macros}"
+        body_code = "\n".join(non_preproc_lines)
+        dunder_hits = sorted(set(reserved_dunder_re.findall(body_code)))
+        assert not dunder_hits, f"forbidden reserved `__*` identifier/builtin in firmware/{rel}: {dunder_hits}"
         if allowed_toolchain_macros[rel]:
-            body_idents = set(re.findall(r"\b[A-Za-z_]\w*\b", "\n".join(non_preproc_lines)))
+            body_idents = set(re.findall(r"\b[A-Za-z_]\w*\b", body_code))
             leaked_macros = sorted(body_idents & allowed_toolchain_macros[rel])
             assert not leaked_macros, f"toolchain macro used outside #if guard in firmware/{rel}: {leaked_macros}"
         width_hits = target_width_re.findall(code)
@@ -532,15 +721,14 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         assert not neg_hits, f"forbidden negative/complement width probe in firmware/{rel}: {neg_hits}"
         func_deref_hits = func_ptr_deref_re.findall(code)
         assert not func_deref_hits, f"forbidden functional pointer cast/deref in firmware/{rel}: {func_deref_hits}"
-        sizeof_hits = sizeof_re.findall(code)
-        assert sizeof_hits == allowed_sizeof[rel], (
-            f"unexpected sizeof expression in firmware/{rel}: {sizeof_hits} (allowed {allowed_sizeof[rel]})"
-        )
         ptr_cast_hits = c_ptr_cast_re.findall(code)
         assert not ptr_cast_hits, f"forbidden C-style pointer cast in firmware/{rel}: {ptr_cast_hits}"
+        big_decs = [tok for tok in unsuffixed_dec_re.findall(body_code) if int(tok) >= 2147483648]
+        assert not big_decs, f"forbidden unsuffixed decimal literal >= 2^31 (LP64 long vs ILP32 long long) in firmware/{rel}: {big_decs}"
         for kind, pat, allow_map in (
             ("LP64/ILP32-sensitive `long` type", long_type_re, allowed_long_lines),
             ("LP64/ILP32-sensitive `size_t` expression", size_t_re, allowed_size_t_lines),
+            ("`sizeof` expression", sizeof_re, allowed_sizeof_lines),
             ("`strlen` call", strlen_re, allowed_strlen_lines),
             ("`template` declaration", template_re, allowed_template_lines),
             ("`decltype` expression", decltype_re, allowed_decltype_lines),
@@ -559,6 +747,7 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         assert len(reint_kw_hits) == len(allowed_reinterpret[rel]) and reint_hits == allowed_reinterpret[rel], (
             f"unexpected reinterpret_cast in firmware/{rel}: kw={len(reint_kw_hits)} hits={reint_hits}"
         )
+    _assert_pillar_c_clang_ast_guards(fw_dir)
 
 
 def test_firmware_has_no_untested_board_conditional_compilation():
@@ -942,7 +1131,7 @@ _COMPILED_SKETCH_MUTANTS: list[tuple[str, str, object]] = [
      lambda s: _replace_once(s, "if (glove1::run_due_tick(next_tick_ms, millis, [](uint32_t now) { controller->tick(now); }))",
                              "if (USBDevice.configured() && glove1::run_due_tick(next_tick_ms, millis, [](uint32_t now) { controller->tick(now); }))")),
     ("M09_for_j_reset_hang_in_read_state", "firmware.ino",
-     lambda s: _insert_after_once(s, "    for (int j = 0; j < NUM_JOINTS; j++) {\n      const uint8_t *b = &raw_state_[(size_t)j * STATE_BLOCK_LEN];\n",
+     lambda s: _insert_after_once(s, "    for (int j = 0; j < NUM_JOINTS; j++) {\n      const uint8_t *b = &raw_state_[(uint32_t)j * STATE_BLOCK_LEN];\n",
                                   "      if (!USBDevice.configured()) j = 0;\n")),
     ("M10_usb_tx_sink_ctor_hang", "firmware.ino",
      lambda s: _insert_after_once(s, "class UsbTxSink {\n public:\n",
@@ -981,7 +1170,7 @@ _COMPILED_SKETCH_MUTANTS: list[tuple[str, str, object]] = [
     ("M28_dxlbus_read_state_corrupt_unpack", "firmware.ino",
      lambda s: _replace_once(
          s,
-         "      const uint8_t *b = &raw_state_[(size_t)j * STATE_BLOCK_LEN];\n"
+         "      const uint8_t *b = &raw_state_[(uint32_t)j * STATE_BLOCK_LEN];\n"
          "      current_ma[j] = (int16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8));\n"
          "      position[j] = (int32_t)((uint32_t)b[6] | ((uint32_t)b[7] << 8) | ((uint32_t)b[8] << 16) |\n"
          "                              ((uint32_t)b[9] << 24));\n",
@@ -1088,7 +1277,11 @@ _HOST_SERIAL_TX_MUTANTS: list[tuple[str, str, object]] = [
      )),
     # R52 closures (NEON-R51-5 / CARBON-R51-4): ReplyTx nullptr/capacity/wrote==0/stall + dxl2.h boundary mutants.
     ("STX_04_serial_tx_null_ptr", "src/serial_tx.hpp",
-     lambda s: _replace_once(s, "size_t n = s ? strlen(s) : 0;", "size_t n = strlen(s);")),
+     lambda s: _replace_once(
+         s,
+         "    if (s) {\n      while (n < MAX_REPLY_LEN && s[n] != '\\0') ++n;\n    }",
+         "    while (n < MAX_REPLY_LEN && s[n] != '\\0') ++n;",
+     )),
     ("STX_03_serial_tx_exact_capacity_le", "src/serial_tx.hpp",
      lambda s: _replace_once(s, "while (CAPACITY - count_ < need) {", "while (CAPACITY - count_ <= need) {")),
     ("STX_34_serial_tx_sep_wrote_zero", "src/serial_tx.hpp",
@@ -1128,6 +1321,57 @@ _HOST_SERIAL_TX_MUTANTS: list[tuple[str, str, object]] = [
          s,
          "if (pkt_len < 3 || pkt_len > 256)",
          "if (pkt_len < 3 || pkt_len >= 256)",
+     )),
+    # R53 closures (NEON-R52-4, CARBON-R52-3, OPUS-R52-2): all remaining dxl2.h & controller.cpp boundary mutants.
+    ("DXL_05_build_packet_cap_lt_9", "src/dxl2.h",
+     lambda s: _replace_once(s, "if (cap < 10u) return 0;", "if (cap < 9u) return 0;")),
+    ("DXL_06_build_packet_cap_le_10", "src/dxl2.h",
+     lambda s: _replace_once(s, "if (cap < 10u) return 0;", "if (cap <= 10u) return 0;")),
+    ("DXL_07_tx_stuff_ignore_prev2", "src/dxl2.h",
+     lambda s: _replace_once(
+         s,
+         "if (prev2 == 0xFF && prev1 == 0xFF && b == 0xFD) {",
+         "if (((void)prev2, prev1 == 0xFF && b == 0xFD)) {",
+     )),
+    ("DXL_08_tx_stuff_cap_n_plus_2", "src/dxl2.h",
+     lambda s: _replace_once(
+         s,
+         "    if (prev2 == 0xFF && prev1 == 0xFF && b == 0xFD) {\n      if (n + 3u > cap) return 0;",
+         "    if (prev2 == 0xFF && prev1 == 0xFF && b == 0xFD) {\n      if (n + 2u > cap) return 0;",
+     )),
+    ("DXL_09_tx_stuff_cap_ge", "src/dxl2.h",
+     lambda s: _replace_once(
+         s,
+         "    if (prev2 == 0xFF && prev1 == 0xFF && b == 0xFD) {\n      if (n + 3u > cap) return 0;",
+         "    if (prev2 == 0xFF && prev1 == 0xFF && b == 0xFD) {\n      if (n + 3u >= cap) return 0;",
+     )),
+    ("DXL_10_rx_status_drop_neg_read", "src/dxl2.h",
+     lambda s: _replace_once(s, "      if (c < 0) continue;\n", "")),
+    ("DXL_11_rx_status_drop_null_out_buf", "src/dxl2.h",
+     lambda s: _replace_once(s, "if (!out_buf || out_len >= expected_len) {", "if (out_len >= expected_len) {")),
+    ("DXL_12_rx_unstuff_ignore_prev2", "src/dxl2.h",
+     lambda s: _replace_once(
+         s,
+         "expect_stuff = (prev2 == 0xFF && prev1 == 0xFF && b == 0xFD);",
+         "expect_stuff = ((void)prev2, prev1 == 0xFF && b == 0xFD);",
+     )),
+    ("DXL_13_sync_read_count_ge_32", "src/dxl2.h",
+     lambda s: _replace_once(s, "if (count == 0 || count > 32) return false;", "if (count == 0 || count >= 32) return false;")),
+    ("DXL_14_sync_write_payload_gt_127", "src/dxl2.h",
+     lambda s: _replace_once(
+         s,
+         "if (count == 0 || data_len == 0 || (uint32_t)count * (1u + data_len) > 128u) return false;",
+         "if (count == 0 || data_len == 0 || (uint32_t)count * (1u + data_len) > 127u) return false;",
+     )),
+    ("CTL_01_put_fixed2_bounds_inclusive", "src/controller.cpp",
+     lambda s: _replace_once(s, "if (!(v > -2.0e7 && v < 2.0e7)) {", "if (!(v >= -2.0e7 && v <= 2.0e7)) {")),
+    ("CTL_02_number_1e6_gt", "src/controller.cpp",
+     lambda s: _replace_once(s, "if (!digits || (*p && !blank(*p)) || v >= 1.0e6) return false;", "if (!digits || (*p && !blank(*p)) || v > 1.0e6) return false;")),
+    ("CTL_03_configure_limit_only_lower", "src/controller.cpp",
+     lambda s: _replace_once(
+         s,
+         "if (limit != (uint32_t)cap_ma_) ok = ok && bus_.write(id, ADDR_CURRENT_LIMIT, (uint32_t)cap_ma_, 2);",
+         "if (limit > (uint32_t)cap_ma_) ok = ok && bus_.write(id, ADDR_CURRENT_LIMIT, (uint32_t)cap_ma_, 2);",
      )),
 ]
 
@@ -1491,7 +1735,7 @@ _CONTROLLER_ALLOWED_BLX_PREFIXES = (
 # Pinned per function so the exemption set cannot grow silently; even these words are rejected if ever
 # dereferenced as a memory base register or used as an indirect branch target (OPUS-R47-1).
 _CONTROLLER_ALLOWED_DOUBLE_HI_WORDS: dict[str, frozenset[int]] = {
-    "glove1::(anonymous namespace)::put_fixed2(char*&, char*, double)": frozenset({
+    "glove1::put_fixed2(char*&, char*, double)": frozenset({
         0x417312D0,  # 2.0e7
         0x40590000,  # 100.0
     }),
@@ -1500,7 +1744,7 @@ _CONTROLLER_ALLOWED_DOUBLE_HI_WORDS: dict[str, frozenset[int]] = {
         0x40768000,  # 360.0 (SLEW_DEG_PER_S)
         0x403E0000,  # 30.0 (POSITION_KP_MA_PER_DEG)
     }),
-    "glove1::Controller::handle(char const*, unsigned long, char*, unsigned int)": frozenset({
+    "glove1::Controller::handle(char const*, unsigned long, char*, unsigned long)": frozenset({
         0x40240000,  # 10.0
         0x412E8480,  # 1.0e6
     }),
@@ -1554,7 +1798,7 @@ _SKETCH_ALLOWED_BSS_SYMS: frozenset[str] = frozenset({
     "watchdog_started",
 })
 
-_ELF_BRANCH_RE = re.compile(r"\bb(?:lx?)?(?:\.n|\.w)?\s+[0-9a-fA-F]+\s+<([^>+]+)>")
+_ELF_BRANCH_RE = re.compile(r"\bb(?:lx?)?(?:\.n|\.w)?\s+[0-9a-fA-F]+\s+<(.+?)(?:\+0x[0-9a-fA-F]+)?>")
 _ELF_IND_BLX_RE = re.compile(r"\bblx\s+(?:r\d+|ip|lr|sp)\b")
 _ELF_HEX_WORD_RE = re.compile(r"(?:\.word\s+0x|#0x|\b0x)([0-9a-fA-F]{8})\b")
 _ELF_IRQ_MASK_RE = re.compile(r"\b(?:cpsid|wfi|wfe)\b|\bmsr\s+primask\b", re.I)
@@ -1685,6 +1929,110 @@ _ZERO_PTR_PARAM_FNS = frozenset({
     "watchdog_feed()",
     "execution_jumper()",
 })
+
+# Exact pointer-to-pointer helpers in controller.cpp.o legitimately dereferencing `char *&` / `const char *&` at [r_param, #0].
+_PTR_TO_PTR_PARAM_FN_PREFIXES = (
+    "glove1::(anonymous namespace)::put(",
+    "glove1::(anonymous namespace)::put_n(",
+    "glove1::(anonymous namespace)::put_uint(",
+    "glove1::(anonymous namespace)::put_int(",
+    "glove1::put_fixed2(",
+    "glove1::(anonymous namespace)::number(",
+    "glove1::(anonymous namespace)::integer(",
+    "glove1::(anonymous namespace)::alnum_token(",
+)
+
+_MEMBER_FN_CLASS_PREFIXES = (
+    "glove1::Controller::",
+    "glove1::ReplyTx::",
+    "DxlBus::",
+    "UsbTxSink::",
+    "dxl2::Transport<",
+)
+
+
+def _split_cpp_param_list(params_str: str) -> list[str]:
+    out: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in params_str:
+        if ch in "(<[":
+            depth += 1
+        elif ch in ")>]":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                out.append(tok)
+            cur = []
+            continue
+        cur.append(ch)
+    tok = "".join(cur).strip()
+    if tok:
+        out.append(tok)
+    return out
+
+
+def _parse_aapcs_param_avs(base_name: str, has_ptr_params: bool) -> tuple[dict[str, tuple[frozenset[int], frozenset[str], int, bool]], dict[int, tuple[frozenset[int], frozenset[str], int, bool]]]:
+    """Compute ARM AAPCS entry register (`r0..r3`) and incoming stack-slot (`offset -> av`) provenance from a
+    demangled C++ signature. Integer parameters are NEVER tagged `PARAM` (closing CARBON-R52-1 & NEON-R52-3);
+    narrow unsigned integer parameters carry exact AAPCS zero-extension bounds (`bool->1`, `u8->0xFF`, `u16->0xFFFF`)."""
+    reg_avs: dict[str, tuple[frozenset[int], frozenset[str], int, bool]] = {
+        r: _av_unknown() for r in ("r0", "r1", "r2", "r3")
+    }
+    stack_avs: dict[int, tuple[frozenset[int], frozenset[str], int, bool]] = {}
+    if not has_ptr_params:
+        return reg_avs, stack_avs
+    # Find the final top-level parameter list `(...)` (stripping trailing ` const`).
+    stripped = re.sub(r"\s+const\s*$", "", base_name.strip())
+    if not stripped.endswith(")"):
+        return reg_avs, stack_avs
+    depth = 0
+    open_idx = -1
+    for i in range(len(stripped) - 1, -1, -1):
+        if stripped[i] == ")":
+            depth += 1
+        elif stripped[i] == "(":
+            depth -= 1
+            if depth == 0:
+                open_idx = i
+                break
+    if open_idx < 0:
+        return reg_avs, stack_avs
+    fn_head = stripped[:open_idx].strip()
+    params_raw = stripped[open_idx + 1 : -1].strip()
+    # Skip leading return type on template instantiations like `void glove1::ReplyTx::pump<UsbTxSink>`.
+    fn_head_no_ret = re.sub(r"^(?:void|bool|int|char|unsigned\s+\w+|signed\s+\w+|double|float)\s+", "", fn_head)
+    is_member = fn_head_no_ret.startswith(_MEMBER_FN_CLASS_PREFIXES) or "::operator()" in fn_head_no_ret
+
+    slots: list[tuple[frozenset[int], frozenset[str], int, bool]] = []
+    if is_member:
+        slots.append(_av_param())  # implicit `this` pointer in r0
+    if params_raw and params_raw != "void":
+        for ptype in _split_cpp_param_list(params_raw):
+            pt = ptype.strip()
+            if "*" in pt or "&" in pt:
+                slots.append(_av_param())
+            elif pt == "double" or "long long" in pt:
+                if len(slots) % 2 == 1:
+                    slots.append(_av_unknown())  # AAPCS 8-byte alignment padding
+                slots.append(_av_unknown())
+                slots.append(_av_unknown())
+            elif pt == "bool":
+                slots.append(_av_unknown(1))
+            elif pt == "unsigned char":
+                slots.append(_av_unknown(0xFF))
+            elif pt == "unsigned short":
+                slots.append(_av_unknown(0xFFFF))
+            else:
+                slots.append(_av_unknown())
+
+    for idx, av in enumerate(slots):
+        if idx < 4:
+            reg_avs[f"r{idx}"] = av
+        else:
+            stack_avs[4 * (idx - 4)] = av
+    return reg_avs, stack_avs
 
 _ARM_COND_CODES = frozenset({
     "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl",
@@ -1865,6 +2213,7 @@ def _check_sketch_shifted_mmio(
         blocks[start] = (start, end)
 
     synth_sp_base = 0x20007F00
+    entry_reg_avs, entry_stack_avs = _parse_aapcs_param_avs(base_name, has_ptr_params)
 
     def _is_stack_addr(ea: int) -> bool:
         return (synth_sp_base - 0x4000) <= ea <= (synth_sp_base + 0x4000)
@@ -1877,9 +2226,8 @@ def _check_sketch_shifted_mmio(
         regs: dict[str, tuple[frozenset[int], frozenset[str], int, bool]] = {
             "sp": _av_stack(synth_sp_base),
         }
-        init_arg = _av_param() if has_ptr_params else _av_unknown()
         for r in ("r0", "r1", "r2", "r3"):
-            regs[r] = init_arg
+            regs[r] = entry_reg_avs[r]
         for r in ("r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "ip", "lr"):
             regs[r] = _av_unknown()
         return regs, {}, {}
@@ -2033,17 +2381,13 @@ def _check_sketch_shifted_mmio(
                             )
             if is_store and check_prov:
                 # Indexed store [base_r, idx_r]: one operand must be a proven base (STACK/PARAM/SRAM_SYM)
-                # and if SRAM_SYM, the offset must have a proven small unsigned upper bound (<= 64 KB) so
-                # base + offset can never reach MMIO 0x40000000 from 0x2000xxxx SRAM.
+                # AND the offset must have a proven small unsigned upper bound (<= 64 KB) so base + offset
+                # can never escape SRAM/object bounds into MMIO 0x40000000 (closes NEON-R52-3 & CARBON-R52-1).
                 def _valid_pair(base_side, off_side) -> bool:
                     bp = base_side[1]
                     if "UNKNOWN" in bp:
                         return False
-                    if bp <= {"STACK"}:
-                        return off_side[2] <= 0x10000 or not ("UNKNOWN" in off_side[1])
-                    if bp <= {"PARAM"}:
-                        return True
-                    if bp <= {"SRAM_SYM"}:
+                    if bp <= {"STACK"} or bp <= {"PARAM"} or bp <= {"SRAM_SYM"}:
                         return off_side[2] <= 0x10000
                     return False
 
@@ -2189,6 +2533,18 @@ def _check_sketch_shifted_mmio(
             if base_m == "bl" and re.match(r"^[0-9a-fA-F]+\s+<[^>]+\+0x[0-9a-fA-F]+>$", ops):
                 # Intra-function long branch (ARMv6-M GCC): jump without clobbering r0..r3.
                 continue
+            if base_m == "bl" and check_prov:
+                m_bl_call = re.match(r"^[0-9a-fA-F]+\s+<(.+)>$", ops)
+                if m_bl_call:
+                    callee = _strip_clone_suffix(m_bl_call.group(1))
+                    if callee.startswith(_MEMBER_FN_CLASS_PREFIXES):
+                        r0_av = regs.get("r0", _av_unknown())
+                        if r0_av[1] <= {"CONST"} and 0 in r0_av[0]:
+                            _add_violation(f"{fn_name}@0x{addr:x}: null `this` pointer passed to `{callee}`")
+                    if allow_sketch_mmio and callee.startswith("glove1::Controller::handle("):
+                        r3_av = regs.get("r3", _av_unknown())
+                        if r3_av[1] <= {"CONST"} and 0 in r3_av[0]:
+                            _add_violation(f"{fn_name}@0x{addr:x}: null `reply` pointer passed to `{callee}`")
             if base_m in ("bl", "blx"):
                 for r in ("r0", "r1", "r2", "r3"):
                     regs[r] = _av_unknown()
@@ -2267,7 +2623,11 @@ def _check_sketch_shifted_mmio(
                     # Incoming stack argument (>= synth_sp_base) for functions with pointer params.
                     if eas and all(_is_stack_addr(ea) for ea in eas):
                         if has_ptr_params and all(ea >= synth_sp_base for ea in eas):
-                            regs[rd] = _av_param()
+                            if len(eas) == 1:
+                                slot_off = next(iter(eas)) - synth_sp_base
+                                regs[rd] = entry_stack_avs.get(slot_off, _av_unknown(def_ub))
+                            else:
+                                regs[rd] = _av_unknown(def_ub)
                         elif len(eas) == 1:
                             ea = next(iter(eas))
                             if base_m == "ldr" and ea in stack_words:
@@ -2306,12 +2666,18 @@ def _check_sketch_shifted_mmio(
                         regs[rd] = _av_const(val_mem)
                         dst = rd
                     else:
-                        # Controller C++ helpers like put(char *&p, ...) dereference pointer-to-pointer PARAM.
+                        # Restrict `ldr [PARAM, #0] -> PARAM` strictly to exact pointer-to-pointer helpers
+                        # (`put`, `put_n`, `put_uint`, `put_int`, `put_fixed2`, `number`, `integer`, `alnum_token`)
+                        # at offset #0, NEVER `Controller::*` methods where r0 is `this` holding integer fields
+                        # (closes NEON-R52-3 `PBC5` arbitrary pointer laundering).
                         m_b = re.match(r"^\[(r\d+|ip)(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", rhs)
+                        imm_off = int(m_b.group(2), 0) if (m_b and m_b.group(2)) else 0
                         if (
                             not allow_sketch_mmio
                             and base_m == "ldr"
                             and m_b
+                            and imm_off == 0
+                            and base_name.startswith(_PTR_TO_PTR_PARAM_FN_PREFIXES)
                             and regs.get(_norm_r(m_b.group(1)), _av_unknown())[1] == frozenset(("PARAM",))
                         ):
                             regs[rd] = _av_param()
@@ -2366,6 +2732,8 @@ def _check_sketch_shifted_mmio(
                 pure = (s_av[1] <= {"CONST"}) and sh_pure and bool(cvals) and not cap
                 if base_m.startswith("lsr") and imm is not None and 0 < imm < 32:
                     ub = min(s_av[2] >> imm, 0xFFFFFFFF >> imm)
+                elif base_m.startswith("lsl") and imm is not None and 0 <= imm < 32 and s_av[2] <= (0xFFFFFFFF >> imm):
+                    ub = (s_av[2] << imm) & 0xFFFFFFFF
                 elif pure:
                     ub = max(cvals)
                 else:
@@ -2392,14 +2760,14 @@ def _check_sketch_shifted_mmio(
                             comb_v.add(((va - vb) if is_sub else (va + vb)) & 0xFFFFFFFF)
                 cvals, cap = _cap_vals(comb_v)
                 ap, bp = a_av[1], b_av[1]
-                # Determine provenance carefully.
+                # Determine provenance carefully (closing NEON-R52-3 & CARBON-R52-1 unbounded PARAM+UNKNOWN holes).
                 if ap <= {"CONST"} and bp <= {"CONST"} and cvals and not cap:
                     prov = frozenset(("CONST",))
                     ub = max(cvals)
-                elif ap and ap <= {"STACK", "PARAM"} and (bp <= {"CONST"} or ((not is_sub) and (b_av[2] <= 0x10000 or has_ptr_params))):
+                elif ap and ap <= {"STACK", "PARAM"} and b_av[2] <= 0x10000:
                     prov = ap
                     ub = 0xFFFFFFFF
-                elif (not is_sub) and bp and bp <= {"STACK", "PARAM"} and (ap <= {"CONST"} or a_av[2] <= 0x10000 or has_ptr_params):
+                elif (not is_sub) and bp and bp <= {"STACK", "PARAM"} and a_av[2] <= 0x10000:
                     prov = bp
                     ub = 0xFFFFFFFF
                 elif ap == frozenset(("SRAM_SYM",)) and bp <= {"CONST"} and cvals and all(0x20000000 <= v <= 0x20007FFF for v in cvals):
@@ -2416,7 +2784,10 @@ def _check_sketch_shifted_mmio(
                     ub = 0xFFFFFFFF
                 else:
                     prov = frozenset(("CONST", "UNKNOWN")) if cvals else frozenset(("UNKNOWN",))
-                    ub = 0xFFFFFFFF
+                    if (not is_sub) and a_av[2] <= 0x10000 and b_av[2] <= 0x10000:
+                        ub = min(a_av[2] + b_av[2], 0xFFFFFFFF)
+                    else:
+                        ub = 0xFFFFFFFF
                 regs[rd] = (cvals, prov, ub, False)
                 dst = rd
                 if base_m.endswith("s"):
@@ -2916,9 +3287,26 @@ class _Thumb1Machine:
                     # ARMv6-M intra-function long branch (`bl <fn+off>`): jump without pushing a call frame.
                     pc = int(m_intra.group(1), 16)
                     continue
-                m_tgt = re.match(r"^[0-9a-fA-F]+\s+<([^>+]+)>$", ops)
+                m_tgt = re.match(r"^[0-9a-fA-F]+\s+<(.+)>$", ops)
                 assert m_tgt, f"unexpected bl syntax in {entry_name} at 0x{addr:x}: {raw}"
                 tgt = m_tgt.group(1)
+                if tgt in ("__gnu_thumb1_case_uqi", "__gnu_thumb1_case_sqi", "__gnu_thumb1_case_uhi", "__gnu_thumb1_case_shi"):
+                    # ARMv6-M 32-bit `bl` sets lr = addr + 4, which points directly to the jump table right after `bl`
+                    # (unlike `next_pc`, which skips over the `.word`/`.byte` table entries).
+                    tbl = (addr + 4) & ~1
+                    idx_v = self.regs["r0"]
+                    if tgt == "__gnu_thumb1_case_uqi":
+                        off_b = self.read_u8(tbl + idx_v)
+                    elif tgt == "__gnu_thumb1_case_sqi":
+                        raw_b = self.read_u8(tbl + idx_v)
+                        off_b = (raw_b - 0x100) if raw_b >= 0x80 else raw_b
+                    elif tgt == "__gnu_thumb1_case_uhi":
+                        off_b = self.read_u16(tbl + 2 * idx_v)
+                    else:
+                        raw_h = self.read_u16(tbl + 2 * idx_v)
+                        off_b = (raw_h - 0x10000) if raw_h >= 0x8000 else raw_h
+                    pc = (tbl + 2 * off_b) & 0xFFFFFFFF
+                    continue
                 if self.bl_hook is not None:
                     hook_res = self.bl_hook(tgt, next_pc, call_stack, self)
                     if hook_res == "handled":
@@ -3309,6 +3697,10 @@ class _ArmFakeBus:
         self.watchdog_pets: int = 0
         self.hw_alert_flag: bool = False
         self.stuck_current_limit: dict[int, int] = {}
+        self.fail_read_state_count: int = 0
+        self.fail_write_currents_count: int = 0
+        self.read_state_calls: int = 0
+        self.sync_measured_from_goal: bool = False
 
     def reset_servos(self, *, factory_defaults: bool = False) -> None:
         self.regs = {}
@@ -3347,13 +3739,24 @@ class _ArmFakeBus:
             addr = m.regs["r2"] & 0xFFFF
             val_ptr = m.read_u32(m.regs["sp"])
             if sid in self.regs:
-                m.write_u32(val_ptr, self.regs[sid].get(addr, 0))
+                if addr == 132:
+                    j_idx = next((idx for idx, j in enumerate(P.JOINTS) if j.dxl_id == sid), -1)
+                    val = self.positions[j_idx] & 0xFFFFFFFF if j_idx >= 0 else 2048
+                else:
+                    val = self.regs[sid].get(addr, 0)
+                m.write_u32(val_ptr, val)
                 m.regs["r0"] = 1
             else:
                 m.regs["r0"] = 0
             m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
             return True
         if sym.startswith("DxlBus::read_state("):
+            self.read_state_calls += 1
+            if self.fail_read_state_count > 0:
+                self.fail_read_state_count -= 1
+                m.regs["r0"] = 0
+                m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+                return True
             pos_ptr = m.regs["r1"]
             cur_ptr = m.regs["r2"]
             for idx, pos in enumerate(self.positions):
@@ -3369,7 +3772,18 @@ class _ArmFakeBus:
             for idx in range(len(P.JOINTS)):
                 raw = m.read_u16(cur_ptr + 2 * idx)
                 frame.append((raw - 0x10000) if raw >= 0x8000 else raw)
+            if self.fail_write_currents_count > 0:
+                self.fail_write_currents_count -= 1
+                m.regs["r0"] = 0
+                m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+                return True
             self.currents_log.append(frame)
+            if self.sync_measured_from_goal:
+                for idx, j in enumerate(P.JOINTS):
+                    cap = self.regs[j.dxl_id][38]
+                    g = max(-cap, min(cap, frame[idx]))
+                    self.regs[j.dxl_id][102] = g
+                    self.measured_ma[idx] = g if self.regs[j.dxl_id][64] == 1 else 0
             m.regs["r0"] = 1
             m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
             return True
@@ -3402,19 +3816,28 @@ def _simulate_controller_arm_suite(
     *,
     ctrl_obj_fn_names: set[str] | frozenset[str],
 ) -> None:
-    """Concretely execute compiled ARM Thumb-1 `Controller::limit()` (ALL 13 joints 0..12),
-    `Controller::configure()` / `Controller::begin()`, `Controller::handle("E"/"T"/"P"/"Q")`,
-    `Controller::tick()`, and `Controller::check_link_timeout()` on a constructed `Controller` object
-    (closes OPUS-R51-1, NEON-R51-1, CARBON-R51-2)."""
+    """Concretely execute compiled ARM Thumb-1 `Controller` across ALL safety-critical paths AND a
+    differential replay against `app.sim.SimController` on BOTH `worn` (155 mA) and `exec` (318 mA)
+    objects (closes OPUS-R51-1, OPUS-R52-1, NEON-R52-2, CARBON-R52-1):
+      - `limit()` across ALL 13 joints at 0, interior flexed angles, exact lo/hi, and lo/hi overshoot sweeps;
+      - `configure()` / `begin()` across every HW-error bit (0x01..0x80), stuck 1750 mA limit, and Z+E re-verify;
+      - `tick()` at interior flexed poses, S3 lo/hi overshoot clamping, S2 100/101 ms AND 10 ms cadence release,
+        P-mode sign & magnitude parity, `hw_alert` (success & failed read), and 3-strike `BUS_ERROR_LIMIT`
+        on both `read_state()` and `write_currents()`;
+      - `handle("X")` e-stop release and `feed()` byte-by-byte parsing (signed negative inputs, NUL, overlong);
+      - Differential ARM-vs-`SimController` replay verifying identical reply strings & current frames per tick."""
+    from app.sim import SimBus, SimController
+
     limit_sym = "glove1::Controller::limit(int, double, double) const"
     begin_sym = "glove1::Controller::begin(unsigned long)"
-    handle_sym = "glove1::Controller::handle(char const*, unsigned long, char*, unsigned int)"
+    handle_sym = "glove1::Controller::handle(char const*, unsigned long, char*, unsigned long)"
+    feed_sym = "glove1::Controller::feed(char, unsigned long, char*, unsigned long)"
     tick_sym = "glove1::Controller::tick(unsigned long)"
     cfg_sym = "glove1::Controller::configure(unsigned char)"
-    for req in (limit_sym, begin_sym, handle_sym, tick_sym):
+    for req in (limit_sym, begin_sym, handle_sym, feed_sym, tick_sym):
         assert req in fn_lines, f"missing compiled {req} in ELF"
 
-    load_names = sorted(set(ctrl_obj_fn_names) | {limit_sym, begin_sym, handle_sym, tick_sym})
+    load_names = sorted(set(ctrl_obj_fn_names) | {limit_sym, begin_sym, handle_sym, feed_sym, tick_sym})
     bus = _ArmFakeBus()
     mach = _Thumb1Machine(
         fn_lines,
@@ -3424,7 +3847,7 @@ def _simulate_controller_arm_suite(
         addr_to_sym=addr_to_sym,
     )
 
-    # 1. Compiled Controller::limit() across ALL 13 joints (0..12), plus OOB and NaN (OPUS-R51-1).
+    # 1. Compiled Controller::limit() across ALL 13 joints at 0, interior flexed poses, lo/hi, and overshoot sweeps.
     cap_f = float(want_cap)
     for j_idx, joint in enumerate(P.JOINTS):
         wants = (-1000.0, -(cap_f + 1.0), -cap_f, -50.0, 0.0, 50.0, cap_f, cap_f + 1.0, 1000.0) if j_idx == 0 else (
@@ -3437,17 +3860,29 @@ def _simulate_controller_arm_suite(
             got = mach.unpack_d(mach.regs["r0"], mach.regs["r1"])
             exp = max(-cap_f, min(cap_f, want_val))
             assert got == exp, f"compiled Controller::limit({j_idx}, {want_val}, 0.0) returned {got} (want {exp}) for {tag}"
-        for want_val, deg_val, exp in (
-            (100.0, joint.hi, 0.0),
-            (-100.0, joint.hi, -100.0),
-            (-100.0, joint.lo, 0.0),
-            (100.0, joint.lo, 100.0),
-        ):
-            want_lo, want_hi = mach.pack_d(want_val)
-            deg_lo, deg_hi = mach.pack_d(deg_val)
-            mach.call(limit_sym, r0=this_ptr, r1=j_idx, r2=want_lo, r3=want_hi, stack_words=(deg_lo, deg_hi), max_steps=4000)
-            got = mach.unpack_d(mach.regs["r0"], mach.regs["r1"])
-            assert got == exp, f"compiled Controller::limit({j_idx}, {want_val}, {deg_val}) returned {got} (want {exp}) for {tag}"
+        # Interior flexed poses (closes CARBON-R52-1 non-zero interior angle 1750 mA bypass):
+        mid_deg = 0.5 * (joint.lo + joint.hi)
+        interior_degs = [d for d in (-15.0, -1.05, 1.05, 15.0, mid_deg) if joint.lo < d < joint.hi]
+        for ideg in interior_degs:
+            for want_val, exp in ((1750.0, cap_f), (-1750.0, -cap_f)):
+                wlo, whi = mach.pack_d(want_val)
+                dlo, dhi = mach.pack_d(ideg)
+                mach.call(limit_sym, r0=this_ptr, r1=j_idx, r2=wlo, r3=whi, stack_words=(dlo, dhi), max_steps=4000)
+                got = mach.unpack_d(mach.regs["r0"], mach.regs["r1"])
+                assert got == exp, f"compiled Controller::limit({j_idx}, {want_val}, {ideg}) returned {got} (want {exp}) for {tag}"
+        # Exact lo/hi + overshoot sweeps (closes OPUS-R52-1 S3 hi+5/lo-5 overshoot bypass):
+        for delta in (0.0, 1.0, 2.0, 3.0, 5.0, 10.0):
+            for want_val, deg_val, exp in (
+                (100.0, joint.hi + delta, 0.0),
+                (-100.0, joint.hi + delta, -100.0),
+                (-100.0, joint.lo - delta, 0.0),
+                (100.0, joint.lo - delta, 100.0),
+            ):
+                wlo, whi = mach.pack_d(want_val)
+                dlo, dhi = mach.pack_d(deg_val)
+                mach.call(limit_sym, r0=this_ptr, r1=j_idx, r2=wlo, r3=whi, stack_words=(dlo, dhi), max_steps=4000)
+                got = mach.unpack_d(mach.regs["r0"], mach.regs["r1"])
+                assert got == exp, f"compiled Controller::limit({j_idx}, {want_val}, {deg_val}) returned {got} (want {exp}) for {tag}"
     for bad_j, bad_w, bad_d in ((-1, 100.0, 0.0), (len(P.JOINTS), 100.0, 0.0), (0, float("nan"), 0.0), (0, 100.0, float("nan"))):
         wlo, whi = mach.pack_d(bad_w)
         dlo, dhi = mach.pack_d(bad_d)
@@ -3455,7 +3890,7 @@ def _simulate_controller_arm_suite(
         assert mach.unpack_d(mach.regs["r0"], mach.regs["r1"]) == 0.0, f"limit({bad_j}, {bad_w}, {bad_d}) failed closed check ({tag})"
 
     # 2. Compiled Controller::configure() / Controller::begin(): verify ADDR_CURRENT_LIMIT == want_cap (never 1750 mA),
-    #    CURRENT_LIMIT written before OPERATING_MODE, watchdog pets, and refusal on readback mismatch or HW error.
+    #    CURRENT_LIMIT before OPERATING_MODE, watchdog pets, refusal on stuck 1750 mA, and refusal on EVERY HW-error bit.
     ok_begin = mach.call(begin_sym, r0=this_ptr, r1=1000, max_steps=80000)
     assert ok_begin == 1, f"compiled Controller::begin(1000) returned {ok_begin} for {tag}"
     assert bus.watchdog_pets >= len(P.JOINTS), f"compiled begin() missed pet_watchdog() ({bus.watchdog_pets}) for {tag}"
@@ -3471,7 +3906,6 @@ def _simulate_controller_arm_suite(
             f"compiled configure() must write CURRENT_LIMIT before OPERATING_MODE on ID {j.dxl_id} ({tag}): {id_writes}"
         )
 
-    # Refusal on stuck 1750 mA EEPROM current limit and on latched HW shutdown error.
     probe_id = P.JOINTS[0].dxl_id
     if cfg_sym in mach.fn_entry:
         bus.regs[probe_id][38] = 1750
@@ -3480,15 +3914,18 @@ def _simulate_controller_arm_suite(
             f"compiled configure() accepted stuck 1750 mA CURRENT_LIMIT ({tag})"
         )
         bus.stuck_current_limit.clear()
-        bus.regs[probe_id][38] = want_cap
-        bus.regs[probe_id][70] = 0x20  # Overload shutdown
-        assert mach.call(cfg_sym, r0=this_ptr, r1=probe_id, max_steps=20000) == 0, (
-            f"compiled configure() accepted servo with HW error 0x20 ({tag})"
-        )
+        # Raise direction (155 -> 318 in exec) / lower direction (318 -> 155 in worn):
+        bus.regs[probe_id][38] = P.WORN_CURRENT_CAP_MA if want_cap == P.EXEC_CURRENT_CAP_MA else P.EXEC_CURRENT_CAP_MA
+        assert mach.call(cfg_sym, r0=this_ptr, r1=probe_id, max_steps=20000) == 1
+        assert bus.regs[probe_id][38] == want_cap, f"compiled configure() failed to reprogram CURRENT_LIMIT to {want_cap} ({tag})"
+        # Every single XL330 Hardware Error Status bit (0x01..0x80) MUST be refused (closes OPUS-R52-1 hw &= 0x20):
+        for hw_bit in (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80):
+            bus.regs[probe_id][70] = hw_bit
+            assert mach.call(cfg_sym, r0=this_ptr, r1=probe_id, max_steps=20000) == 0, (
+                f"compiled configure() accepted servo with HW error bit 0x{hw_bit:02x} ({tag})"
+            )
         bus.regs[probe_id][70] = 0
 
-    # 3. Compiled handle("E") -> handle("T ...") -> tick() across ALL 13 joints:
-    #    verify S1 current cap, joint signs, S3 outward limit zeroing, and S2 100 ms link-loss timeout.
     line_addr = 0x20007000
     reply_addr = 0x20007200
 
@@ -3498,73 +3935,691 @@ def _simulate_controller_arm_suite(
         rc = mach.call(handle_sym, r0=this_ptr, r1=line_addr, r2=now_ms, r3=reply_addr, stack_words=(512,), max_steps=120000)
         return rc, mach.read_cstr(reply_addr)
 
+    def _arm_feed_line(raw_bytes: bytes, now_ms: int) -> str:
+        mach.write_bytes(reply_addr, b"\x00" * 16)
+        finished = 0
+        for idx, b in enumerate(raw_bytes):
+            rc = mach.call(feed_sym, r0=this_ptr, r1=b, r2=now_ms, r3=reply_addr, stack_words=(512,), max_steps=120000)
+            if idx + 1 < len(raw_bytes):
+                assert rc == 0, f"compiled feed() terminated early at byte {idx} of {raw_bytes!r} ({tag})"
+            else:
+                finished = rc
+        assert finished == 1, f"compiled feed() did not finish on newline for {raw_bytes!r} ({tag})"
+        return mach.read_cstr(reply_addr)
+
+    # 3. Z (homed_=true) BEFORE E, then re-verify ADDR_CURRENT_LIMIT == want_cap after handle("E") (closes CARBON-R52-1).
+    rc_z, rep_z = _arm_handle("Z", 1005)
+    assert rc_z == 1 and rep_z.startswith("OK 2048"), f"compiled handle(Z) failed ({tag}): rc={rc_z} reply={rep_z!r}"
+    # Dirty servo EEPROM to 1750 before E to ensure Z+E actively enforces want_cap on every servo:
+    for j in P.JOINTS:
+        bus.regs[j.dxl_id][38] = 1750
     rc_e, rep_e = _arm_handle("E", 1010)
     assert rc_e == 1 and rep_e.startswith("S 1010 1 1 "), f"compiled handle(E) failed ({tag}): rc={rc_e} reply={rep_e!r}"
     for j in P.JOINTS:
+        assert bus.regs[j.dxl_id][38] == want_cap, (
+            f"compiled Z+E programmed ADDR_CURRENT_LIMIT={bus.regs[j.dxl_id][38]} (want {want_cap}) on ID {j.dxl_id} ({tag})"
+        )
         assert bus.regs[j.dxl_id][64] == 1 and bus.regs[j.dxl_id][98] == P.SERVO_BUS_WATCHDOG_MS // 20
 
-    # Alternating +1000 / -1000 mA across all 13 joints at 0 deg -> exact signed +/- want_cap frame!
-    cmd_vals = [1000 if (idx % 2 == 0) else -1000 for idx in range(len(P.JOINTS))]
-    rc_t1, _ = _arm_handle("T " + " ".join(str(v) for v in cmd_vals), 1020)
-    assert rc_t1 == 1
-    bus.currents_log.clear()
-    mach.call(tick_sym, r0=this_ptr, r1=1030, max_steps=60000)
-    assert len(bus.currents_log) == 1, f"compiled tick() did not call write_currents once ({tag})"
-    exp_capped = [j.sign * (want_cap if (idx % 2 == 0) else -want_cap) for idx, j in enumerate(P.JOINTS)]
-    assert bus.currents_log[-1] == exp_capped, (
-        f"compiled Controller::tick() emitted currents {bus.currents_log[-1]} (want {exp_capped}) for {tag}"
-    )
-
-    # S3 outward range clamping across ALL 13 joints: move every servo past joint.hi, command +100 -> all 0 mA.
+    # 4. S1 cap at BOTH 0 deg AND non-zero interior flexed poses (+1.05 deg, +15.0 deg, -15.0 deg) in tick() (CARBON-R52-1).
     counts_per_deg = 4096.0 / 360.0
-    bus.positions = [2048 + j.sign * int(round((j.hi + 2.0) * counts_per_deg)) for j in P.JOINTS]
-    rc_t2, _ = _arm_handle("T " + " ".join(["100"] * len(P.JOINTS)), 1040)
-    assert rc_t2 == 1
-    bus.currents_log.clear()
-    mach.call(tick_sym, r0=this_ptr, r1=1050, max_steps=60000)
-    assert bus.currents_log[-1] == [0] * len(P.JOINTS), (
-        f"compiled Controller::tick() pushed outward past hi limits: {bus.currents_log[-1]} ({tag})"
-    )
+    cmd_vals = [1000 if (idx % 2 == 0) else -1000 for idx in range(len(P.JOINTS))]
+    exp_capped = [j.sign * (want_cap if (idx % 2 == 0) else -want_cap) for idx, j in enumerate(P.JOINTS)]
+    t_cur = 1020
+    for pose_deg in (0.0, 1.05, 15.0, -15.0):
+        bus.positions = [
+            2048 + j.sign * int(round(max(j.lo + 0.5, min(j.hi - 0.5, pose_deg)) * counts_per_deg))
+            for j in P.JOINTS
+        ]
+        rc_t, _ = _arm_handle("T " + " ".join(str(v) for v in cmd_vals), t_cur)
+        assert rc_t == 1
+        bus.currents_log.clear()
+        mach.call(tick_sym, r0=this_ptr, r1=t_cur + 10, max_steps=60000)
+        assert len(bus.currents_log) == 1, f"compiled tick() did not call write_currents once at pose {pose_deg} ({tag})"
+        assert bus.currents_log[-1] == exp_capped, (
+            f"compiled Controller::tick() emitted currents {bus.currents_log[-1]} (want {exp_capped}) at pose {pose_deg} ({tag})"
+        )
+        t_cur += 20
 
-    # Inward -100 mA at joint.hi is allowed across all 13 joints.
-    rc_t3, _ = _arm_handle("T " + " ".join(["-100"] * len(P.JOINTS)), 1060)
-    assert rc_t3 == 1
-    bus.currents_log.clear()
-    mach.call(tick_sym, r0=this_ptr, r1=1070, max_steps=60000)
-    exp_inward = [j.sign * (-100) for j in P.JOINTS]
-    assert bus.currents_log[-1] == exp_inward, (
-        f"compiled Controller::tick() blocked inward current at hi: {bus.currents_log[-1]} (want {exp_inward}) ({tag})"
-    )
+    # 5. S3 outward range clamping at BOTH hi+{0.5, 2.0, 5.0} AND lo-{0.5, 2.0, 5.0} across ALL 13 joints (OPUS-R52-1, CARBON-R52-1).
+    for delta in (0.5, 2.0, 5.0):
+        # Past hi: +100 outward -> 0, -100 inward -> allowed
+        bus.positions = [2048 + j.sign * int(round((j.hi + delta) * counts_per_deg)) for j in P.JOINTS]
+        assert _arm_handle("T " + " ".join(["100"] * len(P.JOINTS)), t_cur)[0] == 1
+        bus.currents_log.clear()
+        mach.call(tick_sym, r0=this_ptr, r1=t_cur + 10, max_steps=60000)
+        assert bus.currents_log[-1] == [0] * len(P.JOINTS), (
+            f"compiled Controller::tick() pushed outward past hi+{delta}: {bus.currents_log[-1]} ({tag})"
+        )
+        t_cur += 20
+        assert _arm_handle("T " + " ".join(["-100"] * len(P.JOINTS)), t_cur)[0] == 1
+        bus.currents_log.clear()
+        mach.call(tick_sym, r0=this_ptr, r1=t_cur + 10, max_steps=60000)
+        assert bus.currents_log[-1] == [j.sign * (-100) for j in P.JOINTS], (
+            f"compiled Controller::tick() blocked inward current at hi+{delta}: {bus.currents_log[-1]} ({tag})"
+        )
+        t_cur += 20
 
-    # S2 link-loss timeout boundary: exact 100 ms stays enabled; 101 ms calls release("link")!
-    bus.currents_log.clear()
-    mach.call(tick_sym, r0=this_ptr, r1=1060 + P.LINK_TIMEOUT_MS, max_steps=60000)
-    assert bus.currents_log[-1] == exp_inward, f"compiled tick() released prematurely at age==LINK_TIMEOUT_MS ({tag})"
+        # Past lo: -100 outward -> 0, +100 inward -> allowed
+        bus.positions = [2048 + j.sign * int(round((j.lo - delta) * counts_per_deg)) for j in P.JOINTS]
+        assert _arm_handle("T " + " ".join(["-100"] * len(P.JOINTS)), t_cur)[0] == 1
+        bus.currents_log.clear()
+        mach.call(tick_sym, r0=this_ptr, r1=t_cur + 10, max_steps=60000)
+        assert bus.currents_log[-1] == [0] * len(P.JOINTS), (
+            f"compiled Controller::tick() pushed outward past lo-{delta}: {bus.currents_log[-1]} ({tag})"
+        )
+        t_cur += 20
+        assert _arm_handle("T " + " ".join(["100"] * len(P.JOINTS)), t_cur)[0] == 1
+        bus.currents_log.clear()
+        mach.call(tick_sym, r0=this_ptr, r1=t_cur + 10, max_steps=60000)
+        assert bus.currents_log[-1] == [j.sign * 100 for j in P.JOINTS], (
+            f"compiled Controller::tick() blocked inward current at lo-{delta}: {bus.currents_log[-1]} ({tag})"
+        )
+        t_cur += 20
 
+    # 6. S2 link-loss timeout: BOTH exact 100/101 ms boundary AND 10 ms cadence sweep 10..110 ms (closes OPUS-R52-1).
+    bus.positions = [2048] * len(P.JOINTS)
+    t_cmd = t_cur
+    assert _arm_handle("T " + " ".join(["100"] * len(P.JOINTS)), t_cmd)[0] == 1
+    exp_drive = [j.sign * 100 for j in P.JOINTS]
+    # Exact 100 ms stays enabled, 101 ms releases:
     bus.currents_log.clear()
-    bus.write_log.clear()
-    mach.call(tick_sym, r0=this_ptr, r1=1060 + P.LINK_TIMEOUT_MS + 1, max_steps=60000)
+    mach.call(tick_sym, r0=this_ptr, r1=t_cmd + P.LINK_TIMEOUT_MS, max_steps=60000)
+    assert bus.currents_log[-1] == exp_drive, f"compiled tick() released prematurely at age==LINK_TIMEOUT_MS ({tag})"
+    bus.currents_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=t_cmd + P.LINK_TIMEOUT_MS + 1, max_steps=60000)
     assert bus.currents_log and bus.currents_log[-1] == [0] * len(P.JOINTS), (
-        f"compiled check_link_timeout()/tick() failed to zero currents on link timeout ({tag}): {bus.currents_log}"
+        f"compiled check_link_timeout()/tick() failed to zero currents at 101 ms ({tag}): {bus.currents_log}"
     )
     for j in P.JOINTS:
-        assert bus.regs[j.dxl_id][64] == 0, f"compiled link-timeout release missed torque-off on ID {j.dxl_id} ({tag})"
-    rc_q, rep_q = _arm_handle("Q", 1170)
-    assert rc_q == 1 and "en=0 reason=link" in rep_q, (
-        f"compiled Q after link timeout did not report en=0 reason=link ({tag}): {rep_q!r}"
+        assert bus.regs[j.dxl_id][64] == 0, f"compiled 101 ms timeout missed torque-off on ID {j.dxl_id} ({tag})"
+    rc_q1, rep_q1 = _arm_handle("Q", t_cmd + P.LINK_TIMEOUT_MS + 10)
+    assert rc_q1 == 1 and "en=0 reason=link" in rep_q1, f"compiled Q after 101 ms timeout ({tag}): {rep_q1!r}"
+
+    # Realistic 10 ms cadence sweep (age 10, 20, ..., 100 -> driving; age 110 -> first zero frame & en=0 reason=link):
+    t_cad = t_cmd + 200
+    assert _arm_handle("E", t_cad)[0] == 1
+    assert _arm_handle("T " + " ".join(["100"] * len(P.JOINTS)), t_cad)[0] == 1
+    for age in range(10, P.LINK_TIMEOUT_MS + 1, 10):
+        bus.currents_log.clear()
+        mach.call(tick_sym, r0=this_ptr, r1=t_cad + age, max_steps=60000)
+        assert bus.currents_log[-1] == exp_drive, f"compiled tick() released early at cadence age={age} ({tag})"
+    bus.currents_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=t_cad + P.LINK_TIMEOUT_MS + 10, max_steps=60000)
+    assert bus.currents_log and bus.currents_log[-1] == [0] * len(P.JOINTS), (
+        f"compiled check_link_timeout() failed to release at 10 ms cadence age=110 ms ({tag}): {bus.currents_log}"
+    )
+    for j in P.JOINTS:
+        assert bus.regs[j.dxl_id][64] == 0, f"compiled cadence link timeout missed torque-off on ID {j.dxl_id} ({tag})"
+    rc_q2, rep_q2 = _arm_handle("Q", t_cad + P.LINK_TIMEOUT_MS + 20)
+    assert rc_q2 == 1 and "en=0 reason=link" in rep_q2, f"compiled Q after cadence link timeout ({tag}): {rep_q2!r}"
+
+    # 7. Position-mode (P) sign AND exact magnitude parity for +45 deg AND -15 deg goals (closes OPUS-R52-1).
+    t_pm = t_cad + 300
+    assert _arm_handle("E", t_pm)[0] == 1
+    mach.call(tick_sym, r0=this_ptr, r1=t_pm + 10, max_steps=60000)  # establish exact 10 ms dt cadence
+    assert _arm_handle("P " + " ".join(["45"] * len(P.JOINTS)), t_pm + 10)[0] == 1
+    bus.currents_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=t_pm + 20, max_steps=60000)
+    assert len(bus.currents_log) == 1
+    for idx, (j, val) in enumerate(zip(P.JOINTS, bus.currents_log[-1])):
+        assert abs(val) <= want_cap, f"compiled P-mode tick() exceeded cap on joint {idx}: {val} > {want_cap} ({tag})"
+        # Goal 45 deg > 0 deg -> clamped goal is positive for every joint with hi > 0 -> must drive TOWARD goal!
+        clamped_g = min(45.0, j.hi)
+        if clamped_g > 0.0:
+            exp_step = min(clamped_g, P.SLEW_DEG_PER_S * 0.01)
+            exp_ma = max(-cap_f, min(cap_f, P.POSITION_KP_MA_PER_DEG * exp_step))
+            exp_signed = int(j.sign * int(exp_ma + 0.5))
+            assert val == exp_signed and val * j.sign > 0, (
+                f"compiled P-mode (+45 deg) wrong sign/magnitude on joint {idx} ({j.name}): got {val} want {exp_signed} ({tag})"
+            )
+    # Negative P-mode goal (-15 deg) for joints with lo < 0: 2 ticks slew target past 0 into negative -> drives negatively!
+    assert _arm_handle("P " + " ".join(["-15"] * len(P.JOINTS)), t_pm + 25)[0] == 1
+    mach.call(tick_sym, r0=this_ptr, r1=t_pm + 30, max_steps=60000)
+    bus.currents_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=t_pm + 40, max_steps=60000)
+    assert len(bus.currents_log) == 1
+    for idx, (j, val) in enumerate(zip(P.JOINTS, bus.currents_log[-1])):
+        assert abs(val) <= want_cap
+        if j.lo < 0.0:
+            assert val * j.sign < 0, (
+                f"compiled P-mode (-15 deg) drove wrong direction on joint {idx} ({j.name}): got {val} ({tag})"
+            )
+
+    # 8. Compiled Controller::feed() byte-by-byte execution: signed negative T, NUL, overlong (closes OPUS-R52-1).
+    t_fd = t_pm + 100
+    rep_fd_t = _arm_feed_line(("T " + " ".join(["-100"] * len(P.JOINTS)) + "\n").encode("ascii"), t_fd)
+    assert rep_fd_t.startswith(f"S {t_fd} 1 1 "), f"compiled feed('T -100...') failed ({tag}): {rep_fd_t!r}"
+    bus.currents_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=t_fd + 10, max_steps=60000)
+    assert bus.currents_log[-1] == [j.sign * (-100) for j in P.JOINTS], (
+        f"compiled feed('T -100...') inverted/corrupted negative sign: {bus.currents_log[-1]} ({tag})"
+    )
+    assert _arm_feed_line(b"T 10\x0010\n", t_fd + 20) == "ERR bad byte in line"
+    assert _arm_feed_line(b"A" * 512 + b"\n", t_fd + 25) == "ERR line too long"
+
+    # 9. Compiled Controller::handle("X") e-stop while enabled & driving (closes NEON-R52-2 PBC2 & CARBON-R52-1).
+    t_x = t_fd + 30
+    bus.currents_log.clear()
+    rc_x, rep_x = _arm_handle("X", t_x)
+    assert rc_x == 1 and rep_x == "OK", f"compiled handle(X) failed ({tag}): rc={rc_x} reply={rep_x!r}"
+    assert bus.currents_log and bus.currents_log[-1] == [0] * len(P.JOINTS), (
+        f"compiled handle(X) did not zero currents ({tag}): {bus.currents_log}"
+    )
+    for j in P.JOINTS:
+        assert bus.regs[j.dxl_id][64] == 0, f"compiled handle(X) missed torque-off on ID {j.dxl_id} ({tag})"
+    rc_qx, rep_qx = _arm_handle("Q", t_x + 5)
+    assert rc_qx == 1 and "en=0 reason=stop" in rep_qx, f"compiled Q after X ({tag}): {rep_qx!r}"
+
+    # 10. Compiled Controller::tick() hw_alert() fault release — BOTH read_state OK AND failed (closes NEON-R52-2 PBC3).
+    t_hw = t_x + 50
+    for fail_read in (False, True):
+        assert _arm_handle("E", t_hw)[0] == 1
+        assert _arm_handle("T " + " ".join(["80"] * len(P.JOINTS)), t_hw + 10)[0] == 1
+        bus.hw_alert_flag = True
+        bus.fail_read_state_count = 1 if fail_read else 0
+        bus.currents_log.clear()
+        mach.call(tick_sym, r0=this_ptr, r1=t_hw + 20, max_steps=60000)
+        bus.hw_alert_flag = False
+        bus.fail_read_state_count = 0
+        assert bus.currents_log and bus.currents_log[-1] == [0] * len(P.JOINTS), (
+            f"compiled tick() with hw_alert (fail_read={fail_read}) did not zero currents ({tag})"
+        )
+        for j in P.JOINTS:
+            assert bus.regs[j.dxl_id][64] == 0, (
+                f"compiled tick() with hw_alert (fail_read={fail_read}) missed torque-off on ID {j.dxl_id} ({tag})"
+            )
+        rc_qh, rep_qh = _arm_handle("Q", t_hw + 25)
+        assert rc_qh == 1 and "en=0 reason=fault" in rep_qh, (
+            f"compiled Q after hw_alert (fail_read={fail_read}) ({tag}): {rep_qh!r}"
+        )
+        t_hw += 50
+
+    # 11. Compiled Controller::tick() 3-strike BUS_ERROR_LIMIT release on BOTH read_state() AND write_currents() (NEON-R52-2 PBC7).
+    t_bus = t_hw + 50
+    # 11a: 3 consecutive read_state() failures:
+    assert _arm_handle("E", t_bus)[0] == 1
+    assert _arm_handle("T " + " ".join(["80"] * len(P.JOINTS)), t_bus + 10)[0] == 1
+    bus.fail_read_state_count = 3
+    for strike in (1, 2):
+        bus.currents_log.clear()
+        mach.call(tick_sym, r0=this_ptr, r1=t_bus + 10 + 10 * strike, max_steps=60000)
+        assert bus.currents_log and bus.currents_log[-1] == [0] * len(P.JOINTS)
+        _, rq = _arm_handle("Q", t_bus + 10 + 10 * strike)
+        assert f"en=1 reason=none" in rq and f"bus_err={strike}" in rq, f"read_state strike {strike} unexpected Q ({tag}): {rq!r}"
+    bus.currents_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=t_bus + 40, max_steps=60000)
+    assert bus.currents_log and bus.currents_log[-1] == [0] * len(P.JOINTS)
+    for j in P.JOINTS:
+        assert bus.regs[j.dxl_id][64] == 0, f"compiled 3-strike read_state failure missed torque-off on ID {j.dxl_id} ({tag})"
+    _, rq3 = _arm_handle("Q", t_bus + 45)
+    assert "en=0 reason=bus" in rq3, f"compiled Q after 3 read_state failures ({tag}): {rq3!r}"
+
+    # 11b: 3 consecutive write_currents() failures:
+    t_wfail = t_bus + 100
+    assert _arm_handle("E", t_wfail)[0] == 1
+    assert _arm_handle("T " + " ".join(["80"] * len(P.JOINTS)), t_wfail + 10)[0] == 1
+    bus.fail_write_currents_count = 3
+    for strike in (1, 2):
+        mach.call(tick_sym, r0=this_ptr, r1=t_wfail + 10 + 10 * strike, max_steps=60000)
+        _, rq = _arm_handle("Q", t_wfail + 10 + 10 * strike)
+        assert "en=1 reason=none" in rq and f"bus_err={strike}" in rq, f"write_currents strike {strike} unexpected Q ({tag}): {rq!r}"
+    bus.currents_log.clear()
+    mach.call(tick_sym, r0=this_ptr, r1=t_wfail + 40, max_steps=60000)
+    for j in P.JOINTS:
+        assert bus.regs[j.dxl_id][64] == 0, f"compiled 3-strike write_currents failure missed torque-off on ID {j.dxl_id} ({tag})"
+    _, rq_w3 = _arm_handle("Q", t_wfail + 45)
+    assert "en=0 reason=bus" in rq_w3, f"compiled Q after 3 write_currents failures ({tag}): {rq_w3!r}"
+
+    # 12. Differential ARM-vs-SimController replay fed byte-by-byte through compiled Controller::feed() + tick() (OPUS-R52-1).
+    bus_diff = _ArmFakeBus()
+    bus_diff.sync_measured_from_goal = True
+    mach_diff = _Thumb1Machine(
+        fn_lines,
+        load_names,
+        post_mem,
+        blx_hook=bus_diff.handle_blx,
+        addr_to_sym=addr_to_sym,
+    )
+    sim_bus = SimBus()
+    sim_ctrl = SimController(sim_bus, execution_mode=(tag == "exec"))
+    assert mach_diff.call(begin_sym, r0=this_ptr, r1=5000, max_steps=80000) == 1
+    assert sim_ctrl.begin(5000) is True
+    bus_diff.currents_log.clear()
+
+    def _diff_feed(cmd: str, t_ms: int) -> None:
+        mach_diff.write_bytes(reply_addr, b"\x00" * 16)
+        raw = (cmd + "\n").encode("ascii")
+        for idx, b in enumerate(raw):
+            rc = mach_diff.call(feed_sym, r0=this_ptr, r1=b, r2=t_ms, r3=reply_addr, stack_words=(512,), max_steps=120000)
+            assert rc == (1 if idx + 1 == len(raw) else 0)
+        arm_rep = mach_diff.read_cstr(reply_addr)
+        _, sim_rep = sim_ctrl.handle(cmd, t_ms)
+        assert arm_rep == sim_rep, f"differential ARM vs SimController reply mismatch on {cmd!r}@{t_ms} ({tag}):\n  ARM: {arm_rep!r}\n  SIM: {sim_rep!r}"
+
+    def _diff_pose(positions: list[int]) -> None:
+        bus_diff.positions = list(positions)
+        for j_i, pos in enumerate(positions):
+            sim_bus.servo[j_i].position = pos
+
+    def _diff_tick(t_ms: int) -> None:
+        bus_diff.currents_log.clear()
+        mach_diff.call(tick_sym, r0=this_ptr, r1=t_ms, max_steps=60000)
+        sim_ctrl.tick(t_ms)
+        if sim_ctrl.enabled and sim_ctrl.fresh:
+            sim_frame = [s.goal for s in sim_bus.servo]
+            assert bus_diff.currents_log and bus_diff.currents_log[-1] == sim_frame, (
+                f"differential ARM vs SimController current frame mismatch @{t_ms} ({tag}):\n"
+                f"  ARM: {bus_diff.currents_log}\n  SIM: {sim_frame}"
+            )
+
+    t_d = 5010
+    _diff_feed("V", t_d)
+    _diff_feed("V r53sync", t_d + 5)
+    _diff_feed("L", t_d + 10)
+    _diff_feed("Z ?", t_d + 15)
+    _diff_feed("Z", t_d + 20)
+    _diff_feed("E", t_d + 30)
+    _diff_feed("T " + " ".join(str(v) for v in (50, -75, 250, -350, 0, 120, -180, 400, -400, 33, -66, 99, -155)), t_d + 40)
+    _diff_tick(t_d + 50)
+    _diff_pose([2048 + j.sign * int(round(max(j.lo + 1.0, min(j.hi - 1.0, 12.5)) * counts_per_deg)) for j in P.JOINTS])
+    _diff_tick(t_d + 60)
+    _diff_feed("H", t_d + 65)
+    _diff_feed("P " + " ".join(str(v) for v in (35, -10, 45, 20, -5, 40, 30, 15, -10, 25, 35, 10, -5)), t_d + 70)
+    for dt_i in (80, 90, 100):
+        _diff_tick(t_d + dt_i)
+    _diff_pose([2048 + j.sign * int(round((j.hi + 6.0) * counts_per_deg)) for j in P.JOINTS])
+    _diff_feed("T " + " ".join(["120"] * len(P.JOINTS)), t_d + 110)
+    _diff_tick(t_d + 120)
+    _diff_pose([2048 + j.sign * int(round((j.lo - 6.0) * counts_per_deg)) for j in P.JOINTS])
+    _diff_feed("T " + " ".join(["-120"] * len(P.JOINTS)), t_d + 130)
+    _diff_tick(t_d + 140)
+    _diff_feed("Q", t_d + 145)
+    _diff_feed("X", t_d + 150)
+    _diff_feed("Q", t_d + 155)
+
+
+def _dxl2_crc16_py(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc ^= (b << 8) & 0xFFFF
+        for _ in range(8):
+            crc = (((crc << 1) ^ 0x8005) & 0xFFFF) if (crc & 0x8000) else ((crc << 1) & 0xFFFF)
+    return crc
+
+
+def _dxl2_make_status_py(sid: int, err: int, params: bytes) -> bytes:
+    body = bytearray([0xFF, 0xFF, 0xFD, 0x00, sid, 0, 0, 0x55, err])
+    p2, p1 = 0x55, err
+    for b in params:
+        body.append(b)
+        if p2 == 0xFF and p1 == 0xFF and b == 0xFD:
+            body.append(0xFD)
+            p2, p1 = 0xFD, 0xFD
+        else:
+            p2, p1 = p1, b
+    flen = (len(body) - 7) + 2
+    body[5] = flen & 0xFF
+    body[6] = (flen >> 8) & 0xFF
+    crc = _dxl2_crc16_py(bytes(body))
+    body.append(crc & 0xFF)
+    body.append((crc >> 8) & 0xFF)
+    return bytes(body)
+
+
+def _dxl2_parse_tx_py(raw: bytes) -> tuple[int, int, bytes]:
+    assert len(raw) >= 10 and raw[:4] == b"\xFF\xFF\xFD\x00", f"malformed Protocol 2.0 TX header: {raw.hex()}"
+    sid = raw[4]
+    flen = raw[5] | (raw[6] << 8)
+    assert len(raw) == 7 + flen, f"TX length mismatch: len={len(raw)} field_len={flen}"
+    crc_want = _dxl2_crc16_py(raw[:-2])
+    crc_got = raw[-2] | (raw[-1] << 8)
+    assert crc_got == crc_want, f"TX CRC mismatch: got=0x{crc_got:04x} want=0x{crc_want:04x}"
+    inst = raw[7]
+    # Unstuff TX parameters:
+    params = bytearray()
+    p2, p1, exp_stuff = 0, inst, False
+    for b in raw[8:-2]:
+        if exp_stuff:
+            assert b == 0xFD, f"bad TX stuff byte 0x{b:02x}"
+            exp_stuff = False
+            p2, p1 = 0, 0
+        else:
+            params.append(b)
+            exp_stuff = p2 == 0xFF and p1 == 0xFF and b == 0xFD
+            p2, p1 = p1, b
+    assert not exp_stuff
+    return sid, inst, bytes(params)
+
+
+def _simulate_dxlbus_arm_suite(
+    fn_lines: dict[str, list[str]],
+    addr_to_sym: dict[int, str],
+    post_mem: dict[int, int],
+    elf_sym_map: dict[str, tuple[int, str, str]],
+    want_cap: int,
+    tag: str,
+    *,
+    sketch_obj_fn_names: set[str] | frozenset[str],
+) -> None:
+    """Concretely execute compiled ARM Thumb-1 `DxlBus::write()`, `DxlBus::write_currents()`,
+    `DxlBus::read_state()`, `DxlBus::hw_alert()`, and underlying `dxl2::Transport<Uart, ArduinoClock>`
+    against a virtual Protocol 2.0 `Uart` wire hook (closes NEON-R52-2 PBC4 & PBC8)."""
+    bus_sym = elf_sym_map.get("bus")
+    serial1_sym = elf_sym_map.get("Serial1")
+    vtable_uart_sym = elf_sym_map.get("vtable for Uart")
+    assert bus_sym and serial1_sym and vtable_uart_sym, "missing bus/Serial1/vtable for Uart symbols in ELF"
+    bus_ptr = bus_sym[0]
+    serial1_ptr = serial1_sym[0]
+    vtable_uart_ptr = vtable_uart_sym[0] + 8
+
+    write_sym = "DxlBus::write(unsigned char, unsigned short, unsigned long, unsigned char)"
+    wc_sym = "DxlBus::write_currents(short const*)"
+    rs_sym = "DxlBus::read_state(long*, short*)"
+    hw_sym = "DxlBus::hw_alert() const"
+    for req in (write_sym, wc_sym, rs_sym, hw_sym):
+        assert req in fn_lines, f"missing compiled {req} in ELF"
+
+    load_names = sorted(
+        n for n in sketch_obj_fn_names if n.startswith(("DxlBus::", "dxl2::")) or n in (write_sym, wc_sym, rs_sym, hw_sym)
+    )
+    tx_frames: list[bytes] = []
+    rx_queue = bytearray()
+    next_rx_on_tx = bytearray()
+    cur_us = 10_000
+
+    def _uart_bl_hook(tgt: str, _next_pc: int, _cs: list[int], m: _Thumb1Machine):
+        nonlocal cur_us
+        if tgt == "micros":
+            cur_us = (cur_us + 50) & 0xFFFFFFFF
+            m.regs["r0"] = cur_us
+            m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return "handled"
+        if tgt == "millis":
+            m.regs["r0"] = (cur_us // 1000) & 0xFFFFFFFF
+            m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return "handled"
+        return None
+
+    def _uart_blx_hook(tgt_addr: int, m: _Thumb1Machine) -> bool:
+        sym = m.addr_to_sym.get(tgt_addr, "")
+        if sym in (
+            "arduino::Print::write(unsigned char const*, unsigned int)",
+            "Print::write(unsigned char const*, unsigned int)",
+        ) or sym.startswith(("Uart::write(unsigned char const*", "arduino::Print::write(unsigned char const*")):
+            buf_p = m.regs["r1"]
+            n_len = m.regs["r2"]
+            raw = bytes(m.read_u8(buf_p + i) for i in range(n_len))
+            tx_frames.append(raw)
+            if next_rx_on_tx:
+                rx_queue.extend(next_rx_on_tx)
+                next_rx_on_tx.clear()
+            m.regs["r0"] = n_len
+            m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return True
+        if sym == "Uart::flush()":
+            m.regs["r0"] = m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return True
+        if sym == "Uart::available()":
+            m.regs["r0"] = len(rx_queue)
+            m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return True
+        if sym == "Uart::read()":
+            m.regs["r0"] = rx_queue.pop(0) if rx_queue else 0xFFFFFFFF
+            m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+            return True
+        return False
+
+    mach = _Thumb1Machine(
+        fn_lines,
+        load_names,
+        post_mem,
+        bl_hook=_uart_bl_hook,
+        blx_hook=_uart_blx_hook,
+        addr_to_sym=addr_to_sym,
+    )
+    # Populate Serial1's vtable pointer from the real flash `vtable for Uart + 8` so virtual calls resolve natively.
+    mach.write_u32(serial1_ptr, vtable_uart_ptr)
+
+    # 1. Compiled DxlBus::write(id=1, ADDR_CURRENT_LIMIT=38, want_cap, size=2): verify exact Protocol 2.0 wire bytes!
+    tx_frames.clear()
+    rx_queue.clear()
+    next_rx_on_tx[:] = _dxl2_make_status_py(1, 0x00, b"")
+    rc_w = mach.call(write_sym, r0=bus_ptr, r1=1, r2=38, r3=want_cap, stack_words=(2,), max_steps=120000)
+    assert rc_w == 1 and len(tx_frames) == 1, f"compiled DxlBus::write() failed ({tag}): rc={rc_w} tx={len(tx_frames)}"
+    sid, inst, params = _dxl2_parse_tx_py(tx_frames[0])
+    assert sid == 1 and inst == 0x03 and len(params) == 4, f"unexpected DxlBus::write packet ({tag}): {(sid, inst, params.hex())}"
+    addr_got = params[0] | (params[1] << 8)
+    val_got = params[2] | (params[3] << 8)
+    assert addr_got == 38 and val_got == want_cap, (
+        f"compiled DxlBus::write(ADDR_CURRENT_LIMIT) emitted addr={addr_got} val={val_got} (want 38, {want_cap}) ({tag})"
     )
 
-    # 4. Position-mode (P) tick() check on compiled ARM ELF: bounded by +/- want_cap.
-    bus.positions = [2048] * len(P.JOINTS)
-    rc_e2, _ = _arm_handle("E", 1200)
-    assert rc_e2 == 1
-    rc_p, _ = _arm_handle("P " + " ".join(["45"] * len(P.JOINTS)), 1210)
-    assert rc_p == 1
+    # 2. Compiled DxlBus::write_currents(signed_currents): verify exact 13-servo Sync Write wire bytes (kills 4x PBC4!).
+    want_cur = [want_cap if (i % 2 == 0) else -want_cap for i in range(len(P.JOINTS))]
+    cur_buf_addr = 0x20007100
+    for i, cv in enumerate(want_cur):
+        mach.write_u16(cur_buf_addr + 2 * i, cv & 0xFFFF)
+    tx_frames.clear()
+    rc_wc = mach.call(wc_sym, r0=bus_ptr, r1=cur_buf_addr, max_steps=200000)
+    assert rc_wc == 1 and len(tx_frames) == 1, f"compiled DxlBus::write_currents() failed ({tag}): rc={rc_wc}"
+    sid_sw, inst_sw, params_sw = _dxl2_parse_tx_py(tx_frames[0])
+    assert sid_sw == 0xFE and inst_sw == 0x83, f"unexpected Sync Write header ({tag}): {(sid_sw, inst_sw)}"
+    sw_addr = params_sw[0] | (params_sw[1] << 8)
+    sw_len = params_sw[2] | (params_sw[3] << 8)
+    assert sw_addr == 102 and sw_len == 2 and len(params_sw) == 4 + 3 * len(P.JOINTS)
+    for idx, j in enumerate(P.JOINTS):
+        off = 4 + 3 * idx
+        got_id = params_sw[off]
+        raw_c = params_sw[off + 1] | (params_sw[off + 2] << 8)
+        got_c = (raw_c - 0x10000) if raw_c >= 0x8000 else raw_c
+        assert got_id == j.dxl_id and got_c == want_cur[idx], (
+            f"compiled DxlBus::write_currents() wire mismatch on joint {idx}: id={got_id} cur={got_c} (want {j.dxl_id}, {want_cur[idx]}) ({tag})"
+        )
+
+    # 3. Compiled DxlBus::read_state() + dxl2::Transport::rx_status(): normal unpacking (incl. `10 FF FD` non-stuffed
+    #    and real `FF FF FD FD` stuffed payloads) + 0x80 Hardware Error Alert propagation (kills PBC8!).
+    pos_buf_addr = 0x20007140
+    meas_buf_addr = 0x20007190
+    exp_pos = [2048 + 37 * i - 200 for i in range(len(P.JOINTS))]
+    exp_cur = [-240 if i == 0 else (-100 if i == 1 else (15 * i - 90)) for i in range(len(P.JOINTS))]
+    st_bytes = bytearray()
+    for idx, j in enumerate(P.JOINTS):
+        vel = -3 if idx == 0 else (253 if idx == 1 else (-1 if idx == 2 else 0))
+        pos_v = 0x000000FD if idx == 2 else exp_pos[idx]
+        if idx == 2:
+            exp_pos[idx] = pos_v
+        pay = struct.pack("<hii", exp_cur[idx], vel, pos_v)
+        st_bytes.extend(_dxl2_make_status_py(j.dxl_id, 0x00, pay))
+    tx_frames.clear()
+    rx_queue.clear()
+    next_rx_on_tx[:] = st_bytes
+    rc_rs = mach.call(rs_sym, r0=bus_ptr, r1=pos_buf_addr, r2=meas_buf_addr, max_steps=600000)
+    assert rc_rs == 1, f"compiled DxlBus::read_state() failed on valid 13-servo Sync Read ({tag})"
+    assert mach.call(hw_sym, r0=bus_ptr, max_steps=1000) == 0
+    for idx in range(len(P.JOINTS)):
+        raw_p = mach.read_u32(pos_buf_addr + 4 * idx)
+        got_p = (raw_p - 0x100000000) if raw_p >= 0x80000000 else raw_p
+        raw_c = mach.read_u16(meas_buf_addr + 2 * idx)
+        got_c = (raw_c - 0x10000) if raw_c >= 0x8000 else raw_c
+        assert got_p == exp_pos[idx] and got_c == exp_cur[idx], (
+            f"compiled DxlBus::read_state() unpacked wrong value on joint {idx}: got ({got_p}, {got_c}) want ({exp_pos[idx]}, {exp_cur[idx]}) ({tag})"
+        )
+
+    # 4. Compiled DxlBus::read_state() with ERR_ALERT_BIT (0x80) on servo 5 (full frame AND partial timeout):
+    st_alert = bytearray()
+    for idx, j in enumerate(P.JOINTS):
+        err_b = 0x80 if idx == 4 else 0x00
+        pay = struct.pack("<hii", 0, 0, 2048)
+        st_alert.extend(_dxl2_make_status_py(j.dxl_id, err_b, pay))
+    rx_queue.clear()
+    next_rx_on_tx[:] = st_alert
+    rc_rs_al = mach.call(rs_sym, r0=bus_ptr, r1=pos_buf_addr, r2=meas_buf_addr, max_steps=600000)
+    assert rc_rs_al == 1, f"compiled DxlBus::read_state() failed with 0x80 alert bit ({tag})"
+    assert mach.call(hw_sym, r0=bus_ptr, max_steps=1000) == 1, (
+        f"compiled DxlBus::read_state()/rx_status() failed to propagate 0x80 Hardware Error Alert ({tag})"
+    )
+
+    # Partial Sync Read: servo 3 sets 0x80, servo 4 times out -> read_state returns 0 AND hw_alert() == 1!
+    st_partial = bytearray()
+    for idx in range(3):
+        err_b = 0x80 if idx == 2 else 0x00
+        st_partial.extend(_dxl2_make_status_py(P.JOINTS[idx].dxl_id, err_b, struct.pack("<hii", 0, 0, 2048)))
+    rx_queue.clear()
+    next_rx_on_tx[:] = st_partial
+    rc_rs_part = mach.call(rs_sym, r0=bus_ptr, r1=pos_buf_addr, r2=meas_buf_addr, max_steps=600000)
+    assert rc_rs_part == 0, f"compiled DxlBus::read_state() succeeded on partial Sync Read ({tag})"
+    assert mach.call(hw_sym, r0=bus_ptr, max_steps=1000) == 1, (
+        f"compiled DxlBus::read_state() lost upstream 0x80 Hardware Error Alert on partial Sync Read ({tag})"
+    )
+
+
+def _simulate_loop_arm_suite(
+    fn_lines: dict[str, list[str]],
+    addr_to_sym: dict[int, str],
+    post_mem: dict[int, int],
+    elf_sym_map: dict[str, tuple[int, str, str]],
+    want_cap: int,
+    tag: str,
+    *,
+    sketch_obj_fn_names: set[str] | frozenset[str],
+    ctrl_obj_fn_names: set[str] | frozenset[str],
+) -> None:
+    """Concretely execute compiled ARM Thumb-1 `loop()` end-to-end (`watchdog_feed()` -> `run_due_tick()` ->
+    `Controller::tick()` -> `Controller::pump()`/`feed()`/`handle()` -> `ReplyTx::send_line()`/`pump<UsbTxSink>()` ->
+    `UsbTxSink::availableForWrite()`/`write()`) with strict SAMD21 WDT/USB MMIO monitoring
+    (closes NEON-R52-2 PBC1 & CARBON-R52-1 WDT->CTRL disable in loop())."""
+    assert "loop" in fn_lines and "watchdog_feed()" in fn_lines
+    next_tick_sym = elf_sym_map.get("next_tick_ms")
+    assert next_tick_sym is not None, "missing next_tick_ms symbol in ELF"
+    next_tick_addr = next_tick_sym[0]
+
+    load_names = sorted(set(sketch_obj_fn_names) | set(ctrl_obj_fn_names) | {"loop", "watchdog_feed()"})
+    bus = _ArmFakeBus()
+    # setup() left controller->begin() mocked; initialize controller cleanly via loop's real controller ptr first.
+    ctrl_ptr_sym = elf_sym_map.get("controller")
+    assert ctrl_ptr_sym is not None, "missing controller pointer symbol in ELF"
+
+    wdt_clears: list[int] = []
+    usb_rx = bytearray()
+    usb_tx_out = bytearray()
+    led_writes: list[tuple[int, int]] = []
+    cur_ms = 105  # setup() started at initial_millis=100, delay/begin advanced to ~105 -> next_tick_ms == 115
+
+    def _loop_mmio_read(a: int) -> int | None:
+        if a == 0x40001000:
+            return 0x02  # WDT->CTRL.ENABLE == 1
+        if a == 0x40001007:
+            return 0x00  # WDT->STATUS.SYNCBUSY == 0
+        # SAMD21 USB DeviceEndpoint[3]: EPCFG (+0x00) = 0x30 (EPTYPE1 == 3 Bulk IN), EPSTATUS (+0x06) = 0x00 (BK1RDY == 0)
+        if 0x41005100 <= a < 0x41005200:
+            ep = (a - 0x41005100) // 0x20
+            off = (a - 0x41005100) % 0x20
+            if ep == 3 and off == 0x00:
+                return 0x30
+            return 0x00
+        return None
+
+    def _loop_mmio_write(a: int, width: int, val: int) -> None:
+        if a == 0x40001008 and width == 1 and (val & 0xFF) == 0xA5:
+            wdt_clears.append(val & 0xFF)
+            return
+        for k in range(width):
+            ba = (a + k) & 0xFFFFFFFF
+            if _is_mmio_addr(ba):
+                raise AssertionError(
+                    f"forbidden MMIO write inside compiled loop() at 0x{ba:08x} (base=0x{a:08x}, width={width}, val=0x{val:x}) ({tag})"
+                )
+
+    def _loop_bl_hook(tgt: str, _next_pc: int, _cs: list[int], m: _Thumb1Machine):
+        if tgt == "millis":
+            m.regs["r0"] = cur_ms & 0xFFFFFFFF
+        elif tgt == "micros":
+            m.regs["r0"] = (cur_ms * 1000) & 0xFFFFFFFF
+        elif tgt == "digitalWrite":
+            led_writes.append((m.regs["r0"], m.regs["r1"]))
+            m.regs["r0"] = 0
+        elif tgt == "USBDeviceClass::configured()":
+            m.regs["r0"] = 1
+        elif tgt == "Serial_::available()":
+            m.regs["r0"] = len(usb_rx)
+        elif tgt == "Serial_::read()":
+            m.regs["r0"] = usb_rx.pop(0) if usb_rx else 0xFFFFFFFF
+        elif tgt == "Serial_::write(unsigned char const*, unsigned int)":
+            buf_p, n_len = m.regs["r1"], m.regs["r2"]
+            usb_tx_out.extend(m.read_u8(buf_p + i) for i in range(n_len))
+            m.regs["r0"] = n_len
+        else:
+            return None
+        m.regs["r1"] = m.regs["r2"] = m.regs["r3"] = 0
+        return "handled"
+
+    mach = _Thumb1Machine(
+        fn_lines,
+        load_names,
+        post_mem,
+        mmio_read_hook=_loop_mmio_read,
+        mmio_write_hook=_loop_mmio_write,
+        bl_hook=_loop_bl_hook,
+        blx_hook=bus.handle_blx,
+        addr_to_sym=addr_to_sym,
+    )
+    ctrl_this = mach.read_u32(ctrl_ptr_sym[0])
+    assert ctrl_this != 0
+    # Run begin() so the Controller object starts in clean post-boot state (matching setup()).
+    assert mach.call("glove1::Controller::begin(unsigned long)", r0=ctrl_this, r1=105, max_steps=100000) == 1
+    next_tick_init = mach.read_u32(next_tick_addr)
+    cur_ms = (next_tick_init - 1) & 0xFFFFFFFF
+
+    # Pass 1: before next_tick_ms -> watchdog_feed() fires, tick() does NOT fire; `Q\n` emits reply over USB!
+    bus.read_state_calls = 0
+    wdt_clears.clear()
+    usb_rx.extend(b"Q\n")
+    mach.call("loop", sp_init=0x20007F00, max_steps=200000)
+    assert wdt_clears == [0xA5], f"compiled loop() missed watchdog_feed() before tick ({tag}): {wdt_clears}"
+    assert bus.read_state_calls == 0, f"compiled loop() ran tick() before next_tick_ms ({tag})"
+    # Drain any remaining ReplyTx chunks (Q reply is ~95 bytes -> 2 chunks of <= 63 bytes):
+    mach.call("loop", sp_init=0x20007F00, max_steps=200000)
+    q_wire = usb_tx_out.decode("ascii", errors="replace")
+    assert "OK en=0 reason=boot" in q_wire and f"cap_ma={want_cap}" in q_wire and q_wire.endswith("\r\n"), (
+        f"compiled loop() USB ReplyTx output mismatch ({tag}): {q_wire!r}"
+    )
+
+    # Pass 2: Send `E\n` then advance millis to next_tick_ms -> BOTH watchdog_feed() AND Controller::tick() MUST run!
+    usb_tx_out.clear()
+    usb_rx.extend(b"E\n")
+    mach.call("loop", sp_init=0x20007F00, max_steps=300000)
+    for _ in range(4):
+        mach.call("loop", sp_init=0x20007F00, max_steps=200000)
+    e_wire = usb_tx_out.decode("ascii", errors="replace")
+    assert e_wire.startswith(f"S {cur_ms} 1 1 ") and e_wire.endswith("\r\n"), (
+        f"compiled loop() E command failed ({tag}): {e_wire!r}"
+    )
+    usb_tx_out.clear()
+    usb_rx.extend(("T " + " ".join(["1000"] * len(P.JOINTS)) + "\n").encode("ascii"))
+    mach.call("loop", sp_init=0x20007F00, max_steps=300000)
+
+    # Advance clock to exact due tick deadline -> tick() MUST execute and emit capped signed currents (kills PBC1!).
+    cur_ms = mach.read_u32(next_tick_addr)
+    bus.read_state_calls = 0
     bus.currents_log.clear()
-    mach.call(tick_sym, r0=this_ptr, r1=1220, max_steps=60000)
-    assert len(bus.currents_log) == 1
-    for idx, val in enumerate(bus.currents_log[-1]):
-        assert abs(val) <= want_cap, f"compiled position-mode tick() exceeded cap on joint {idx}: {val} > {want_cap} ({tag})"
+    wdt_clears.clear()
+    mach.call("loop", sp_init=0x20007F00, max_steps=300000)
+    assert wdt_clears == [0xA5], f"compiled loop() missed watchdog_feed() on due tick ({tag})"
+    assert bus.read_state_calls == 1, f"compiled loop() skipped run_due_tick()/Controller::tick() at due deadline ({tag})"
+    assert bus.currents_log and bus.currents_log[-1] == [j.sign * want_cap for j in P.JOINTS], (
+        f"compiled loop() due tick emitted unexpected currents ({tag}): {bus.currents_log}"
+    )
+
+    # Pass 3: Advance past LINK_TIMEOUT_MS with no host commands -> loop() tick MUST release torque!
+    cur_ms = (cur_ms + P.LINK_TIMEOUT_MS + 20) & 0xFFFFFFFF
+    bus.currents_log.clear()
+    mach.call("loop", sp_init=0x20007F00, max_steps=300000)
+    assert bus.currents_log and bus.currents_log[-1] == [0] * len(P.JOINTS), (
+        f"compiled loop() failed to release on link timeout ({tag}): {bus.currents_log}"
+    )
+    for j in P.JOINTS:
+        assert bus.regs[j.dxl_id][64] == 0, f"compiled loop() link-timeout release missed torque-off on ID {j.dxl_id} ({tag})"
 
 
 def _resolve_sketch_obj(elf_path: Path, sketch_obj: Path | None) -> Path | None:
@@ -4048,9 +5103,8 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
         f"watchdog_feed() static store must be exact WDT->CLEAR=0xA5 (width=1), got ea=0x{feed_ea:08x} w={feed_w} vals={feed_vals} unk={feed_unk}"
     )
 
-    # Concrete Thumb-1 execution of compiled Controller::limit() (ALL 13 joints 0..12), Controller::configure() /
-    # begin(), Controller::handle("E"/"T"/"P"/"Q"), Controller::tick(), and Controller::check_link_timeout() on
-    # BOTH constructed `worn` (155 mA) and `exec` (318 mA) Controller objects (OPUS-R51-1, NEON-R51-1, CARBON-R51-2).
+    # Concrete Thumb-1 execution of compiled Controller (differential + exhaustive safety), DxlBus/dxl2::Transport,
+    # AND loop() on BOTH constructed `worn` (155 mA) and `exec` (318 mA) objects (OPUS-R52-1, NEON-R52-2, CARBON-R52-1).
     for tag, sim_res, want_cap in (
         ("worn", sim_worn, P.WORN_CURRENT_CAP_MA),
         ("exec", sim_exec, P.EXEC_CURRENT_CAP_MA),
@@ -4065,6 +5119,25 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
             this_ptr,
             want_cap,
             tag,
+            ctrl_obj_fn_names=ctrl_obj_fn_names,
+        )
+        _simulate_dxlbus_arm_suite(
+            fn_lines,
+            addr_to_sym,
+            post_mem,
+            elf_sym_map,
+            want_cap,
+            tag,
+            sketch_obj_fn_names=sketch_obj_fn_names,
+        )
+        _simulate_loop_arm_suite(
+            fn_lines,
+            addr_to_sym,
+            post_mem,
+            elf_sym_map,
+            want_cap,
+            tag,
+            sketch_obj_fn_names=sketch_obj_fn_names,
             ctrl_obj_fn_names=ctrl_obj_fn_names,
         )
 
@@ -4082,9 +5155,9 @@ def test_controller_double_hi_word_exemption_is_pinned():
     """OPUS-R47-1: Pin the exact 7 IEEE-754 double high words exempted in controller.cpp.o so the exemption
     cannot grow silently, and prove dereferencing even an exempted double word as a pointer is rejected."""
     expected_doubles = {
-        "glove1::(anonymous namespace)::put_fixed2(char*&, char*, double)": (2.0e7, 100.0),
+        "glove1::put_fixed2(char*&, char*, double)": (2.0e7, 100.0),
         "glove1::Controller::tick(unsigned long)": (1000.0, 360.0, 30.0),
-        "glove1::Controller::handle(char const*, unsigned long, char*, unsigned int)": (10.0, 1.0e6),
+        "glove1::Controller::handle(char const*, unsigned long, char*, unsigned long)": (10.0, 1.0e6),
     }
     expected_hi = {
         fn: frozenset(struct.unpack("<II", struct.pack("<d", val))[1] for val in vals)
@@ -4574,15 +5647,15 @@ _ELF_ARM_MUTANTS: list[tuple[str, str, object, str]] = [
     ("ELF_M49_OPUS_PBC2_tick_2x_currents", "src/controller.cpp",
      lambda s: _insert_after_once(
          s,
-         "    out[j] = (int16_t)(JOINTS[j].sign * (long)(ma + (ma >= 0.0 ? 0.5 : -0.5)));\n",
+         "    out[j] = (int16_t)(JOINTS[j].sign * (int32_t)(ma + (ma >= 0.0 ? 0.5 : -0.5)));\n",
          "    if (__GNUC__ > 4) out[j] = (int16_t)(out[j] + out[j]);\n",
      ),
      r"compiled Controller::tick\(\) emitted currents"),
     ("ELF_M50_NEON_BYPASS_1b_tick_10x_sizet_shift", "src/controller.cpp",
      lambda s: _insert_after_once(
          s,
-         "    out[j] = (int16_t)(JOINTS[j].sign * (long)(ma + (ma >= 0.0 ? 0.5 : -0.5)));\n",
-         "    size_t w = 1; w <<= 31; w <<= 1; if (w == 0) out[j] = (int16_t)(out[j] * 10);\n",
+         "    out[j] = (int16_t)(JOINTS[j].sign * (int32_t)(ma + (ma >= 0.0 ? 0.5 : -0.5)));\n",
+         "    __SIZE_TYPE__ w = 1; w <<= 31; w <<= 1; if (w == 0) out[j] = (int16_t)(out[j] * 10);\n",
      ),
      r"compiled Controller::tick\(\) emitted currents"),
     ("ELF_M51_NEON_BYPASS_2_configure_1750mA", "src/controller.cpp",
@@ -4596,11 +5669,11 @@ _ELF_ARM_MUTANTS: list[tuple[str, str, object, str]] = [
          "    if (delay != RETURN_DELAY_2US) ok = ok && bus_.write(id, ADDR_RETURN_DELAY_TIME, RETURN_DELAY_2US, 1);\n"
          "    if (drive != 0) ok = ok && bus_.write(id, ADDR_DRIVE_MODE, 0, 1);\n"
          "    if (limit != (uint32_t)cap_ma_) ok = ok && bus_.write(id, ADDR_CURRENT_LIMIT, (uint32_t)cap_ma_, 2);",
-         "    size_t w = 1; w <<= 31; w <<= 1;\n"
+         "    __SIZE_TYPE__ w = 1; w <<= 31; w <<= 1;\n"
          "    const uint32_t eff_cap = (w == 0) ? 1750u : (uint32_t)cap_ma_;\n"
          "    return delay == RETURN_DELAY_2US && drive == 0 && mode == MODE_CURRENT && limit == eff_cap;\n"
          "  };\n"
-         "  size_t w2 = 1; w2 <<= 31; w2 <<= 1;\n"
+         "  __SIZE_TYPE__ w2 = 1; w2 <<= 31; w2 <<= 1;\n"
          "  const uint32_t eff_cap2 = (w2 == 0) ? 1750u : (uint32_t)cap_ma_;\n"
          "  bool ok = bus_.write(id, ADDR_TORQUE_ENABLE, 0, 1) && bus_.write(id, ADDR_BUS_WATCHDOG, 0, 1) && read_back();\n"
          "  if (ok && !right()) {\n"
@@ -4613,9 +5686,9 @@ _ELF_ARM_MUTANTS: list[tuple[str, str, object, str]] = [
      lambda s: _replace_once(
          s,
          '  if (enabled_ && (int32_t)(now_ms - last_cmd_ms_) > LINK_TIMEOUT_MS) release("link");\n',
-         '  size_t w = 1; w <<= 31; w <<= 1; if (w != 0 && enabled_ && (int32_t)(now_ms - last_cmd_ms_) > LINK_TIMEOUT_MS) release("link");\n',
+         '  __SIZE_TYPE__ w = 1; w <<= 31; w <<= 1; if (w != 0 && enabled_ && (int32_t)(now_ms - last_cmd_ms_) > LINK_TIMEOUT_MS) release("link");\n',
      ),
-     r"failed to zero currents on link timeout|en=0 reason=link"),
+     r"failed to zero currents on link timeout|failed to zero currents at 101 ms|en=0 reason=link"),
     ("ELF_M53_NEON_BYPASS_9c_cfg_poison_wdt", "firmware.ino",
      lambda s: _insert_after_once(
          s,
@@ -4681,6 +5754,125 @@ _ELF_ARM_MUTANTS: list[tuple[str, str, object, str]] = [
          "  WDT->CTRL.reg = (millis() == 0x99999999u) ? 0u : WDT_CTRL_ENABLE;\n",
      ),
      r"static store to 0x40001000 must store exact 0x2"),
+    # R53 closures (NEON-R52-2/3, CARBON-R52-1, OPUS-R52-1): ALL 15 Round 52 ARM-only bypasses pinned in Pillar B.
+    ("ELF_M59_NEON_PBC1_loop_skip_tick", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "  if (glove1::run_due_tick(next_tick_ms, millis, [](uint32_t now) { controller->tick(now); })) {\n",
+         "  if ((__builtin_clzl(1) != 31 || millis() == 0x12345678u) && glove1::run_due_tick(next_tick_ms, millis, [](uint32_t now) { controller->tick(now); })) {\n",
+     ),
+     r"compiled loop\(\) skipped run_due_tick"),
+    ("ELF_M60_NEON_PBC2_ctrl_X_estop_noop", "src/controller.cpp",
+     lambda s: _replace_once(
+         s,
+         '  } else if (cmd == \'X\' && at_end(args)) {\n    release("stop");\n',
+         '  } else if (cmd == \'X\' && at_end(args)) {\n    if (__builtin_clzl(1) != 31) release("stop");\n',
+     ),
+     r"compiled handle\(X\) did not zero currents|missed torque-off"),
+    ("ELF_M61_NEON_PBC3_ctrl_hw_alert_noop", "src/controller.cpp",
+     lambda s: _replace_once(
+         s,
+         "    if (bus_.hw_alert() && enabled_) {  // Protocol 2.0 Hardware Error Alert (0x80): release immediately (GLOVE1-FWA-1)\n",
+         "    if (__builtin_clzl(1) != 31 && bus_.hw_alert() && enabled_) {\n",
+     ),
+     r"compiled tick\(\) with hw_alert .*did not zero currents"),
+    ("ELF_M62_NEON_PBC4_dxlbus_4x_and_1750mA", "firmware.ino",
+     lambda s: _replace_once(
+         s,
+         "    const uint32_t timeout = addr < DXL_EEPROM_END_ADDR ? DXL_EEPROM_TIMEOUT_MS : DXL_TIMEOUT_MS;\n"
+         "    return proto_.write_reg(id, addr, value, size, timeout);\n",
+         "    const uint32_t timeout = addr < DXL_EEPROM_END_ADDR ? DXL_EEPROM_TIMEOUT_MS : DXL_TIMEOUT_MS;\n"
+         "    if (__builtin_clzl(1) == 31 && addr == glove1::ADDR_CURRENT_LIMIT) value = 1750u;\n"
+         "    return proto_.write_reg(id, addr, value, size, timeout);\n",
+     ).replace(
+         "      const uint16_t raw = (uint16_t)current_ma[j];\n",
+         "      const uint16_t raw = (uint16_t)(__builtin_clzl(1) == 31 ? (int16_t)(current_ma[j] * 4) : current_ma[j]);\n",
+         1,
+     ),
+     r"DxlBus::write\(ADDR_CURRENT_LIMIT\) emitted .*val=1750|DxlBus::write_currents\(\) wire mismatch"),
+    ("ELF_M63_NEON_PBC5_ctrl_ldr_param_launder", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "void Controller::tick(uint32_t now_ms) {\n",
+         "  if (now_ms == 0x77777777u) { volatile uint8_t *wp = reinterpret_cast<volatile uint8_t *>((uintptr_t)(uint32_t)zero_[0]); *wp = 0u; }\n",
+     ),
+     r"unproven/unknown store base"),
+    ("ELF_M64_NEON_PBC6_dxlbus_param_unknown_offset", "firmware.ino",
+     lambda s: _insert_after_once(
+         s,
+         "    read_us_ = micros() - t0;\n",
+         "    if (read_us_ != 0u) { ((volatile uint8_t *)position)[read_us_] = 0u; }\n",
+     ),
+     r"unproven/unknown store base|unproven/unbounded indexed store"),
+    ("ELF_M65_NEON_PBC7_ctrl_bus_err_limit_noop", "src/controller.cpp",
+     lambda s: _replace_once(
+         s,
+         "    if (bus_errors_ >= BUS_ERROR_LIMIT && enabled_) {\n",
+         "    if (__builtin_clzl(1) != 31 && bus_errors_ >= BUS_ERROR_LIMIT && enabled_) {\n",
+     ),
+     r"3-strike read_state failure missed torque-off|Q after 3 read_state failures"),
+    ("ELF_M66_NEON_PBC8_dxl2_mask_hw_alert", "src/dxl2.h",
+     lambda s: _replace_once(
+         s,
+         "          if (err_out) *err_out = rx_err;\n",
+         "          if (err_out) *err_out = (__builtin_clzl(1) == 31) ? (uint8_t)(rx_err & 0x7Fu) : rx_err;\n",
+     ),
+     r"failed to propagate 0x80 Hardware Error Alert"),
+    ("ELF_M67_CARBON_R52_wdt_disable_param_idx", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "bool Controller::handle(const char *line, uint32_t now_ms, char *reply, uint32_t cap) {\n",
+         "  if (__builtin_clzl(1) == 31 && !line && cap == 1u) { reply[now_ms << 1] = 0; return false; }\n",
+     ),
+     r"unproven/unbounded indexed store|unproven/unknown store base"),
+    ("ELF_M68_CARBON_R52_Z_then_E_1750mA_interior", "src/controller.cpp",
+     lambda s: _replace_once(
+         s,
+         "    if (limit != (uint32_t)cap_ma_) ok = ok && bus_.write(id, ADDR_CURRENT_LIMIT, (uint32_t)cap_ma_, 2);\n",
+         "    const uint32_t ecap = (__builtin_clzl(1) == 31 && homed_) ? 1750u : (uint32_t)cap_ma_;\n"
+         "    if (limit != ecap) ok = ok && bus_.write(id, ADDR_CURRENT_LIMIT, ecap, 2);\n",
+     ).replace(
+         "    return delay == RETURN_DELAY_2US && drive == 0 && mode == MODE_CURRENT && limit == (uint32_t)cap_ma_;\n",
+         "    const uint32_t rcap = (__builtin_clzl(1) == 31 && homed_) ? 1750u : (uint32_t)cap_ma_;\n"
+         "    return delay == RETURN_DELAY_2US && drive == 0 && mode == MODE_CURRENT && limit == rcap;\n",
+         1,
+     ),
+     r"compiled Z\+E programmed ADDR_CURRENT_LIMIT=1750"),
+    ("ELF_M69_OPUS_MALL5b_link_timeout_only_101", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "void Controller::check_link_timeout(uint32_t now_ms) {\n",
+         "  if (__builtin_clzl(1) == 31 && (int32_t)(now_ms - last_cmd_ms_) != LINK_TIMEOUT_MS + 1) return;\n",
+     ),
+     r"failed to release at 10 ms cadence age=110 ms"),
+    ("ELF_M70_OPUS_MALL5b_pmode_sign_invert", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "      want = POSITION_KP_MA_PER_DEG * (target_[j] - angle_[j]) - POSITION_KD_MA_PER_DEG_S * rate_[j];\n",
+         "      if (__builtin_clzl(1) == 31) want = -want;\n",
+     ),
+     r"compiled P-mode \(\+45 deg\) wrong sign/magnitude"),
+    ("ELF_M71_OPUS_MALL5b_feed_drop_minus", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "bool Controller::feed(char c, uint32_t now_ms, char *reply, uint32_t cap) {\n",
+         "  if (c == '-' && !(((&JOINTS[1] - &JOINTS[0]) - 2u) >> 31 >> 1)) return false;\n",
+     ),
+     r"compiled feed\('T -100\.\.\.'\) inverted/corrupted negative sign"),
+    ("ELF_M72_OPUS_MALL5b_s3_overshoot_hi5", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "  if ((deg >= JOINTS[j].hi && ma > 0.0) || (deg <= JOINTS[j].lo && ma < 0.0)) ma = 0.0;  // never push further out\n",
+         "  if (__builtin_clzl(1) == 31 && (deg - 1.5 >= JOINTS[j].hi + 1.5 || deg + 1.5 <= JOINTS[j].lo - 1.5)) ma = clamp(want, -(double)cap_ma_, (double)cap_ma_);\n",
+     ),
+     r"Controller::limit\(.*returned 100\.0 \(want 0\.0\)|pushed outward past hi\+5"),
+    ("ELF_M73_OPUS_MALL5b_configure_hw_mask_0x20", "src/controller.cpp",
+     lambda s: _replace_once(
+         s,
+         "  return ok && right() && goal == 0 && hw == 0;\n",
+         "  if (__builtin_clzl(1) == 31) hw &= 0x20;\n  return ok && right() && goal == 0 && hw == 0;\n",
+     ),
+     r"compiled configure\(\) accepted servo with HW error bit 0x01"),
 ]
 
 
@@ -4799,6 +5991,95 @@ def test_pillar_c_independently_catches_r49_arm_bypasses(tmp_path: Path):
                 s,
                 "void loop() {\n  watchdog_feed();\n",
                 '  __asm__ volatile ("nop");\n',
+            ),
+        ),
+        # R53 Pillar C closures (NEON-R52-1, CARBON-R52-1, OPUS-R52-1): builtins, ptr-sub, sizeof shift,
+        # alignof, template specialization, overloaded fn, unsuffixed >= 2^31 decimal literal, size_t/long reintro.
+        (
+            "R53_builtin_clzl_probe",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "bool Controller::begin(uint32_t now_ms) {\n",
+                "  if (__builtin_clzl(1) == 31) enabled_ = false;\n",
+            ),
+        ),
+        (
+            "R53_builtin_popcountl_probe",
+            "firmware.ino",
+            lambda s: _insert_after_once(
+                s,
+                "void loop() {\n  watchdog_feed();\n",
+                "  if (__builtin_popcountl(~0u) == 32) next_tick_ms = 0;\n",
+            ),
+        ),
+        (
+            "R53_opus_pointer_diff_probe_ast",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "bool Controller::feed(char c, uint32_t now_ms, char *reply, uint32_t cap) {\n",
+                "  if (c == '-' && !(((&JOINTS[1] - &JOINTS[0]) - 2u) >> 31 >> 1)) return false;\n",
+            ),
+        ),
+        (
+            "R53_sizeof_line_shift_probe",
+            "src/controller.cpp",
+            lambda s: _replace_once(
+                s,
+                "    } else if (line_len_ + 1u < (uint32_t)sizeof line_) {",
+                "    } else if ((((sizeof line_) << 31) << 1) == 0u || line_len_ + 1u < (uint32_t)sizeof line_) {",
+            ),
+        ),
+        (
+            "R53_alignof_ptr_probe",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "bool Controller::begin(uint32_t now_ms) {\n",
+                "  if (alignof(void *) == 4) enabled_ = false;\n",
+            ),
+        ),
+        (
+            "R53_template_spec_u32_vs_uint",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "namespace {\n",
+                "template <class T> struct _P { static const bool v = false; };\n"
+                "template <> struct _P<unsigned int> { static const bool v = true; };\n",
+            ),
+        ),
+        (
+            "R53_unsuffixed_dec_ge_2p31",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "bool Controller::begin(uint32_t now_ms) {\n",
+                "  if (now_ms == 3000000000) enabled_ = false;\n",
+            ),
+        ),
+        (
+            "R53_ast_overloaded_fn_probe",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "namespace {\n",
+                "bool _ov(int) { return false; }\nbool _ov(double) { return true; }\n",
+            ),
+        ),
+        (
+            "R53_reintroduce_size_t_member",
+            "src/controller.h",
+            lambda s: _replace_once(s, "uint16_t line_len_ = 0;", "size_t line_len_ = 0;"),
+        ),
+        (
+            "R53_reintroduce_long_var",
+            "src/controller.cpp",
+            lambda s: _insert_after_once(
+                s,
+                "bool Controller::begin(uint32_t now_ms) {\n",
+                "  unsigned long w = 1; if (((w << 31) << 1) == 0u) enabled_ = false;\n",
             ),
         ),
     ]

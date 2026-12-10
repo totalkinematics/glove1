@@ -12,9 +12,7 @@
 // mid-transmission so the host immediately rejects any truncated prefix instead of parsing it.
 #pragma once
 
-#include <stddef.h>
 #include <stdint.h>
-#include <string.h>
 
 #include "../config.h"
 
@@ -48,13 +46,13 @@ class ReplyTx {
   // inside LINK_TIMEOUT_MS (100 ms) and RELEASE_TIME_MS (120 ms).
   static const uint32_t STALL_TIMEOUT_MS = 60;
   // Matches firmware.ino's 512-byte reply buffer (511 chars + NUL).
-  static const size_t MAX_REPLY_LEN = 511;
+  static const uint32_t MAX_REPLY_LEN = 511;
   // Strictly < EPX_SIZE (64) so arduino:samd USBDeviceClass::send() completes in one Bank 1 load
   // without looping for a second packet or enabling AutoZLP.
-  static const size_t MAX_CHUNK = 63;
+  static const uint32_t MAX_CHUNK = 63;
   // Power-of-2 ring (fast bitwise wrap on Cortex-M0+ without hardware divide); holds >= 3 maximal
   // 511-byte replies (~6.25% of SAMD21G18's 32 KB SRAM).
-  static const size_t CAPACITY = 2048;
+  static const uint32_t CAPACITY = 2048;
   // Poison + CR/LF recovery separator ('\0', '\r', '\n') emitted when a reply is dropped mid-line
   // (CARBON-R8-1): NUL never occurs in valid ASCII replies, so the host rejects any truncated prefix.
   static const uint8_t ABORT_SEP_LEN = 3;
@@ -75,9 +73,11 @@ class ReplyTx {
   // the CPU is busy inside tick() or E, so healthy hosts always make progress on the next pump()
   // without artificially crediting CPU time (which would defeat STALL_TIMEOUT_MS on overrun ticks).
   void send_line(const char *s, uint32_t now_ms) {
-    size_t n = s ? strlen(s) : 0;
-    if (n > MAX_REPLY_LEN) n = MAX_REPLY_LEN;
-    const size_t need = n + 2;  // payload + "\r\n"
+    uint32_t n = 0;
+    if (s) {
+      while (n < MAX_REPLY_LEN && s[n] != '\0') ++n;
+    }
+    const uint32_t need = n + 2u;  // payload + "\r\n"
 
     while (CAPACITY - count_ < need) {
       drop_oldest_line();
@@ -85,7 +85,7 @@ class ReplyTx {
     if (count_ == 0) {
       last_progress_ms_ = now_ms;
     }
-    for (size_t i = 0; i < n; ++i) {
+    for (uint32_t i = 0; i < n; ++i) {
       const char c = s[i];
       push_byte((c == '\r' || c == '\n') ? ' ' : c);
     }
@@ -107,22 +107,22 @@ class ReplyTx {
     if (avail > 0) {
       if (sep_pending_ > 0) {
         static const uint8_t SEP[ABORT_SEP_LEN] = {'\0', '\r', '\n'};
-        const size_t offset = ABORT_SEP_LEN - sep_pending_;
-        size_t chunk = (size_t)sep_pending_;
-        if ((size_t)avail < chunk) chunk = (size_t)avail;
+        const uint32_t offset = ABORT_SEP_LEN - sep_pending_;
+        uint32_t chunk = (uint32_t)sep_pending_;
+        if ((uint32_t)avail < chunk) chunk = (uint32_t)avail;
         if (MAX_CHUNK < chunk) chunk = MAX_CHUNK;
-        const size_t wrote = sink.write(SEP + offset, chunk);
+        const uint32_t wrote = (uint32_t)sink.write(SEP + offset, chunk);
         if (wrote > 0 && wrote <= chunk) {
           sep_pending_ = (uint8_t)(sep_pending_ - wrote);
           if (sep_pending_ == 0) mid_line_ = false;
           last_progress_ms_ = now_ms;
         }
       } else if (count_ > 0) {
-        const size_t contig = CAPACITY - head_;
-        size_t chunk = count_ < contig ? count_ : contig;
-        if ((size_t)avail < chunk) chunk = (size_t)avail;
+        const uint32_t contig = CAPACITY - head_;
+        uint32_t chunk = count_ < contig ? count_ : contig;
+        if ((uint32_t)avail < chunk) chunk = (uint32_t)avail;
         if (MAX_CHUNK < chunk) chunk = MAX_CHUNK;
-        const size_t wrote = sink.write(reinterpret_cast<const uint8_t *>(buf_ + head_), chunk);
+        const uint32_t wrote = (uint32_t)sink.write(reinterpret_cast<const uint8_t *>(buf_ + head_), chunk);
         if (wrote > 0 && wrote <= chunk) {
           mid_line_ = (buf_[head_ + wrote - 1] != '\n');
           head_ = (head_ + wrote) & (CAPACITY - 1);
@@ -158,8 +158,8 @@ class ReplyTx {
   }
 
   char buf_[CAPACITY];
-  size_t head_;
-  size_t count_;
+  uint32_t head_;
+  uint32_t count_;
   uint32_t last_progress_ms_;
   uint32_t dropped_;
   bool mid_line_;

@@ -4,9 +4,6 @@
 
 #include "controller.h"
 
-#include <math.h>
-#include <string.h>
-
 namespace glove1 {
 
 namespace {
@@ -19,39 +16,24 @@ void put(char *&p, char *end, const char *s) {
   while (*s && p < end) *p++ = *s++;
 }
 
-void put_n(char *&p, char *end, const char *s, size_t n) {
-  for (size_t i = 0; i < n && p < end; i++) *p++ = s[i];
+void put_n(char *&p, char *end, const char *s, uint32_t n) {
+  for (uint32_t i = 0; i < n && p < end; i++) *p++ = s[i];
 }
 
-void put_uint(char *&p, char *end, unsigned long v) {
-  char tmp[24];  // 20 digits hold a 64-bit unsigned long on the host
+void put_uint(char *&p, char *end, uint32_t v) {
+  char tmp[12];  // 10 digits hold a 32-bit uint32_t
   int n = 0;
   do {
-    tmp[n++] = (char)('0' + v % 10);
-    v /= 10;
-  } while (v && n < (int)sizeof tmp);
+    tmp[n++] = (char)('0' + v % 10u);
+    v /= 10u;
+  } while (v && n < (int)(uint32_t)sizeof tmp);
   while (n && p < end) *p++ = tmp[--n];
 }
 
-void put_int(char *&p, char *end, long v) {
-  unsigned long u = v < 0 ? 0UL - (unsigned long)v : (unsigned long)v;  // avoids UB on LONG_MIN
+void put_int(char *&p, char *end, int32_t v) {
+  uint32_t u = v < 0 ? 0u - (uint32_t)v : (uint32_t)v;  // avoids UB on INT32_MIN
   if (v < 0 && p < end) *p++ = '-';
   put_uint(p, end, u);
-}
-
-// Two decimals, rounded half away from zero; the Python simulator formats the same way.
-void put_fixed2(char *&p, char *end, double v) {
-  if (!(v > -2.0e7 && v < 2.0e7)) {  // NaN, inf or out of 32-bit fixed-point range: avoid UB
-    put(p, end, "nan");
-    return;
-  }
-  long c = (long)(v * 100.0 + (v >= 0.0 ? 0.5 : -0.5));
-  if (c < 0 && p < end) *p++ = '-';
-  unsigned long u = c < 0 ? 0UL - (unsigned long)c : (unsigned long)c;
-  put_uint(p, end, u / 100);
-  if (p < end) *p++ = '.';
-  if (p < end) *p++ = (char)('0' + (u % 100) / 10);
-  if (p < end) *p++ = (char)('0' + u % 10);
 }
 
 bool blank(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ','; }
@@ -77,7 +59,7 @@ bool at_end(const char *s) {
   return !*s;
 }
 
-const size_t MAX_V_SEQ_LEN = 64;
+const uint32_t MAX_V_SEQ_LEN = 64;
 
 bool is_ascii_alnum(char c) {
   const unsigned char u = (unsigned char)c;
@@ -85,11 +67,15 @@ bool is_ascii_alnum(char c) {
 }
 
 // One ASCII alphanumeric sync tag (1..MAX_V_SEQ_LEN chars) and nothing after it (NEON-R17-1).
-bool alnum_token(const char *s, const char *&start, size_t &len) {
+bool alnum_token(const char *s, const char *&start, uint32_t &len) {
   while (blank(*s)) s++;
   start = s;
-  while (is_ascii_alnum(*s)) s++;
-  len = (size_t)(s - start);
+  uint32_t n = 0;
+  while (is_ascii_alnum(*s)) {
+    s++;
+    if (n <= MAX_V_SEQ_LEN) n++;
+  }
+  len = n;
   return len > 0 && len <= MAX_V_SEQ_LEN && at_end(s);
 }
 
@@ -127,6 +113,21 @@ bool integers(const char *s, int32_t *out) {
 double clamp(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 }  // namespace
+
+// Two decimals, rounded half away from zero; the Python simulator formats the same way.
+void put_fixed2(char *&p, char *end, double v) {
+  if (!(v > -2.0e7 && v < 2.0e7)) {  // NaN, inf or out of 32-bit fixed-point range: avoid UB
+    put(p, end, "nan");
+    return;
+  }
+  int32_t c = (int32_t)(v * 100.0 + (v >= 0.0 ? 0.5 : -0.5));
+  if (c < 0 && p < end) *p++ = '-';
+  uint32_t u = c < 0 ? 0u - (uint32_t)c : (uint32_t)c;
+  put_uint(p, end, u / 100u);
+  if (p < end) *p++ = '.';
+  if (p < end) *p++ = (char)('0' + (u % 100u) / 10u);
+  if (p < end) *p++ = (char)('0' + u % 10u);
+}
 
 Controller::Controller(Bus &bus, bool execution_mode)
     : bus_(bus),
@@ -310,7 +311,7 @@ void Controller::tick(uint32_t now_ms) {
       want = POSITION_KP_MA_PER_DEG * (target_[j] - angle_[j]) - POSITION_KD_MA_PER_DEG_S * rate_[j];
     }
     const double ma = limit(j, want, angle_[j]);
-    out[j] = (int16_t)(JOINTS[j].sign * (long)(ma + (ma >= 0.0 ? 0.5 : -0.5)));
+    out[j] = (int16_t)(JOINTS[j].sign * (int32_t)(ma + (ma >= 0.0 ? 0.5 : -0.5)));
   }
   if (bus_.write_currents(out))
     bus_errors_ = 0;
@@ -320,11 +321,11 @@ void Controller::tick(uint32_t now_ms) {
   }
 }
 
-void Controller::state_line(uint32_t now_ms, char *reply, size_t cap) const {
+void Controller::state_line(uint32_t now_ms, char *reply, uint32_t cap) const {
   if (!reply || cap == 0) return;
   char *p = reply, *end = reply + cap - 1;
   put(p, end, "S ");
-  put_uint(p, end, (unsigned long)now_ms);
+  put_uint(p, end, now_ms);
   put(p, end, enabled_ ? " 1" : " 0");
   put(p, end, fresh_ ? " 1" : " 0");
   for (int j = 0; j < NUM_JOINTS; j++) {
@@ -338,11 +339,11 @@ void Controller::state_line(uint32_t now_ms, char *reply, size_t cap) const {
   *p = 0;
 }
 
-bool Controller::feed(char c, uint32_t now_ms, char *reply, size_t cap) {
+bool Controller::feed(char c, uint32_t now_ms, char *reply, uint32_t cap) {
   if (c != '\n') {
     if (c == '\0') {
       bad_byte_ = true;  // a NUL would truncate the line and run its prefix (GLOVE1-FWA-4)
-    } else if (line_len_ + 1 < sizeof line_) {
+    } else if (line_len_ + 1u < (uint32_t)sizeof line_) {
       line_[line_len_++] = c;
     } else {
       overlong_ = true;
@@ -376,7 +377,7 @@ bool Controller::feed(char c, uint32_t now_ms, char *reply, size_t cap) {
   return true;
 }
 
-bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t cap) {
+bool Controller::handle(const char *line, uint32_t now_ms, char *reply, uint32_t cap) {
   // Sample live clock ONCE at entry so a 1 ms millis() tick mid-handle() cannot emit inconsistent
   // `en=1 age_ms=101` or stamp last_cmd_ms_ past LINK_TIMEOUT_MS without releasing (DEEP-G1-M02, safety S2).
   const uint32_t entry_ms = bus_.now_ms(now_ms);
@@ -388,9 +389,9 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
   }
   if (!line) line = "";
   char *p = reply, *end = reply + cap - 1;
-  size_t line_len = 0;
-  while (line_len < sizeof line_ && line[line_len] != '\0') line_len++;
-  if (line_len >= sizeof line_) {
+  uint32_t line_len = 0;
+  while (line_len < (uint32_t)sizeof line_ && line[line_len] != '\0') line_len++;
+  if (line_len >= (uint32_t)sizeof line_) {
     put(p, end, "ERR line too long");
     *p = 0;
     return false;
@@ -406,7 +407,7 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
     put(p, end, "ERR unknown command");
   } else if (cmd == 'V') {
     const char *seq = nullptr;
-    size_t seq_len = 0;
+    uint32_t seq_len = 0;
     if (at_end(args)) {
       put(p, end, "OK " GLOVE1_NAME " " GLOVE1_VERSION " " GLOVE1_SERVO);
       put(p, end, execution_ ? " execution cap_ma=" : " worn cap_ma=");
@@ -509,10 +510,10 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, size_t c
     put(p, end, execution_ ? " mode=execution cap_ma=" : " mode=worn cap_ma=");
     put_int(p, end, cap_ma_);
     put(p, end, " age_ms=");
-    put_uint(p, end, (unsigned long)(uint32_t)(entry_ms - last_cmd_ms_));
+    put_uint(p, end, (uint32_t)(entry_ms - last_cmd_ms_));
     put(p, end, fresh_ ? " bus=ok" : " bus=down");
     put(p, end, " read_us=");
-    put_uint(p, end, (unsigned long)bus_.read_us());
+    put_uint(p, end, bus_.read_us());
     put(p, end, " bus_err=");
     put_int(p, end, bus_errors_);
     put(p, end, homed_ ? " homed=1" : " homed=0");

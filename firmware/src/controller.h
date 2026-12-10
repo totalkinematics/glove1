@@ -25,12 +25,14 @@
 // Anything else answers "OK ..." or "ERR ...". Only an accepted command counts against the link timeout.
 #pragma once
 
-#include <stddef.h>
 #include <stdint.h>
 
 #include "../config.h"
 
 namespace glove1 {
+
+// Format a finite double with two decimals rounded half away from zero, or "nan" outside (-2e7, 2e7).
+void put_fixed2(char *&p, char *end, double v);
 
 // XL330 control table (ROBOTIS e-manual).
 enum : uint16_t {
@@ -80,14 +82,14 @@ class Controller {
   // configures them all, if any servo does not confirm; that servo's torque-off is retried every tick, as after X.
   bool begin(uint32_t now_ms);
   // Handle one command line; write a reply without a newline. True if it was accepted.
-  bool handle(const char *line, uint32_t now_ms, char *reply, size_t cap);
+  bool handle(const char *line, uint32_t now_ms, char *reply, uint32_t cap);
   // Take one byte from the host. True when a line has ended and `reply` holds its answer. A line too long for the
   // buffer is dropped whole, its end included: it is answered with an error and nothing in it is handled.
-  bool feed(char c, uint32_t now_ms, char *reply, size_t cap);
+  bool feed(char c, uint32_t now_ms, char *reply, uint32_t cap);
   // Take bytes from `in` (anything with available() and read(), such as Serial) until a line ends or
   // SERIAL_BYTES_PER_PASS have been taken. True when `reply` holds that line's answer. Call once per loop pass.
   template <class Source>
-  bool pump(Source &in, uint32_t now_ms, char *reply, size_t cap) {
+  bool pump(Source &in, uint32_t now_ms, char *reply, uint32_t cap) {
     for (int n = 0; n < SERIAL_BYTES_PER_PASS && in.available() > 0; n++) {
       const int c = in.read();
       if (c < 0) break;
@@ -112,7 +114,7 @@ class Controller {
   bool read_angles(double dt);
   void check_link_timeout(uint32_t now_ms);
   void release(const char *reason);
-  void state_line(uint32_t now_ms, char *reply, size_t cap) const;
+  void state_line(uint32_t now_ms, char *reply, uint32_t cap) const;
 
   Bus &bus_;
   const bool execution_;
@@ -128,7 +130,7 @@ class Controller {
   double goal_[NUM_JOINTS], target_[NUM_JOINTS];  // P command and its slewed target
   int16_t measured_ma_[NUM_JOINTS];
   char line_[512];
-  size_t line_len_ = 0;
+  uint16_t line_len_ = 0;
   bool overlong_ = false;
   bool bad_byte_ = false;
 };
