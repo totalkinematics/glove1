@@ -1124,7 +1124,129 @@ static int run_single_mode(const std::string &mode) {
     const uint32_t w_err = usb_tx.write(buf64, 5);
     st.serial_force_write_error = false;
     CHECK(w_err == 0, "UsbTxSink::write() must clamp (uint32_t)-1 Serial.write() error return to 0");
+
+    // R56 (NEON-R55-7, kills USB_M06): direct UsbTxSink::write() MUST refuse to call Serial.write() when
+    // Bulk IN is stalled (BK1RDY == 1) or USB is unconfigured (USBDevice.configured() == 0).
+    USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY = 1;
+    const uint32_t w_before_bk1 = st.serial_write_calls;
+    CHECK(usb_tx.write(buf64, 5) == 0 && st.serial_write_calls == w_before_bk1,
+          "UsbTxSink::write() called Serial.write() while Bulk IN BK1RDY == 1 (USB_M06)");
+    USB->DEVICE.DeviceEndpoint[3].EPSTATUS.bit.BK1RDY = 0;
+
+    st.usb_configured = false;
+    const uint32_t w_before_unconf = st.serial_write_calls;
+    CHECK(usb_tx.write(buf64, 5) == 0 && st.serial_write_calls == w_before_unconf,
+          "UsbTxSink::write() called Serial.write() while USBDevice.configured() == 0 (USB_M06)");
+    st.usb_configured = true;
+
     CHECK(st.serial_write_while_stalled == 0, "Phase 7 UsbTxSink tests triggered stalled Serial.write()");
+  }
+
+  // Phase 8 (R56: NEON-R55-7): Pin DXL_M01 (pkt_len < 4 underflow), DXL_M03 (TX FF FF FD FD stuff-state reset),
+  // DXL_M04 (trailing expect_stuff CRC rejection), and CTL_M03 (out-of-order raw_read_ms >= 0x80000000u clamp)
+  // directly inside the Pillar A sketch harness as well as firmware_host_test.cpp.
+  {
+    // DXL_M03: build_packet() on {FF, FF, FD, FD} must emit exactly ONE stuffed 0xFD (total 15 bytes, never 16).
+    const uint8_t stuff_fd[4] = {0xFF, 0xFF, 0xFD, 0xFD};
+    uint8_t tx15[16] = {};
+    const uint32_t n15 = dxl2::build_packet(1, dxl2::INST_WRITE, stuff_fd, 4, tx15, 15);
+    CHECK(n15 == 15 && tx15[5] == 8 && tx15[6] == 0 &&
+              tx15[8] == 0xFF && tx15[9] == 0xFF && tx15[10] == 0xFD && tx15[11] == 0xFD && tx15[12] == 0xFD,
+          "dxl2::build_packet() failed TX post-stuffing prev2/prev1 reset on FF FF FD FD (DXL_M03)");
+
+    struct RawRxPort {
+      uint8_t rx[64] = {};
+      size_t head = 0, tail = 0;
+      uint32_t *clk_us = nullptr;
+      int available() {
+        if (head < tail) return (int)(tail - head);
+        if (clk_us) *clk_us += 1000u;
+        return 0;
+      }
+      int read() { return head < tail ? (int)rx[head++] : -1; }
+      size_t write(const uint8_t *, size_t n) { return n; }
+      void flush() {}
+    };
+    struct RawClock {
+      uint32_t us = 0;
+      uint32_t micros() const { return us; }
+    };
+
+    // DXL_M01: Status Packet (INST=0x55) with pkt_len == 3 must fail immediately at INST without uint16 underflow.
+    {
+      RawClock rclk;
+      RawRxPort rport;
+      rport.clk_us = &rclk.us;
+      const uint8_t bad_len3[] = {0xFF, 0xFF, 0xFD, 0x00, 0x03, 0x03, 0x00, dxl2::INST_STATUS, 0xAA, 0xBB, 0xCC, 0xDD};
+      memcpy(rport.rx, bad_len3, sizeof bad_len3);
+      rport.tail = sizeof bad_len3;
+      dxl2::Transport<RawRxPort, RawClock> rproto(rport, rclk);
+      uint8_t out_guard[4] = {0x11, 0x22, 0x33, 0x44};
+      uint8_t rerr = 0;
+      CHECK(!rproto.rx_status(3, out_guard, 4, 5000u, &rerr) && rproto.idle_wait_pending() &&
+                rport.head == 8 && out_guard[0] == 0x11 && out_guard[1] == 0x22 &&
+                out_guard[2] == 0x33 && out_guard[3] == 0x44,
+            "dxl2::rx_status() failed pkt_len < 4 underflow guard (DXL_M01)");
+    }
+
+    // DXL_M04: Status Packet with valid CRC ending in unstuffed FF FF FD right before CRC must be rejected.
+    {
+      RawClock rclk;
+      RawRxPort rport;
+      rport.clk_us = &rclk.us;
+      uint8_t pkt[16] = {0xFF, 0xFF, 0xFD, 0x00, 0x03, 0x07, 0x00, dxl2::INST_STATUS, 0x00, 0xFF, 0xFF, 0xFD, 0, 0};
+      uint16_t crc = 0;
+      for (size_t i = 0; i < 12; ++i) crc = dxl2::crc16_update(crc, pkt[i]);
+      pkt[12] = (uint8_t)(crc & 0xFFu);
+      pkt[13] = (uint8_t)(crc >> 8);
+      memcpy(rport.rx, pkt, 14);
+      rport.tail = 14;
+      dxl2::Transport<RawRxPort, RawClock> rproto(rport, rclk);
+      uint8_t out_buf[4] = {};
+      uint8_t rerr = 0;
+      CHECK(!rproto.rx_status(3, out_buf, 3, 5000u, &rerr) && rproto.idle_wait_pending(),
+            "dxl2::rx_status() accepted trailing unstuffed FF FF FD before CRC (DXL_M04)");
+    }
+
+    // CTL_M03: Out-of-order tick (now_ms < last_read_ms_) must clamp raw_read_ms to 0 (never wrap to 4.29e6 s).
+    {
+      struct MinimalBus : public glove1::Bus {
+        int32_t pos0 = glove1::HOME_COUNTS + 144;
+        int16_t last_goal0 = 0;
+        bool write(uint8_t, uint16_t, uint32_t, uint8_t) override { return true; }
+        bool read(uint8_t, uint16_t addr, uint8_t, uint32_t &value) override {
+          if (addr == glove1::ADDR_RETURN_DELAY_TIME) value = glove1::RETURN_DELAY_2US;
+          else if (addr == glove1::ADDR_DRIVE_MODE) value = 0;
+          else if (addr == glove1::ADDR_OPERATING_MODE) value = glove1::MODE_CURRENT;
+          else if (addr == glove1::ADDR_CURRENT_LIMIT) value = WORN_CURRENT_CAP_MA;
+          else if (addr == glove1::ADDR_HARDWARE_ERROR_STATUS) value = 0;
+          else if (addr == glove1::ADDR_TORQUE_ENABLE) value = 1;
+          else value = 0;
+          return true;
+        }
+        bool read_state(int32_t *position, int16_t *current_ma) override {
+          for (int j = 0; j < NUM_JOINTS; ++j) {
+            position[j] = (j == 0) ? pos0 : glove1::HOME_COUNTS;
+            current_ma[j] = 0;
+          }
+          return true;
+        }
+        bool write_currents(const int16_t *current_ma) override {
+          last_goal0 = current_ma[0];
+          return true;
+        }
+      };
+      MinimalBus mbus;
+      glove1::Controller mctrl(mbus, false);
+      char mrep[512] = {};
+      CHECK(mctrl.begin(0), "Phase 8 MinimalBus begin() failed");
+      CHECK(mctrl.handle("E", 11, mrep, (uint32_t)sizeof mrep) && mctrl.enabled(), "Phase 8 MinimalBus E failed");
+      CHECK(mctrl.handle("P 10 0 0 0 0 0 0 0 0 0 0 0 0", 11, mrep, (uint32_t)sizeof mrep), "Phase 8 MinimalBus P failed");
+      mbus.pos0 = glove1::HOME_COUNTS + 128;  // +11.25 deg exact; KP*(10 - 11.25) = -37.5 -> -38 mA iff rate == 0
+      mctrl.tick(10);                         // now_ms (10) < last_read_ms_ (11) -> clamped to 0, never 4294967.295 s
+      CHECK(mctrl.enabled() && mbus.last_goal0 == (int16_t)(JOINTS[0].sign * -38),
+            "Controller::tick() failed out-of-order raw_read_ms clamp to 0 (CTL_M03)");
+    }
   }
   return g_failures == 0 ? 0 : 1;
 }

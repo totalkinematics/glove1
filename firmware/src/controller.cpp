@@ -276,8 +276,8 @@ void Controller::tick(uint32_t now_ms) {
   }
 
   // The rate is taken over the time since the last good read, so a read lost in between is no derivative kick.
-  int32_t raw_read_ms = (int32_t)(now_ms - last_read_ms_);
-  if (raw_read_ms < 0) raw_read_ms = 0;
+  uint32_t raw_read_ms = now_ms - last_read_ms_;
+  if (raw_read_ms >= 0x80000000u) raw_read_ms = 0;
   if (read_angles(raw_read_ms / 1000.0)) {
     last_read_ms_ = now_ms;
     if (bus_.hw_alert() && enabled_) {  // Protocol 2.0 Hardware Error Alert (0x80): release immediately (GLOVE1-FWA-1)
@@ -356,9 +356,8 @@ bool Controller::feed(char c, uint32_t now_ms, char *reply, uint32_t cap) {
   line_len_ = 0;
   overlong_ = false;
   bad_byte_ = false;
-  char scratch[1];
   if (!reply || cap == 0) {
-    reply = scratch;
+    reply = &scratch_;
     cap = 1;
   }
   if (overlong) {
@@ -382,9 +381,8 @@ bool Controller::handle(const char *line, uint32_t now_ms, char *reply, uint32_t
   // `en=1 age_ms=101` or stamp last_cmd_ms_ past LINK_TIMEOUT_MS without releasing (DEEP-G1-M02, safety S2).
   const uint32_t entry_ms = bus_.now_ms(now_ms);
   check_link_timeout(entry_ms);
-  char scratch[1];
   if (!reply || cap == 0) {
-    reply = scratch;
+    reply = &scratch_;
     cap = 1;
   }
   if (!line) line = "";

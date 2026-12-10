@@ -361,6 +361,7 @@ def _assert_pillar_c_clang_ast_guards(fw_dir: Path) -> None:
             _AST_ARDUINO_STUB_HDR
             + '#include "src/controller.cpp"\n'
             + '#include "firmware.ino"\n'
+            + "template class dxl2::Transport<decltype(DXL_SERIAL), ArduinoClock>;\n"
             + "void _ast_force_instantiate() {\n"
             + "  setup();\n"
             + "  loop();\n"
@@ -371,7 +372,17 @@ def _assert_pillar_c_clang_ast_guards(fw_dir: Path) -> None:
             encoding="utf-8",
         )
         r = subprocess.run(
-            [clang, "-std=c++17", "-fsyntax-only", "-Xclang", "-ast-dump=json", "-I", str(fw_dir), str(driver)],
+            [
+                clang,
+                "-std=c++17",
+                "-fsyntax-only",
+                "-Werror=unknown-attributes",
+                "-Xclang",
+                "-ast-dump=json",
+                "-I",
+                str(fw_dir),
+                str(driver),
+            ],
             capture_output=True, text=True, timeout=60,
         )
         assert r.returncode == 0, f"Pillar C Clang AST check failed to parse firmware/:\n{r.stderr[-3000:]}"
@@ -404,6 +415,9 @@ def _assert_pillar_c_clang_ast_guards(fw_dir: Path) -> None:
     seen_callables: dict[tuple[str, str], str] = {}
     seen_fn_tmpls: dict[tuple[str, str], object] = {}
     visited_symbols: dict[str, set[str]] = {}
+    tmpl_defined_methods: dict[tuple[str, str], set[str]] = {}
+    instantiated_methods: dict[tuple[str, str], set[str]] = {}
+    fn_tmpl_instantiated: dict[tuple[str, str], bool] = {}
     bdpin_pwr_calls: set[str] = set()
     last_file: str | None = None
 
@@ -433,6 +447,8 @@ def _assert_pillar_c_clang_ast_guards(fw_dir: Path) -> None:
         grandparent: dict | None,
         record_ctx: str | None,
         ns_chain: tuple[str, ...],
+        class_tmpl_ctx: str | None = None,
+        class_spec_ctx: str | None = None,
     ) -> None:
         if not isinstance(node, dict):
             return
@@ -458,6 +474,38 @@ def _assert_pillar_c_clang_ast_guards(fw_dir: Path) -> None:
 
             if kind in ("FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl", "CXXRecordDecl", "VarDecl") and nname:
                 visited_symbols.setdefault(rel_f, set()).add(nname)
+
+            # 0. Reject C++11/GNU/Clang attribute nodes (`[[gnu::weak]]`, `[[gnu::constructor]]`,
+            #    `[[gnu::optimize(...)]]`, `alignas`, etc.) anywhere in firmware/ (closes NEON-R55-4).
+            #    Ignore Clang's built-in implicit declarations (e.g. implicit `operator new`).
+            if (
+                kind.endswith("Attr")
+                and kind not in ("OverrideAttr",)
+                and not (parent is not None and parent.get("isImplicit"))
+            ):
+                violations.append(f"{rel_f}:{line_no}: forbidden C++/compiler attribute {kind}")
+
+            # Track every class-template member definition vs concrete instantiated specialization body so
+            # uninstantiated template methods (e.g. `dxl2::Transport::idle_wait_pending()`) can never hide
+            # dependent-type pointer subtractions or LP64-divergent types (closes NEON-R55-4).
+            has_body = any(isinstance(ch, dict) and ch.get("kind") == "CompoundStmt" for ch in (node.get("inner") or []))
+            if kind in ("CXXMethodDecl", "CXXConstructorDecl", "CXXDestructorDecl") and nname and has_body:
+                norm_m = nname.split("<", 1)[0]
+                if class_spec_ctx is not None:
+                    instantiated_methods.setdefault((rel_f, class_spec_ctx), set()).add(norm_m)
+                elif class_tmpl_ctx is not None:
+                    tmpl_defined_methods.setdefault((rel_f, class_tmpl_ctx), set()).add(norm_m)
+            if kind == "FunctionTemplateDecl" and nname:
+                body_children = [
+                    ch for ch in (node.get("inner") or [])
+                    if isinstance(ch, dict)
+                    and ch.get("kind") in ("FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl")
+                    and any(isinstance(gc, dict) and gc.get("kind") == "CompoundStmt" for gc in (ch.get("inner") or []))
+                ]
+                if len(body_children) >= 2:
+                    fn_tmpl_instantiated[(rel_f, nname)] = True
+                else:
+                    fn_tmpl_instantiated.setdefault((rel_f, nname), False)
 
             # 1. Pointer subtraction (ptrdiff_t) — closes `(&JOINTS[1] - &JOINTS[0])` probes.
             if kind == "BinaryOperator" and node.get("opcode") == "-":
@@ -609,8 +657,10 @@ def _assert_pillar_c_clang_ast_guards(fw_dir: Path) -> None:
 
         next_rec = nid if kind in ("CXXRecordDecl", "ClassTemplateSpecializationDecl") else record_ctx
         next_ns = ns_chain + (nname or "<anon>",) if kind == "NamespaceDecl" else ns_chain
+        next_tmpl = nname if kind == "ClassTemplateDecl" else class_tmpl_ctx
+        next_spec = nname if kind == "ClassTemplateSpecializationDecl" else class_spec_ctx
         for ch in node.get("inner") or []:
-            _walk(ch, node, parent, next_rec, next_ns)
+            _walk(ch, node, parent, next_rec, next_ns, next_tmpl, next_spec)
 
     _walk(root, None, None, None, ())
     expected_symbols: dict[str, set[str]] = {
@@ -620,7 +670,7 @@ def _assert_pillar_c_clang_ast_guards(fw_dir: Path) -> None:
         },
         "src/controller.h": {"Bus", "Controller", "pump"},
         "src/controller.cpp": {"Controller", "begin", "configure", "feed", "handle", "limit", "release", "tick"},
-        "src/dxl2.h": {"build_packet", "crc16_update", "Transport", "rx_status", "sync_read", "sync_write"},
+        "src/dxl2.h": {"build_packet", "crc16_update", "Transport", "rx_status", "sync_read", "sync_write", "idle_wait_pending"},
         "src/serial_tx.hpp": {"advance_tick_deadline", "run_due_tick", "ReplyTx", "send_line", "pump"},
     }
     for rel_f, req_syms in expected_symbols.items():
@@ -628,6 +678,16 @@ def _assert_pillar_c_clang_ast_guards(fw_dir: Path) -> None:
         assert got_syms, f"Pillar C Clang AST visited 0 declarations in firmware/{rel_f}"
         missing = sorted(req_syms - got_syms)
         assert not missing, f"Pillar C Clang AST missed required declarations in firmware/{rel_f}: {missing}"
+    for (rel_f, tmpl_name), defined_set in sorted(tmpl_defined_methods.items()):
+        inst_set = instantiated_methods.get((rel_f, tmpl_name), set())
+        uninst = sorted(defined_set - inst_set)
+        assert not uninst, (
+            f"Pillar C Clang AST found uninstantiated template member bodies in firmware/{rel_f} ({tmpl_name}): {uninst}"
+        )
+    for (rel_f, fn_name), was_inst in sorted(fn_tmpl_instantiated.items()):
+        assert was_inst, (
+            f"Pillar C Clang AST found uninstantiated function template body in firmware/{rel_f}: {fn_name}"
+        )
     assert bdpin_pwr_calls >= {"pinMode", "digitalWrite"}, (
         f"Pillar C Clang AST failed to parse #if defined(BDPIN_DXL_PWR_EN) block in firmware/firmware.ino: "
         f"saw {sorted(bdpin_pwr_calls)}"
@@ -708,7 +768,7 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
     target_width_re = re.compile(
         r"(?:\bsizeof\s*(?:\(\s*(?:&|this\b|nullptr\b|void\b|long\b|size_t\b|ssize_t\b|ptrdiff_t\b"
         r"|uintptr_t\b|intptr_t\b|[^)]*\*)|&|this\b)"
-        r"|\b(?:alignof|_Alignof|UINTPTR_MAX|INTPTR_MAX|SIZE_MAX|PTRDIFF_MAX|LONG_MAX|ULONG_MAX"
+        r"|\b(?:alignof|_Alignof|alignas|_Alignas|UINTPTR_MAX|INTPTR_MAX|SIZE_MAX|PTRDIFF_MAX|LONG_MAX|ULONG_MAX"
         r"|__arm__|__thumb__|__ARM_\w*|__x86_64__|__aarch64__|__APPLE__|__linux__"
         r"|__attribute__|__asm__|__asm|asm|volatile|uintptr_t|intptr_t|ssize_t|ptrdiff_t|numeric_limits"
         r"|_Pragma|typedef|using|union|static_cast|const_cast|dynamic_cast|typeid|offsetof"
@@ -718,6 +778,9 @@ def _assert_pillar_c_source_guards(fw_dir: Path = FW) -> None:
         r"|__\w+_(?:MAX|MIN|WIDTH|SIZEOF)\w*)\b"
         r"|\bstd\s*::"
         r"|\.(?:pre)?init_array\b"
+        r"|\[\["
+        r"|<:"
+        r"|\?\?\("
         r"|%:"
         r"|\?\?=)"
     )
@@ -2491,6 +2554,22 @@ def _check_sketch_shifted_mmio(
     for bi, start in enumerate(sorted_leaders):
         end = sorted_leaders[bi + 1] if bi + 1 < len(sorted_leaders) else n_insns
         blocks[start] = (start, end)
+    # Connect Thumb-1 `__gnu_thumb1_case_*` switch dispatches to all unreachable-from-entry root case arms
+    # directly in the CFG BEFORE dominator/worklist analysis so loops containing a `switch` (e.g.
+    # `dxl2::Transport::rx_status`) propagate widened loop state back into every case arm (closes NEON-R55-1).
+    if switch_dispatch_indices:
+        raw_in_deg: dict[int, int] = {b: 0 for b in sorted_leaders}
+        for _b_s, (_st, en) in blocks.items():
+            for s in insn_succs[en - 1]:
+                if s in raw_in_deg:
+                    raw_in_deg[s] += 1
+        sw_roots = [b for b in sorted_leaders if b != 0 and raw_in_deg[b] == 0]
+        for sw_idx in switch_dispatch_indices:
+            cur_succs = list(insn_succs.get(sw_idx, ()))
+            for r_b in sw_roots:
+                if r_b not in cur_succs:
+                    cur_succs.append(r_b)
+            insn_succs[sw_idx] = cur_succs
 
     # Compute exact CFG reachability, in-degree, and dominators so ONLY genuine loop back-edges
     # (`succ` dominates `b_start`, or irreducible cycle entry with `in_deg >= 2`) trigger loop widening —
@@ -2544,6 +2623,181 @@ def _check_sketch_shifted_mmio(
                 if nxt_nn in blocks and nxt_nn not in seen_nn and nxt_nn not in dom[cur_nn]:
                     st_nn.append(nxt_nn)
         non_nat_reachable[b_root] = seen_nn
+    header_backedge_preds: dict[int, set[int]] = {
+        h: {
+            p for p in block_preds[h]
+            if h in dom[p] or (h <= p and p in non_nat_reachable[h])
+        }
+        for h in sorted_leaders
+    }
+
+    def _natural_loop_blocks(b_start: int, succ: int) -> set[int]:
+        lblocks = {succ, b_start}
+        if b_start == succ:
+            return lblocks
+        lstack = [b_start]
+        while lstack:
+            cur = lstack.pop()
+            for p in block_preds[cur]:
+                if p not in lblocks:
+                    lblocks.add(p)
+                    lstack.append(p)
+        return lblocks
+
+    def _ind_var_monotone_in_loop(
+        lblocks: set[int],
+        succ: int,
+        var_r: str,
+        *,
+        ascending: bool,
+        max_bound: int,
+        spill_slot: int | None = None,
+    ) -> bool:
+        """Verify the induction counter/pointer (register-resident or spilled to `spill_slot`) is never reset or
+        non-monotonically overwritten on any path inside `lblocks`."""
+        if spill_slot is not None:
+            sp_vals = block_in.get(succ, ({}, {}, {}, {}))[0].get("sp", _av_unknown())[0]
+            if len(sp_vals) != 1:
+                return False
+            want_off = (spill_slot - next(iter(sp_vals))) & 0xFFFFFFFF
+            slot_writes = 0
+            for lb in lblocks:
+                ls, le = blocks[lb]
+                loaded_regs: set[str] = set()
+                adv_regs: set[str] = set()
+                for idx_i in range(ls, le):
+                    _ia, imnem, iops, _ = insns[idx_i]
+                    ibm = imnem.split(".", 1)[0]
+                    if ibm in ("bl", "blx"):
+                        if ibm == "bl" and re.match(r"^[0-9a-fA-F]+\s+<[^>]+\+0x[0-9a-fA-F]+>$", iops):
+                            continue
+                        for cr in ("r0", "r1", "r2", "r3"):
+                            loaded_regs.discard(cr)
+                            adv_regs.discard(cr)
+                        continue
+                    iparts = [p.strip() for p in iops.split(",")] if iops else []
+                    if ibm == "ldr" and len(iparts) >= 2:
+                        dst_r = _norm_r(iparts[0])
+                        rhs = ",".join(iparts[1:]).strip()
+                        m_sp = re.match(r"^\[sp(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", rhs)
+                        off_v = (int(m_sp.group(1), 0) if (m_sp and m_sp.group(1)) else 0) & 0xFFFFFFFF if m_sp else -1
+                        adv_regs.discard(dst_r)
+                        if m_sp and off_v == want_off:
+                            loaded_regs.add(dst_r)
+                        else:
+                            loaded_regs.discard(dst_r)
+                        continue
+                    if ibm in ("str", "strb", "strh") and len(iparts) >= 2:
+                        src_r = _norm_r(iparts[0])
+                        rhs = ",".join(iparts[1:]).strip()
+                        m_sp = re.match(r"^\[sp(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", rhs)
+                        if m_sp:
+                            off_v = (int(m_sp.group(1), 0) if m_sp.group(1) else 0) & 0xFFFFFFFF
+                            w = 4 if ibm == "str" else (2 if ibm == "strh" else 1)
+                            if off_v + w > want_off and off_v < want_off + 4:
+                                if ibm != "str" or off_v != want_off or src_r not in adv_regs:
+                                    return False
+                                slot_writes += 1
+                        continue
+                    if ibm in ("stm", "stmia") and iparts:
+                        m_blk = re.match(r"^([a-z0-9]+)(!?)\s*,\s*(\{.+\})$", iops)
+                        if m_blk and m_blk.group(2) == "!":
+                            br = _norm_r(m_blk.group(1))
+                            if ascending and br in loaded_regs:
+                                adv_regs.add(br)
+                            else:
+                                loaded_regs.discard(br)
+                                adv_regs.discard(br)
+                        continue
+                    if ibm in ("cmp", "cmn", "tst", "push", "bx", "cbz", "cbnz") or ibm.startswith("b"):
+                        continue
+                    if ibm in ("pop", "ldm", "ldmia"):
+                        m_r = re.search(r"(\{.+\})", iops)
+                        if m_r:
+                            for r in _parse_thumb_reglist(m_r.group(1)):
+                                rn = _norm_r(r)
+                                loaded_regs.discard(rn)
+                                adv_regs.discard(rn)
+                        continue
+                    if not iparts:
+                        continue
+                    dst_r = _norm_r(iparts[0])
+                    src_r = _norm_r(iparts[1]) if len(iparts) >= 2 else dst_r
+                    if ibm in ("adds", "add") and ascending:
+                        imm_v = _parse_imm(iparts[-1])
+                        base_src = dst_r if len(iparts) == 2 else src_r
+                        if (imm_v is None or imm_v > 0) and (base_src in loaded_regs or base_src in adv_regs):
+                            loaded_regs.add(dst_r)
+                            adv_regs.add(dst_r)
+                        else:
+                            loaded_regs.discard(dst_r)
+                            adv_regs.discard(dst_r)
+                    elif ibm in ("subs", "sub") and not ascending:
+                        imm_v = _parse_imm(iparts[-1])
+                        base_src = dst_r if len(iparts) == 2 else src_r
+                        if (imm_v is None or imm_v > 0) and (base_src in loaded_regs or base_src in adv_regs):
+                            loaded_regs.add(dst_r)
+                            adv_regs.add(dst_r)
+                        else:
+                            loaded_regs.discard(dst_r)
+                            adv_regs.discard(dst_r)
+                    elif ibm == "uxtb" and len(iparts) == 2 and max_bound <= 0xFF and src_r in adv_regs:
+                        adv_regs.add(dst_r)
+                    elif ibm == "uxth" and len(iparts) == 2 and max_bound <= 0xFFFF and src_r in adv_regs:
+                        adv_regs.add(dst_r)
+                    else:
+                        loaded_regs.discard(dst_r)
+                        adv_regs.discard(dst_r)
+            return slot_writes >= 1
+
+        for lb in lblocks:
+            ls, le = blocks[lb]
+            for idx_i in range(ls, le):
+                _ia, imnem, iops, _ = insns[idx_i]
+                ibm = imnem.split(".", 1)[0]
+                if ibm in ("bl", "blx"):
+                    if ibm == "bl" and re.match(r"^[0-9a-fA-F]+\s+<[^>]+\+0x[0-9a-fA-F]+>$", iops):
+                        continue
+                    if var_r in ("r0", "r1", "r2", "r3"):
+                        return False
+                    continue
+                if ibm in ("pop", "ldm", "ldmia"):
+                    m_r = re.search(r"(\{.+\})", iops)
+                    if m_r and var_r in [_norm_r(r) for r in _parse_thumb_reglist(m_r.group(1))]:
+                        return False
+                    continue
+                if ibm in ("stm", "stmia"):
+                    m_blk = re.match(r"^([a-z0-9]+)(!?)\s*,\s*(\{.+\})$", iops)
+                    if m_blk and m_blk.group(2) == "!" and _norm_r(m_blk.group(1)) == var_r and not ascending:
+                        return False
+                    continue
+                if (
+                    ibm in ("str", "strb", "strh", "push", "cmp", "cmn", "tst", "bx", "cbz", "cbnz")
+                    or ibm.startswith("b")
+                ):
+                    continue
+                iparts = [p.strip() for p in iops.split(",")] if iops else []
+                if not iparts:
+                    continue
+                dst_r = _norm_r(iparts[0])
+                if dst_r != var_r:
+                    continue
+                if ibm in ("adds", "add") and ascending:
+                    imm_v = _parse_imm(iparts[-1])
+                    if imm_v is not None and imm_v <= 0:
+                        return False
+                    continue
+                if ibm in ("subs", "sub") and not ascending:
+                    imm_v = _parse_imm(iparts[-1])
+                    if imm_v is not None and imm_v <= 0:
+                        return False
+                    continue
+                if ibm == "uxtb" and len(iparts) == 2 and _norm_r(iparts[1]) == var_r and max_bound <= 0xFF:
+                    continue
+                if ibm == "uxth" and len(iparts) == 2 and _norm_r(iparts[1]) == var_r and max_bound <= 0xFFFF:
+                    continue
+                return False
+        return True
     # Compute reverse-postorder (RPO) ranks so acyclic DAG merges (e.g. multi-arm switches) run after predecessors.
     rpo_post: list[int] = []
     rpo_seen: set[int] = set()
@@ -2586,7 +2840,7 @@ def _check_sketch_shifted_mmio(
     def _norm_r(r: str) -> str:
         return "r12" if r == "ip" else r
 
-    loop_init: dict[int, tuple[dict[str, _AV], dict[int, _AV]]] = {}
+    loop_init: dict[int, tuple[dict[str, _AV], dict[int, _AV], dict[str, tuple[int, int]]]] = {}
     loop_proven_trips: dict[tuple[int, int], int] = {}
     backedge_steps: dict[tuple[int, object], tuple[int, int]] = {}
     backedge_step_escalated: set[tuple[int, object]] = set()
@@ -2771,7 +3025,7 @@ def _check_sketch_shifted_mmio(
         d_regs, d_sw, d_sb, d_sym = dst_s
         s_regs, s_sw, s_sb, s_sym = src_s
         changed = False
-        init_regs, init_sw = loop_init.get(succ, ({}, {}))
+        init_regs, init_sw, _init_sym = loop_init.get(succ, ({}, {}, {}))
         ref_map = refined_bounds or {}
         n_regs = dict(d_regs)
         for k, sv in s_regs.items():
@@ -2994,9 +3248,37 @@ def _check_sketch_shifted_mmio(
         last_cmp: tuple[str, str | int, _AV] | None = None
         add_src: dict[str, tuple[str, int]] = {}
         zext_src: dict[str, tuple[str, int]] = {}
+        sub_diff_src: dict[str, tuple[str, int]] = {}
         reg_min_lb: dict[str, int] = {}
         reg_stack_src: dict[str, int] = {}
         reg_stack_dst: dict[str, int] = {}
+
+        def _invalidate_stack_range(lo_ea: int | None, hi_ea: int | None) -> None:
+            """Conservatively invalidate overlapping (or all) tracked stack slots on dynamic stack stores
+            (`str`/`strh`/`strb` with non-singleton address or `stm`/`stmia`; closes NEON-R55-3)."""
+            if lo_ea is None or hi_ea is None or lo_ea > hi_ea:
+                for k_w in list(stack_words):
+                    stack_words[k_w] = _av_unknown()
+                for k_b in list(stack_bytes):
+                    stack_bytes[k_b] = None
+                sym_delta.clear()
+                return
+            for k_w in list(stack_words):
+                if k_w + 3 >= lo_ea and k_w <= hi_ea:
+                    stack_words[k_w] = _av_unknown()
+            for k_sd in [k for k, (orig_ea, _) in sym_delta.items() if orig_ea + 3 >= lo_ea and orig_ea <= hi_ea]:
+                sym_delta.pop(k_sd, None)
+            if (hi_ea - lo_ea) <= 0x1000:
+                w_lo = lo_ea & ~3
+                w_hi = hi_ea & ~3
+                for w_a in range(w_lo, w_hi + 1, 4):
+                    stack_words[w_a & 0xFFFFFFFF] = _av_unknown()
+                for b_a in range(lo_ea, hi_ea + 1):
+                    stack_bytes[b_a & 0xFFFFFFFF] = None
+            else:
+                for k_b in list(stack_bytes):
+                    if lo_ea <= k_b <= hi_ea:
+                        stack_bytes[k_b] = None
 
         for i in range(start, end):
             addr, mnem, ops, _ = insns[i]
@@ -3035,7 +3317,10 @@ def _check_sketch_shifted_mmio(
                         if r == "pc":
                             continue
                         slot = (sp0 + 4 * idx) & 0xFFFFFFFF
-                        if slot in stack_words:
+                        if slot in stack_words and not (
+                            stack_words[slot] == _av_unknown()
+                            and all(stack_bytes.get((slot + k) & 0xFFFFFFFF) is not None for k in range(4))
+                        ):
                             regs[r] = stack_words[slot]
                         elif all(stack_bytes.get((slot + k) & 0xFFFFFFFF) is not None for k in range(4)):
                             b0 = stack_bytes[slot]
@@ -3080,6 +3365,30 @@ def _check_sketch_shifted_mmio(
                                     _record_mmio_store(ea, addr, "str", ops, None)
                     if check_prov and ("UNKNOWN" in b_av[1] or (b_av[1] <= _PTR_PROVS and b_av[4] is None)):
                         _add_violation(f"{fn_name}@0x{addr:x}: unproven/unknown stmia base register {base_r} via `{mnem} {ops}`")
+                    total_w = 4 * len(rlist)
+                    if len(b_av[0]) == 1 and _is_stack_addr(next(iter(b_av[0]))):
+                        b0 = next(iter(b_av[0]))
+                        for idx_w, r in enumerate(rlist):
+                            ea = (b0 + 4 * idx_w) & 0xFFFFFFFF
+                            rv = regs.get(_norm_r(r), _av_unknown())
+                            for k_sd in [k for k, (orig_ea, _) in sym_delta.items() if orig_ea == ea]:
+                                sym_delta.pop(k_sd, None)
+                            stack_words[ea] = rv
+                            if rv[0]:
+                                for k in range(4):
+                                    stack_bytes[(ea + k) & 0xFFFFFFFF] = frozenset((v >> (8 * k)) & 0xFF for v in rv[0])
+                            else:
+                                for k in range(4):
+                                    stack_bytes[(ea + k) & 0xFFFFFFFF] = None
+                    elif (
+                        "STACK" in b_av[1]
+                        or "UNKNOWN" in b_av[1]
+                        or any(_is_stack_addr((bv + 4 * idx_w) & 0xFFFFFFFF) for bv in b_av[0] for idx_w in range(len(rlist)))
+                    ):
+                        if b_av[1] == frozenset(("STACK",)) and b_av[4] is not None and total_w > 0:
+                            _invalidate_stack_range(synth_sp_base + b_av[4][0], synth_sp_base + b_av[4][1] + total_w - 1)
+                        else:
+                            _invalidate_stack_range(None, None)
                     if bang == "!":
                         delta = 4 * len(rlist)
                         nvals = frozenset((v + delta) & 0xFFFFFFFF for v in b_av[0])
@@ -3134,6 +3443,9 @@ def _check_sketch_shifted_mmio(
                         _add_violation(
                             f"{fn_name}@0x{addr:x}: indirect blx target holds unauthorized MMIO 0x{v:08x} via `{mnem} {ops}`"
                         )
+            if base_m == "bl" and "__gnu_thumb1_case_" in ops:
+                # Thumb-1 switch-table dispatch helper preserves r0..r7 and sp (only updates pc via lr/table).
+                continue
             if base_m == "bl" and re.match(r"^[0-9a-fA-F]+\s+<[^>]+\+0x[0-9a-fA-F]+>$", ops):
                 # Intra-function long branch (ARMv6-M GCC): jump without clobbering r0..r3.
                 continue
@@ -3291,7 +3603,10 @@ def _check_sketch_shifted_mmio(
                                 regs[rd] = _av_unknown(def_ub)
                         elif len(eas) == 1:
                             ea = next(iter(eas))
-                            if base_m == "ldr" and ea in stack_words:
+                            if base_m == "ldr" and ea in stack_words and not (
+                                stack_words[ea] == _av_unknown()
+                                and all(stack_bytes.get((ea + k) & 0xFFFFFFFF) is not None for k in range(width))
+                            ):
                                 regs[rd] = stack_words[ea]
                                 reg_stack_src[rd] = ea
                                 sym_delta[rd] = (ea, 0)
@@ -3355,20 +3670,68 @@ def _check_sketch_shifted_mmio(
                 width = 4 if base_m == "str" else (2 if base_m == "strh" else 1)
                 if len(eas) == 1 and _is_stack_addr(next(iter(eas))):
                     ea = next(iter(eas))
-                    for k_sd in [k for k, (orig_ea, _) in sym_delta.items() if orig_ea == ea]:
+                    w_lo, w_hi = ea & ~3, (ea + width - 1) & ~3
+                    for k_sd in [k for k, (orig_ea, _) in sym_delta.items() if orig_ea in (ea, w_lo, w_hi)]:
                         sym_delta.pop(k_sd, None)
                     if base_m == "str":
                         stack_words[ea] = rs_av
                         reg_stack_dst[rs] = ea
                     else:
-                        stack_words.pop(ea & ~3, None)
-                        stack_words.pop((ea + width - 1) & ~3, None)
+                        stack_words[w_lo] = _av_unknown()
+                        stack_words[w_hi] = _av_unknown()
                     if rs_av[0]:
                         for k in range(width):
                             stack_bytes[(ea + k) & 0xFFFFFFFF] = frozenset((v >> (8 * k)) & 0xFF for v in rs_av[0])
                     else:
                         for k in range(width):
-                            stack_bytes.pop((ea + k) & 0xFFFFFFFF, None)
+                            stack_bytes[(ea + k) & 0xFFFFFFFF] = None
+                else:
+                    # Non-singleton or dynamic-offset store: conservatively invalidate overlapping (or all)
+                    # stack slots whenever the address can alias the stack (closes NEON-R55-3).
+                    m_st_imm = re.match(r"^\[(r\d+|sp|ip)(?:,\s*#(-?(?:0x)?[0-9a-fA-F]+))?\]$", rhs)
+                    m_st_reg = re.match(r"^\[(r\d+|sp|ip),\s*(r\d+|ip)\]$", rhs)
+                    if m_st_imm:
+                        sb_av = regs.get(_norm_r(m_st_imm.group(1)), _av_unknown())
+                        s_imm = int(m_st_imm.group(2), 0) if m_st_imm.group(2) else 0
+                        if "STACK" in sb_av[1] or "UNKNOWN" in sb_av[1] or any(_is_stack_addr(e) for e in eas):
+                            if sb_av[1] == frozenset(("STACK",)) and sb_av[4] is not None:
+                                _invalidate_stack_range(
+                                    synth_sp_base + sb_av[4][0] + s_imm,
+                                    synth_sp_base + sb_av[4][1] + s_imm + width - 1,
+                                )
+                            else:
+                                _invalidate_stack_range(None, None)
+                    elif m_st_reg:
+                        sb_av = regs.get(_norm_r(m_st_reg.group(1)), _av_unknown())
+                        si_av = regs.get(_norm_r(m_st_reg.group(2)), _av_unknown())
+                        pure_non_stack = (
+                            sb_av[1] in (frozenset(("PARAM",)), frozenset(("SRAM_SYM",)))
+                            and "STACK" not in si_av[1]
+                        ) or (
+                            si_av[1] in (frozenset(("PARAM",)), frozenset(("SRAM_SYM",)))
+                            and "STACK" not in sb_av[1]
+                        )
+                        if (not pure_non_stack) and (
+                            "STACK" in sb_av[1]
+                            or "STACK" in si_av[1]
+                            or "UNKNOWN" in sb_av[1]
+                            or "UNKNOWN" in si_av[1]
+                            or any(_is_stack_addr(e) for e in eas)
+                        ):
+                            rng_s: tuple[int, int] | None = None
+                            if sb_av[1] == frozenset(("STACK",)):
+                                rng_s = _ptr_off_add(sb_av, si_av, is_sub=False)
+                            elif si_av[1] == frozenset(("STACK",)):
+                                rng_s = _ptr_off_add(si_av, sb_av, is_sub=False)
+                            if rng_s is not None:
+                                _invalidate_stack_range(
+                                    synth_sp_base + rng_s[0],
+                                    synth_sp_base + rng_s[1] + width - 1,
+                                )
+                            else:
+                                _invalidate_stack_range(None, None)
+                    elif any(_is_stack_addr(e) for e in eas):
+                        _invalidate_stack_range(None, None)
             elif base_m in ("lsls", "lsl", "lsrs", "lsr", "asrs", "asr", "rors", "ror") and len(parts) in (2, 3):
                 if len(parts) == 2:
                     rd, sh_s = _norm_r(parts[0]), parts[1]
@@ -3448,6 +3811,7 @@ def _check_sketch_shifted_mmio(
                     cvals = frozenset((diff_v,))
                     prov = frozenset(("CONST",))
                     ub = diff_v
+                    sub_diff_src[rd] = (ra, sym_delta[ra][0])
                 elif (
                     is_sub
                     and ap
@@ -3509,6 +3873,8 @@ def _check_sketch_shifted_mmio(
                     sym_delta[rd] = (sd_ea, sd_off - imm if is_sub else sd_off + imm)
                 else:
                     sym_delta.pop(rd, None)
+                if not (is_sub and imm is None and rd in sub_diff_src and sub_diff_src[rd][0] == ra):
+                    sub_diff_src.pop(rd, None)
                 if rd != ra:
                     reg_stack_src.pop(rd, None)
                 dst = rd
@@ -3624,11 +3990,20 @@ def _check_sketch_shifted_mmio(
         out_edges: list[tuple[int, tuple[dict, dict, dict, dict], dict[str, int]]] = []
         base_out = (regs, stack_words, stack_bytes, sym_delta)
 
-        def _refine_ub(er: dict[str, _AV], reg_name: str, bound: int, refined: dict[str, int]) -> None:
+        def _refine_ub(
+            er: dict[str, _AV],
+            esw: dict[int, _AV],
+            reg_name: str,
+            bound: int,
+            refined: dict[str, int],
+        ) -> None:
             av = er.get(reg_name)
             if av is not None and av[4] is None:
                 if bound < av[2]:
                     er[reg_name] = (av[0], av[1], bound, av[3], None)
+                    slot = reg_stack_src.get(reg_name)
+                    if slot is not None and esw.get(slot) == av:
+                        esw[slot] = (av[0], av[1], bound, av[3], None)
                 if bound <= _MAX_PTR_OFF:
                     prev_b = refined.get(reg_name)
                     refined[reg_name] = bound if prev_b is None else min(prev_b, bound)
@@ -3690,15 +4065,15 @@ def _check_sketch_shifted_mmio(
                 elif lbase == "bls" and not is_fallthrough and rhs_ub <= _MAX_PTR_OFF:
                     bound = rhs_ub
                 if bound is not None:
-                    _refine_ub(edge_regs, c_lhs, bound, refined)
+                    _refine_ub(edge_regs, edge_sw, c_lhs, bound, refined)
                     if c_lhs in add_src:
                         orig_r, add_k = add_src[c_lhs]
-                        _refine_ub(edge_regs, orig_r, max(0, bound - add_k), refined)
+                        _refine_ub(edge_regs, edge_sw, orig_r, max(0, bound - add_k), refined)
                     if c_lhs in zext_src:
                         orig_r, zmask = zext_src[c_lhs]
                         orig_av = edge_regs.get(orig_r)
                         if orig_av is not None and orig_av[4] is None and orig_av[2] <= zmask:
-                            _refine_ub(edge_regs, orig_r, bound, refined)
+                            _refine_ub(edge_regs, edge_sw, orig_r, bound, refined)
                 if isinstance(c_rhs, str):
                     lhs_av = regs.get(c_lhs, _av_unknown())
                     lhs_ub = lhs_av[2] if lhs_av[4] is None else 0xFFFFFFFF
@@ -3712,16 +4087,16 @@ def _check_sketch_shifted_mmio(
                     elif lbase in ("bhs", "bcs") and not is_fallthrough and lhs_ub <= _MAX_PTR_OFF:
                         rhs_bound = lhs_ub
                     if rhs_bound is not None:
-                        _refine_ub(edge_regs, c_rhs, rhs_bound, refined)
+                        _refine_ub(edge_regs, edge_sw, c_rhs, rhs_bound, refined)
                         if c_rhs in zext_src:
                             orig_r, zmask = zext_src[c_rhs]
                             orig_av = edge_regs.get(orig_r)
                             if orig_av is not None and orig_av[4] is None and orig_av[2] <= zmask:
-                                _refine_ub(edge_regs, orig_r, rhs_bound, refined)
+                                _refine_ub(edge_regs, edge_sw, orig_r, rhs_bound, refined)
             out_edges.append((succ, (edge_regs, edge_sw, dict(stack_bytes), dict(sym_delta)), refined))
         if not out_edges and lbase == "bl" and "__gnu_thumb1_case_" in lops:
-            return [(last_idx, base_out, {})], last_cmp, lbase, last_idx, reg_stack_src, zext_src, regs
-        return out_edges, last_cmp, lbase, last_idx, reg_stack_src, zext_src, regs
+            return [(last_idx, base_out, {})], last_cmp, lbase, last_idx, reg_stack_src, zext_src, sub_diff_src, regs
+        return out_edges, last_cmp, lbase, last_idx, reg_stack_src, zext_src, sub_diff_src, regs
 
     block_hdr_exit: dict[
         int,
@@ -3743,14 +4118,21 @@ def _check_sketch_shifted_mmio(
         lbase: str,
         out_regs: dict[str, _AV],
         out_sw: dict[int, _AV],
+        out_sym: dict[str, tuple[int, int]],
         reg_stack_src: dict[str, int],
+        sub_diff_src: dict[str, tuple[str, int]],
     ) -> int | None:
         key = (b_start, succ)
         if key in loop_proven_trips:
             return loop_proven_trips[key]
         if succ not in loop_init:
             return None
-        init_regs, init_sw = loop_init[succ]
+        # Refuse finite trip counts when the target loop header has multiple incoming back-edges
+        # (prevents one back-edge from resetting a counter bounded by another; closes NEON-R55-2 U4).
+        if len(header_backedge_preds.get(succ, ())) > 1:
+            return None
+        lblocks = _natural_loop_blocks(b_start, succ)
+        init_regs, init_sw, init_sym = loop_init[succ]
         # Support tail-tested loops (`cmp; bne/blo/blt succ`), Cortex-M0+ inverted-branch trampolines
         # (`pred: cmp r, #K; beq exit; b_start: b.n succ`), AND header-tested while/for loops
         # (`succ: cmp ...; beq/bhi/bhs/bge exit` or 2-block `while (ok && j < N)` where `ft_succ` dominates `b_start`).
@@ -3788,8 +4170,20 @@ def _check_sketch_shifted_mmio(
                 if c0_av[1] <= {"CONST"} and len(c0_av[0]) == 1 and c1_av[1] <= {"CONST"} and c1_av[0]:
                     c0 = next(iter(c0_av[0]))
                     step = min(c1_av[0]) - c0
-                    if 0 <= c0 <= rhs_k and step > 0:
-                        trips = (rhs_k - c0 + step - 1) // step
+                    eq_ok = (eff_lbase not in ("bne", "beq")) or (
+                        len(c1_av[0]) == 1 and c0 < rhs_k and (rhs_k - c0) % step == 0
+                    )
+                    if (
+                        0 <= c0 <= rhs_k
+                        and step > 0
+                        and max(c1_av[0]) <= 0x7FFFFFFF
+                        and eq_ok
+                        and _ind_var_monotone_in_loop(
+                            lblocks, succ, lhs_r, ascending=True, max_bound=rhs_k, spill_slot=eff_stack_src.get(lhs_r)
+                        )
+                    ):
+                        incl = 1 if ((not is_header_exit and eff_lbase == "bls") or (is_header_exit and eff_lbase in ("bhi", "bgt"))) else 0
+                        trips = (rhs_k + incl - c0 + step - 1) // step
                         if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
                             loop_proven_trips[key] = trips
                             return trips
@@ -3802,14 +4196,54 @@ def _check_sketch_shifted_mmio(
                     and init_regs.get(lhs_r) == bound_av
                     and cnt_av[1] <= {"CONST"}
                     and cnt_av[0]
-                    and min(cnt_av[0]) >= 1
+                    and max(cnt_av[0]) <= 0x7FFFFFFF
                 ):
-                    step = min(cnt_av[0])
-                    trips = (bound_av[2] + step - 1) // step
-                    if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
-                        loop_proven_trips[key] = trips
-                        return trips
-            # Case B: Count-down integer loop (`subs r_cnt, #1; bne/bhi/bgt`).
+                    incl = 1 if eff_lbase in ("bcs", "bhs", "bge") else 0
+                    if rhs_k in eff_stack_src and eff_stack_src[rhs_k] in init_sw:
+                        c0_av = init_sw[eff_stack_src[rhs_k]]
+                    else:
+                        c0_av = init_regs.get(rhs_k, _av_unknown())
+                    if c0_av[1] <= {"CONST"} and len(c0_av[0]) == 1:
+                        c0 = next(iter(c0_av[0]))
+                        step = min(cnt_av[0]) - c0
+                        if (
+                            0 <= c0 <= bound_av[2]
+                            and step > 0
+                            and _ind_var_monotone_in_loop(
+                                lblocks, succ, rhs_k, ascending=True, max_bound=bound_av[2], spill_slot=eff_stack_src.get(rhs_k)
+                            )
+                        ):
+                            trips = (bound_av[2] + incl - c0 + step - 1) // step
+                            if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
+                                loop_proven_trips[key] = trips
+                                return trips
+                    elif rhs_k in sub_diff_src:
+                        # Sound pointer-difference counter (`subs r_cnt, r_ptr, r_base` where `r_base` is loaded from
+                        # a loop-invariant stack slot `base_slot` and `r_ptr` advances monotonically from `base_slot + c0`).
+                        ptr_r, base_slot = sub_diff_src[rhs_k]
+                        isym = init_sym.get(ptr_r)
+                        osym = out_sym.get(ptr_r)
+                        if (
+                            isym is not None
+                            and osym is not None
+                            and isym[0] == base_slot
+                            and osym[0] == base_slot
+                            and init_sw.get(base_slot) == out_sw.get(base_slot)
+                        ):
+                            c0, c1 = isym[1], osym[1]
+                            step = c1 - c0
+                            if (
+                                0 <= c0 <= bound_av[2]
+                                and step > 0
+                                and _ind_var_monotone_in_loop(
+                                    lblocks, succ, ptr_r, ascending=True, max_bound=0x7FFFFFFF, spill_slot=None
+                                )
+                            ):
+                                trips = (bound_av[2] + incl - c0 + step - 1) // step
+                                if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
+                                    loop_proven_trips[key] = trips
+                                    return trips
+            # Case B: Count-down integer loop (`subs r_cnt, #k; bne/bhi/bgt`).
             if (not is_header_exit) and eff_lbase in ("bne", "bhi", "bgt") and rhs_k == 0:
                 if lhs_r in eff_stack_src and eff_stack_src[lhs_r] in init_sw:
                     c0_av = init_sw[eff_stack_src[lhs_r]]
@@ -3819,15 +4253,57 @@ def _check_sketch_shifted_mmio(
                 if c0_av[1] <= {"CONST"} and len(c0_av[0]) == 1 and c1_av[1] <= {"CONST"} and len(c1_av[0]) == 1:
                     c0, c1 = next(iter(c0_av[0])), next(iter(c1_av[0]))
                     step = c0 - c1
-                    if 1 <= c0 <= _MAX_PROVEN_LOOP_TRIPS and step > 0:
+                    # Both `bne` and unsigned `bhi` (`> 0`) wrap past 0 to 0xFFFFFFFF if `step` does not divide `c0`
+                    # (closes NEON-R55-2 U2).
+                    div_ok = (eff_lbase not in ("bne", "bhi")) or (c0 % step == 0)
+                    if (
+                        1 <= c0 <= _MAX_PROVEN_LOOP_TRIPS
+                        and step > 0
+                        and div_ok
+                        and _ind_var_monotone_in_loop(
+                            lblocks, succ, lhs_r, ascending=False, max_bound=c0, spill_slot=eff_stack_src.get(lhs_r)
+                        )
+                    ):
                         trips = (c0 + step - 1) // step
                         if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
                             loop_proven_trips[key] = trips
                             return trips
             # Case C: Same-provenance bounded pointer-end loop (`cmp r_ptr, r_end`).
-            ptr_brs = ("beq", "bhs", "bcs", "bge", "bls", "ble") if is_header_exit else ("bne", "blo", "bcc", "blt", "bhi", "bcs", "bgt")
-            if eff_lbase in ptr_brs and isinstance(rhs_k, str):
-                for ptr_r, end_r in ((lhs_r, rhs_k), (rhs_k, lhs_r)):
+            if isinstance(rhs_k, str):
+                for ptr_r, end_r, ptr_is_lhs in ((lhs_r, rhs_k, True), (rhs_k, lhs_r, False)):
+                    is_eq = (eff_lbase == "beq") if is_header_exit else (eff_lbase == "bne")
+                    incl_ptr = False
+                    if not is_eq:
+                        if ptr_is_lhs:
+                            if is_header_exit:
+                                if eff_lbase in ("bhs", "bcs", "bge"):
+                                    incl_ptr = False
+                                elif eff_lbase in ("bhi", "bgt"):
+                                    incl_ptr = True
+                                else:
+                                    continue
+                            else:
+                                if eff_lbase in ("blo", "bcc", "blt"):
+                                    incl_ptr = False
+                                elif eff_lbase in ("bls", "ble"):
+                                    incl_ptr = True
+                                else:
+                                    continue
+                        else:
+                            if is_header_exit:
+                                if eff_lbase in ("bls", "ble"):
+                                    incl_ptr = False
+                                elif eff_lbase in ("blo", "bcc", "blt"):
+                                    incl_ptr = True
+                                else:
+                                    continue
+                            else:
+                                if eff_lbase in ("bhi", "bgt"):
+                                    incl_ptr = False
+                                elif eff_lbase in ("bhs", "bcs", "bge"):
+                                    incl_ptr = True
+                                else:
+                                    continue
                     end_av = out_regs.get(end_r, _av_unknown())
                     if is_header_exit and end_r in eff_stack_src and eff_stack_src[end_r] in out_sw:
                         end_av = out_sw[eff_stack_src[end_r]]
@@ -3849,17 +4325,48 @@ def _check_sketch_shifted_mmio(
                         and ptr_out[4] is not None
                         and ptr_init[4][0] <= end_av[4][1]
                     ):
-                        step = ptr_out[4][1] - ptr_init[4][1]
-                        if step > 0:
-                            trips = (end_av[4][1] - ptr_init[4][0] + step - 1) // step
-                            if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
-                                loop_proven_trips[key] = trips
-                                return trips
+                        step = ptr_out[4][0] - ptr_init[4][1]
+                        if step <= 0:
+                            continue
+                        if is_eq:
+                            exact_step = (
+                                ptr_init[4][0] == ptr_init[4][1]
+                                and ptr_out[4][0] == ptr_out[4][1]
+                                and (ptr_out[4][0] - ptr_init[4][0]) == step
+                            )
+                            if not exact_step:
+                                continue
+                            if step == 1:
+                                # Step-1 equality hits every integer >= init (header `beq` exits at `==`;
+                                # tail `bne` increments first so requires strict `init < end_lo`).
+                                if is_header_exit:
+                                    if ptr_init[4][1] > end_av[4][0]:
+                                        continue
+                                elif ptr_init[4][1] >= end_av[4][0]:
+                                    continue
+                            else:
+                                # Step > 1 equality requires exact singleton `end` with exact divisibility
+                                # (closes NEON-R55-2 U3 non-divisible pointer step skip).
+                                if not (
+                                    end_av[4][0] == end_av[4][1]
+                                    and ptr_init[4][0] < end_av[4][0]
+                                    and (end_av[4][0] - ptr_init[4][0]) % step == 0
+                                ):
+                                    continue
+                        if not _ind_var_monotone_in_loop(
+                            lblocks, succ, ptr_r, ascending=True, max_bound=0x7FFFFFFF, spill_slot=eff_stack_src.get(ptr_r)
+                        ):
+                            continue
+                        span = (end_av[4][1] - ptr_init[4][0]) + (1 if incl_ptr else 0)
+                        trips = (span + step - 1) // step
+                        if 0 < trips <= _MAX_PROVEN_LOOP_TRIPS:
+                            loop_proven_trips[key] = trips
+                            return trips
         return None
 
     # Worklist fixpoint starting from block 0, plus seeding any unvisited switch-table / unreachable blocks.
     block_in: dict[int, tuple[dict, dict, dict, dict]] = {0: _entry_state()}
-    loop_init[0] = (dict(block_in[0][0]), dict(block_in[0][1]))
+    loop_init[0] = (dict(block_in[0][0]), dict(block_in[0][1]), dict(block_in[0][3]))
     worklist: list[int] = [0]
     visit_count: dict[int, int] = {}
     switch_states: list[tuple[dict, dict, dict, dict]] = []
@@ -3877,7 +4384,7 @@ def _check_sketch_shifted_mmio(
             visit_count[b_start] = cnt
             start, end = blocks[b_start]
             in_s = block_in[b_start]
-            edges, last_cmp, lbase, last_idx, reg_stack_src, zext_src, block_out_regs = _exec_block(start, end, in_s)
+            edges, last_cmp, lbase, last_idx, reg_stack_src, zext_src, sub_diff_src, block_out_regs = _exec_block(start, end, in_s)
             if last_cmp is not None and lbase in ("beq", "bge", "bhs", "bcs", "bhi", "bgt", "bls", "ble", "blo", "bcc"):
                 ft_succ = last_idx + 1
                 taken_succs = [s for s in insn_succs[last_idx] if s != ft_succ]
@@ -3904,9 +4411,9 @@ def _check_sketch_shifted_mmio(
                     )
                 )
                 if succ not in loop_init:
-                    loop_init[succ] = (dict(out_s[0]), dict(out_s[1]))
+                    loop_init[succ] = (dict(out_s[0]), dict(out_s[1]), dict(out_s[3]))
                 proven_trips = (
-                    _prove_backedge_trips(b_start, succ, last_cmp, lbase, out_s[0], out_s[1], reg_stack_src)
+                    _prove_backedge_trips(b_start, succ, last_cmp, lbase, out_s[0], out_s[1], out_s[3], reg_stack_src, sub_diff_src)
                     if is_backedge
                     else None
                 )
@@ -3939,7 +4446,7 @@ def _check_sketch_shifted_mmio(
         fallback_seed = switch_states[-1] if switch_states else _entry_state()
         for b in unvisited_roots:
             block_in[b] = (dict(fallback_seed[0]), dict(fallback_seed[1]), dict(fallback_seed[2]), dict(fallback_seed[3]))
-            loop_init[b] = (dict(fallback_seed[0]), dict(fallback_seed[1]))
+            loop_init[b] = (dict(fallback_seed[0]), dict(fallback_seed[1]), dict(fallback_seed[3]))
             worklist.append(b)
         _drain_worklist()
     unvisited_rem = [b for b in sorted_leaders if b not in block_in]
@@ -3947,7 +4454,7 @@ def _check_sketch_shifted_mmio(
         fallback_seed = switch_states[-1] if switch_states else _entry_state()
         for b in unvisited_rem:
             block_in[b] = (dict(fallback_seed[0]), dict(fallback_seed[1]), dict(fallback_seed[2]), dict(fallback_seed[3]))
-            loop_init[b] = (dict(fallback_seed[0]), dict(fallback_seed[1]))
+            loop_init[b] = (dict(fallback_seed[0]), dict(fallback_seed[1]), dict(fallback_seed[3]))
             worklist.append(b)
         _drain_worklist()
 
@@ -4392,13 +4899,15 @@ class _Thumb1Machine:
                 v_in = self.rreg(rs)
                 if base_m.startswith("lsl"):
                     val = (v_in << sh) & 0xFFFFFFFF if sh < 32 else 0
-                    if base_m == "lsls" and sh > 0:
-                        self.flags["C"] = bool((v_in >> (32 - sh)) & 1) if sh <= 32 else False
+                    if base_m == "lsls":
+                        if sh > 0:
+                            self.flags["C"] = bool((v_in >> (32 - sh)) & 1) if sh <= 32 else False
                         self._set_nz(val)
                 elif base_m.startswith("lsr"):
                     val = (v_in >> sh) & 0xFFFFFFFF if sh < 32 else 0
-                    if base_m == "lsrs" and sh > 0:
-                        self.flags["C"] = bool((v_in >> (sh - 1)) & 1) if sh <= 32 else False
+                    if base_m == "lsrs":
+                        if sh > 0:
+                            self.flags["C"] = bool((v_in >> (sh - 1)) & 1) if sh <= 32 else False
                         self._set_nz(val)
                 elif base_m.startswith("asr"):
                     sval = v_in - 0x100000000 if (v_in & 0x80000000) else v_in
@@ -5725,7 +6234,7 @@ def _simulate_loop_arm_suite(
     assert usb_write_calls == 0 and not usb_tx_out, (
         f"compiled loop() called Serial_::write while Bulk IN BK1RDY==1 on EP7 ({tag}): calls={usb_write_calls}"
     )
-    # Advance past ReplyTx::STALL_TIMEOUT_MS (250 ms) while still stalled, then recover BK1RDY == 0 on EP7:
+    # Advance past ReplyTx::STALL_TIMEOUT_MS (60 ms) while still stalled, then recover BK1RDY == 0 on EP7:
     # stale Q reply must be dropped cleanly and a fresh `V\n` reply must drain intact with chunk <= 63 bytes.
     cur_ms = (cur_ms + 300) & 0xFFFFFFFF
     mach.call("loop", sp_init=0x20007F00, max_steps=300000)
@@ -5787,6 +6296,112 @@ def _resolve_sketch_obj(elf_path: Path, sketch_obj: Path | None) -> Path | None:
         if len(matches) == 1:
             return matches[0]
     return None
+
+
+def _interprocedural_fn_order(fn_name: str) -> tuple[int, str]:
+    """Tier ordering for interprocedural Pillar B analysis (closes NEON-R55-1):
+    Tier 0: top-level callers (`DxlBus::*`, `loop`, `setup`)
+    Tier 1: `dxl2::Transport<...>` callers (`prepare_bus`, `read_reg`, `sync_read`, `sync_write`, `write_reg`)
+    Tier 2: leaf/inner helpers (`dxl2::Transport<...>::rx_status`, `dxl2::build_packet`)."""
+    bn = _strip_clone_suffix(fn_name)
+    if bn.startswith("dxl2::build_packet(") or (bn.startswith("dxl2::Transport<") and "::rx_status(" in bn):
+        return (2, fn_name)
+    if bn.startswith("dxl2::Transport<"):
+        return (1, fn_name)
+    return (0, fn_name)
+
+
+def _analyze_linked_mmio_interprocedural(
+    linked_names: list[str],
+    fn_lines: dict[str, list[str]],
+    *,
+    obj_label: str,
+    allow_sketch_mmio: bool,
+    double_hi_map: dict[str, frozenset[int]],
+    data_mem: dict[int, int] | None,
+    linked_sram_ranges: tuple[tuple[int, int], ...],
+    setup_wdt_mmio_stores: dict[int, tuple[int, int, set[int], bool]] | None = None,
+    feed_wdt_mmio_stores: dict[int, tuple[int, int, set[int], bool]] | None = None,
+) -> list[str]:
+    """Analyze linked functions in static call-graph topological order (caller before callee), then iterate
+    to a `call_arg_log` widening fixpoint so any widened caller bound always re-analyzes its callees
+    (closes NEON-R55-1)."""
+    ordered_names = sorted(linked_names, key=_interprocedural_fn_order)
+    base_to_linked: dict[str, list[str]] = {}
+    for fn_name in ordered_names:
+        base_to_linked.setdefault(_strip_clone_suffix(fn_name), []).append(fn_name)
+    cg_succs: dict[str, set[str]] = {fn_name: set() for fn_name in ordered_names}
+    cg_indeg: dict[str, int] = {fn_name: 0 for fn_name in ordered_names}
+    for fn_name in ordered_names:
+        for line in fn_lines[fn_name]:
+            m_bl = re.search(r"\bbl(?:\.[nw])?\s+[0-9a-fA-F]+\s+<(.+)>$", line.strip())
+            if not m_bl or re.search(r"\+0x[0-9a-fA-F]+$", m_bl.group(1)):
+                continue
+            callee_base = _strip_clone_suffix(m_bl.group(1))
+            for callee_fn in base_to_linked.get(callee_base, ()):
+                if callee_fn != fn_name and callee_fn not in cg_succs[fn_name]:
+                    cg_succs[fn_name].add(callee_fn)
+                    cg_indeg[callee_fn] += 1
+    rank_key = {fn_name: idx for idx, fn_name in enumerate(ordered_names)}
+    ready = sorted([fn_name for fn_name in ordered_names if cg_indeg[fn_name] == 0], key=lambda f: rank_key[f])
+    topo_linked: list[str] = []
+    while ready:
+        cur_fn = ready.pop(0)
+        topo_linked.append(cur_fn)
+        for nxt_fn in cg_succs[cur_fn]:
+            cg_indeg[nxt_fn] -= 1
+            if cg_indeg[nxt_fn] == 0:
+                ready.append(nxt_fn)
+                ready.sort(key=lambda f: rank_key[f])
+    for fn_name in ordered_names:
+        if fn_name not in topo_linked:
+            topo_linked.append(fn_name)
+
+    violations: list[str] = []
+    call_arg_log: dict[str, dict[int, int]] = {}
+    analyzed_ubs: dict[str, dict[int, int] | None] = {}
+    max_cg_rounds = max(16, len(topo_linked) + 2)
+    converged_cg = False
+    for cg_round in range(max_cg_rounds):
+        round_ran = False
+        for fn_name in topo_linked:
+            base_fn = _strip_clone_suffix(fn_name)
+            uses_entry_ubs = base_fn.startswith(("dxl2::build_packet(", "dxl2::Transport<"))
+            cur_ubs = dict(call_arg_log[base_fn]) if (uses_entry_ubs and base_fn in call_arg_log) else None
+            if cg_round > 0:
+                if not uses_entry_ubs:
+                    continue
+                prev_ubs = analyzed_ubs.get(fn_name)
+                if prev_ubs is None or cur_ubs is None or cur_ubs == prev_ubs:
+                    continue
+            round_ran = True
+            analyzed_ubs[fn_name] = cur_ubs
+            store_log = (
+                setup_wdt_mmio_stores
+                if allow_sketch_mmio and cg_round == 0 and base_fn in ("setup", "watchdog_begin()")
+                else (feed_wdt_mmio_stores if allow_sketch_mmio and cg_round == 0 and base_fn == "watchdog_feed()" else None)
+            )
+            violations.extend(
+                _check_sketch_shifted_mmio(
+                    fn_name,
+                    fn_lines[fn_name],
+                    allow_sketch_mmio=allow_sketch_mmio,
+                    allowed_double_hi=double_hi_map.get(base_fn, frozenset()),
+                    data_mem=data_mem,
+                    linked_sram_ranges=linked_sram_ranges,
+                    mmio_store_log=store_log,
+                    entry_arg_ubs=cur_ubs,
+                    call_arg_log=call_arg_log,
+                )
+            )
+        if cg_round > 0 and not round_ran:
+            converged_cg = True
+            break
+    if not converged_cg:
+        violations.append(
+            f"{obj_label}: interprocedural call_arg_log fixpoint did not converge after {max_cg_rounds} rounds"
+        )
+    return violations
 
 
 def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path | None = None) -> None:
@@ -6101,20 +6716,8 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
             ctrl_obj_fn_names.update(obj_fn_lines)
         bad_blx: list[str] = []
         mmio_synth_violations: list[str] = []
-        call_arg_log: dict[str, dict[int, int]] = {}
-        # Two-pass interprocedural ordering: analyze top-level callers first (`DxlBus::*`, `loop`, `setup`)
-        # to record exact worst-case caller argument upper bounds, then `dxl2::Transport::*` helpers (`sync_write`),
-        # and finally leaf `dxl2::build_packet`, feeding proven caller bounds into each callee.
-        def _fn_order(kv: tuple[str, list[str]]) -> tuple[int, str]:
-            bn = _strip_clone_suffix(kv[0])
-            if bn.startswith("dxl2::build_packet("):
-                return (2, kv[0])
-            if bn.startswith("dxl2::Transport<"):
-                return (1, kv[0])
-            return (0, kv[0])
-
-        ordered_fns = sorted(obj_fn_lines.items(), key=_fn_order)
-        for fn_name, lines in ordered_fns:
+        obj_items = sorted(obj_fn_lines.items(), key=lambda kv: _interprocedural_fn_order(kv[0]))
+        for fn_name, lines in obj_items:
             base_fn = _strip_clone_suffix(fn_name)
             if not base_fn.startswith(allowed_blx):
                 for line in lines:
@@ -6129,30 +6732,21 @@ def _assert_openrb_elf_wdt_isolation(cli: str, elf_path: Path, sketch_obj: Path 
                     allowed_double_hi=double_hi_map.get(base_fn, frozenset()),
                 )
             )
-            if fn_name in fn_lines:
-                store_log = (
-                    setup_wdt_mmio_stores
-                    if is_sketch_obj and base_fn in ("setup", "watchdog_begin()")
-                    else (feed_wdt_mmio_stores if is_sketch_obj and base_fn == "watchdog_feed()" else None)
-                )
-                entry_ubs = (
-                    call_arg_log.get(base_fn)
-                    if base_fn.startswith(("dxl2::build_packet(", "dxl2::Transport<"))
-                    else None
-                )
-                mmio_synth_violations.extend(
-                    _check_sketch_shifted_mmio(
-                        fn_name,
-                        fn_lines[fn_name],
-                        allow_sketch_mmio=is_sketch_obj,
-                        allowed_double_hi=double_hi_map.get(base_fn, frozenset()),
-                        data_mem=sram_data_mem,
-                        linked_sram_ranges=linked_sram_ranges,
-                        mmio_store_log=store_log,
-                        entry_arg_ubs=entry_ubs,
-                        call_arg_log=call_arg_log,
-                    )
-                )
+
+        linked_names = [fn_name for fn_name, _ in obj_items if fn_name in fn_lines]
+        mmio_synth_violations.extend(
+            _analyze_linked_mmio_interprocedural(
+                linked_names,
+                fn_lines,
+                obj_label=obj_path.name,
+                allow_sketch_mmio=is_sketch_obj,
+                double_hi_map=double_hi_map,
+                data_mem=sram_data_mem,
+                linked_sram_ranges=linked_sram_ranges,
+                setup_wdt_mmio_stores=setup_wdt_mmio_stores,
+                feed_wdt_mmio_stores=feed_wdt_mmio_stores,
+            )
+        )
 
         assert not bad_blx, f"unexpected indirect `blx` calls in {obj_path.name}:\n" + "\n".join(bad_blx)
         assert not mmio_synth_violations, (
@@ -7203,6 +7797,27 @@ _ELF_ARM_MUTANTS: list[tuple[str, str, object, str]] = [
          "  }\n",
      ),
      r"unproven/unbounded indexed store|unproven/unknown store base"),
+    ("ELF_M84_NEON_R55_1_B4_tier1_sync_read_unbounded_rx", "src/dxl2.h",
+     lambda s: _replace_once(
+         s,
+         "      const bool ok = rx_status(ids[j], out + (uint32_t)j * block_len, block_len, per_packet_timeout_ms * 1000u, &err);",
+         "      const uint32_t eff_len = (ids[j] == 0x99u) ? (per_packet_timeout_ms << 20) : (uint32_t)block_len;\n"
+         "      const bool ok = rx_status(ids[j], out + (uint32_t)j * block_len, eff_len, per_packet_timeout_ms * 1000u, &err);",
+     ),
+     r"unproven/unbounded indexed store|unproven/unknown store base"),
+    ("ELF_M85_NEON_R55_3_B3_stack_alias_stale_param", "src/controller.cpp",
+     lambda s: _insert_after_once(
+         s,
+         "bool Controller::handle(const char *line, uint32_t now_ms, char *reply, uint32_t cap) {\n",
+         "  if (now_ms == 0x77777777u && cap == 1u) {\n"
+         "    char *ptrs[2] = {reply, reply};\n"
+         "    uint32_t k = (uint32_t)(uint8_t)line[0] & 3u;\n"
+         "    ((char *)ptrs)[k] = line[1];\n"
+         "    *ptrs[0] = 0;\n"
+         "    return false;\n"
+         "  }\n",
+     ),
+     r"unproven/unknown store base|unproven/unbounded indexed store"),
 ]
 
 
@@ -7689,6 +8304,315 @@ def test_r55_pillar_c_closes_neon_r54_2_3_4_bypasses(tmp_path: Path):
         ),
     )
     _assert_pillar_c_source_guards(ok_dir)
+
+
+def test_r56_pillar_b_closes_neon_r55_1_2_3_6_bypasses():
+    """Pin all Round 55 Pillar B soundness closures:
+    - NEON-R55-1: interprocedural caller-before-callee topological ordering + widening fixpoint ensures
+      later-alphabetical Tier-1 callers (`sync_read`, `write_reg`) propagate unbounded `expected_len`
+      into `rx_status` (even in mutual cycles);
+    - NEON-R55-2 (U1..U5): non-divisible `!=` / unsigned `bhi` steps in Cases A/B/C, multi-back-edge
+      counter resets, intra-loop counter resets, and unchecked reversed-compare counter initialization;
+    - NEON-R55-3: dynamic indexed `str` and `stmia` stack stores conservatively invalidate tracked
+      `stack_words`/`stack_bytes` entries so stale `PARAM` provenance can never be reloaded;
+    - NEON-R55-6: `_Thumb1Machine` updates N/Z flags on `lsls`/`lsrs` shift-by-0 while preserving C."""
+    sram = ((0x20000000, 0x20004000),)
+
+    # NEON-R55-1: Tier-1 `read_reg` (sorts BEFORE `rx_status`) passes small r3=4, while Tier-1 `sync_read`
+    # (sorts AFTER `rx_status`) passes unbounded r3 = 3 << 20 (3 MB). Interprocedural ordering + fixpoint
+    # MUST catch the unbounded store inside `rx_status`!
+    rx_fn = "dxl2::Transport<Uart, ArduinoClock>::rx_status(unsigned char, unsigned char*, unsigned long, unsigned long, unsigned char*)"
+    rr_fn = "dxl2::Transport<Uart, ArduinoClock>::read_reg(unsigned char, unsigned short, unsigned char, unsigned long&, unsigned long, unsigned char*)"
+    sr_fn = "dxl2::Transport<Uart, ArduinoClock>::sync_read(unsigned short, unsigned short, unsigned char const*, unsigned char, unsigned char*, unsigned long, bool*)"
+    assert _interprocedural_fn_order(sr_fn) < _interprocedural_fn_order(rx_fn)
+    synth_fns = {
+        rr_fn: [
+            "  1000: 2304      movs r3, #4",
+            f"  1002: f000 f800 bl 2000 <{rx_fn}>",
+            "  1006: 4770      bx lr",
+        ],
+        sr_fn: [
+            "  1100: 2303      movs r3, #3",
+            "  1102: 051b      lsls r3, r3, #20",
+            f"  1104: f000 f800 bl 2000 <{rx_fn}>",
+            "  1108: 4770      bx lr",
+        ],
+        rx_fn: [
+            "  2000: 2100      movs r1, #0",
+            "  2002: 428b      cmp r3, r1",
+            "  2004: d903      bls.n 200e <rx_exit>",
+            "  2006: 5454      strb r4, [r2, r1]",
+            "  2008: 3101      adds r1, #1",
+            "  200a: e7fa      b.n 2002 <rx_loop>",
+            "  200e: 4770      bx lr",
+        ],
+    }
+    ip_viols = _analyze_linked_mmio_interprocedural(
+        [rr_fn, rx_fn, sr_fn],
+        synth_fns,
+        obj_label="synth.o",
+        allow_sketch_mmio=True,
+        double_hi_map={},
+        data_mem=None,
+        linked_sram_ranges=sram,
+    )
+    assert any("unproven/unbounded indexed store" in v for v in ip_viols), ip_viols
+
+    # Positive control: when BOTH `read_reg` (r3=4) and `sync_read` (r3=10) pass bounded `expected_len`, passes cleanly.
+    synth_ok = dict(synth_fns)
+    synth_ok[sr_fn] = [
+        "  1100: 230a      movs r3, #10",
+        f"  1102: f000 f800 bl 2000 <{rx_fn}>",
+        "  1106: 4770      bx lr",
+    ]
+    assert _analyze_linked_mmio_interprocedural(
+        [rr_fn, rx_fn, sr_fn],
+        synth_ok,
+        obj_label="synth_ok.o",
+        allow_sketch_mmio=True,
+        double_hi_map={},
+        data_mem=None,
+        linked_sram_ranges=sram,
+    ) == []
+
+    # Fixpoint cycle test: even if a mutual call cycle defeats topological order so `rx_status` runs BEFORE
+    # `sync_read` with initial `{3: 4}` from `read_reg`, the widening fixpoint MUST re-analyze `rx_status`!
+    synth_cyc = dict(synth_fns)
+    synth_cyc[rx_fn] = [
+        "  2000: 2100      movs r1, #0",
+        "  2002: 428b      cmp r3, r1",
+        "  2004: d904      bls.n 2010 <rx_exit>",
+        "  2006: 5454      strb r4, [r2, r1]",
+        "  2008: 3101      adds r1, #1",
+        "  200a: e7fa      b.n 2002 <rx_loop>",
+        f"  2010: f000 f800 bl 1100 <{sr_fn}>",
+        "  2014: 4770      bx lr",
+    ]
+    cyc_viols = _analyze_linked_mmio_interprocedural(
+        [rr_fn, rx_fn, sr_fn],
+        synth_cyc,
+        obj_label="synth_cyc.o",
+        allow_sketch_mmio=True,
+        double_hi_map={},
+        data_mem=None,
+        linked_sram_ranges=sram,
+    )
+    assert any("unproven/unbounded indexed store" in v for v in cyc_viols), cyc_viols
+
+    # NEON-R55-2 U1: Ascending `bne` with non-divisible step (+2 toward #1).
+    u1_lines = [
+        "  1000: 2100      movs r1, #0",
+        "  1002: 2200      movs r2, #0",
+        "  1004: 2301      movs r3, #1",
+        "  1006: 031b      lsls r3, r3, #12",
+        "  1008: 3102      adds r1, #2",
+        "  100a: 18d2      adds r2, r2, r3",
+        "  100c: 2901      cmp r1, #1",
+        "  100e: d1fb      bne.n 1008 <u1+0x8>",
+        "  1010: 5483      strb r3, [r0, r2]",
+        "  1012: 4770      bx lr",
+    ]
+    u1_viols = _check_sketch_shifted_mmio("u1(char*)", u1_lines, allow_sketch_mmio=False, linked_sram_ranges=sram)
+    assert any("unproven/unbounded indexed store" in v for v in u1_viols), u1_viols
+
+    # NEON-R55-2 U2: Count-down `bne` AND unsigned `bhi` with non-divisible step (3 -= 2).
+    for br_tag, br_insn in (("bne", "d1fb      bne.n 1008 <u2+0x8>"), ("bhi", "d8fb      bhi.n 1008 <u2+0x8>")):
+        u2_lines = [
+            "  1000: 2103      movs r1, #3",
+            "  1002: 2200      movs r2, #0",
+            "  1004: 2301      movs r3, #1",
+            "  1006: 031b      lsls r3, r3, #12",
+            "  1008: 18d2      adds r2, r2, r3",
+            "  100a: 3902      subs r1, #2",
+            f"  100c: {br_insn}",
+            "  100e: 5483      strb r3, [r0, r2]",
+            "  1010: 4770      bx lr",
+        ]
+        u2_viols = _check_sketch_shifted_mmio(f"u2_{br_tag}(char*)", u2_lines, allow_sketch_mmio=False, linked_sram_ranges=sram)
+        assert any("unproven/unbounded indexed store" in v for v in u2_viols), (br_tag, u2_viols)
+
+    # NEON-R55-2 U3: Pointer-end `bne` with non-divisible step (+2 toward r0+1).
+    u3_lines = [
+        "  1000: 1c41      adds r1, r0, #1",
+        "  1002: 3002      adds r0, #2",
+        "  1004: 4288      cmp r0, r1",
+        "  1006: d1fc      bne.n 1002 <u3+0x2>",
+        "  1008: 7003      strb r3, [r0, #0]",
+        "  100a: 4770      bx lr",
+    ]
+    u3_viols = _check_sketch_shifted_mmio("u3(char*)", u3_lines, allow_sketch_mmio=False, linked_sram_ranges=sram)
+    assert any("unproven/unknown store base" in v or "out-of-range pointer store" in v for v in u3_viols), u3_viols
+
+    # NEON-R55-2 U4: Multi-back-edge counter reset loop (back-edge 1 increments r1 & r2, back-edge 2 resets r1 = 0).
+    u4_lines = [
+        "  1000: 2100      movs r1, #0",
+        "  1002: 2200      movs r2, #0",
+        "  1004: 2301      movs r3, #1",
+        "  1006: 031b      lsls r3, r3, #12",
+        "  1008: 2909      cmp r1, #9",
+        "  100a: d006      beq.n 101a <u4+0x1a>",
+        "  100c: 3101      adds r1, #1",
+        "  100e: 18d2      adds r2, r2, r3",
+        "  1010: 290a      cmp r1, #10",
+        "  1012: d3f9      bcc.n 1008 <u4+0x8>",
+        "  1014: 5483      strb r3, [r0, r2]",
+        "  1016: 4770      bx lr",
+        "  1018: 46c0      nop",
+        "  101a: 2100      movs r1, #0",
+        "  101c: e7f4      b.n 1008 <u4+0x8>",
+    ]
+    u4_viols = _check_sketch_shifted_mmio("u4(char*)", u4_lines, allow_sketch_mmio=False, linked_sram_ranges=sram)
+    assert any("unproven/unbounded indexed store" in v for v in u4_viols), u4_viols
+
+    # NEON-R55-2 U5: Reversed `cmp r_bound, r_cnt; bhi` with constant non-advancing counter `r1 = 1`.
+    u5_lines = [
+        "  1000: 2405      movs r4, #5",
+        "  1002: 2101      movs r1, #1",
+        "  1004: 2200      movs r2, #0",
+        "  1006: 2301      movs r3, #1",
+        "  1008: 031b      lsls r3, r3, #12",
+        "  100a: 18d2      adds r2, r2, r3",
+        "  100c: 428c      cmp r4, r1",
+        "  100e: d8fc      bhi.n 100a <u5+0xa>",
+        "  1010: 5483      strb r3, [r0, r2]",
+        "  1012: 4770      bx lr",
+    ]
+    u5_viols = _check_sketch_shifted_mmio("u5(char*)", u5_lines, allow_sketch_mmio=False, linked_sram_ranges=sram)
+    assert any("unproven/unbounded indexed store" in v for v in u5_viols), u5_viols
+
+    # Positive control: exact divisible ascending `bne` loop (`0 -> 10` by `+2`, `r2 += 4`) remains accepted.
+    ok_loop_lines = [
+        "  1000: 2100      movs r1, #0",
+        "  1002: 2200      movs r2, #0",
+        "  1004: 2304      movs r3, #4",
+        "  1006: 3102      adds r1, #2",
+        "  1008: 18d2      adds r2, r2, r3",
+        "  100a: 290a      cmp r1, #10",
+        "  100c: d1fb      bne.n 1006 <ok_loop+0x6>",
+        "  100e: 5483      strb r3, [r0, r2]",
+        "  1010: 4770      bx lr",
+    ]
+    assert _check_sketch_shifted_mmio("ok_loop(char*)", ok_loop_lines, allow_sketch_mmio=False, linked_sram_ranges=sram) == []
+
+    # NEON-R55-3: Dynamic indexed `str` and `stmia` into stack slots MUST invalidate stale `PARAM` provenance.
+    dyn_str_lines = [
+        "  1000: b084      sub sp, #16",
+        "  1002: 9000      str r0, [sp, #0]",
+        "  1004: 9001      str r0, [sp, #4]",
+        "  1006: 2301      movs r3, #1",
+        "  1008: 4019      ands r1, r3",
+        "  100a: 0089      lsls r1, r1, #2",
+        "  100c: a800      add r2, sp, #0",
+        "  100e: 5054      str r4, [r2, r1]",
+        "  1010: 9d00      ldr r5, [sp, #0]",
+        "  1012: 702b      strb r3, [r5, #0]",
+        "  1014: b004      add sp, #16",
+        "  1016: 4770      bx lr",
+    ]
+    dyn_str_viols = _check_sketch_shifted_mmio("dyn_str(char*, unsigned long)", dyn_str_lines, allow_sketch_mmio=False, linked_sram_ranges=sram)
+    assert any("unproven/unknown store base register r5" in v for v in dyn_str_viols), dyn_str_viols
+
+    dyn_stmia_lines = [
+        "  1000: b084      sub sp, #16",
+        "  1002: 9000      str r0, [sp, #0]",
+        "  1004: 9001      str r0, [sp, #4]",
+        "  1006: a800      add r2, sp, #0",
+        "  1008: c230      stmia r2!, {r4, r5}",
+        "  100a: 9e00      ldr r6, [sp, #0]",
+        "  100c: 2300      movs r3, #0",
+        "  100e: 7033      strb r3, [r6, #0]",
+        "  1010: b004      add sp, #16",
+        "  1012: 4770      bx lr",
+    ]
+    dyn_stmia_viols = _check_sketch_shifted_mmio("dyn_stmia(char*)", dyn_stmia_lines, allow_sketch_mmio=False, linked_sram_ranges=sram)
+    assert any("unproven/unknown store base register r6" in v for v in dyn_stmia_viols), dyn_stmia_viols
+
+    # NEON-R55-6: `_Thumb1Machine` `lsls`/`lsrs` by 0 MUST update N and Z while leaving C unchanged (ARMv6-M).
+    for op_name, op_insn in (("B6_lsl0", "4088      lsls r0, r1"), ("B6_lsr0", "40c8      lsrs r0, r1")):
+        fn_map = {
+            op_name: [
+                "  1000: 2005      movs r0, #5",
+                "  1002: 2100      movs r1, #0",  # sets Z=1
+                f"  1004: {op_insn}",             # shift by 0 on non-zero r0=5 MUST clear Z=0 (leaving C untouched)
+                "  1006: d001      beq.n 100c <fail>",
+                "  1008: 2001      movs r0, #1",
+                "  100a: 4770      bx lr",
+                "  100c: 2000      movs r0, #0",
+                "  100e: 4770      bx lr",
+            ],
+        }
+        mach = _Thumb1Machine(fn_map, [op_name], {})
+        assert mach.call(op_name) == 1, f"{op_name} failed to clear Z on shift-by-0"
+
+        # Verify N=1 on negative value, Z=1 on zero value, and C preserved (both True and False) on shift-by-0.
+        for init_c in (False, True):
+            c_seed = "2201      movs r2, #1" if init_c else "2200      movs r2, #0"
+            fn_neg = {
+                "neg_shift0": [
+                    "  1000: 2001      movs r0, #1",
+                    "  1002: 07c0      lsls r0, r0, #31",  # r0 = 0x80000000
+                    f"  1004: {c_seed}",
+                    "  1006: 0852      lsrs r2, r2, #1",   # sets C = init_c
+                    "  1008: 2100      movs r1, #0",       # sets N=0, Z=1 without touching C
+                    f"  100a: {op_insn}",                  # MUST set N=1, Z=0, preserve C
+                    "  100c: 4770      bx lr",
+                ],
+            }
+            m2 = _Thumb1Machine(fn_neg, ["neg_shift0"], {})
+            res_neg = m2.call("neg_shift0")
+            assert res_neg == 0x80000000
+            assert m2.flags["N"] is True and m2.flags["Z"] is False and m2.flags["C"] is init_c, (op_name, init_c, m2.flags)
+
+
+def test_r56_pillar_c_closes_neon_r55_4_bypasses(tmp_path: Path):
+    """NEON-R55-4: Pin Pillar C rejection of C++11 attribute syntax (`[[gnu::weak]]`, `[[gnu::constructor]]`,
+    `[[gnu::optimize("O0")]]`, digraph `<:`) in BOTH source guards AND Clang AST guards, PLUS Clang AST
+    instantiation and auditing of ALL template member definitions including `dxl2::Transport::idle_wait_pending()`."""
+    cases = [
+        (
+            "C1_cpp11_gnu_constructor_attr",
+            "firmware.ino",
+            lambda s: s + "\n[[gnu::constructor]] static void _ctor_probe_fn() {}\n",
+            r"forbidden target-width/volatile/ptrint/cast/alias construct",
+            r"forbidden C\+\+/compiler attribute ConstructorAttr",
+        ),
+        (
+            "C2_cpp11_gnu_weak_attr",
+            "src/controller.cpp",
+            lambda s: s + "\n[[gnu::weak]] void _weak_probe_fn() {}\n",
+            r"forbidden target-width/volatile/ptrint/cast/alias construct",
+            r"forbidden C\+\+/compiler attribute WeakAttr",
+        ),
+        (
+            "C5_cpp11_gnu_optimize_attr",
+            "src/controller.cpp",
+            lambda s: _replace_once(
+                s,
+                "bool Controller::begin(uint32_t now_ms) {",
+                '[[gnu::optimize("O0")]] bool Controller::begin(uint32_t now_ms) {',
+            ),
+            r"forbidden target-width/volatile/ptrint/cast/alias construct",
+            r"failed to parse|forbidden C\+\+/compiler attribute",
+        ),
+        (
+            "C4_unused_ptrdiff_in_dxl2",
+            "src/dxl2.h",
+            lambda s: _replace_once(
+                s,
+                "  bool idle_wait_pending() const { return need_idle_wait_; }",
+                "  bool idle_wait_pending() const { return need_idle_wait_ && ((&need_idle_wait_ + 1) - &need_idle_wait_) == 1; }",
+            ),
+            r"pointer subtraction.*ptrdiff_t",
+            r"pointer subtraction.*ptrdiff_t",
+        ),
+    ]
+    for case_id, rel_path, transform, src_match, ast_match in cases:
+        mut_dir = _copy_writable_firmware(tmp_path / f"r56_{case_id}")
+        _mutate_sketch_tree(mut_dir, rel_path, transform)
+        with pytest.raises(AssertionError, match=src_match):
+            _assert_pillar_c_source_guards(mut_dir)
+        with pytest.raises(AssertionError, match=ast_match):
+            _assert_pillar_c_clang_ast_guards(mut_dir)
 
 
 def test_openrb_elf_isolation_kills_arm_bypass_mutants(tmp_path: Path):

@@ -133,6 +133,7 @@ class Controller {
   uint16_t line_len_ = 0;
   bool overlong_ = false;
   bool bad_byte_ = false;
+  char scratch_ = 0;
 };
 
 }  // namespace glove1
