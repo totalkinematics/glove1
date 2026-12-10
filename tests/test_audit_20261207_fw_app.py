@@ -18514,16 +18514,23 @@ def test_r52_io_utils_eloop_parity_unsearchable_cwd_and_suffix_symlink(tmp_path,
         ext1 /= "a" * 50
     ext1.mkdir(parents=True)
     ext2 = ext1
-    while len(str(ext2)) + 55 < path_max - 9:
+    target_ext2_len = path_max - 10
+    while len(str(ext2)) + 51 < target_ext2_len:
         ext2 /= "b" * 50
+    rem = target_ext2_len - len(str(ext2)) - 1
+    if rem > 0:
+        ext2 /= "b" * rem
     ext2.mkdir(parents=True)
     os.symlink(os.path.relpath(ext2, ext1), ext1 / "s2")
-    real_home = ext2 / "real_home_file_25chr.json"
+    short_ext2 = ext1 / "s2"
+    real_home_name = "real_home_file_25chr.json"
+    assert len(str(ext2 / real_home_name)) > path_max
+    real_home_short = short_ext2 / real_home_name
     orig_counts = [2123] * 13
-    real_home.write_text(json.dumps(orig_counts), encoding="utf-8")
-    prev_m = real_home.name
+    real_home_short.write_text(json.dumps(orig_counts), encoding="utf-8")
+    prev_m = real_home_name
     for i in range(max_hops - 1):  # s1 (1) + s2 (1) + (max_hops - 1) = max_hops + 1 hops
-        (ext2 / f"m{i:02d}.json").symlink_to(prev_m)
+        (short_ext2 / f"m{i:02d}.json").symlink_to(prev_m)
         prev_m = f"m{i:02d}.json"
     work_arm = real_root / "work_arm"
     work_arm.mkdir()
@@ -18535,7 +18542,7 @@ def test_r52_io_utils_eloop_parity_unsearchable_cwd_and_suffix_symlink(tmp_path,
             cli.main(["home", "--sim", "--arm", "thumb", "--home", str(caller_over)])
         assert rc_arm.value.code == 2
         capsys.readouterr()
-        assert json.loads(real_home.read_text(encoding="utf-8")) == orig_counts
+        assert json.loads(real_home_short.read_text(encoding="utf-8")) == orig_counts
     finally:
         monkeypatch.undo()
 
