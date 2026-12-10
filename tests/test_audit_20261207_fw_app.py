@@ -18648,3 +18648,139 @@ def test_r52_io_utils_eloop_parity_unsearchable_cwd_and_suffix_symlink(tmp_path,
         fds_after = len(list(fd_dir.iterdir()))
         assert fds_after == fds_before, f"leaked file descriptors: before={fds_before}, after={fds_after}"
 
+
+# --- R53 (CARBON-R52-2): unlinked-CWD preflight fail-closed before touching hardware ---
+
+
+def test_r53_io_utils_unlinked_cwd_fails_closed_before_hardware(tmp_path, monkeypatch, capsys):
+    """CARBON-R52-2: An unlinked (rmdir'ed) CWD must fail closed during output-path preflight on relative
+    paths (both direct and missing-tail) BEFORE opening SerialLink/SimLink or touching hardware, while
+    absolute output paths continue to succeed from an unlinked CWD and zero FDs leak."""
+    import os
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import app.main as cli
+    from app import io_utils
+    from app.recorder import validate_episode_output_path
+
+    real_root = Path(os.path.realpath(tmp_path))
+    fd_dir = Path("/dev/fd") if Path("/dev/fd").is_dir() else Path("/proc/self/fd")
+    fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+
+    gone = real_root / "gone_cwd"
+    gone.mkdir()
+    abs_home = real_root / "abs_home.json"
+    abs_ep = real_root / "abs_ep"
+
+    link_opens: list[object] = []
+
+    def _forbid_serial_link(*args, **kwargs):
+        link_opens.append((args, kwargs))
+        raise AssertionError("SerialLink must not be opened when output-path preflight fails")
+
+    def _forbid_sim_link(*args, **kwargs):
+        link_opens.append(("sim", args, kwargs))
+        raise AssertionError("SimLink must not be opened when output-path preflight fails")
+
+    orig_cwd = os.getcwd()
+    try:
+        os.chdir(gone)
+        os.rmdir(gone)
+
+        # 1. Relative paths fail closed in preflight (both leaf and missing-tail).
+        for rel in ("home.json", "sub/home.json"):
+            with pytest.raises(ValueError, match="current working directory does not exist"):
+                io_utils.resolve_output_path(rel, label="home path", temp_suffix=".tmp")
+            with pytest.raises(ValueError, match="current working directory does not exist"):
+                io_utils.atomic_write(rel, lambda fh: fh.write(b"[]"), label="home path")
+        with pytest.raises(ValueError, match="current working directory does not exist"):
+            validate_episode_output_path("ep")
+        with pytest.raises(ValueError, match="current working directory does not exist"):
+            validate_episode_output_path("sub/ep")
+
+        # 2. CLI `home` and `record` exit with code 2 BEFORE opening SerialLink or SimLink.
+        monkeypatch.setattr(cli, "SerialLink", _forbid_serial_link)
+        monkeypatch.setattr(cli, "SimLink", _forbid_sim_link)
+        monkeypatch.setattr(cli, "_validate_port", lambda _p: None)
+        for argv in (
+            ["home", "--sim", "--home", "home.json"],
+            ["home", "--port", "/dev/fake", "--home", "home.json"],
+            ["record", "ep", "--sim", "--seconds", "0.05"],
+            ["record", "sub/ep", "--sim", "--seconds", "0.05"],
+        ):
+            with pytest.raises(SystemExit) as exc_info:
+                cli.main(argv)
+            assert exc_info.value.code == 2
+            assert "current working directory does not exist" in capsys.readouterr().err.lower()
+        assert not link_opens, f"link opened despite unlinked CWD: {link_opens}"
+        monkeypatch.undo()
+
+        # 3. Absolute paths continue to succeed cleanly from an unlinked CWD.
+        out_h, dest_h = io_utils.resolve_output_path(abs_home, label="home path", temp_suffix=".tmp")
+        assert out_h == abs_home and dest_h == abs_home
+        assert validate_episode_output_path(abs_ep) == abs_ep.with_name(abs_ep.name + ".npz")
+        io_utils.atomic_write(abs_home, lambda fh: fh.write(b"[2048]"), label="home path")
+        assert abs_home.read_bytes() == b"[2048]"
+        cli.main(["home", "--sim", "--home", str(abs_home)])
+        capsys.readouterr()
+        assert abs_home.is_file()
+    finally:
+        os.chdir(orig_cwd)
+
+    # 4. Linux/POSIX st_nlink == 0 guard (both start dir and target dir with missing_tail / leaf).
+    real_fstat = os.fstat
+    live_dir = real_root / "nlink_zero_test"
+    live_dir.mkdir()
+    monkeypatch.chdir(live_dir)
+    call_n = 0
+
+    def _fstat_zero_first(fd):
+        nonlocal call_n
+        st = real_fstat(fd)
+        call_n += 1
+        if call_n == 1:
+            return SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino, st_nlink=0)
+        return st
+
+    monkeypatch.setattr(io_utils.os, "fstat", _fstat_zero_first)
+    with pytest.raises(ValueError, match="current working directory does not exist"):
+        io_utils.resolve_output_path("rel.json", label="home path", temp_suffix=".tmp")
+    monkeypatch.undo()
+
+    # Target cur_fd unlinked before final access check (both missing_tail and leaf).
+    monkeypatch.chdir(live_dir)
+    for probe_path in ("missing_sub/leaf.json", "leaf.json"):
+        fstat_calls = 0
+
+        def _fstat_zero_target(fd):
+            nonlocal fstat_calls
+            st = real_fstat(fd)
+            fstat_calls += 1
+            if fstat_calls >= 2:
+                return SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino, st_nlink=0)
+            return st
+
+        monkeypatch.setattr(io_utils.os, "fstat", _fstat_zero_target)
+        with pytest.raises(ValueError, match="does not exist"):
+            io_utils.resolve_output_path(probe_path, label="home path", temp_suffix=".tmp")
+        monkeypatch.setattr(io_utils.os, "fstat", real_fstat)
+    monkeypatch.undo()
+
+    # 5. Execute/write-only CWD (0o300) and >PATH_MAX deep CWD still work on relative paths.
+    if os.geteuid() != 0:
+        wx_cwd = real_root / "wx_cwd"
+        wx_cwd.mkdir()
+        monkeypatch.chdir(wx_cwd)
+        wx_cwd.chmod(0o300)
+        try:
+            io_utils.atomic_write("ok.json", lambda fh: fh.write(b"WX_OK"), label="home path")
+            assert (wx_cwd / "ok.json").read_bytes() == b"WX_OK"
+        finally:
+            wx_cwd.chmod(0o755)
+            monkeypatch.undo()
+
+    if fds_before is not None:
+        fds_after = len(list(fd_dir.iterdir()))
+        assert fds_after == fds_before, f"leaked file descriptors: before={fds_before}, after={fds_after}"
+
